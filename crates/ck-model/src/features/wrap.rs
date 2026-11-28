@@ -328,15 +328,15 @@ fn point_in_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
-struct Params {
-    cut: bool,
-    depth: f64,
-    along: f64,
-    around: f64,
-    rotation: f64,
-    taper: f64,
-    flip: bool,
-    tol: f64,
+pub(super) struct Params {
+    pub(super) cut: bool,
+    pub(super) depth: f64,
+    pub(super) along: f64,
+    pub(super) around: f64,
+    pub(super) rotation: f64,
+    pub(super) taper: f64,
+    pub(super) flip: bool,
+    pub(super) tol: f64,
 }
 
 fn parse(state: &RegenState, f: &Feature) -> Result<Params, FeatureError> {
@@ -404,7 +404,7 @@ pub(super) struct Setup {
     pub fy: (f64, f64),
 }
 
-pub(super) fn cyl_setup(before: &ck_topo::body::Body, fid: ck_topo::body::FaceId, cframe: Frame, sk: &crate::regen::SketchResult) -> Result<Setup, FeatureError> {
+pub(super) fn cyl_setup(before: &ck_topo::body::Body, fid: ck_topo::body::FaceId, cframe: Frame, skf: &Frame) -> Result<Setup, FeatureError> {
     let mut a = cframe.z.normalize();
     let big = [a.x, a.y, a.z].iter().cloned().fold(0.0f64, |m, c| if c.abs() > m.abs() { c } else { m });
     if big < 0.0 {
@@ -412,7 +412,7 @@ pub(super) fn cyl_setup(before: &ck_topo::body::Body, fid: ck_topo::body::FaceId
     }
     let outside = before.outward_normal(fid, 0.0, 0.0).dot(cframe.x) > 0.0;
     let sgn = if outside { 1.0 } else { -1.0 };
-    let (o_ax, nrm, o_sk) = (cframe.o, sk.frame.z.normalize(), sk.frame.o);
+    let (o_ax, nrm, o_sk) = (cframe.o, skf.z.normalize(), skf.o);
     let an = a.dot(nrm);
     if an.abs() > 1.0 - 1e-9 {
         return Err(FeatureError::new(WRAP_PLANE)
@@ -426,8 +426,8 @@ pub(super) fn cyl_setup(before: &ck_topo::body::Body, fid: ck_topo::body::FaceId
     let rho0 = if dist > 1e-9 { -nperp } else { nperp };
     let ex = rho0;
     let ey = a.cross(ex);
-    let fx = (sk.frame.x.dot(es), sk.frame.x.dot(ez));
-    let fy = (sk.frame.y.dot(es), sk.frame.y.dot(ez));
+    let fx = (skf.x.dot(es), skf.x.dot(ez));
+    let fy = (skf.y.dot(es), skf.y.dot(ez));
     Ok(Setup { a, sgn, outside, o_ax, o_sk, ex, ey, fx, fy })
 }
 
@@ -440,7 +440,19 @@ pub fn exec_wrap(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     let sk = state.sketch(f.raw.get_str("sketch").unwrap_or("")).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?.clone();
     extrude::finite_points(&sk)?;
     let profile = profile_selection(&sk, f)?;
-    let Some(before) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    wrap_core(br, state, f, &p, sk.frame, profile, &WrapOpts { through_warning: true, marker: true })
+}
+
+/// What `wrap_core` does beyond the cut: the `wrapCutThrough` warnings and the `wrap` marker (a caller with its own marker, such as
+/// `cellGrid`, turns them off).
+pub(super) struct WrapOpts {
+    pub through_warning: bool,
+    pub marker: bool,
+}
+
+/// The wrap of `profile` (drawn in the plane `frame`) onto the face `face` of the feature `f`.
+pub(super) fn wrap_core(br: &mut Brep, state: &mut RegenState, f: &Feature, p: &Params, frame: Frame, profile: ck_topo::make::Profile, o: &WrapOpts) -> Result<(), FeatureError> {
+    let Some(before) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let face_name = match f.raw.get("face") {
         Some(Json::Str(n)) => n.clone(),
         Some(o @ Json::Obj(_)) => o.get_str("face").unwrap_or("").to_string(),
@@ -462,7 +474,7 @@ pub fn exec_wrap(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     if f.raw.get_str("method") == Some("project") {
         return Err(unsupported("method project is not built yet: only cylinders are wrapped (method wrap)"));
     }
-    let Setup { a, sgn, outside, o_ax, o_sk, ex, ey, fx, fy } = cyl_setup(&before, fid, cframe, &sk)?;
+    let Setup { a, sgn, outside, o_ax, o_sk, ex, ey, fx, fy } = cyl_setup(&before, fid, cframe, &frame)?;
     // middle of the selected outlines, in the sketch's (u, w)
     let mut dev = Dev { fx, fy, centre: [0.0, 0.0], cs: 1.0, sn: 0.0, flip: p.flip, sgn, around_arc: p.around.to_radians() * r, z_off: (o_sk - o_ax).dot(a) + p.along };
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -613,7 +625,7 @@ pub fn exec_wrap(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         warn(state, f, FeatureError::new(WRAP_APPROXIMATED).with("maxDeviation", n(dev_max)).with("tolerance", n(p.tol)));
     }
     // engraving deeper than the wall: valid, a warning
-    if p.cut {
+    if p.cut && o.through_warning {
         let solid = ck_ops::boolean::classify::Solid::new(&before, 1e-6);
         for rg in &regs {
             let pts = poly_of(&rg.outer, 8);
@@ -655,6 +667,7 @@ pub fn exec_wrap(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         br.body = Some(before);
         return Err(FeatureError::new(wrap_tool::WRAP_TOOL_INVALID).with("detail", s("the wrap split or joined bodies")));
     }
+    if o.marker {
     state.result.markers.retain(|m| m.as_arr().and_then(|a| a.first()).and_then(|x| x.as_str()) != Some(f.id.as_str()));
     state.result.markers.push(Json::Arr(vec![
         s(&f.id),
@@ -666,6 +679,7 @@ pub fn exec_wrap(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             ("surface".into(), s("cylinder")),
         ]),
     ]));
+    }
     let _ = Frame { o: o_ax, x: ex, y: ey, z: a };
     Ok(())
 }
@@ -729,7 +743,7 @@ pub(super) fn curve_runs(br: &Brep, state: &RegenState, f: &Feature, tol: f64) -
                 .with("hint", s("only cylindrical faces are wrapped (method wrap)")))
         }
     };
-    let su = cyl_setup(body, fid, cframe, sk)?;
+    let su = cyl_setup(body, fid, cframe, &sk.frame)?;
     // the entities
     let want: Option<Vec<String>> = f.raw.get("entities").and_then(|a| a.as_arr()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
     let ids: Vec<String> = match want {

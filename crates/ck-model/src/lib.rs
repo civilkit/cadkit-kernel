@@ -16,6 +16,7 @@
 pub mod connector;
 pub mod expr;
 pub mod features;
+pub mod messages;
 pub mod planes;
 pub mod refs;
 pub mod regen;

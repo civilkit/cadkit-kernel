@@ -1,5 +1,5 @@
 // Typed client for the kernel's agent queries (docs/agent-queries.md):
-// check, resolve, describe, validate, heal, massProps, importStep, importSat.
+// check, resolve, describe, validate, heal, massProps, importStep, importBrep, importSat.
 // Every wrapper throws on trap / envelope error / null result so callers only
 // handle real replies. This finishes the spec's tool table alongside Session
 // (open/read/edit/history/undo) and verify.
@@ -568,6 +568,39 @@ export async function thicknessAt(
   return call<ThicknessAtReport>(kernel, { type: 'thicknessAt', tag: opts.tag ?? 'main', ...q });
 }
 
+/** One option of the Fillet / Chamfer panel: whether the kernel builds it for the picked edges, and when not, why (a plain sentence). */
+export interface BlendOptionSupport {
+  ok: boolean;
+  reason?: string;
+  /** fullRound only, when ok: the faces to give the feature as side1 / center / side2 */
+  side1?: string;
+  center?: string;
+  side2?: string;
+}
+
+export interface BlendOptionsReport {
+  edgeKinds: { straight: number; circle: number; ellipse: number; spline: number; other: number };
+  /** two of the picked edges share a vertex */
+  adjacent: boolean;
+  /** the picks close a smooth ring of free-form edges (the rim of a closed spline) */
+  closedSmoothRing: boolean;
+  /** present unless kind is 'chamfer' */
+  fillet?: Record<'circular' | 'conic' | 'chordal' | 'curvature' | 'variableRadius' | 'fullRound', BlendOptionSupport>;
+  /** present unless kind is 'fillet' */
+  chamfer?: Record<'equal' | 'distances' | 'angle' | 'variable', BlendOptionSupport>;
+}
+
+/** Which round and chamfer options the kernel takes for the picked edges (cheap: no blend is built). `ok: true` means no known
+ *  structural reason against it; a size that is too large still fails when built. */
+export async function blendOptions(
+  kernel: KernelTransport,
+  picks: { faces: string[]; at?: number[] }[],
+  q: { kind?: 'fillet' | 'chamfer' } = {},
+  opts: QueryOpts = {},
+): Promise<BlendOptionsReport> {
+  return call<BlendOptionsReport>(kernel, { type: 'blendOptions', tag: opts.tag ?? 'main', picks, ...(q.kind ? { kind: q.kind } : {}) });
+}
+
 export interface ClosestPointResult {
   distance: number;
   point: number[];
@@ -792,6 +825,60 @@ export async function step(kernel: KernelTransport, name: string, opts: QueryOpt
   opts: { name?: string; tag?: string } = {},
 ): Promise<ImportReport> {
   const res = await call<ImportReport>(kernel, { type: 'importStep', tag: opts.tag ?? 'imp', name: opts.name ?? 'import', data });
+  return { ...res, errors: res.errors ?? [], warnings: res.warnings ?? [] };
+}
+
+/** A face of the BRep file, in OCCT's map order (`index` is FreeCAD's `Face<index>`). `id` is its face id in the body (`I<part>.F<index>`). */
+export interface BrepSourceFace {
+  index: number;
+  id: string;
+  /** the part (solid or surface body) of the file the face was read into, from 1 */
+  part: number;
+  /** the surface kind in the file: plane, cylinder, cone, sphere, torus, extrusion, revolution, spline, offset */
+  kind: string;
+  status: 'built' | 'refused';
+  /** why a refused face was left out */
+  reason?: string;
+}
+/** An edge of the BRep file, in OCCT's map order (`index` is FreeCAD's `Edge<index>`), found again by the faces that use it and its midpoint. */
+export interface BrepSourceEdge {
+  index: number;
+  /** `index` of the faces that use the edge (one or two) */
+  faces: number[];
+  mid: number[];
+  start: number[];
+  end: number[];
+  kind: string;
+  length: number;
+  /** a pole or apex edge: it has no curve and no counterpart in the body */
+  degenerate: boolean;
+}
+export interface BrepImportReport extends ImportReport {
+  import?: {
+    format: 'brep';
+    /** what the root shape of the file is: solid, compound, compsolid, shell, face */
+    root: string;
+    /** wires, edges and vertices of the file that belong to no face (left out) */
+    freeCurves: number;
+    sourceIndex: { faces: BrepSourceFace[]; edges: BrepSourceEdge[] };
+    [key: string]: unknown;
+  };
+}
+
+/**
+ * Import OCCT BRep text (a `.brp` member of a FreeCAD FCStd document) into a fresh tag; reply is regen-shaped like importStep, plus
+ * `import.sourceIndex` with the file's own numbering of faces and edges: FreeCAD's `Face5` is the face whose `index` is 5 (id `I<part>.F5`).
+ * Valid solids come in the tag's body, anything else in `surfaces`. `unit` is only ever millimetres (the text has no units).
+ */
+export async function importBrep(
+  kernel: KernelTransport,
+  data: string,
+  opts: { name?: string; tag?: string; heal?: boolean | 'off' | Record<string, unknown>; unit?: 'mm' } = {},
+): Promise<BrepImportReport> {
+  const msg: Record<string, unknown> = { type: 'importBrep', tag: opts.tag ?? 'imp', name: opts.name ?? 'import', data };
+  if (opts.heal !== undefined) msg.heal = opts.heal;
+  if (opts.unit !== undefined) msg.unit = opts.unit;
+  const res = await call<BrepImportReport>(kernel, msg);
   return { ...res, errors: res.errors ?? [], warnings: res.warnings ?? [] };
 }
 

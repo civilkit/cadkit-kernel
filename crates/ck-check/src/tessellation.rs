@@ -205,7 +205,16 @@ pub fn open_mesh_edges_detail(positions: &[f32], tri_face: &[i32], q: f64, crack
     let mut reps: Vec<[f64; 3]> = vec![];
     let mut grid: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
     let mut ids: Vec<u32> = Vec::with_capacity(n);
+    // Vertices at the same position (bit for bit: the triangles of a mesh share their corners) take the same representative. The scan
+    // below finds the first representative within `q` in cell order, and one created after the first vertex of the position could be
+    // found first for the next: two corners of the same point then read as different points, and an edge between them as open.
+    let mut exact: FxHashMap<[u32; 3], u32> = FxHashMap::default();
     for i in 0..n {
+        let bits = [positions[3 * i].to_bits(), positions[3 * i + 1].to_bits(), positions[3 * i + 2].to_bits()];
+        if let Some(&id) = exact.get(&bits) {
+            ids.push(id);
+            continue;
+        }
         let p = [positions[3 * i] as f64, positions[3 * i + 1] as f64, positions[3 * i + 2] as f64];
         let c = cell(p);
         let mut found = None;
@@ -230,6 +239,7 @@ pub fn open_mesh_edges_detail(positions: &[f32], tri_face: &[i32], q: f64, crack
             grid.entry(c).or_default().push(id);
             id
         });
+        exact.insert(bits, id);
         ids.push(id);
     }
     let mut uses: FxHashMap<(u32, u32), (u32, i32)> = FxHashMap::default();
@@ -524,6 +534,28 @@ mod tests {
         assert_eq!((strict, none.len()), (7, 0), "no tolerance, nothing forgiven");
         let (lone, _, f) = open_mesh_edges_detail(&pos[..9], &[0], 1e-4, 0.01, None);
         assert_eq!((lone, f.len()), (3, 0), "a hole rim is reported, not forgiven");
+    }
+
+    /// Corners at the same position take the same weld representative, whatever else was added between them: an earlier
+    /// representative within `q` on one side of the point and a later one on the other made the scan pick different ones for the
+    /// two corners, and the edge they share read as two open edges.
+    #[test]
+    fn corners_at_one_position_weld_to_one_point() {
+        let q = 1e-4;
+        let p = [1.0f64, 1.0, 1.0];
+        let at = |dx: f64, dy: f64| [p[0] + dx, p[1] + dy, p[2]];
+        let far = |k: f64| [5.0 + k, 7.0, 3.0];
+        let tris: [[[f64; 3]; 3]; 4] = [
+            [at(0.9e-4, 0.0), far(0.0), far(1.0)],  // a representative just above the point's cell
+            [p, at(0.0, 1.0), at(-1.0, 1.0)],        // the point, then its neighbour W = (1, 2, 1) and V1 (shares edge p-W with the last)
+            [at(-0.9e-4, 0.0), far(2.0), far(3.0)],  // a representative below it, more than q from the first
+            [at(0.0, 1.0), p, at(1.0, 1.0)],         // W, the point again, V2: the edge p-W of the second triangle
+        ];
+        let pos: Vec<f32> = tris.iter().flatten().flat_map(|c| c.map(|x| x as f32)).collect();
+        let tf = [0, 0, 0, 0];
+        // every triangle's other edges are open (3 + 2 + 3 + 2); the edge p-W is shared by two triangles and is not
+        let (open, _, _) = open_mesh_edges_detail(&pos, &tf, q, 0.0, None);
+        assert_eq!(open, 10);
     }
 
     /// A thin strip face (face 1) between faces 0 and 2 lost all its triangles: the two rims it leaves are 0.05 apart, inside

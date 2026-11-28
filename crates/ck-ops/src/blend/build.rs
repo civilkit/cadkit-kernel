@@ -33,8 +33,15 @@ pub use super::find::{find_edge, find_edge_by_position, forward_first};
 pub use super::layout::{in_place_layout, in_place_layout_opts, BlendRef, LayoutOpts};
 pub use super::analytic::fillet_line_edge;
 pub use super::analytic::take_ran_off;
+
+/// Is this edge curve a circle to the builders' eye: a true circle, or a curve whose samples all lie on one (a lofted
+/// taper's rim on a B-spline surface)? Chamfers of any distances take such an edge; a free-form curve they refuse.
+pub fn curve_is_circle_like(c: &ck_geom::curve::Curve, t0: f64, t1: f64) -> bool {
+    matches!(c, ck_geom::curve::Curve::Circle { .. }) || super::analytic::fit_circle(c, t0.min(t1), t0.max(t1)).is_some()
+}
 pub use super::cross::{take_rounds_cross, RoundsCross};
 pub use super::model::{BlendOpts, ChamferLeg, FilletProfile, SetbackReport, Spec};
+pub use super::corner_g1::CornerStyleGuard;
 pub use super::rounds::blend_edges;
 
 /// Sets [`BLEND_OPTS`] (partial-edge start/end offsets and explicit corner setback) for its lifetime.

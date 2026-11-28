@@ -63,22 +63,114 @@ pub(super) enum Miss {
 }
 pub(super) type R<T> = Result<T, Miss>;
 
-pub(super) fn nm<T>(line: u32) -> R<T> {
-    dbg(&format!("spline rim: not the pattern (spline_rim.rs:{line})"));
-    Err(Miss::NotMine)
+/// Not this pattern, for `reason` (a short stable string: the failed precondition; it is what the dispatcher reports).
+pub(super) fn nm<T>(reason: &'static str) -> R<T> {
+    Err(miss(reason))
+}
+
+pub(super) fn miss(reason: &'static str) -> Miss {
+    dbg(&format!("spline rim: not the pattern ({reason})"));
+    super::dispatch::note_rim_reason(reason);
+    Miss::NotMine
 }
 
 pub(super) fn refuse<T>(detail: &str, hint: &str) -> R<T> {
     Err(Miss::Refuse(unsupported_hint(detail, hint)))
 }
 
+/// A refusal because the size is larger than the rim allows (`blendTooLarge`): the feature layer offers the largest size that
+/// builds with it. `bound` is the size the rim itself names as its limit (the wall's height, the tightest bend's radius), when it
+/// does: the layer tries a size just under it before any search.
+pub(super) fn refuse_big<T>(detail: &str, hint: &str) -> R<T> {
+    refuse_big_at(detail, hint, None)
+}
+
+pub(super) fn refuse_big_at<T>(detail: &str, hint: &str, bound: Option<f64>) -> R<T> {
+    dbg(detail);
+    let mut params = vec![("hint".to_string(), hint.to_string()), (RIM_REFUSAL.to_string(), "1".to_string())];
+    if let Some(b) = bound {
+        params.push((RIM_BOUND.to_string(), format!("{b}")));
+    }
+    Err(Miss::Refuse(BlendError { code: "blendTooLarge".into(), detail: Some(detail.into()), params }))
+}
+
+/// The param name that carries a rim's own size limit from the builder to the feature layer (removed there).
+pub const RIM_BOUND: &str = "rimBound";
+
+/// Marks a size refusal of the spline rim (removed in the feature layer, which then searches for the largest size that builds).
+pub const RIM_REFUSAL: &str = "rimRefusal";
+
+/// What is not supported yet on a spline rim for a spec other than the circular round or the equal-distance chamfer:
+/// the message and the hint.
+pub(super) fn spec_not_supported(spec: Spec) -> (String, String) {
+    let what = match spec {
+        Spec::Fillet(_, FilletProfile::Conic(_)) => "a conic round",
+        Spec::Fillet(_, FilletProfile::Chord) => "a chordal round",
+        Spec::Fillet(_, FilletProfile::Curvature(_)) => "a curvature-continuous (G2) round",
+        Spec::Fillet(_, _) => "this kind of round",
+        Spec::Chamfer(_, ChamferLeg::Dist(_)) => "a two-distance chamfer",
+        Spec::Chamfer(_, _) => "a distance-and-angle chamfer",
+    };
+    let works = if matches!(spec, Spec::Chamfer(..)) { "an equal-distance chamfer works" } else { "a circular round works" };
+    (format!("{what} on a spline rim is not supported yet; {works}"), "use a circular round or an equal-distance chamfer on this rim, or change the profile of the rim first".into())
+}
+
 /// `Some` when the selection is the rim of an extruded free-form profile (a ring) or rings of such profiles, with or without the
 /// vertical corner edges of the profile.
 pub(super) fn try_rim(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
-    let (r, chamfer) = match spec {
-        Spec::Fillet(r, FilletProfile::Circular) => (r, false),
-        Spec::Chamfer(d, ChamferLeg::Dist(d2)) if (d - d2).abs() <= 1e-12 * d.abs().max(1.0) => (d, true),
-        _ => return None,
+    super::dispatch::take_rim_reason();
+    let res = try_rim_inner(b, edges, spec, feature, tol);
+    if res.is_none() {
+        // a decline with no recorded reason is one of the early exits below (bad size, picks not found)
+        let reason = super::dispatch::take_rim_reason().unwrap_or("a pick was not found or the size is not a positive number");
+        super::dispatch::decline(super::dispatch::BlendPath::SplineRim, reason);
+    }
+    res
+}
+
+fn try_rim_inner(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
+    let (r, chamfer, hw) = match spec {
+        Spec::Fillet(r, FilletProfile::Circular) => (r, false, None),
+        Spec::Chamfer(d, ChamferLeg::Dist(d2)) if (d - d2).abs() <= 1e-12 * d.abs().max(1.0) => (d, true, None),
+        Spec::Chamfer(..) => {
+            // legs on the two faces of the pick: the cap leg is the distance on the cap (offset on the cap), the other down the wall
+            let picks: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+            if picks.is_empty() || picks.len() != edges.len() {
+                return None;
+            }
+            let mut legs: Option<(f64, f64)> = None;
+            let mut mine = false;
+            for ((fa, fb, _), &e) in edges.iter().zip(&picks) {
+                let Ok(ring) = find_ring(b, e) else { continue };
+                mine = true;
+                let (a, c) = match cap_wall_legs(b, &ring, e, fa, fb, spec) {
+                    Ok(x) => x,
+                    Err(Miss::Refuse(x)) => return Some(Err(x)),
+                    Err(Miss::NotMine) => return None,
+                };
+                match legs {
+                    None => legs = Some((a, c)),
+                    Some((a0, c0)) if (a0 - a).abs() <= 1e-12 * a0.max(1.0) && (c0 - c).abs() <= 1e-12 * c0.max(1.0) => {}
+                    Some(_) => {
+                        return Some(Err(unsupported_hint(
+                            "the two distances of this chamfer would fall on the cap and on the wall differently from one picked edge to the next",
+                            "name the face the first distance is measured on (every edge must border it), or chamfer the edges in separate features",
+                        )))
+                    }
+                }
+            }
+            let Some((cap, wall)) = legs else { return unsupported_on_rim(b, edges, spec) };
+            let _ = mine;
+            if !(cap > 0.0) || !(wall > 0.0) || !cap.is_finite() || !wall.is_finite() {
+                return None;
+            }
+            if (cap - wall).abs() <= 1e-12 * cap.max(1.0) {
+                (cap, true, None)
+            } else {
+                (cap, true, Some(wall))
+            }
+        }
+        _ => return unsupported_on_rim(b, edges, spec),
     };
     if !(r > 0.0) || !r.is_finite() {
         return None;
@@ -87,7 +179,85 @@ pub(super) fn try_rim(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fe
     if picks.is_empty() || picks.len() != edges.len() {
         return None;
     }
-    run(b, &picks, &vec![r; picks.len()], chamfer, feature, tol)
+    run(b, &picks, &vec![r; picks.len()], hw, chamfer, feature, tol)
+}
+
+/// `(cap leg, wall leg)` of a chamfer with two legs (distance and distance, or distance and angle) on the pick `(fa, fb)` of a
+/// ring: the first leg belongs to the face `fa` (or to the face named by `chamfer_legs_on_face`), as in the analytic builder. The
+/// wall stands square to the cap, so the angle form is `x = a tan(angle)` for the other leg.
+fn cap_wall_legs(b: &Body, ring: &Ring, e: EdgeId, fa: &str, fb: &str, spec: Spec) -> R<(f64, f64)> {
+    let fs = b.edge_faces(e);
+    let wall = if fs[0] == ring.cap { fs[1] } else { fs[0] };
+    let (na, nb) = (super::find::faces_named(b, fa), super::find::faces_named(b, fb));
+    let (fa_id, fb_id) = if na.contains(&ring.cap) && nb.contains(&wall) {
+        (ring.cap, wall)
+    } else if na.contains(&wall) && nb.contains(&ring.cap) {
+        (wall, ring.cap)
+    } else {
+        return nm("pick faces are not the ring cap and its wall");
+    };
+    let swap_first = super::rounds::CHAMFER_FIRST.with(|c| {
+        c.borrow().as_ref().map_or(false, |(name, flip)| {
+            let mut n = b.face(fb_id).name.clone();
+            n.region = None;
+            (n == *name) ^ *flip
+        })
+    });
+    let (ch1, ch2) = match spec {
+        Spec::Chamfer(a, ChamferLeg::Dist(d)) => {
+            if swap_first {
+                (d, a)
+            } else {
+                (a, d)
+            }
+        }
+        Spec::Chamfer(a, ChamferLeg::Angle(al) | ChamferLeg::AngleRev(al)) => {
+            if !(al > 0.0) || !al.is_finite() {
+                return Err(Miss::Refuse(BlendError::code("invalidValue")));
+            }
+            if !(al < std::f64::consts::FRAC_PI_2 - 1e-9) {
+                return Err(Miss::Refuse(BlendError::detail("blendSize", "no chamfer fits between the faces at this angle: it must be under 90 degrees")));
+            }
+            let x = a * al.tan();
+            if matches!(spec, Spec::Chamfer(_, ChamferLeg::AngleRev(_))) != swap_first {
+                (x, a)
+            } else {
+                (a, x)
+            }
+        }
+        _ => return nm("spec has no cap and wall legs"),
+    };
+    // ch1 lies on the face `fa`, ch2 on `fb`
+    if ring.cap == fa_id {
+        Ok((ch1, ch2))
+    } else if ring.cap == fb_id {
+        Ok((ch2, ch1))
+    } else {
+        nm("ring cap is neither named face")
+    }
+}
+
+/// A spec the spline rim does not take (a conic, chordal or G2 round, a two-distance or angle chamfer): when every pick is
+/// an edge of a ring that has an extruded free-form link, the refusal says what is not supported yet, at once; else `None`
+/// and the other builders take the selection.
+fn unsupported_on_rim(b: &Body, edges: &[(String, String, Vec3)], spec: Spec) -> Option<Result<Body, BlendError>> {
+    let picks: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    if picks.is_empty() || picks.len() != edges.len() {
+        return None;
+    }
+    let spline = picks.iter().all(|&e| find_ring(b, e).is_ok_and(|ring| ring.links.iter().any(|l| l.wall == Wall::Ext)));
+    if !spline {
+        return None;
+    }
+    let (detail, hint) = spec_not_supported(spec);
+    Some(Err(unsupported_hint(&detail, &hint)))
+}
+
+/// True when every picked edge is an edge of a ring of the pattern of this file with an extruded free-form link (the rim of an
+/// extruded free-form profile): the selections whose two-distance and distance-and-angle chamfers are built here.
+pub fn is_rim_selection(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
+    let picks: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    !picks.is_empty() && picks.len() == edges.len() && picks.iter().all(|&e| find_ring(b, e).is_ok_and(|ring| ring.links.iter().any(|l| l.wall == Wall::Ext)))
 }
 
 /// [`try_rim`] with a size for each pick (a vertical edge rounded with another radius than the rim).
@@ -99,11 +269,11 @@ pub fn try_mixed(b: &Body, edges: &[(String, String, Vec3)], sizes: &[f64], cham
     if picks.is_empty() || picks.len() != edges.len() || sizes.len() != picks.len() {
         return None;
     }
-    run(b, &picks, sizes, chamfer, feature, tol)
+    run(b, &picks, sizes, None, chamfer, feature, tol)
 }
 
-fn run(b: &Body, picks: &[EdgeId], sizes: &[f64], chamfer: bool, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
-    match build(b, picks, sizes, chamfer, feature, tol) {
+fn run(b: &Body, picks: &[EdgeId], sizes: &[f64], hw: Option<f64>, chamfer: bool, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
+    match build(b, picks, sizes, hw, chamfer, feature, tol) {
         Ok(out) => Some(Ok(out)),
         Err(Miss::NotMine) => None,
         Err(Miss::Refuse(e)) => Some(Err(e)),
@@ -142,12 +312,15 @@ pub(super) struct Ring {
     pub ncap: Vec3,
     /// seam edge at each ring vertex
     pub seam: HashMap<VertexId, EdgeId>,
+    /// the wall stands on the cap's outer side (a boss on a base top: the junction, a concave edge): the round adds material,
+    /// its cap contact is the ring offset away from the wall
+    pub concave: bool,
 }
 
 pub(super) fn find_ring(b: &Body, e0: EdgeId) -> R<Ring> {
     let fs = b.edge_faces(e0);
     if fs.len() != 2 {
-        return nm(line!());
+        return nm("pick edge does not have two faces");
     }
     for &cap in &fs {
         if !matches!(b.face(cap).surface, Surface::Plane { .. }) {
@@ -158,14 +331,14 @@ pub(super) fn find_ring(b: &Body, e0: EdgeId) -> R<Ring> {
             other => return other,
         }
     }
-    nm(line!())
+    nm("no planar cap face with a ring around the pick")
 }
 
 fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
     let ncap = b.outward_normal(cap, 0.0, 0.0);
     // the cap's loop that holds the edge
     let lp = b.face(cap).loops.iter().copied().find(|&l| b.lp(l).alive && b.lp(l).coedges.iter().any(|&c| b.coedge(c).edge == e0));
-    let Some(lp) = lp else { return nm(line!()) };
+    let Some(lp) = lp else { return nm("pick edge is not in a live loop of its cap") };
     let dir = ncap;
     let mut links: Vec<Link> = vec![];
     for &c_cap in &b.lp(lp).coedges {
@@ -173,51 +346,51 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
         let ed = b.edge(e);
         let faces = b.edge_faces(e);
         if faces.len() != 2 || !faces.contains(&cap) {
-            return nm(line!());
+            return nm("cap loop edge is not between the cap and one wall face");
         }
         let wall_f = if faces[0] == cap { faces[1] } else { faces[0] };
-        let Some(c_wall) = b.edge_coedges(e).into_iter().find(|&c| b.coedge_face(c) == wall_f) else { return nm(line!()) };
+        let Some(c_wall) = b.edge_coedges(e).into_iter().find(|&c| b.coedge_face(c) == wall_f) else { return nm("cap loop edge has no coedge on its wall face") };
         if b.edge_coedges(e).iter().filter(|&&c| b.coedge_face(c) == wall_f).count() != 1 {
-            return nm(line!());
+            return nm("wall face meets the cap edge more than once");
         }
-        let Some(pc @ Curve2::Line { o, d }) = &b.coedge(c_wall).pcurve else { return nm(line!()) };
+        let Some(pc @ Curve2::Line { o, d }) = &b.coedge(c_wall).pcurve else { return nm("wall pcurve is not a Curve2::Line") };
         let (wall, ax) = match (&ed.curve, &b.face(wall_f).surface) {
             (Curve::BSpline(_), Surface::Extrusion { dir: wd, profile }) => {
                 if !matches!(**profile, Curve::BSpline(_)) {
-                    return nm(line!());
+                    return nm("extrusion profile is not a B-spline");
                 }
                 let wdir = wd.normalize();
                 if (wd.len() - 1.0).abs() > 1e-9 || wdir.dot(ncap).abs() < 1.0 - 1e-9 {
-                    return nm(line!());
+                    return nm("extrusion direction is not a unit vector along the cap normal");
                 }
                 if (d.x - 1.0).abs() > 1e-9 || d.y.abs() > 1e-9 || o.x.abs() > 1e-9 {
-                    return nm(line!());
+                    return nm("wall pcurve is not exactly Line o.x=0 d=(1,0)");
                 }
                 (Wall::Ext, [Vec3::ZERO, wdir])
             }
             (Curve::Line { .. }, Surface::Plane { frame }) => {
                 if frame.z.dot(ncap).abs() > 1e-9 {
-                    return nm(line!());
+                    return nm("plane wall is not square to the cap");
                 }
                 (Wall::Plane, [frame.x, frame.y])
             }
             (Curve::Circle { frame: cf, .. }, Surface::Cylinder { frame, .. }) => {
                 if frame.z.dot(ncap).abs() < 1.0 - 1e-9 || cf.z.dot(ncap).abs() < 1.0 - 1e-9 {
-                    return nm(line!());
+                    return nm("cylinder axis or rim circle is not along the cap normal");
                 }
                 if (d.x.abs() - 1.0).abs() > 1e-9 || d.y.abs() > 1e-9 {
-                    return nm(line!());
+                    return nm("cylinder wall pcurve is not along u");
                 }
                 (Wall::Cyl, [Vec3::ZERO, frame.z])
             }
-            _ => return nm(line!()),
+            _ => return nm("link is not a B-spline on an extrusion, a line on a plane or a circle on a cylinder"),
         };
         // the sign of n: toward the wall's outward normal at the middle of the edge
         let tm = 0.5 * (ed.t0 + ed.t1);
         let [_, g] = ed.curve.derivs1_arr(tm);
         let gx = g.cross(dir);
         if gx.len() < 1e-12 {
-            return nm(line!());
+            return nm("rim tangent is parallel to the extrusion direction");
         }
         let uv = pc.eval(tm);
         let on = b.outward_normal(wall_f, uv.x, uv.y);
@@ -225,12 +398,13 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
         links.push(Link { e, c_cap, c_wall, sig, wall, ax });
     }
     if links.is_empty() || !links.iter().any(|l| l.wall == Wall::Ext) {
-        return nm(line!());
+        return nm("ring has no extruded B-spline link");
     }
     // the seam edge at each ring vertex: one straight edge along the extrusion, 3-valent vertices
     let ring_edges: Vec<EdgeId> = links.iter().map(|l| l.e).collect();
     let mut seam: HashMap<VertexId, EdgeId> = HashMap::new();
     let mut u_in = Vec3::ZERO;
+    let mut concave = false;
     for l in &links {
         for v in [b.edge(l.e).v0, b.edge(l.e).v1] {
             if seam.contains_key(&v) {
@@ -238,35 +412,61 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
             }
             let inc: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge_coedges(x).len() > 0 && (b.edge(x).v0 == v || b.edge(x).v1 == v)).collect();
             let others: Vec<EdgeId> = inc.iter().copied().filter(|x| !ring_edges.contains(x)).collect();
+            // a vertex inside one wall face (the boolean split the ring there): two ring edges, no seam
+            if others.is_empty() && inc.len() == 2 && links.iter().filter(|l| b.edge(l.e).v0 == v || b.edge(l.e).v1 == v).map(|l| b.coedge_face(l.c_wall)).collect::<HashSet<_>>().len() == 1 {
+                continue;
+            }
             if others.len() != 1 || inc.len() - others.len() > 2 {
-                return nm(line!());
+                dbg(&format!(
+                    "spline rim: vertex {:?} has {} edges, {} off the ring: {:?}",
+                    b.vertex(v).p,
+                    inc.len(),
+                    others.len(),
+                    inc.iter().map(|&x| (b.edge(x).curve.kind(), b.edge_coedges(x).len(), ring_edges.contains(&x))).collect::<Vec<_>>()
+                ));
+                return nm("ring vertex has no single seam edge");
             }
             let s = others[0];
             let sd = b.edge(s);
-            let Curve::Line { d, .. } = &sd.curve else { return nm(line!()) };
+            let Curve::Line { d, .. } = &sd.curve else { return nm("seam edge is not a line") };
             if (d.len() - 1.0).abs() > 1e-9 || d.dot(dir).abs() < 1.0 - 1e-9 || sd.v0 == sd.v1 {
-                return nm(line!());
+                return nm("seam edge is not a unit line along the extrusion, or is closed");
             }
             // into the wall: from this vertex to the seam's other end; a convex rim has the wall below the cap
             let other = if sd.v0 == v { sd.v1 } else { sd.v0 };
             let dv = b.vertex(other).p - b.vertex(v).p;
             let len = dv.len();
             if len < 1e-9 {
-                return nm(line!());
+                return nm("seam edge has zero length");
             }
             let ui = dv * (1.0 / len);
-            if ui.dot(ncap) > -1.0 + 1e-9 {
-                return nm(line!());
+            // a convex rim has the wall below the cap, a junction (concave) has it standing on the cap
+            let along = ui.dot(ncap);
+            if along > -1.0 + 1e-9 && along < 1.0 - 1e-9 {
+                return nm("seam is not along or against the cap normal");
             }
+            if u_in != Vec3::ZERO && (along > 0.0) != concave {
+                return nm("seam side contradicts the convex or concave ring");
+            }
+            concave = along > 0.0;
             if u_in == Vec3::ZERO {
                 u_in = ui;
             } else if u_in.dot(ui) < 1.0 - 1e-9 {
-                return nm(line!());
+                return nm("seams of the ring disagree on the wall direction");
             }
             seam.insert(v, s);
         }
     }
-    Ok(Ring { cap, links, dir, u_in, ncap, seam })
+    if u_in == Vec3::ZERO {
+        return nm("ring has no wall direction");
+    }
+    if concave {
+        // the cap contact lies on the side away from the wall: the offset normal points the other way round
+        for l in &mut links {
+            l.sig = -l.sig;
+        }
+    }
+    Ok(Ring { cap, links, dir, u_in, ncap, seam, concave })
 }
 
 /// Outward normal in the cap plane and the speed of `C` at `t` (unit `n`, `|C'|`), with the derivative of `n`.
@@ -363,7 +563,7 @@ fn find_fans(cm: &Comp) -> R<Vec<(f64, f64, Vec3)>> {
     let uu = |i: usize| i as f64 / PER as f64;
     let neg: Vec<bool> = (0..m).map(|i| cm.at(uu(i)).2 < 0.0).collect();
     let Some(s0) = neg.iter().position(|&x| !x) else {
-        return refuse(&format!("the round {r} does not fit: the whole rim bends tighter than the size"), "use a smaller size");
+        return refuse_big(&format!("the round {r} is larger than this rim allows: the whole rim bends tighter than the size"), "use a smaller size");
     };
     let e1 = if dir.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
     let e1 = (e1 - dir * e1.dot(dir)).normalize();
@@ -433,8 +633,8 @@ fn find_fans(cm: &Comp) -> R<Vec<(f64, f64, Vec3)>> {
         }
         let Some((mut ta, mut tb)) = found else {
             dbg(&format!("spline rim: no crossing for cusps {tc1} {tc2} size {r}"));
-            return refuse(
-                &format!("the round {r} does not fit: the inside offset of a tight bend of the rim does not close its loop (the rim is too short round the bend)"),
+            return refuse_big(
+                &format!("the round {r} is larger than this rim allows: the inside offset of a tight bend of the rim does not close its loop (the rim is too short round the bend)"),
                 "use a smaller size",
             );
         };
@@ -459,7 +659,7 @@ fn find_fans(cm: &Comp) -> R<Vec<(f64, f64, Vec3)>> {
         let (pb, _, fb) = cm.at(tb);
         if pa.dist(pb) > 1e-7 || !(ta < tc1) || !(tb > tc2) || fa <= 0.0 || fb <= 0.0 || tb - ta >= cm.k() {
             dbg(&format!("spline rim: swallowtail crossing not resolved ta {ta} tb {tb} cusps {tc1} {tc2} gap {}", pa.dist(pb)));
-            return refuse(&format!("the round {r} does not fit: the inside offset of a tight bend of the rim could not be trimmed"), "use a smaller size");
+            return refuse_big(&format!("the round {r} is larger than this rim allows: the inside offset of a tight bend of the rim could not be trimmed"), "use a smaller size");
         }
         dbg(&format!("spline rim: tight bend, offset loop cusps {tc1:.6} {tc2:.6} trimmed at {ta:.6} {tb:.6} (of {kk} edges), meeting point {pa:?}"));
         fans.push((ta, tb, (pa + pb) * 0.5));
@@ -494,14 +694,14 @@ fn ring_fans(b: &Body, ring: &Ring, r: f64, chamfer: bool, sharp: &HashSet<Verte
                 let (x, y) = (to_t(lo), to_t(hi));
                 let (ta, tb) = (x.min(y), x.max(y));
                 if !matches!(ed.curve, Curve::BSpline(_)) {
-                    return refuse(
-                        &format!("the {what} {r} does not fit: a tight bend of the rim reaches into a straight or circular edge of the profile"),
+                    return refuse_big(
+                        &format!("the {what} {r} is larger than this rim allows: a tight bend of the rim reaches into a straight or circular edge of the profile"),
                         "use a smaller size",
                     );
                 }
                 if ta <= ed.t0 + 1e-9 && tb >= ed.t1 - 1e-9 {
-                    return refuse(
-                        &format!("the {what} {r} does not fit: a tight bend of the rim lies inside one short edge of the profile"),
+                    return refuse_big(
+                        &format!("the {what} {r} is larger than this rim allows: a tight bend of the rim lies inside one short edge of the profile"),
                         "use a smaller size",
                     );
                 }
@@ -515,8 +715,8 @@ fn ring_fans(b: &Body, ring: &Ring, r: f64, chamfer: bool, sharp: &HashSet<Verte
                     if b.coedge(l.c_cap).rev { ed.v1 } else { ed.v0 }
                 };
                 if sharp.contains(&sv) && u > a - 1e-9 && u < bb + 1e-9 {
-                    return refuse(
-                        &format!("the {what} {r} does not fit: a tight bend of the rim reaches a sharp corner of the profile"),
+                    return refuse_big(
+                        &format!("the {what} {r} is larger than this rim allows: a tight bend of the rim reaches a sharp corner of the profile"),
                         "use a smaller size",
                     );
                 }
@@ -538,7 +738,7 @@ fn base_pieces(c: &Curve, t0: f64, t1: f64) -> R<Vec<BSplineCurve>> {
         let [pa, da] = c.derivs1_arr(x0);
         let [pb, db] = c.derivs1_arr(x1);
         let h = x1 - x0;
-        BSplineCurve::new(3, vec![x0, x0, x0, x0, x1, x1, x1, x1], vec![pa, pa + da * (h / 3.0), pb - db * (h / 3.0), pb]).map_err(|_| Miss::NotMine)
+        BSplineCurve::new(3, vec![x0, x0, x0, x0, x1, x1, x1, x1], vec![pa, pa + da * (h / 3.0), pb - db * (h / 3.0), pb]).map_err(|_| miss("curve or surface construction failed"))
     };
     match c {
         Curve::BSpline(bs) => {
@@ -547,11 +747,21 @@ fn base_pieces(c: &Curve, t0: f64, t1: f64) -> R<Vec<BSplineCurve>> {
             let eps = 1e-9 * (db - da).abs().max(1.0);
             if t0 < da - eps || t1 > db + eps || t1 - t0 < 1e-9 {
                 dbg(&format!("spline rim: edge range ({t0}, {t1}) outside the curve's domain ({da}, {db})"));
-                return nm(line!());
+                return nm("edge range is outside the curve domain");
             }
             let (t0, t1) = (t0.max(da), t1.min(db));
             let seg = if t0 - da < eps && db - t1 < eps { cl } else if t0 - da < eps { cl.split(t1).0 } else if db - t1 < eps { cl.split(t0).1 } else { cl.segment(t0, t1) };
-            Ok(seg.bezier_segments().into_iter().filter(|q| q.domain().1 - q.domain().0 > 1e-9).collect())
+            // (the rows below take four control points per piece: a piece of lower degree is raised to cubic, exactly; one of higher
+            // degree is not this pattern)
+            if seg.degree > 3 {
+                return nm("a rim spline of degree above 3");
+            }
+            let up = 3 - seg.degree;
+            let pieces: Vec<BSplineCurve> = seg.bezier_segments().into_iter().filter(|q| q.domain().1 - q.domain().0 > 1e-9).map(|q| if up == 0 { q } else { q.elevate(up) }).collect();
+            if pieces.iter().any(|q| q.ctrl.len() != 4) {
+                return nm("a rim spline piece that is not a cubic Bezier");
+            }
+            Ok(pieces)
         }
         Curve::Line { .. } => Ok(vec![piece(t0, t1)?]),
         Curve::Circle { r, .. } => {
@@ -559,11 +769,21 @@ fn base_pieces(c: &Curve, t0: f64, t1: f64) -> R<Vec<BSplineCurve>> {
             let n = (((t1 - t0).abs() * per_rad).ceil() as usize).clamp(1, 4000);
             (0..n).map(|k| piece(t0 + (t1 - t0) * k as f64 / n as f64, t0 + (t1 - t0) * (k + 1) as f64 / n as f64)).collect()
         }
-        _ => nm(line!()),
+        _ => nm("link curve kind has no exact cap contact fit"),
     }
 }
 
-fn rows(c: &Curve, t0: f64, t1: f64, r: f64, dir: Vec3, sig: f64, u_in: Vec3, fans: Vec<Fan>) -> R<Rows> {
+/// Sorts the parameters at which a stretch of the rim is cut. A parameter that is not a number (a degenerate rim piece) is a
+/// refusal by name, not a panic.
+fn sort_cuts(cuts: &mut [f64]) -> R<()> {
+    if cuts.iter().any(|x| x.is_nan()) {
+        return refuse("the round cannot be built on this rim: a piece of the rim has no usable parameter range", "use another size, or reshape the rim near its tightest bend");
+    }
+    cuts.sort_by(|p, q| p.total_cmp(q));
+    Ok(())
+}
+
+fn rows(c: &Curve, t0: f64, t1: f64, r: f64, h_wall: f64, dir: Vec3, sig: f64, u_in: Vec3, fans: Vec<Fan>) -> R<Rows> {
     let base = base_pieces(c, t0, t1)?;
     let in_fan = |t: f64| fans.iter().any(|f| t > f.ta && t < f.tb);
     dbg(&format!("spline rim: pieces {} range ({t0}, {t1})", base.len()));
@@ -589,7 +809,7 @@ fn rows(c: &Curve, t0: f64, t1: f64, r: f64, dir: Vec3, sig: f64, u_in: Vec3, fa
                     }
                 }
                 cuts.push(xb);
-                cuts.sort_by(|p, q| p.partial_cmp(q).unwrap());
+                sort_cuts(&mut cuts)?;
                 for w in cuts.windows(2) {
                     let (x0, x1) = (w[0], w[1]);
                     if x1 - x0 < 1e-12 {
@@ -650,13 +870,13 @@ fn rows(c: &Curve, t0: f64, t1: f64, r: f64, dir: Vec3, sig: f64, u_in: Vec3, fa
                 fmin = fmin.min(td.dot(g) / g.dot(g));
             }
         }
-        let pw: Vec<[Vec3; 4]> = pm.iter().map(|q| [q[0] + u_in * r, q[1] + u_in * r, q[2] + u_in * r, q[3] + u_in * r]).collect();
+        let pw: Vec<[Vec3; 4]> = pm.iter().map(|q| [q[0] + u_in * h_wall, q[1] + u_in * h_wall, q[2] + u_in * h_wall, q[3] + u_in * h_wall]).collect();
         best = Some(Rows { breaks, w: pw, m: pm, t: pt, fmin, fans: fans.clone() });
         if worst <= FIT_TOL {
             break;
         }
     }
-    best.ok_or(Miss::NotMine)
+    best.ok_or_else(|| miss("edge or coedge lookup failed"))
 }
 
 fn curve_of(breaks: &[f64], pieces: &[[Vec3; 4]]) -> R<BSplineCurve> {
@@ -670,7 +890,7 @@ fn curve_of(breaks: &[f64], pieces: &[[Vec3; 4]]) -> R<BSplineCurve> {
     for p in pieces {
         ctrl.extend([p[1], p[2], p[3]]);
     }
-    BSplineCurve::new(3, knots, ctrl).map_err(|_| Miss::NotMine)
+    BSplineCurve::new(3, knots, ctrl).map_err(|_| miss("curve or surface construction failed"))
 }
 
 fn project(frame: &Frame, c: &BSplineCurve) -> Curve2 {
@@ -689,6 +909,8 @@ pub(super) struct Sec<'a> {
     pub sig: f64,
     pub u_in: Vec3,
     pub r: f64,
+    /// distance down the wall (the cap leg is `r`; equal for a round and an equal chamfer)
+    pub h: f64,
     pub chamfer: bool,
 }
 
@@ -696,7 +918,7 @@ impl Sec<'_> {
     /// (section point, d/dt, d/dw)
     fn q(&self, t: f64, w: f64) -> (Vec3, Vec3, Vec3) {
         let (p, n, dn, g, _) = offset_terms(self.c, t, self.dir, self.sig);
-        let wv = p + self.u_in * self.r;
+        let wv = p + self.u_in * self.h;
         let tv = p - n * self.r;
         let dtv = g - dn * self.r;
         if self.chamfer {
@@ -765,7 +987,7 @@ struct Miter {
 pub(super) fn offset_meet(a: &Sec, ta0: f64, ia: f64, b: &Sec, tb0: f64, ib: f64, cos_th: f64) -> R<(f64, f64)> {
     let fail = |why: &str| -> R<(f64, f64)> {
         dbg(&format!("spline rim: mitre failed: {why}"));
-        refuse(&format!("the corner of this rim cannot be rounded at this size: {why}"), "use a smaller size, or round the vertical corner edge first")
+        refuse_big(&format!("the corner of this rim cannot be rounded at this size: {why}"), "use a smaller size, or round the vertical corner edge first")
     };
     let tan_half = ((1.0 - cos_th) / (1.0 + cos_th)).max(0.0).sqrt();
     let delta = a.r * tan_half;
@@ -797,7 +1019,7 @@ pub(super) fn offset_meet(a: &Sec, ta0: f64, ia: f64, b: &Sec, tb0: f64, ib: f64
 fn miter(a: &Sec, ta0: f64, ia: f64, b: &Sec, tb0: f64, ib: f64, cos_th: f64) -> R<([f64; 2], Vec<Vec3>, [Vec<(f64, f64)>; 2])> {
     let fail = |why: &str| -> R<_> {
         dbg(&format!("spline rim: mitre failed: {why}"));
-        refuse(&format!("the corner of this rim cannot be rounded at this size: {why}"), "use a smaller size, or round the vertical corner edge first")
+        refuse_big(&format!("the corner of this rim cannot be rounded at this size: {why}"), "use a smaller size, or round the vertical corner edge first")
     };
     // 1. where the two offsets of the cap contact meet (2D Newton in the cap plane)
     let (t, s) = offset_meet(a, ta0, ia, b, tb0, ib, cos_th)?;
@@ -853,7 +1075,7 @@ fn miter(a: &Sec, ta0: f64, ia: f64, b: &Sec, tb0: f64, ib: f64, cos_th: f64) ->
     Ok((tc, xs, [ua, ub]))
 }
 
-fn build(b: &Body, picks: &[EdgeId], sizes: &[f64], chamfer: bool, feature: &str, tol: f64) -> R<Body> {
+fn build(b: &Body, picks: &[EdgeId], sizes: &[f64], hw: Option<f64>, chamfer: bool, feature: &str, tol: f64) -> R<Body> {
     let mut out = b.clone();
     // rim edges (a ring of the pattern passes through them) and vertical corner edges (a seam of such a ring)
     let mut rim: Vec<usize> = vec![];
@@ -866,16 +1088,22 @@ fn build(b: &Body, picks: &[EdgeId], sizes: &[f64], chamfer: bool, feature: &str
                 if super::spline_vertical::is_vertical(&out, e) {
                     vert.push(i);
                 } else {
-                    return nm(line!());
+                    return nm("a pick is neither a rim edge nor a vertical edge of a ring");
                 }
             }
         }
     }
     if rim.is_empty() && vert.is_empty() {
-        return nm(line!());
+        return nm("no rim or vertical pick");
     }
     let mut picked: Vec<EdgeId> = rim.iter().map(|&i| picks[i]).collect();
     let mut spare = picks.len() as u32;
+    if !vert.is_empty() && hw.is_some() {
+        return refuse(
+            "a two-distance or distance-and-angle chamfer of the rim of a free-form profile cannot take the profile's vertical edges in the same selection",
+            "chamfer the vertical edges with an equal-distance chamfer first (or in a separate feature), then the rim",
+        );
+    }
     if !vert.is_empty() {
         let list: Vec<(EdgeId, f64, u32)> = vert.iter().map(|&i| (picks[i], sizes[i], i as u32)).collect();
         let made = super::spline_vertical::round(&mut out, &list, chamfer, feature)?;
@@ -887,7 +1115,7 @@ fn build(b: &Body, picks: &[EdgeId], sizes: &[f64], chamfer: bool, feature: &str
         None => 0.0,
     };
     if rim.iter().any(|&i| (sizes[i] - r).abs() > 1e-12 * (1.0 + r)) {
-        return nm(line!());
+        return nm("rim picks have different sizes");
     }
     let mut left: Vec<EdgeId> = seeds;
     while let Some(&e0) = left.first() {
@@ -904,7 +1132,7 @@ fn build(b: &Body, picks: &[EdgeId], sizes: &[f64], chamfer: bool, feature: &str
                 }
             })
             .collect();
-        apply_ring(&mut out, &ring, &numbering, r, chamfer, feature, &picked)?;
+        apply_ring(&mut out, &ring, &numbering, r, hw.unwrap_or(r), chamfer, feature, &picked)?;
         left.retain(|e| !ids.contains(e));
     }
     // the result must be a closed, valid solid
@@ -921,24 +1149,35 @@ fn build(b: &Body, picks: &[EdgeId], sizes: &[f64], chamfer: bool, feature: &str
 enum Join {
     Smooth(Vec3),
     Sharp(Miter),
+    /// a sharp corner with the smooth corner patch (`corner_g1.rs`)
+    G1(G1c),
 }
 
-fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: bool, feature: &str, picked: &[EdgeId]) -> R<()> {
+struct G1c {
+    ends: [End; 2],
+    p: Vec3,
+    tc: [f64; 2],
+    n: [Vec3; 2],
+}
+
+fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, hw: f64, chamfer: bool, feature: &str, picked: &[EdgeId]) -> R<()> {
     let dir = ring.dir;
     let u_in = ring.u_in;
     let what = if chamfer { "chamfer" } else { "round" };
     let cap_frame = match &b.face(ring.cap).surface {
         Surface::Plane { frame } => *frame,
-        _ => return nm(line!()),
+        _ => return nm("cap is not a plane"),
     };
     // the wall must be taller than the round (the seam edge keeps a part of its length)
+    let wall_min = ring.seam.values().map(|&s| b.edge(s).t1 - b.edge(s).t0).fold(f64::INFINITY, f64::min);
     for (&v, &s) in &ring.seam {
         let sd = b.edge(s);
         let len = sd.t1 - sd.t0;
-        if len <= r * (1.0 + 1e-6) {
-            return refuse(
-                &format!("the {what} {r} does not fit: the wall under this rim is only {len:.3} high (at ({:.3}, {:.3}, {:.3}))", b.vertex(v).p.x, b.vertex(v).p.y, b.vertex(v).p.z),
+        if len <= hw * (1.0 + 1e-6) {
+            return refuse_big_at(
+                &format!("the {what} {r} is larger than this rim allows: the wall under this rim is only {len:.3} high (at ({:.3}, {:.3}, {:.3}))", b.vertex(v).p.x, b.vertex(v).p.y, b.vertex(v).p.z),
                 "use a smaller size, or make the extrusion taller",
+                Some(wall_min),
             );
         }
     }
@@ -974,6 +1213,16 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
             }
         }
     }
+    if ring.concave && !sharp.is_empty() {
+        // a junction with a corner in its outline: the corner patch of a concave edge is not built here
+        // Refused here, not handed on: the general free-form path builds a tool for this ring but its join with the body never
+        // closes (open edges at every size), and it spends minutes in the boolean (and again in each size of the search and in
+        // the corner-split retry) before it says so. The detail names the corner patch, which keeps the size search off.
+        return refuse(
+            "a junction round whose ring has a sharp corner in the outline: the corner patch of a concave edge is not built here",
+            "round the sharp corners of the outline first (a fillet in the sketch at each corner), or leave this junction edge sharp",
+        );
+    }
     // A convex bend tighter than the size (the inward offset has a swallowtail) is trimmed where it lies on B-spline links of a
     // ring with no collapsed arc (see `find_fans`); a fan that would reach into a line or an arc, or across a sharp corner, is refused.
     // In every other ring a bend tighter than the size is refused below, as before.
@@ -983,13 +1232,22 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
     let mut all: Vec<Rows> = vec![];
     for (l, fans) in ring.links.iter().zip(link_fans) {
         let ed = b.edge(l.e);
-        all.push(rows(&ed.curve, ed.t0, ed.t1, r, dir, l.sig, u_in, fans)?);
+        all.push(rows(&ed.curve, ed.t0, ed.t1, r, hw, dir, l.sig, u_in, fans)?);
     }
     // the inward offset turns inside out where the rim bends tighter than the size: 1 - r kappa <= 0 (outside the trimmed stretches)
     let fmin = all.iter().zip(&collapsed).filter(|(_, &c)| !c).map(|(x, _)| x.fmin).fold(f64::INFINITY, f64::min);
     if fmin < 0.02 {
         // tightest bend radius met: 1/k = r / (1 - fmin)
         let rho = r / (1.0 - fmin);
+        if fans_on && fmin < -0.02 {
+            // the offset still runs backwards outside the trimmed stretches: the rim has a bend much tighter than the size
+            // (not a size near the bend's radius), so say what is true
+            return refuse_big_at(
+                &format!("the {what} {r} is larger than this rim allows: the rim has a bend with a radius of about {rho:.3}, much tighter than the {what}, where the inside offset could not be trimmed"),
+                &format!("use a size below {:.3}, or soften the tightest bend of the profile", (rho * 0.95).max(0.0)),
+                Some(rho * 0.95),
+            );
+        }
         if fans_on {
             // a bend tighter than the size was trimmed; what is left is a size within a hair of a bend's radius, where the
             // offset's speed is nearly zero and its loop too small to trim
@@ -998,9 +1256,10 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
                 &format!("use a size below {:.3} or above {:.3}", rho * 0.97, rho * 1.03),
             );
         }
-        return refuse(
-            &format!("the {what} {r} does not fit the rim: it bends with a radius of about {rho:.3} on the inside of the round"),
+        return refuse_big_at(
+            &format!("the {what} {r} is larger than this rim allows: it bends with a radius of about {rho:.3} on the inside of the round"),
             &format!("use a size below {:.3}, or soften the tightest bend of the profile", (rho * 0.95).max(0.0)),
+            Some(rho * 0.95),
         );
     }
     // ---- the vertices of the ring: smooth or a sharp convex corner
@@ -1014,13 +1273,13 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
             }
         }
     }
-    let secs: Vec<Sec> = ring.links.iter().map(|l| Sec { c: &b.edge(l.e).curve, dir, sig: l.sig, u_in, r, chamfer }).collect();
+    let secs: Vec<Sec> = ring.links.iter().map(|l| Sec { c: &b.edge(l.e).curve, dir, sig: l.sig, u_in, r, h: hw, chamfer }).collect();
     let mut joins: Vec<Join> = vec![];
     let mut lo: Vec<f64> = ring.links.iter().map(|l| b.edge(l.e).t0).collect();
     let mut hi: Vec<f64> = ring.links.iter().map(|l| b.edge(l.e).t1).collect();
     for (v, list) in &inc {
         if list.len() != 2 {
-            return nm(line!());
+            return nm("ring vertex does not have exactly two links");
         }
         let at = |e: End| {
             let ed = b.edge(ring.links[e.link].e);
@@ -1036,14 +1295,31 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
         // a sharp corner: convex when each edge leaves on the inner side of the other's wall
         if tgb.dot(na) > -1e-9 || tga.dot(nb) > -1e-9 {
             dbg("spline rim: reflex corner");
-            return nm(line!());
+            return nm("reflex corner");
         }
         if !list.iter().all(|e| picked.contains(&ring.links[e.link].e)) {
-            return nm(line!());
+            return nm("sharp-corner ring with an unpicked edge");
         }
         let cos_th = na.dot(nb).clamp(-1.0, 1.0);
         let ia = if list[0].hi { -1.0 } else { 1.0 };
         let ib = if list[1].hi { -1.0 } else { 1.0 };
+        if super::corner_g1::smooth() {
+            if chamfer {
+                return refuse("a smooth corner (cornerStyle smooth) is not available for a chamfer: its faces are not tangent to the walls", "use cornerStyle mitre for a chamfer, or round the rim");
+            }
+            let (t, s) = offset_meet(&secs[list[0].link], ta, ia, &secs[list[1].link], tb, ib, cos_th)?;
+            let tc = [t, s];
+            for (e, t) in list.iter().zip(tc) {
+                if e.hi {
+                    hi[e.link] = hi[e.link].min(t);
+                } else {
+                    lo[e.link] = lo[e.link].max(t);
+                }
+            }
+            let p = secs[list[0].link].top(t).0;
+            joins.push(Join::G1(G1c { ends: [list[0], list[1]], p, tc, n: [na, nb] }));
+            continue;
+        }
         let (tc, xs, uv) = miter(&secs[list[0].link], ta, ia, &secs[list[1].link], tb, ib, cos_th)?;
         for (e, t) in list.iter().zip(tc) {
             if e.hi {
@@ -1059,7 +1335,7 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
     for (k, l) in ring.links.iter().enumerate() {
         let ed = b.edge(l.e);
         if hi[k] - lo[k] < 1e-6 * (ed.t1 - ed.t0).abs().max(1e-3) || hi[k] > ed.t1 + 1e-9 || lo[k] < ed.t0 - 1e-9 {
-            return refuse(&format!("the {what} {r} does not fit: an edge of this rim is shorter than the mitres at its two ends need"), "use a smaller size");
+            return refuse_big(&format!("the {what} {r} is larger than this rim allows: an edge of this rim is shorter than the mitres at its two ends need"), "use a smaller size");
         }
     }
     // the offset must not run into another part of the rim or into a neighbour on the cap
@@ -1098,8 +1374,8 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
                     if let Some(v) = grid.get(&(kx + dx, ky + dy, kz + dz)) {
                         if v.iter().any(|p| p.dist(tp) < limit) {
                             dbg(&format!("spline rim: offset point {tp:?} is within {:.4} of the rim (size {r})", v.iter().map(|p| p.dist(tp)).fold(f64::INFINITY, f64::min)));
-                            return refuse(
-                                &format!("the {what} {r} does not fit: the inside of the round runs into another part of the same rim (a neck narrower than twice the size)"),
+                            return refuse_big(
+                                &format!("the {what} {r} is larger than this rim allows: the inside of the round runs into another part of the same rim (a neck narrower than twice the size)"),
                                 "use a smaller size",
                             );
                         }
@@ -1156,8 +1432,8 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
                             let gap = (si - sj).abs();
                             // far apart along the curve, both ways round the ring
                             if gap > 3.0 * r && total - gap > 3.0 * r && p.dist(q) < width && j != i {
-                                return refuse(
-                                    &format!("the {what} {r} does not fit: two parts of this rim are less than twice the size apart, the cap face between them would be reduced to nothing"),
+                                return refuse_big(
+                                    &format!("the {what} {r} is larger than this rim allows: two parts of this rim are less than twice the size apart, the cap face between them would be reduced to nothing"),
                                     "use a smaller size",
                                 );
                             }
@@ -1175,7 +1451,7 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
         for &c in &b.lp(lp).coedges {
             for p in b.sample_edge(b.coedge(c).edge, 1e-3) {
                 if t_pts.iter().any(|q| q.dist(p) < 1.0e-3 + 0.0) || rim_pts.iter().any(|q| q.dist(p) < r * 1.0) {
-                    return refuse("the round reaches another edge of the same face", "use a smaller size, or round the other edges first");
+                    return refuse_big("the round reaches another edge of the same face", "use a smaller size, or round the other edges first");
                 }
             }
         }
@@ -1203,10 +1479,11 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
     let mut join_e: HashMap<VertexId, EdgeId> = HashMap::new();
     for ((v, _), j) in inc.iter().zip(&joins) {
         let p = b.vertex(*v).p;
-        let wp = p + u_in * r;
+        let wp = p + u_in * hw;
         let tp = match j {
             Join::Smooth(n) => vert_fan.get(v).copied().unwrap_or(p - *n * r),
             Join::Sharp(m) => m.p,
+            Join::G1(g) => g.p,
         };
         let ld = root(&leader, *v);
         let tv = match cap_of_leader.get(&ld) {
@@ -1220,40 +1497,59 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
         b.vertices[v.idx()].p = wp;
         cap_v.insert(*v, tv);
         let ae = match j {
+            Join::G1(_) => None,
             Join::Sharp(m) => {
-                let curve = interpolate(&m.xs, 3, Param::Uniform).map_err(|_| Miss::NotMine)?;
-                b.add_edge(Curve::BSpline(curve), 0.0, 1.0, *v, tv)
+                let curve = interpolate(&m.xs, 3, Param::Uniform).map_err(|_| miss("curve or surface construction failed"))?;
+                Some(b.add_edge(Curve::BSpline(curve), 0.0, 1.0, *v, tv))
             }
             Join::Smooth(n) => {
-                if chamfer {
+                Some(if chamfer {
                     let dv = tp - wp;
                     b.add_edge(Curve::Line { o: wp, d: dv.normalize() }, 0.0, dv.len(), *v, tv)
                 } else {
                     // the quarter circle as the rational quadratic of the blend face's own section (parameter w in [0, 1]), so that the
                     // edge and the face's boundary line u = const agree to the last bit
                     let _ = n;
-                    let q = BSplineCurve::new_rational(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![wp, p, tp], vec![1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]).map_err(|_| Miss::NotMine)?;
+                    let q = BSplineCurve::new_rational(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![wp, p, tp], vec![1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]).map_err(|_| miss("curve or surface construction failed"))?;
                     b.add_edge(Curve::BSpline(q), 0.0, 1.0, *v, tv)
-                }
+                })
             }
         };
-        join_e.insert(*v, ae);
+        if let Some(ae) = ae {
+            join_e.insert(*v, ae);
+        }
         // the seam edge loses the first r of its length at this end
-        let s = ring.seam[v];
-        if b.edge(s).v1 == *v {
-            b.edges[s.idx()].t1 -= r;
-        } else {
-            b.edges[s.idx()].t0 += r;
+        if let Some(&s) = ring.seam.get(v) {
+            if b.edge(s).v1 == *v {
+                b.edges[s.idx()].t1 -= hw;
+            } else {
+                b.edges[s.idx()].t0 += hw;
+            }
         }
     }
     // ---- links
     let sh = cap_frame;
+    // smooth corners: each link's end section (the arc and its new wall vertex) and the rows the patch is cut from
+    let mut g1_end: HashMap<(usize, bool), (VertexId, EdgeId)> = HashMap::new();
+    let mut g1_rows: Vec<Option<(BSplineCurve, BSplineCurve)>> = vec![None; nl];
     for (k, (l, rw)) in ring.links.iter().zip(&all).enumerate() {
         let ed = b.edge(l.e).clone();
         let (t0, t1) = (ed.t0, ed.t1);
         let wc = curve_of(&rw.breaks, &rw.w)?;
         let mc = curve_of(&rw.breaks, &rw.m)?;
         let tc = curve_of(&rw.breaks, &rw.t)?;
+        for hi_end in [false, true] {
+            let v = if hi_end { ed.v1 } else { ed.v0 };
+            let ix = inc.iter().position(|(x, _)| *x == v).unwrap();
+            if let Join::G1(g) = &joins[ix] {
+                let side = if g.ends[0].link == k && g.ends[0].hi == hi_end { 0 } else { 1 };
+                let arc = super::corner_g1::end_arc(&wc, &mc, g.tc[side], g.p)?;
+                let wa = b.add_vertex(arc.eval(0.0));
+                let ae = b.add_edge(Curve::BSpline(arc), 0.0, 1.0, wa, cap_v[&v]);
+                g1_end.insert((k, hi_end), (wa, ae));
+                g1_rows[k] = Some((wc.clone(), mc.clone()));
+            }
+        }
         // the surface: u = t, v = 0 at the first row
         let nu = mc.ctrl.len();
         let (rows3, wts): (Vec<&BSplineCurve>, Vec<f64>) = if chamfer { (vec![&wc, &tc], vec![]) } else { (vec![&wc, &mc, &tc], vec![1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]) };
@@ -1272,12 +1568,12 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
                 }
             }
             let (deg_v, kv) = if chamfer { (1, vec![0.0, 0.0, 1.0, 1.0]) } else { (2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) };
-            BSplineSurface::new(3, deg_v, mc.knots.clone(), kv, nu, nv, ctrl, if chamfer { None } else { Some(weights) }).map_err(|_| Miss::NotMine)
+            BSplineSurface::new(3, deg_v, mc.knots.clone(), kv, nu, nv, ctrl, if chamfer { None } else { Some(weights) }).map_err(|_| miss("curve or surface construction failed"))
         };
         // natural normal against the outward one at the middle of the face
         let tm = 0.5 * (lo[k] + hi[k]);
         let (_, n_mid, _, _, _) = offset_terms(&ed.curve, tm, dir, l.sig);
-        let want = (n_mid + ring.ncap).normalize();
+        let want = if ring.concave { (ring.ncap - n_mid).normalize() } else { (n_mid + ring.ncap).normalize() };
         let mut surf = build_surface(false)?;
         let mut flipped = false;
         let nat = Surface::BSpline(Box::new(surf.clone())).normal(tm, 0.5);
@@ -1291,13 +1587,13 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
             let e = &mut b.edges[l.e.idx()];
             match &ed.curve {
                 Curve::Line { o, d } => {
-                    e.curve = Curve::Line { o: *o + u_in * r, d: *d };
+                    e.curve = Curve::Line { o: *o + u_in * hw, d: *d };
                     cap_curve = Curve::Line { o: *o - n_mid * r, d: *d };
                 }
                 Curve::Circle { frame, r: rho } => {
                     let (p, n, _, _, _) = offset_terms(&ed.curve, tm, dir, l.sig);
                     let s = if n.dot(p - frame.o) >= 0.0 { 1.0 } else { -1.0 };
-                    e.curve = Curve::Circle { frame: Frame { o: frame.o + u_in * r, ..*frame }, r: *rho };
+                    e.curve = Curve::Circle { frame: Frame { o: frame.o + u_in * hw, ..*frame }, r: *rho };
                     cap_curve = Curve::Circle { frame: *frame, r: (rho - s * r).max(0.0) };
                 }
                 _ => {
@@ -1308,7 +1604,7 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
         }
         // the wall coedge: the line at the new v
         if let Some(Curve2::Line { o, d }) = &b.coedge(l.c_wall).pcurve.clone() {
-            let sh2 = Vec2::new(l.ax[0].dot(u_in) * r, l.ax[1].dot(u_in) * r);
+            let sh2 = Vec2::new(l.ax[0].dot(u_in) * hw, l.ax[1].dot(u_in) * hw);
             b.coedges[l.c_wall.idx()].pcurve = Some(Curve2::Line { o: *o + sh2, d: *d });
         }
         // the cap contact edge
@@ -1356,20 +1652,57 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, chamfer: boo
                     let span = b.edge(join_e[&v]).t1;
                     Ok(if flipped { Curve2::Line { o: Vec2::new(u, 1.0), d: Vec2::new(0.0, -1.0 / span) } } else { Curve2::Line { o: Vec2::new(u, 0.0), d: Vec2::new(0.0, 1.0 / span) } })
                 }
+                Join::G1(g) => {
+                    let side = if g.ends[0].link == k && g.ends[0].hi == hi_end { 0 } else { 1 };
+                    let u = g.tc[side];
+                    Ok(if flipped { Curve2::Line { o: Vec2::new(u, 1.0), d: Vec2::new(0.0, -1.0) } } else { Curve2::Line { o: Vec2::new(u, 0.0), d: Vec2::new(0.0, 1.0) } })
+                }
                 Join::Sharp(m) => {
                     // which of the corner's two ends is this link's (a link meeting itself takes the matching end)
                     let side = if m.ends[0].link == k && m.ends[0].hi == hi_end { 0 } else { 1 };
                     let pts: Vec<Vec2> = m.uv[side].iter().map(|&(t, w)| Vec2::new(t, if flipped { 1.0 - w } else { w })).collect();
-                    interpolate(&pts, 3, Param::Uniform).map(Curve2::BSpline).map_err(|_| Miss::NotMine)
+                    interpolate(&pts, 3, Param::Uniform).map(Curve2::BSpline).map_err(|_| miss("curve or surface construction failed"))
                 }
             }
         };
         let (pc1, pc0) = (end_pc(b, true)?, end_pc(b, false)?);
-        b.add_coedge(lp, join_e[&v1], flipped, Some(pc1));
+        let end_e = |hi_end: bool, v: VertexId| g1_end.get(&(k, hi_end)).map_or_else(|| join_e[&v], |x| x.1);
+        b.add_coedge(lp, end_e(true, v1), flipped, Some(pc1));
         if let Some(e) = top_e {
             b.add_coedge(lp, e, true, Some(line_u(1.0)));
         }
-        b.add_coedge(lp, join_e[&v0], !flipped, Some(pc0));
+        b.add_coedge(lp, end_e(false, v0), !flipped, Some(pc0));
+    }
+    // ---- the smooth corner patches
+    for (ix, (v, _)) in inc.iter().enumerate() {
+        let Join::G1(g) = &joins[ix] else { continue };
+        let mk = |side: usize| -> super::corner_g1::End {
+            let e = g.ends[side];
+            let (wa, arc) = g1_end[&(e.link, e.hi)];
+            let (wc, mc) = g1_rows[e.link].clone().unwrap();
+            super::corner_g1::End { wall_edge: ring.links[e.link].e, c_wall: ring.links[e.link].c_wall, hi: e.hi, tc: g.tc[side], wa, arc, wc, mc, n: g.n[side] }
+        };
+        let tcorner = |side: usize| {
+            let ed = b.edge(ring.links[g.ends[side].link].e);
+            if g.ends[side].hi { ed.t1 } else { ed.t0 }
+        };
+        let (ta, tb) = (tcorner(0), tcorner(1));
+        let shell = b.face(ring.cap).shell;
+        super::corner_g1::finish(b, shell, feature, *v, cap_v[v], [mk(0), mk(1)], ring.ncap, ta, tb)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod nan_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_sort_and_a_nan_is_a_refusal_not_a_panic() {
+        let mut ok = [0.7, 0.1, 0.4];
+        assert!(sort_cuts(&mut ok).is_ok());
+        assert_eq!(ok, [0.1, 0.4, 0.7]);
+        let mut bad = [0.7, f64::NAN, 0.4];
+        assert!(matches!(sort_cuts(&mut bad), Err(Miss::Refuse(e)) if e.code == "blendUnsupported"));
+    }
 }

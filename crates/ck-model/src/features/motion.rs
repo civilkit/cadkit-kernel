@@ -15,7 +15,7 @@
 //! loop, or the end of the `range`.
 
 use super::mate::{comp_box, solve_all, Assembly, Xf};
-use super::mate_kinds::{limit_violation, restore_places, LimitHit};
+use super::mate_kinds::{drive_value, limit_violation, restore_places, LimitHit};
 use super::motion_contact::{Contact, Kind, Scene};
 use super::{Brep, MateKind as K};
 use crate::regen::{self, FeatureError};
@@ -143,17 +143,61 @@ impl Pose {
     }
 }
 
+/// Which mates lie on a closed loop of components (the fixed ones count as one ground). Mates between the same two components
+/// are one connection, so a hinge with its own stop or limit mate is not a loop.
+fn loop_mates(br: &Brep) -> Vec<bool> {
+    let asm = &br.asm;
+    let ground = asm.components.iter().position(|c| c.fixed);
+    let node = |k: usize| if asm.components[k].fixed { ground.unwrap() } else { k };
+    let ends: Vec<Option<(usize, usize)>> = asm
+        .mates
+        .iter()
+        .map(|m| {
+            let t = match m.ext.as_deref() {
+                Some(e) => Some(e.tc),
+                None => br.component_of(&m.target),
+            }?;
+            Some((node(m.mover), node(t)))
+        })
+        .collect();
+    let norm = |(a, b): (usize, usize)| if a < b { (a, b) } else { (b, a) };
+    (0..asm.mates.len())
+        .map(|i| {
+            let Some(pair) = ends[i].map(norm) else { return true };
+            // union-find over every other connection
+            let mut up: Vec<usize> = (0..asm.components.len()).collect();
+            fn root(up: &mut [usize], mut x: usize) -> usize {
+                while up[x] != x {
+                    up[x] = up[up[x]];
+                    x = up[x];
+                }
+                x
+            }
+            for (j, e) in ends.iter().enumerate() {
+                let Some(e) = e else { continue };
+                if j == i || norm(*e) == pair {
+                    continue;
+                }
+                let (a, b) = (root(&mut up, e.0), root(&mut up, e.1));
+                up[a] = b;
+            }
+            root(&mut up, pair.0) == root(&mut up, pair.1)
+        })
+        .collect()
+}
+
 /// A working copy of an assembly that is driven from pose to pose.
 pub struct Runner {
     pub br: Brep,
     natural: Vec<Natural>,
     mates: Vec<(String, K, usize)>,
+    /// Per mate: it lies on a closed loop of mates (a cycle through the mover and the target, the fixed components as one).
+    on_loop: Vec<bool>,
 }
 
 /// Natural (undriven) values of the mates, restored when a pose does not list them.
 struct Natural {
     angle: Option<f64>,
-    distance: f64,
 }
 
 impl Runner {
@@ -164,9 +208,10 @@ impl Runner {
         // a closed loop converges over many small moves
         br.asm.move_budget = 1000;
         br.asm.soft = true;
-        let natural = asm.mates.iter().map(|m| Natural { angle: m.ext.as_ref().and_then(|e| e.angle), distance: m.distance }).collect();
+        let natural = asm.mates.iter().map(|m| Natural { angle: m.ext.as_ref().and_then(|e| e.angle) }).collect();
         let mates = asm.mates.iter().map(|m| (m.id.clone(), m.kind, m.mover)).collect();
-        Runner { br, natural, mates }
+        let on_loop = loop_mates(&br);
+        Runner { br, natural, mates, on_loop }
     }
     /// The drivable mate `id`, as an index, or `(code, id)` for an unknown or undrivable one.
     pub fn driver(&self, id: &str) -> Result<usize, (String, String)> {
@@ -178,14 +223,21 @@ impl Runner {
     }
     fn set_drive(&mut self, mate: usize, value: Option<f64>) {
         let m = &mut self.br.asm.mates[mate];
+        // (a plain distance mate has no extension: its value is the mate's own)
+        if m.kind == K::Distance {
+            // (a distance the pose does not list stays where the pose before left it, as hinges and slots do)
+            if let Some(v) = value {
+                m.distance = v;
+            }
+            return;
+        }
         let Some(e) = m.ext.as_deref_mut() else { return };
-        // a driver the pose does not list is not driven: a hinge or slot stays where it is, the others follow their mates
+        // a driver the pose does not list is not driven: a hinge or slot holds the value it has (see `solve`), the others follow their mates
         match m.kind {
             K::Hinge => e.drive = value.map(f64::to_radians),
             K::Slot => e.drive = value,
             K::Gear | K::Screw | K::RackPinion => e.angle = value.map(f64::to_radians).or(self.natural[mate].angle),
             K::Angle => e.angle = value.map(f64::to_radians).or(self.natural[mate].angle),
-            K::Distance => m.distance = value.unwrap_or(self.natural[mate].distance),
             _ => {}
         }
     }
@@ -194,11 +246,28 @@ impl Runner {
         let mut first = None;
         let mut last = None;
         self.br.asm.frozen.clear();
+        // a hinge or slot the pose does not list holds the value it has now (read before anything moves), so the component
+        // still turns / slides with its parent; one on a closed loop stays free, the loop decides where it goes
+        let held: Vec<Option<f64>> = (0..self.mates.len())
+            .map(|i| {
+                let listed = pose.iter().any(|(id, _)| *id == self.mates[i].0);
+                if listed || !matches!(self.mates[i].1, K::Hinge | K::Slot) || self.on_loop[i] {
+                    return None;
+                }
+                drive_value(&self.br, &self.br.asm.mates[i])
+            })
+            .collect();
         for i in 0..self.mates.len() {
             if driver_kind(self.mates[i].1).is_none() {
                 continue;
             }
             let v = pose.iter().find(|(id, _)| *id == self.mates[i].0).map(|(_, v)| *v);
+            if let (None, Some(h)) = (v, held[i]) {
+                let hold = if self.mates[i].1 == K::Hinge { h.to_degrees() } else { h };
+                self.set_drive(i, Some(hold));
+                self.br.asm.frozen.push(self.mates[i].2);
+                continue;
+            }
             self.set_drive(i, v);
             if v.is_some() {
                 first.get_or_insert(self.mates[i].2);
@@ -297,6 +366,9 @@ pub struct SweepResult {
     pub poses_solved: usize,
 }
 
+/// Most bisection steps one blocked interval gets (2^-64 of the interval: past float resolution).
+const MAX_HALVINGS: usize = 64;
+
 /// Walk `driver` from `from` toward `to` and find where it stops.
 pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &SweepOpts) -> Result<SweepResult, (String, String)> {
     let mut run = Runner::new(body, asm);
@@ -388,8 +460,16 @@ pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &
                 // bisect between the last free value and this blocked one
                 let (mut lo, mut hi) = (free, v);
                 let mut hi_stop = blocked.unwrap();
-                while (hi - lo).abs() > o.tol {
+                // a tolerance below float resolution must not loop: floor it, stop when the midpoint is an end, cap the halvings
+                let tol = o.tol.max(1e-9 * (to - from).abs().max(1.0));
+                for _ in 0..MAX_HALVINGS {
+                    if (hi - lo).abs() <= tol {
+                        break;
+                    }
                     let mid = (lo + hi) * 0.5;
+                    if mid == lo || mid == hi {
+                        break;
+                    }
                     run.restore(&free_places);
                     match probe(&mut run, &pose_at(mid), &contact_at, &mut solved) {
                         Some(s) => {

@@ -117,6 +117,114 @@ pub fn split_by_axis_side(profile: &Profile, o: Vec3, d: Vec3) -> (Profile, Prof
     (Profile::new(profile.frame.clone(), near), Profile::new(profile.frame.clone(), far))
 }
 
+/// The (radius, height along the axis) box of a region about the axis `(o, d)`.
+fn radial_box(profile: &Profile, reg: &ProfileRegion, o: Vec3, d: Vec3) -> [f64; 4] {
+    let fr = &profile.frame;
+    let dn = d.normalize();
+    let mut b = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    for l in reg.loops() {
+        for s in &l.segs {
+            for k in 0..=16 {
+                let t = s.t0 + (s.t1 - s.t0) * k as f64 / 16.0;
+                let q = s.curve.eval(t);
+                let p = fr.o + fr.x * q.x + fr.y * q.y - o;
+                let h = p.dot(dn);
+                let r = (p - dn * h).len();
+                b = [b[0].min(r), b[1].max(r), b[2].min(h), b[3].max(h)];
+            }
+        }
+    }
+    b
+}
+
+/// The closed polylines of a region in the (radius, height along the axis) plane the revolve sweeps.
+fn radial_loops(profile: &Profile, reg: &ProfileRegion, o: Vec3, d: Vec3) -> Vec<Vec<[f64; 2]>> {
+    let fr = &profile.frame;
+    let dn = d.normalize();
+    reg.loops()
+        .map(|l| {
+            let mut pts = vec![];
+            for s in &l.segs {
+                for k in 0..16 {
+                    let t = s.t0 + (s.t1 - s.t0) * k as f64 / 16.0;
+                    let q = s.curve.eval(t);
+                    let p = fr.o + fr.x * q.x + fr.y * q.y - o;
+                    let h = p.dot(dn);
+                    pts.push([(p - dn * h).len(), h]);
+                }
+            }
+            pts
+        })
+        .collect()
+}
+
+/// Even-odd point in region test over all loops (outer and holes).
+fn inside(loops: &[Vec<[f64; 2]>], p: [f64; 2]) -> bool {
+    let mut c = false;
+    for l in loops {
+        let n = l.len();
+        for i in 0..n {
+            let (a, b) = (l[i], l[(i + 1) % n]);
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+                c = !c;
+            }
+        }
+    }
+    c
+}
+
+/// Whether two segments cross in their interiors (touching ends and shared boundary do not count).
+fn cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let o = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+    let eps = 1e-9 * (1.0 + (b[0] - a[0]).abs() + (b[1] - a[1]).abs() + (d[0] - c[0]).abs() + (d[1] - c[1]).abs());
+    let (d1, d2, d3, d4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+}
+
+/// Whether two regions' (radius, height) shapes share area: some boundary segments cross, or a point of the box they share lies
+/// inside both (a grid of cell centres, which also finds one region lying wholly inside the other or both coinciding).
+fn shapes_overlap(a: &[Vec<[f64; 2]>], b: &[Vec<[f64; 2]>], bx: [f64; 4]) -> bool {
+    for la in a {
+        for lb in b {
+            for i in 0..la.len() {
+                for j in 0..lb.len() {
+                    if cross(la[i], la[(i + 1) % la.len()], lb[j], lb[(j + 1) % lb.len()]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    const N: usize = 24;
+    (0..N).any(|i| {
+        (0..N).any(|j| {
+            let p = [bx[0] + (bx[1] - bx[0]) * (i as f64 + 0.5) / N as f64, bx[2] + (bx[3] - bx[2]) * (j as f64 + 0.5) / N as f64];
+            inside(a, p) && inside(b, p)
+        })
+    })
+}
+
+/// A near and a far region (as `split_by_axis_side` gives them) whose swept rings share material: their (radius, height along the
+/// axis) shapes share area (the boxes only reject the regions that cannot, so an L whose notch holds the far region revolves).
+/// Returns their 1-based positions among the near and the far regions.
+pub fn overlapping_sides(near: &Profile, far: &Profile, o: Vec3, d: Vec3) -> Option<(usize, usize)> {
+    let tol = 1e-9;
+    let fb: Vec<[f64; 4]> = far.regions.iter().map(|r| radial_box(far, r, o, d)).collect();
+    for (i, r) in near.regions.iter().enumerate() {
+        let a = radial_box(near, r, o, d);
+        let al = radial_loops(near, r, o, d);
+        for (j, b) in fb.iter().enumerate() {
+            if a[0] < b[1] - tol && b[0] < a[1] - tol && a[2] < b[3] - tol && b[2] < a[3] - tol {
+                let bx = [a[0].max(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].min(b[3])];
+                if shapes_overlap(&al, &radial_loops(far, &far.regions[j], o, d), bx) {
+                    return Some((i + 1, j + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Does any profile region lie on both sides of the revolve axis?
 /// (oracle: a region or chain with points on both sides of the axis line.)
 pub fn crosses_axis(profile: &Profile, o: Vec3, d: Vec3) -> bool {

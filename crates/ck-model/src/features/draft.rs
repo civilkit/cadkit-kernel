@@ -52,7 +52,7 @@ pub fn exec_draft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     let FeatureKind::Draft { neutral, faces, flip, .. } = &f.kind else { unreachable!() };
     let angle = state.num(f, "angle", 0.0)?;
     let missing = || FeatureError::new("missingReference");
-    let Some(body) = br.body.as_ref() else { return Err(FeatureError::new("nothingToCut")) };
+    let Some(body) = br.body.as_ref() else { return Err(crate::messages::no_body()) };
     let fr = neutral.as_ref().and_then(|r| plane_frame(br, state, r)).ok_or_else(missing)?;
     if faces.is_empty() {
         return Err(FeatureError::new("noFaces"));

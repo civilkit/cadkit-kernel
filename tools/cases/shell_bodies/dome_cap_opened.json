@@ -1,0 +1,103 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "features": [
+  {
+   "type": "sketch",
+   "id": "F1",
+   "plane": {
+    "kind": "std",
+    "id": "front"
+   },
+   "points": [
+    {
+     "id": "o",
+     "x": 0,
+     "y": -5
+    },
+    {
+     "id": "p",
+     "x": 0,
+     "y": 30
+    },
+    {
+     "id": "a",
+     "x": 0,
+     "y": 0
+    },
+    {
+     "id": "b",
+     "x": 15,
+     "y": 0
+    },
+    {
+     "id": "c",
+     "x": 15,
+     "y": 10
+    },
+    {
+     "id": "d",
+     "x": 0,
+     "y": 18
+    },
+    {
+     "id": "c0",
+     "x": 0,
+     "y": -0.0625
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "ax",
+     "p1": "o",
+     "p2": "p",
+     "construction": true
+    },
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "a",
+     "p2": "b"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "b",
+     "p2": "c"
+    },
+    {
+     "type": "arc",
+     "id": "e3",
+     "c": "c0",
+     "p1": "c",
+     "p2": "d"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "d",
+     "p2": "a"
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "revolve",
+   "id": "F2",
+   "op": "add",
+   "sketch": "F1",
+   "axis": "ax",
+   "end": "blind",
+   "angle": 360
+  },
+  {
+   "type": "shell",
+   "id": "S",
+   "faces": [
+    "F2.S.e3"
+   ],
+   "thickness": 2
+  }
+ ]
+}

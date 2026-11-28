@@ -133,6 +133,7 @@ pub struct Hooks {
     pub mesh_to_solid: Option<MeshToSolidHook>,
     pub import_sldprt: Option<ImportSldprtHook>,
     pub import_step: Option<ImportHook>,
+    pub import_brep: Option<ImportHook>,
     pub regen: Option<RegenHook>,
     pub query: Option<QueryHook>,
     pub match_edges: Option<MatchEdgesHook>,

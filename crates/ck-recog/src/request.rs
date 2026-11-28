@@ -53,6 +53,7 @@ pub fn run(body: &Body, msg: &Json) -> (Json, Option<Body>) {
         .put("errors", Json::Arr(errors))
         .put("unexplainedArea", unexplained_area)
         .put("unexplainedAreaFraction", unexplained_area / total)
+        .put("blends", crate::blends::json(body))
         .put("applied", apply && rebuilt.is_some())
         .build();
     (out, if apply { rebuilt } else { None })

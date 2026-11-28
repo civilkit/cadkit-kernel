@@ -5,6 +5,8 @@
 //! as blend features); failing that a revolve of the half profile. Everything else is reported as unexplained.
 //! The caller verifies numerically against the original (`rebuild::verify`).
 
+pub mod blends;
+pub mod defillet;
 pub mod emit;
 pub mod holes;
 pub mod model;

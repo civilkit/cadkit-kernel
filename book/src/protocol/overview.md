@@ -149,6 +149,7 @@ There are 57 request types. "Tag" says what the request needs: **tag** means a r
 | `resolve` | body | Turn descriptions of faces and edges ("the top face", "the hole barrel") into persistent names. |
 | `describe` | body | Facts and a one-line text for named faces and edges. |
 | `faceRun` | body | Area centre, outward normal, reach and the feature end of flat faces (the Press Pull panel). |
+| `blendOptions` | body | Which round and chamfer options the picked edges take, each refusal with a plain reason (the Fillet / Chamfer panel). |
 | `refDiff` | part | Compare two versions of a part and report references that now point at a different entity. |
 | `check` | body | Check expectations (volume, counts, size, ...) against the body. |
 

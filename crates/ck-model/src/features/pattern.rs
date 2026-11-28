@@ -435,6 +435,21 @@ fn seeds_of(f: &Feature) -> Vec<Ref> {
     }
 }
 
+/// The axis of a seed that is a drilled hole: `(a point on it, its direction)` from the narrowest cylinder of the first seed's tool
+/// (None when the seed has no cylinder). The point is where the hole meets the face it was drilled in.
+fn seed_axis(br: &Brep, seeds: &[Ref]) -> Option<(Vec3, Vec3)> {
+    let (_, t) = br.tools.iter().rev().find(|(id, _)| seeds.first().is_some_and(|s| id == s.as_str()))?;
+    let mut best: Option<(f64, Vec3, Vec3)> = None;
+    for f in t.body.face_ids() {
+        if let ck_geom::surface::Surface::Cylinder { frame, r } = &t.body.face(f).surface {
+            if best.as_ref().map_or(true, |b| *r < b.0) {
+                best = Some((*r, frame.o, frame.z.normalize()));
+            }
+        }
+    }
+    best.map(|b| (b.1, b.2))
+}
+
 /// Middle of what is patterned: the centre of the box of the seeds' tools (None when no seed has a tool).
 fn seeds_mid(br: &Brep, seeds: &[Ref]) -> Option<Vec3> {
     let (mut lo, mut hi) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
@@ -494,7 +509,7 @@ fn pattern_xforms(br: &mut Brep, state: &RegenState, f: &Feature) -> Result<(Vec
             let (o, d) = axis.as_ref().and_then(|a| crate::planes::resolve_axis(state, br, a)).ok_or_else(|| FeatureError::new(codes::MISSING_REFERENCE))?;
             ck_ops::boolean::apply::circular_instances(o, d, angle, count_of(count)?, *equal, *reverse)
         }
-        _ if f.type_name == "curvepattern" => pattern_place::path_instances(br, state, f, seeds_mid(br, &seeds).unwrap_or(Vec3::ZERO), count_of)?,
+        _ if f.type_name == "curvepattern" => pattern_place::path_instances(br, state, f, seeds_mid(br, &seeds).unwrap_or(Vec3::ZERO), seed_axis(br, &seeds), count_of)?,
         _ => unreachable!(),
     };
     Ok((seeds, xs))
@@ -583,7 +598,15 @@ pub fn exec_pattern(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
         }
         let tool = tool.unwrap_or_else(|| Acc::new(Body::new()));
         let mut united = br.spans.len() > spans0;
-        br.combine(&tool.body, *c, false)?;
+        if br.retry_perturb && f.type_name == "curvepattern" {
+            // copies turned to the local normal meet the face each in its own degenerate way: one bounded perturbation of a
+            // tool holding all of them seldom frees every copy, so each copy is cut on its own (and retried on its own)
+            for (k, x) in xs.iter().enumerate() {
+                br.combine(&ck_ops::boolean::apply::instance(seed, x, &f.id, k + 1), *c, false)?;
+            }
+        } else {
+            br.combine(&tool.body, *c, false)?;
+        }
         // the pattern's own tool is the seed AND its copies, so a pattern of this pattern copies the whole row
         // (a union made only for this record is not a step of the feature: its span is dropped)
         let spans = br.spans.len();

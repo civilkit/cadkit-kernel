@@ -268,7 +268,7 @@ fn target_lump_name(body: &Body, f: &Feature) -> Option<String> {
 }
 
 pub fn exec_split(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(body) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(body) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let pl = plane_of(br, state, f)?;
     let keep = keep_of(&f.raw)?;
     let names = names_of(&f.raw)?;
@@ -403,7 +403,7 @@ struct Params {
 }
 
 pub fn exec_lip_joint(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(body) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(body) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let pl = plane_of(br, state, f)?;
     let names = names_of(&f.raw)?;
     let target = target_lump_name(&body, f);

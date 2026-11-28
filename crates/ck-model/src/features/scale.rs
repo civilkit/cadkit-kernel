@@ -319,7 +319,7 @@ fn centroid(br: &Brep, solid_faces: &[FaceId], surf_hit: &[usize]) -> Vec3 {
 
 pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     if br.body.is_none() && br.surfs.is_empty() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let fac = factors(state, &f.raw)?;
     let (solid_faces, surf_hit) = select(br, f)?;

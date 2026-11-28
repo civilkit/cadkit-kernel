@@ -37,7 +37,7 @@
 //! | knit            | surfaces, solid |
 //! | fill            | edges, merge, continuity, fairing |
 //! | insertPart      | part (nested .ckpart), source, place{o,x,y,z} or dx/dy/dz+axis+angle, fixed |
-//! | mate            | kind, a, b, distance, flip; extended kinds: a2, b2, c, angle, ratio, pitch, radius, min, max, of, dir (see mate_kinds.rs) |
+//! | mate            | kind, a, b, distance, flip; extended kinds: a2, b2, c, d (`center`), angle, ratio, pitch, radius, min, max, of, dir (see mate_kinds.rs) |
 //! | plane           | mode ("offset"/"angle"/"perpendicular"/"mid"; others fall back to offset), base, offset, flip, axis, angle, base2, curves, visible, userHidden |
 //! | deleteBody      | mode, bodies |
 //! | moveFace        | faces, mode (offset / translate), distance, translate, flip (parsed from the raw DOM, see move_face.rs) |
@@ -60,6 +60,7 @@
 //! | unfold, refold  | (none) |
 //! | frame           | sketch, segments, lines, profile, rotate, corner, members, joints, hardware (see frame.rs) |
 //! | wrap            | sketch, profiles, face, op, depth, method, alongAxis, around, rotation, taper, flip, tolerance (see wrap.rs) |
+//! | cellGrid        | face, shape, size, web or pitch, stagger, margin, angle, rows + columns, area or sketch, depth (see cell_grid.rs) |
 //! | knurlBand       | axis, center, radius, from, to, pattern, count, depth, angle, helixAngle, ringPitch (see knurl_band.rs) |
 //! | torus, pipe, coil, boundingSolid, dome | see solids.rs |
 //! | thread          | face, standard, size, class, length, hand, start, modeled (parsed from the raw DOM, see thread.rs) |
@@ -67,8 +68,10 @@
 //! | surfaceOffset   | faces \| surface, distance, flip, keep (see surface_offset.rs) |
 //! | splitLine       | faces, plane, offset, flip \| sketch, direction (see split_line.rs) |
 
+pub mod blend_options;
 pub mod blends;
 pub mod bodies;
+pub mod central_validate;
 pub mod combine;
 pub mod curve_ref;
 pub mod delete_body;
@@ -78,12 +81,15 @@ pub mod extrude;
 pub mod extrude_object;
 pub mod frame;
 pub mod hole;
+pub mod delete_face_heal;
+pub mod hole_face;
 pub mod known_fields;
 pub mod built_cache;
 pub mod import_body;
 pub mod mesh_solid;
 pub mod import_step;
 pub mod repair_part;
+pub mod cell_grid;
 pub mod knurl_band;
 pub mod wrap;
 pub mod wrap_tool;
@@ -343,6 +349,7 @@ pub enum MateKind {
     Lock,
     Symmetric,
     Width,
+    Center,
     Hinge,
     Slot,
     Screw,
@@ -379,6 +386,7 @@ impl MateKind {
             MateKind::Lock => "lock",
             MateKind::Symmetric => "symmetric",
             MateKind::Width => "width",
+            MateKind::Center => "center",
             MateKind::Hinge => "hinge",
             MateKind::Slot => "slot",
             MateKind::Screw => "screw",
@@ -641,6 +649,7 @@ impl FeatureKind {
                     "lock" => MateKind::Lock,
                     "symmetric" => MateKind::Symmetric,
                     "width" => MateKind::Width,
+                    "center" => MateKind::Center,
                     "hinge" => MateKind::Hinge,
                     "slot" => MateKind::Slot,
                     "screw" => MateKind::Screw,
@@ -766,6 +775,10 @@ pub struct Brep {
     pub perturb_used: Option<ck_ops::boolean::perturb::Perturbation>,
     /// Sheet rules and the sheet metal model (sheet_features.rs).
     pub sheet: sheet_features::SheetState,
+    /// What the central result check found in the body the last feature left (see `central_validate.rs`); the baseline of the next one.
+    pub validated: Option<central_validate::Verdict>,
+    /// Test hook: damages the body of every feature that ran, before the central result check judges it.
+    pub corrupt_for_test: Option<fn(&mut ck_topo::body::Body)>,
 }
 
 /// Everything a [`Brep`] has accumulated, as cheaply shareable pieces: the
@@ -780,6 +793,7 @@ pub struct BrepSnap {
     pub proc_curves: std::rc::Rc<Vec<(String, proc_curve::ProcCurve)>>,
     pub surfs: std::rc::Rc<Vec<(String, ck_topo::body::Body)>>,
     pub sheet: std::rc::Rc<sheet_features::SheetState>,
+    pub validated: Option<central_validate::Verdict>,
 }
 
 /// `a op b` under the feature's fuzzy value `fuzz` (0 = exact). With `auto`, a boolean that fails, comes out
@@ -875,6 +889,7 @@ impl Brep {
             proc_curves: share(prev.map(|p| &p.proc_curves), &self.proc_curves),
             surfs: share(prev.map(|p| &p.surfs), &self.surfs),
             sheet: share(prev.map(|p| &p.sheet), &self.sheet),
+            validated: self.validated,
         }
     }
 
@@ -888,6 +903,7 @@ impl Brep {
         self.proc_curves = (*s.proc_curves).clone();
         self.surfs = (*s.surfs).clone();
         self.sheet = (*s.sheet).clone();
+        self.validated = s.validated;
         self.spans.clear();
     }
 
@@ -930,7 +946,7 @@ impl Brep {
                 }
                 Ok(())
             }
-            (None, extrude::Combine::Cut) => Err(FeatureError::new(crate::regen::codes::NOTHING_TO_CUT)),
+            (None, extrude::Combine::Cut) => Err(crate::messages::no_body()),
             (Some(b), c) => {
                 let op = if c == extrude::Combine::Cut { BOp::Cut } else { BOp::Union };
                 let (r, used, perturbed) = fuzzy_boolean(b, tool, op, tol, self.fuzz, self.auto_fuzz, self.retry_perturb);
@@ -1317,7 +1333,7 @@ impl Brep {
     fn target_faces(&self, t: &Json) -> Result<Vec<String>, crate::regen::FeatureError> {
         use crate::regen::FeatureError;
         let missing = || FeatureError::new(crate::regen::codes::MISSING_REFERENCE);
-        let body = self.body.as_ref().ok_or_else(|| FeatureError::new(crate::regen::codes::NOTHING_TO_CUT))?;
+        let body = self.body.as_ref().ok_or_else(|| crate::messages::no_body())?;
         let many = matches!(t, Json::Arr(_));
         let list = match t {
             Json::Arr(a) if a.is_empty() => return Err(FeatureError::new(crate::regen::codes::INVALID_VALUE).with("detail", Json::Str("target lists at least one body".into()))),
@@ -1775,16 +1791,29 @@ impl crate::regen::FeatureExec for Brep {
         })
     }
     fn exec(&mut self, state: &mut crate::regen::RegenState, f: &crate::Feature) -> Result<(), crate::regen::FeatureError> {
-        self.fuzz = if f.type_name == "editCurve" || f.type_name == "wrap" { 0.0 } else { crate::expr::eval_field(f.raw.get("tolerance"), &state.vars, 0.0).ok().filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0) };
+        self.fuzz = if f.type_name == "editCurve" || f.type_name == "wrap" || f.type_name == "cellGrid" { 0.0 } else { crate::expr::eval_field(f.raw.get("tolerance"), &state.vars, 0.0).ok().filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0) };
         self.auto_fuzz = crate::sketch::jtruthy(f.raw.get("autoFuzzy"));
-        self.retry_perturb = crate::sketch::jtruthy(f.raw.get("retryPerturb"));
+        // a tilted tool against a free-form face (a hole along the local normal) often meets it in a degenerate way a bounded
+        // perturbation (<= 1e-4 mm, reported as `booleanPerturbed`) resolves: on unless the feature says `retryPerturb: false`
+        self.retry_perturb = match f.raw.get("retryPerturb") {
+            Some(v) if !matches!(v, ck_json::Json::Null) => crate::sketch::jtruthy(Some(v)),
+            _ => hole_face::is_face_hole(f) || (f.type_name == "curvepattern" && f.raw.get_str("orientation") == Some("normal")),
+        };
         self.fuzz_used = None;
         self.perturb_used = None;
         let prior = self.body.as_ref().map(bodies::named).unwrap_or_default();
+        let central = self.central_before(state.validate);
         let r = self.exec_feature(state, f);
         if r.is_ok() {
             self.keep_body_names(f, &prior);
         }
+        if let (Some(hook), Some(b), true) = (self.corrupt_for_test, self.body.as_mut(), r.is_ok()) {
+            hook(b);
+        }
+        let r = match r {
+            Ok(()) => self.central_check(state, f, central),
+            e => e,
+        };
         if let (Some(t), true) = (self.fuzz_used.take(), r.is_ok()) {
             let w = crate::regen::FeatureError::new("booleanFuzzy").with("tolerance", Json::Num(t));
             state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
@@ -1810,6 +1839,11 @@ impl crate::regen::FeatureExec for Brep {
         self.fuzz = 0.0;
         self.auto_fuzz = false;
         self.retry_perturb = false;
+        // a face reference that no longer resolves says which faces it may have become
+        let r = match (r, self.body.as_ref()) {
+            (Err(e), Some(body)) if e.code == crate::regen::codes::MISSING_REFERENCE => Err(hole_face::stale_name_hint(body, f, e)),
+            (r, _) => r,
+        };
         r
     }
 }
@@ -1895,6 +1929,7 @@ impl Brep {
             _ if f.type_name == "importBody" => return import_body::exec_import_body(self, state, f),
             _ if f.type_name == "meshToSolid" => return mesh_solid::exec_mesh_solid(self, state, f),
             _ if f.type_name == "repairPart" => return repair_part::exec_repair_part(self, state, f),
+            _ if f.type_name == "cellGrid" => return cell_grid::exec_cell_grid(self, state, f),
             _ if f.type_name == "knurlBand" => return knurl_band::exec_knurl_band(self, state, f),
             _ if f.type_name == "wrap" => return wrap::exec_wrap(self, state, f),
             _ if f.type_name == "frame" => return frame::exec_frame(self, state, f),

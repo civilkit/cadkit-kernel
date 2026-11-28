@@ -85,3 +85,23 @@ fn a_large_pattern_stops_at_its_feature_budget_inside_the_boolean() {
     // that classifies the fragments, past the imprint's poll: the budget has to end it there
     assert!(ms < 60_000.0, "{ms} ms");
 }
+
+/// The per-copy cut of a `curvepattern` that retries each copy on its own (`retryPerturb`) is bounded by the feature budget: a
+/// long row ends in a budget error, it is not cut copy by copy to the end. (The boolean checks the budget on entry, so the loop
+/// stops at the first copy after the limit.)
+#[test]
+fn a_retrying_curvepattern_stops_at_its_feature_budget() {
+    let fs = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"c","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c","r":20}],"constraints":[]},{"type":"extrude","op":"add","sketch":"F1","end":"blind","depth":30,"id":"F2"},{"type":"plane","id":"PT","mode":"offset","base":{"kind":"std","id":"front"},"offset":15},{"type":"sketch","id":"S8","plane":{"kind":"feature","id":"PT"},"points":[{"id":"c","x":0,"y":0},{"id":"a","x":20,"y":0},{"id":"b","x":-20,"y":0}],"entities":[{"type":"arc","id":"e1","c":"c","p1":"a","p2":"b"}],"constraints":[]},{"type":"hole","id":"H5","face":"F2.S.e1","at":[20,0,15],"diameter":3,"end":"blind","depth":5},{"type":"curvepattern","id":"C6","seeds":["H5"],"path":{"kind":"sketch","id":"S8"},"face":"F2.S.e1","orientation":"normal","count":400,"equal":true,"retryPerturb":true}]"#;
+    let src = format!(r#"{{"format":"ck-part","version":1,"features":{fs}}}"#);
+    let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
+    let mut ex = Exec { brep: Brep::new(), labels: Noop };
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now);
+    ck_core::budget::set_clock(|| T0.get().unwrap().elapsed().as_secs_f64() * 1e3);
+    let t = std::time::Instant::now();
+    let r = regen::regen(&part, &{ let mut o = RegenOpts::default(); o.feature_time_ms = Some(50.0); o }, &mut ex);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let codes: Vec<String> = r.errors.iter().map(|e| e.error.code.clone()).collect();
+    assert!(codes.len() == 1 && codes[0].ends_with("BudgetExceeded"), "{codes:?}");
+    assert!(ms < 30_000.0, "{ms} ms");
+}

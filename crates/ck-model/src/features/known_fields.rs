@@ -32,8 +32,9 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ("revolve", &["sketch", "op", "axis", "angle", "end", "flip", "regions", "regionAt", "thin", "body", "target"]),
     (
         "fillet",
-        &["radius", "edges", "profile", "propagate", "filletType", "radii", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback"],
+        &["radius", "edges", "profile", "propagate", "filletType", "radii", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback", "cornerStyle"],
     ),
+    ("cellGrid", &["face", "shape", "size", "web", "pitch", "stagger", "margin", "angle", "rows", "columns", "area", "sketch", "profiles", "depth", "keepPartial", "target", "body"]),
     ("torus", &["op", "body", "target", "center", "axis", "majorRadius", "minorRadius", "radius", "tubeRadius"]),
     ("pipe", &["op", "body", "target", "path", "radius", "wall"]),
     ("coil", &["op", "body", "target", "center", "axis", "radius", "wireRadius", "pitch", "revolutions", "height", "leftHand"]),
@@ -60,10 +61,10 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ("compositeCurve", &["curves", "curve", "sketch", "gapTolerance"]),
     ("sweepSurface", &["profile", "path", "frame", "up", "caps", "gapTolerance"]),
     ("blendSurface", &["faces", "radius", "sides", "from", "to", "at"]),
-    ("chamfer", &["chamferType", "distance", "distance2", "distance3", "angle", "face", "flip", "propagate", "edges", "startOffset", "endOffset", "startDistance", "endDistance"]),
+    ("chamfer", &["chamferType", "distance", "distance2", "distance3", "angle", "face", "flip", "propagate", "edges", "startOffset", "endOffset", "startDistance", "endDistance", "cornerStyle"]),
     (
         "hole",
-        &["sketch", "standard", "size", "fit", "kind", "diameter", "end", "depth", "tip", "flip", "cboreDiameter", "cboreDepth", "cskDiameter", "cskAngle", "target", "endRef", "offset"],
+        &["sketch", "standard", "size", "fit", "kind", "diameter", "end", "depth", "tip", "flip", "cboreDiameter", "cboreDepth", "cskDiameter", "cskAngle", "target", "endRef", "offset", "face", "at", "points", "around", "alongAxis"],
     ),
 ];
 

@@ -706,14 +706,28 @@ pub fn point_in_face_cached(b: &Body, f: FaceId, p: Vec3, tol: f64, cache: &mut 
 /// the whole parameter domain, so the loops left are holes and a point is in the face when it is in none of them (a small hole
 /// off the seam and the poles; a hole on the seam or a pole is one outer loop with it and needs no flip).
 pub fn in_face_loops(b: &Body, f: FaceId, uv: Vec2, loops: &[Vec<Vec2>]) -> bool {
-    let face = b.face(f);
-    let inside = in_loops(&face.surface, uv, loops);
-    let seam_dropped = face.loops.iter().any(|&l| seam_only(b, l));
-    inside != seam_dropped
+    in_face_loops_seam(b, f, uv, loops, b.face(f).loops.iter().any(|&l| seam_only(b, l)))
+}
+
+/// [`in_face_loops`] with the face's `seam_dropped` flag (whether any loop only walks seams) already known: a caller that
+/// asks about many points of one face computes it once.
+pub fn in_face_loops_seam(b: &Body, f: FaceId, uv: Vec2, loops: &[Vec<Vec2>], seam_dropped: bool) -> bool {
+    in_loops(&b.face(f).surface, uv, loops) != seam_dropped
+}
+
+thread_local! {
+    static SEAM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`seam_only`] ran on this thread (a probe for tests of the cost of the exact box).
+#[doc(hidden)]
+pub fn seam_checks() -> usize {
+    SEAM_CHECKS.with(|c| c.get())
 }
 
 /// A loop that only walks seams (every edge both ways).
 pub(crate) fn seam_only(b: &Body, l: ck_topo::body::LoopId) -> bool {
+    SEAM_CHECKS.with(|c| c.set(c.get() + 1));
     let cs = &b.lp(l).coedges;
     cs.iter().all(|&c| cs.iter().any(|&d| b.coedge(d).edge == b.coedge(c).edge && b.coedge(d).rev != b.coedge(c).rev))
 }

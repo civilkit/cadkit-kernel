@@ -2,7 +2,7 @@
 //! (1) A lofted taper: its top rim is a circle carried on a B-spline surface, split in two arcs. Equal, two-distance
 //! and angle chamfers build, validate and change the volume by the section wedge times the rim length (Pappus); swapping
 //! the distances, or the order of the two faces of a pick, swaps the legs consistently.
-//! (2) An extruded closed spline block: a chamfer on the true free-form edge is refused with `blendUnsupported` and a
+//! (2) An extruded closed spline block: the equal, two-distance and angle chamfers build; the variable chamfer is refused with `blendUnsupported` and a
 //! named detail, and the body stays valid. The variable chamfer refusal names its detail and hint as well.
 use ck_model::features::Brep;
 use ck_model::regen::{self, RegenOpts};
@@ -178,18 +178,21 @@ fn refused(head: &str) -> Vec<(String, String)> {
     params.clone()
 }
 
+/// The two-distance and distance-and-angle chamfers of the closed smooth rim are built in place (`blend/spline_rim.rs`): valid, and
+/// the volume drops by the wedge the legs cut (checked against an independent estimate in `chamfer_sweep_blob.rs`).
 #[test]
-fn spline_rim_chamfers_are_refused_with_a_detail() {
+fn spline_rim_unequal_chamfers_build() {
     for head in [r#""chamferType":"distances","distance":1,"distance2":0.5"#, r#""chamferType":"angle","distance":1,"angle":30"#] {
-        let p = refused(head);
-        let detail = p.iter().find(|(k, _)| k == "detail").unwrap_or_else(|| panic!("{head}: no detail {p:?}"));
-        assert!(detail.1.contains("chamfer") && detail.1.contains("spline"), "{head}: {detail:?}");
-        assert!(p.iter().any(|(k, _)| k == "hint"), "{head}: no hint");
+        let (o, v0) = chamfer_spline(head);
+        assert!(o.errors.is_empty(), "{head}: {:?}", o.errors);
+        let b = o.body.as_ref().unwrap();
+        assert!(valid(b), "{head}: invalid");
+        assert!(vol(b) < v0 - 1.0, "{head}: volume {} of {v0}", vol(b));
     }
 }
 
 /// The equal chamfer of the closed smooth rim is built in place on the profile's offset curve (`blend/spline_rim.rs`); the
-/// unequal and angle forms above stay refused. One pick chamfers the whole smooth rim.
+/// unequal and angle forms are built too (above). One pick chamfers the whole smooth rim.
 #[test]
 fn equal_chamfer_on_the_closed_spline_rim_builds() {
     let (o, v0) = chamfer_spline(r#""chamferType":"equal","distance":1"#);

@@ -1,0 +1,538 @@
+//! `deleteFace` with `mode: "heal"`: remove faces of a solid and close the gap by letting the neighbouring faces meet.
+//!
+//! Wire shape:
+//!
+//! ```json
+//! {"type":"deleteFace","id":"D1","faces":["F2.B1"],"mode":"heal"}
+//! ```
+//!
+//! Method: the faces are deleted, which leaves loops of free edges. Per group of deleted faces that are connected to each other:
+//!
+//! * every loop lies wholly on one surviving face that has other loops (a hole wall, a boss with its cap, a pocket with its
+//!   floor): the loop is dropped from that face, which then covers the gap itself;
+//! * two loops, each on one face (a ring-shaped round, a counterbore step): the two rings are glued edge to edge;
+//! * one loop of two to four runs of edges (a fillet or chamfer along an edge: two long runs on the faces it blended, one short run
+//!   at each end): the two blended faces are glued along their runs and the end runs collapse to corners. With four runs
+//!   either opposite pair can be the blended faces, so both are tried and the valid result with the smaller volume change wins.
+//!
+//! The faces keep their surfaces. The topology is then re-solved with the existing offset machinery at distance 0 (corners are
+//! re-solved on the incident surfaces, edges follow), which is what extends the neighbours to their mutual intersection:
+//! plane / plane, plane / cylinder, cylinder / cone and so on. The result is checked (valid, closed when meshed, positive volume,
+//! same number of lumps); any group that cannot be closed is refused with `healGap`, naming the neighbours that do not meet.
+//! Free-form neighbours (B-spline, extruded or lofted spline walls, blends) go through the same offset machinery, which refits them
+//! with their own extension; the result is accepted only when it passes the same checks, otherwise `healGap`. A ring that is one edge on
+//! one face and two on the other (a rim split at a seam) is paired by splitting the shorter ring at the other's corners.
+//!
+//! Errors (the model is unchanged on any): `healGap {detail, faces}` (the neighbours of the deleted faces do not meet: parallel
+//! faces, or a result that is not a valid solid; `faces` names the neighbours that stop it, so the caller can offer to add the
+//! neighbouring feature faces), `healUnsupported {detail}` (a surface body, an open body, deleted faces that
+//! meet only at a corner, more than four runs of edges around one gap).
+
+use super::{move_face, TOL};
+use crate::regen::FeatureError;
+use ck_geom::surface::Surface;
+use ck_json::Json;
+use ck_topo::body::{Body, CoedgeId, EdgeId, FaceId, LoopId, VertexId};
+
+#[derive(Debug)]
+pub struct HealError {
+    pub detail: String,
+    pub faces: Vec<String>,
+    pub unsupported: bool,
+}
+
+impl HealError {
+    fn gap(detail: impl Into<String>, faces: Vec<String>) -> HealError {
+        HealError { detail: detail.into(), faces, unsupported: false }
+    }
+    fn unsupported(detail: impl Into<String>) -> HealError {
+        HealError { detail: detail.into(), faces: vec![], unsupported: true }
+    }
+    pub fn into_feature_error(self) -> FeatureError {
+        let code = if self.unsupported { "healUnsupported" } else { "healGap" };
+        let mut fe = FeatureError::new(code).with("detail", Json::Str(self.detail));
+        if !self.faces.is_empty() {
+            fe = fe.with("faces", Json::Arr(self.faces.into_iter().map(Json::Str).collect()));
+        }
+        fe
+    }
+}
+
+/// One loop of free edges around a gap, in traversal order of the surviving faces.
+struct GapLoop {
+    coedges: Vec<CoedgeId>,
+    faces: Vec<FaceId>,
+}
+
+impl GapLoop {
+    /// Runs of consecutive coedges on one face (cyclic): `(face, coedges)`.
+    fn chains(&self) -> Vec<(FaceId, Vec<CoedgeId>)> {
+        let n = self.coedges.len();
+        // start at a run boundary
+        let start = (0..n).find(|&i| self.faces[i] != self.faces[(i + n - 1) % n]).unwrap_or(0);
+        let mut out: Vec<(FaceId, Vec<CoedgeId>)> = vec![];
+        for k in 0..n {
+            let i = (start + k) % n;
+            match out.last_mut() {
+                Some((f, cs)) if *f == self.faces[i] => cs.push(self.coedges[i]),
+                _ => out.push((self.faces[i], vec![self.coedges[i]])),
+            }
+        }
+        out
+    }
+}
+
+/// Merge vertex `from` into `to` (every live edge that ends at `from` ends at `to`).
+fn merge_vertex(b: &mut Body, from: VertexId, to: VertexId) {
+    if from == to {
+        return;
+    }
+    let (p, q) = (b.vertices[from.idx()].p, b.vertices[to.idx()].p);
+    b.vertices[to.idx()].p = (p + q).scale(0.5);
+    for e in b.edges.iter_mut() {
+        if e.v0 == from {
+            e.v0 = to;
+        }
+        if e.v1 == from {
+            e.v1 = to;
+        }
+    }
+    b.vertices[from.idx()].alive = false;
+}
+
+/// Drop a coedge (and its edge, which has no other use) from its loop.
+fn drop_coedge(b: &mut Body, c: CoedgeId) {
+    let (lp, e) = (b.coedge(c).lp, b.coedge(c).edge);
+    b.loops[lp.idx()].coedges.retain(|&x| x != c);
+    b.coedges[c.idx()].alive = false;
+    b.edges[e.idx()].coedges.retain(|&x| x != c);
+    if b.edge_coedges(e).is_empty() {
+        b.edges[e.idx()].alive = false;
+    }
+}
+
+/// Collapse a run of free edges to one corner.
+fn collapse_chain(b: &mut Body, chain: &[CoedgeId]) {
+    let keep = b.coedge_start(chain[0]);
+    let vs: Vec<VertexId> = chain.iter().flat_map(|&c| [b.coedge_start(c), b.coedge_end(c)]).collect();
+    for &c in chain {
+        drop_coedge(b, c);
+    }
+    for v in vs {
+        merge_vertex(b, v, keep);
+    }
+}
+
+/// Glue the free coedge `cb` onto the edge of `ca` (the two faces then share that edge); the vertices of `cb`'s edge are merged
+/// into those of `ca`'s.
+fn glue(b: &mut Body, ca: CoedgeId, cb: CoedgeId) {
+    let (ea, eb) = (b.coedge(ca).edge, b.coedge(cb).edge);
+    if ea == eb {
+        return;
+    }
+    // the two faces run the shared edge in opposite directions
+    let (sa, ta) = (b.coedge_start(ca), b.coedge_end(ca));
+    let (sb, tb) = (b.coedge_start(cb), b.coedge_end(cb));
+    merge_vertex(b, sb, ta);
+    merge_vertex(b, tb, sa);
+    b.edges[eb.idx()].coedges.retain(|&x| x != cb);
+    b.edges[eb.idx()].alive = false;
+    let rev = !b.coedge(ca).rev;
+    let c = &mut b.coedges[cb.idx()];
+    c.edge = ea;
+    c.rev = rev;
+    c.pcurve = None;
+    b.edges[ea.idx()].coedges.push(cb);
+}
+
+/// What a group of deleted faces needs.
+#[derive(Clone, Copy, Debug)]
+enum Plan {
+    /// Every loop is a hole of one face: drop the loops.
+    DropLoops,
+    /// Two single-run loops (rings): glue them.
+    Band,
+    /// One loop: `pairing` picks which opposite runs are glued (4 runs only).
+    Runs(usize),
+}
+
+struct Group {
+    loops: Vec<GapLoop>,
+    plan: Vec<Plan>,
+    /// How many pairings the group has (1 = no choice).
+    options: usize,
+}
+
+fn name(b: &Body, f: FaceId) -> String {
+    b.face_id_str(f)
+}
+
+fn apply_group(b: &mut Body, g: &Group, opt: usize) -> Result<(), HealError> {
+    match g.plan[0] {
+        Plan::DropLoops => {
+            for l in &g.loops {
+                let lp: LoopId = b.coedge(l.coedges[0]).lp;
+                let f = l.faces[0];
+                b.faces[f.idx()].loops.retain(|&x| x != lp);
+                b.loops[lp.idx()].alive = false;
+                for c in b.loops[lp.idx()].coedges.clone() {
+                    let e = b.coedge(c).edge;
+                    b.coedges[c.idx()].alive = false;
+                    b.edges[e.idx()].coedges.retain(|&x| x != c);
+                }
+            }
+            ck_topo::edit::gc(b);
+        }
+        Plan::Band => {
+            let (mut la, mut lb) = (g.loops[0].coedges.clone(), g.loops[1].coedges.clone());
+            // a closed rim on one side against a rim split in two at a seam on the other: split the shorter ring where the longer
+            // one has its corners, so the two rings pair edge to edge
+            if la.len() < lb.len() {
+                split_to_match(b, &mut la, &lb);
+            } else if lb.len() < la.len() {
+                split_to_match(b, &mut lb, &la);
+            }
+            let (fa, fb) = (g.loops[0].faces[0], g.loops[1].faces[0]);
+            let n = la.len();
+            if n != lb.len() {
+                return Err(HealError::gap(
+                    format!("{} and {} have {} and {} edges where the gap is, so they cannot be joined edge to edge", name(b, fa), name(b, fb), n, lb.len()),
+                    vec![name(b, fa), name(b, fb)],
+                ));
+            }
+            // pair a_i with b_(s-i) so that the ring corners lie closest together
+            let d = |s: usize| -> f64 { (0..n).map(|i| b.vertex(b.coedge_start(la[i])).p.dist(b.vertex(b.coedge_end(lb[(s + n - i) % n])).p)).sum() };
+            let s = (0..n).min_by(|&x, &y| d(x).total_cmp(&d(y))).unwrap_or(0);
+            let pairs: Vec<(CoedgeId, CoedgeId)> = (0..n).map(|i| (la[i], lb[(s + n - i) % n])).collect();
+            for (ca, cb) in pairs {
+                glue(b, ca, cb);
+            }
+        }
+        Plan::Runs(_) => {
+            let l = &g.loops[0];
+            let ch = l.chains();
+            match ch.len() {
+                2 => glue_runs(b, &ch[0].1, &ch[1].1, &ch[0].0, &ch[1].0)?,
+                3 => {
+                    for (_, cs) in &ch {
+                        collapse_chain(b, cs);
+                    }
+                }
+                4 => {
+                    // opt 0: glue runs 0 and 2, collapse 1 and 3; opt 1: the other way round
+                    let (keep, drop) = if opt == 0 { ([0, 2], [1, 3]) } else { ([1, 3], [0, 2]) };
+                    for &k in &drop {
+                        collapse_chain(b, &ch[k].1);
+                    }
+                    glue_runs(b, &ch[keep[0]].1, &ch[keep[1]].1, &ch[keep[0]].0, &ch[keep[1]].0)?;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split edges of the ring `short` (free coedges in traversal order) until it has as many as `long`, at the points nearest the
+/// corners of `long` that `short` has no corner near.
+fn split_to_match(b: &mut Body, short: &mut Vec<CoedgeId>, long: &[CoedgeId]) {
+    while short.len() < long.len() {
+        let corners: Vec<ck_geom::Vec3> = short.iter().map(|&c| b.vertex(b.coedge_start(c)).p).collect();
+        // the corner of the long ring farthest from every corner of the short one
+        let Some((q, _)) = long
+            .iter()
+            .map(|&c| b.vertex(b.coedge_start(c)).p)
+            .map(|p| (p, corners.iter().map(|&k| k.dist(p)).fold(f64::INFINITY, f64::min)))
+            .max_by(|x, y| x.1.total_cmp(&y.1))
+        else {
+            return;
+        };
+        // the edge of the short ring nearest to it
+        let mut best: Option<(usize, f64, f64)> = None;
+        for (i, &c) in short.iter().enumerate() {
+            let ed = b.edge(b.coedge(c).edge);
+            let (t, pt) = ed.curve.closest_point(q);
+            let (lo, hi) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
+            let t = t.clamp(lo, hi);
+            let d = ed.curve.eval(t).dist(q).min(pt.dist(q));
+            if hi - lo > 1e-9 && t > lo + 1e-9 * (hi - lo) && t < hi - 1e-9 * (hi - lo) && best.map_or(true, |(_, _, bd)| d < bd) {
+                best = Some((i, t, d));
+            }
+        }
+        let Some((i, t, _)) = best else { return };
+        let c = short[i];
+        let e = b.coedge(c).edge;
+        let rev = b.coedge(c).rev;
+        let (_, ne) = ck_topo::edit::split_edge(b, e, t);
+        let nc = b.edge_coedges(ne)[0];
+        short.insert(if rev { i } else { i + 1 }, nc);
+    }
+}
+
+fn glue_runs(b: &mut Body, a: &[CoedgeId], c: &[CoedgeId], fa: &FaceId, fc: &FaceId) -> Result<(), HealError> {
+    // collapsing the end runs may have removed edges of these runs only if they were the same run: not the case here
+    let a: Vec<CoedgeId> = a.iter().copied().filter(|&x| b.coedge(x).alive).collect();
+    let c: Vec<CoedgeId> = c.iter().copied().filter(|&x| b.coedge(x).alive).collect();
+    if a.len() != c.len() {
+        return Err(HealError::gap(
+            format!("{} and {} have {} and {} edges where the gap is, so they cannot be joined edge to edge", name(b, *fa), name(b, *fc), a.len(), c.len()),
+            vec![name(b, *fa), name(b, *fc)],
+        ));
+    }
+    let k = a.len();
+    for i in 0..k {
+        glue(b, a[i], c[k - 1 - i]);
+    }
+    Ok(())
+}
+
+/// Heal the gap left by deleting `del` from the closed solid `src`.
+pub fn heal_faces(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
+    if src.edge_ids().any(|e| src.edge_coedges(e).len() == 1) {
+        return Err(HealError::unsupported("the body is already open, so there is nothing to close the gap against"));
+    }
+    // connected groups of deleted faces
+    let mut comp: Vec<usize> = (0..del.len()).collect();
+    for i in 0..del.len() {
+        for j in 0..i {
+            if src.face_neighbors(del[i]).contains(&del[j]) {
+                let (a, b2) = (comp[i], comp[j]);
+                for c in comp.iter_mut() {
+                    if *c == a {
+                        *c = b2;
+                    }
+                }
+            }
+        }
+    }
+    let mut b = src.clone();
+    for &f in del {
+        ck_topo::edit::delete_face(&mut b, f);
+    }
+    let free: Vec<CoedgeId> = b.edge_ids().filter(|&e| b.edge_coedges(e).len() == 1).map(|e| b.edge_coedges(e)[0]).collect();
+    if free.is_empty() {
+        return Err(HealError::unsupported("the faces to delete are the whole body"));
+    }
+    // trace the loops of free edges (surviving faces run head to tail around a gap)
+    let mut used: Vec<CoedgeId> = vec![];
+    let mut loops: Vec<GapLoop> = vec![];
+    for &c0 in &free {
+        if used.contains(&c0) {
+            continue;
+        }
+        let mut seq = vec![c0];
+        used.push(c0);
+        loop {
+            let end = b.coedge_end(*seq.last().unwrap());
+            if end == b.coedge_start(c0) {
+                break;
+            }
+            let next: Vec<CoedgeId> = free.iter().copied().filter(|&c| !used.contains(&c) && b.coedge_start(c) == end).collect();
+            if next.len() != 1 {
+                return Err(HealError::unsupported("the deleted faces touch the rest of the body at a single corner, so the gap has no clear outline"));
+            }
+            used.push(next[0]);
+            seq.push(next[0]);
+        }
+        let faces = seq.iter().map(|&c| b.coedge_face(c)).collect();
+        loops.push(GapLoop { coedges: seq, faces });
+    }
+    // which group of deleted faces each loop belongs to (the dead coedge across the free edge)
+    let mut groups: Vec<(usize, Vec<GapLoop>)> = vec![];
+    for l in loops {
+        let mut owner: Option<usize> = None;
+        for &c in &l.coedges {
+            let e = b.coedge(c).edge;
+            let dead = b.edges[e.idx()].coedges.iter().copied().find(|&x| !b.coedge(x).alive);
+            let Some(dc) = dead else { continue };
+            let df = b.loops[b.coedge(dc).lp.idx()].face;
+            let Some(k) = del.iter().position(|&x| x == df) else { continue };
+            match owner {
+                None => owner = Some(comp[k]),
+                Some(o) if o != comp[k] => return Err(HealError::unsupported("the loop around the gap runs along two separate deleted regions")),
+                _ => {}
+            }
+        }
+        let o = owner.ok_or_else(|| HealError::unsupported("the gap has no outline"))?;
+        match groups.iter_mut().find(|(k, _)| *k == o) {
+            Some((_, v)) => v.push(l),
+            None => groups.push((o, vec![l])),
+        }
+    }
+    let mut plans: Vec<Group> = vec![];
+    for (_, ls) in groups {
+        let all_holes = ls.iter().all(|l| {
+            let f = l.faces[0];
+            let lp = b.coedge(l.coedges[0]).lp;
+            l.faces.iter().all(|&x| x == f) && l.coedges.iter().all(|&c| b.coedge(c).lp == lp) && b.lp(lp).coedges.len() == l.coedges.len() && b.face(f).loops.len() >= 2
+        });
+        if all_holes {
+            plans.push(Group { loops: ls, plan: vec![Plan::DropLoops], options: 1 });
+            continue;
+        }
+        if ls.len() == 2 {
+            plans.push(Group { loops: ls, plan: vec![Plan::Band], options: 1 });
+            continue;
+        }
+        if ls.len() == 1 {
+            let m = ls[0].chains().len();
+            let blockers: Vec<String> = ls[0].chains().iter().map(|(f, _)| name(&b, *f)).collect();
+            match m {
+                2 | 3 => plans.push(Group { loops: ls, plan: vec![Plan::Runs(0)], options: 1 }),
+                4 => plans.push(Group { loops: ls, plan: vec![Plan::Runs(0)], options: 2 }),
+                1 => {
+                    return Err(HealError::gap(
+                        format!("the deleted faces leave one outline on {} alone, so there is no other face to meet", blockers[0]),
+                        blockers,
+                    ))
+                }
+                _ => {
+                    return Err(HealError::unsupported(format!("the gap is bordered by {m} separate runs of faces; heal handles up to four (for example a fillet and its two ends)")));
+                }
+            }
+            continue;
+        }
+        let names: Vec<String> = ls.iter().flat_map(|l| l.faces.iter().map(|&f| name(&b, f))).collect::<Vec<_>>();
+        let mut dedup: Vec<String> = vec![];
+        for n in names {
+            if !dedup.contains(&n) {
+                dedup.push(n);
+            }
+        }
+        return Err(HealError::gap("the deleted faces leave several separate outlines that do not pair up".to_string(), dedup));
+    }
+    // try every pairing choice, keep the valid result with the smallest change of volume
+    let choosers: Vec<usize> = (0..plans.len()).filter(|&i| plans[i].options > 1).collect();
+    if choosers.len() > 4 {
+        return Err(HealError::unsupported("too many gaps with several readings at once; delete fewer faces"));
+    }
+    let v0 = move_face::volume(src);
+    let mut best: Option<(f64, Body)> = None;
+    let mut first_err: Option<HealError> = None;
+    let cap = candidate_cap(src.face_ids().count());
+    for mask in 0..(1usize << choosers.len()) {
+        // each candidate is an offset, a validation and a tessellation: a count (never a clock, so a result does not depend on the
+        // machine) and the host's feature budget bound them; one candidate always runs
+        if mask >= cap || (mask > 0 && ck_core::budget::expired()) {
+            break;
+        }
+        let mut cand = b.clone();
+        let mut res = Ok(());
+        for (i, g) in plans.iter().enumerate() {
+            let opt = choosers.iter().position(|&c| c == i).map_or(0, |k| (mask >> k) & 1);
+            if let Err(e) = apply_group(&mut cand, g, opt) {
+                res = Err(e);
+                break;
+            }
+        }
+        let r = res.and_then(|_| solve(&cand, src, &plans, del));
+        match r {
+            Ok(out) => {
+                let dv = (move_face::volume(&out) - v0).abs();
+                if best.as_ref().map_or(true, |(d, _)| dv < *d) {
+                    best = Some((dv, out));
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    match best {
+        Some((_, out)) => Ok(out),
+        None => Err(first_err.unwrap()),
+    }
+}
+
+/// Most pairing candidates (each a full offset, validation and tessellation) built for a body of `faces` faces: all 16 readings of
+/// four gaps on an ordinary part, [`BIG_CANDIDATES`] above the size at which a refused fillet's size search is also reduced.
+pub fn candidate_cap(faces: usize) -> usize {
+    if faces > super::max_size::big_body_faces() {
+        BIG_CANDIDATES
+    } else {
+        16
+    }
+}
+
+/// Candidates tried on a big body (see [`candidate_cap`]).
+pub const BIG_CANDIDATES: usize = 4;
+
+/// The names of the neighbours around the gaps (for the refusal).
+fn neighbour_names(b: &Body, plans: &[Group]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for g in plans {
+        for l in &g.loops {
+            for &f in &l.faces {
+                let n = name(b, f);
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Re-solve the corners and edges on the kept surfaces and check the result.
+fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Body, HealError> {
+    let blockers = neighbour_names(src, plans);
+    let gap = |detail: String| HealError::gap(detail, blockers.clone());
+    let unrolled = ck_ops::offset::single_lap_body(cand);
+    let mut out = ck_ops::offset::offset_body(&unrolled, &|_| 0.0).map_err(|e| {
+        gap(format!(
+            "the neighbouring faces do not meet where the deleted faces were ({})",
+            e.detail.clone().unwrap_or_else(|| e.code.to_string())
+        ))
+    })?;
+    for e in out.edge_ids() {
+        let ed = out.edge(e);
+        let p = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) || !(ed.t1 - ed.t0 > 0.0) {
+            return Err(gap("an edge of the healed body collapsed".into()));
+        }
+    }
+    // the old pcurves only pick the lap on a periodic face (a seam's second side sits one period over)
+    move_face::restore_pcurves(&mut out, &unrolled);
+    for e in out.edge_ids().collect::<Vec<EdgeId>>() {
+        if out.edge_coedges(e).len() != 2 {
+            return Err(gap("the healed faces do not all meet along shared edges".into()));
+        }
+    }
+    let issues = ck_check::validate(&out, TOL);
+    if !issues.is_empty() {
+        let i = &issues[0];
+        return Err(gap(format!("the healed body is not valid ({} {})", i.code, i.entity)));
+    }
+    let m = ck_tess::mesh::tessellate(&out).mesh;
+    if !ck_check::tessellation::check_mesh_why(&out, &m.positions, &m.tri_face, &m.failed, &m.failed_why).is_empty() {
+        return Err(gap("the healed faces do not close into a solid".into()));
+    }
+    let v = move_face::volume(&out);
+    if !v.is_finite() || v <= 0.0 {
+        return Err(gap(format!("the healed body has a volume of {v:.3}")));
+    }
+    if out.lump_ids().count() != src.lump_ids().count() {
+        return Err(gap("the healed body would fall into separate pieces".into()));
+    }
+    Ok(out)
+}
+
+/// Feature entry: resolve the faces of the solid and heal.
+pub fn heal(body: &Body, ids: &[FaceId]) -> Result<Body, FeatureError> {
+    heal_faces(body, ids).map_err(HealError::into_feature_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_big_body_gets_a_smaller_candidate_budget_and_an_ordinary_one_all_sixteen() {
+        assert_eq!(candidate_cap(usize::MAX), BIG_CANDIDATES);
+        assert!(BIG_CANDIDATES < 16);
+        // up to four gaps with two readings each is 16 candidates: an ordinary part is never cut short
+        assert_eq!(candidate_cap(1), 16);
+    }
+}

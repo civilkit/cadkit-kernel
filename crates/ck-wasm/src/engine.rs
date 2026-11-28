@@ -29,6 +29,7 @@ pub fn install() {
         mesh_to_solid: Some(mesh_to_solid_hook),
         regen: Some(regen_hook),
         import_step: Some(import_hook),
+        import_brep: Some(import_brep_hook),
         query: Some(query_hook),
         sketch_offset: Some(sketch_offset_hook),
         match_edges: Some(match_edges_hook),
@@ -306,47 +307,125 @@ fn heal_opts(msg: &Json) -> Option<ck_heal::HealOpts> {
 /// `import:{solids, faces, unitScale, warnings}`).
 fn import_hook(cx: &mut Cx, _name: &str, data: &str) -> Result<(Json, Option<State>), String> {
     let mut out = ck_server::session::empty_regen_result();
-    let err_json = |e: &ck_io::step::ImportError| {
-        let mut params = Obj::new().put("message", e.message.as_str());
-        if let Some(id) = e.entity {
-            params = params.put("entity", id as f64);
-        }
-        Json::Arr(vec![Json::Str("import".into()), Obj::new().put("code", e.code).put("params", params.build()).build()])
-    };
     match ck_io::step::read_step(data) {
         Err(e) => {
-            set_key(&mut out, "errors", Json::Arr(vec![err_json(&e)]));
+            set_key(&mut out, "errors", Json::Arr(vec![import_err_json(&e)]));
             Ok((out, None))
         }
-        Ok(imp) => {
-            let (solids, scale) = (imp.solids, imp.length_scale);
-            let warnings = Json::Arr(imp.warnings.iter().map(err_json).collect());
-            let ho = heal_opts(cx.msg);
-            // what healing did, measured over the whole file before the parts are sorted
-            let heal_info = ho.as_ref().map(|ho| {
-                let mut b = imp.body.clone();
-                ck_topo::region::rebuild_lumps(&mut b);
-                let rep = ck_heal::heal_with(&mut b, ho);
-                Obj::new().put("fixed", rep.fixed.len() as f64).put("remaining", rep.remaining.len() as f64).put("toleranceUsed", ck_check::tolerance_used(&b)).build()
-            });
-            // each part on its own: a valid solid joins the body, anything else is a surface body of its faces (never a half-built solid)
-            let r = ck_model::features::import_step::sort_step(imp, None, ho.as_ref());
-            let mut parts = ck_model::features::import_step::parts_json("import", &r.sorted.parts);
-            if let Json::Arr(items) = &mut parts {
-                for (item, col) in items.iter_mut().zip(&r.part_colors) {
-                    if let (Json::Obj(kv), Some([cr, cg, cb])) = (item, col) {
-                        kv.push(("color".into(), Json::Arr(vec![Json::Num(*cr), Json::Num(*cg), Json::Num(*cb)])));
-                    }
-                }
+        Ok(imp) => Ok(import_imported(cx, out, imp, vec![])),
+    }
+}
+
+/// `["import", {code, params}]` of a reader error or warning (`message` and `entity`, plus cause, action and severity from
+/// the registry).
+fn import_err_json(e: &ck_io::step::ImportError) -> Json {
+    let params = Json::Obj(ck_model::messages::import_params(e.code, &e.message, e.entity, ck_model::messages::Sev::Error));
+    Json::Arr(vec![Json::Str("import".into()), Obj::new().put("code", e.code).put("params", params).build()])
+}
+
+/// What a reader that fills the STEP reader's `Imported` (STEP, BRep text) reports: each part judged on its own (a valid
+/// solid joins the body, anything else is a surface body), `import:{solids, faces, unitScale, warnings, parts, heal?}` plus
+/// `extra` keys of the format.
+fn import_imported(cx: &mut Cx, out: Json, imp: ck_io::step::Imported, extra: Vec<(String, Json)>) -> (Json, Option<State>) {
+    let (solids, scale) = (imp.solids, imp.length_scale);
+    let warnings = Json::Arr(imp.warnings.iter().map(import_err_json).collect());
+    let ho = heal_opts(cx.msg);
+    // what healing did, measured over the whole file before the parts are sorted
+    let heal_info = ho.as_ref().map(|ho| {
+        let mut b = imp.body.clone();
+        ck_topo::region::rebuild_lumps(&mut b);
+        let rep = ck_heal::heal_with(&mut b, ho);
+        Obj::new().put("fixed", rep.fixed.len() as f64).put("remaining", rep.remaining.len() as f64).put("toleranceUsed", ck_check::tolerance_used(&b)).build()
+    });
+    // each part on its own: a valid solid joins the body, anything else is a surface body of its faces (never a half-built solid)
+    let r = ck_model::features::import_step::sort_step(imp, None, ho.as_ref());
+    let mut parts = ck_model::features::import_step::parts_json("import", &r.sorted.parts);
+    if let Json::Arr(items) = &mut parts {
+        for (item, col) in items.iter_mut().zip(&r.part_colors) {
+            if let (Json::Obj(kv), Some([cr, cg, cb])) = (item, col) {
+                kv.push(("color".into(), Json::Arr(vec![Json::Num(*cr), Json::Num(*cg), Json::Num(*cb)])));
             }
-            let surfaces: Vec<(String, Body)> = r.sorted.surfaces.into_iter().map(|(k, b)| (ck_model::features::import_step::surface_id("import", k), b)).collect();
-            let body = r.sorted.solid;
-            let faces = body.num_faces() + surfaces.iter().map(|s| s.1.num_faces()).sum::<usize>();
-            let mut info = Obj::new().put("solids", solids as f64).put("faces", faces as f64).put("unitScale", scale).put("warnings", warnings).put("parts", parts).build();
-            if let (Json::Obj(kv), Some(h)) = (&mut info, heal_info) {
-                kv.push(("heal".into(), h));
-            }
-            Ok(import_reply(cx, out, body, surfaces, info))
+        }
+    }
+    let surfaces: Vec<(String, Body)> = r.sorted.surfaces.into_iter().map(|(k, b)| (ck_model::features::import_step::surface_id("import", k), b)).collect();
+    let body = r.sorted.solid;
+    let faces = body.num_faces() + surfaces.iter().map(|s| s.1.num_faces()).sum::<usize>();
+    let mut info = Obj::new().put("solids", solids as f64).put("faces", faces as f64).put("unitScale", scale).put("warnings", warnings).put("parts", parts).build();
+    if let (Json::Obj(kv), Some(h)) = (&mut info, heal_info) {
+        kv.push(("heal".into(), h));
+    }
+    if let Json::Obj(kv) = &mut info {
+        kv.extend(extra);
+    }
+    import_reply(cx, out, body, surfaces, info)
+}
+
+/// `importBrep`: OCCT BRep text (the `.brp` shapes inside an FCStd document) -> the tag's body. The reply is `importStep`'s
+/// (`body`, `surfaces`, `errors`, `warnings`, `import:{solids, faces, unitScale, warnings, parts, heal?}`) plus, in `import`,
+/// `format:"brep"`, `root` (what the root shape is) and `sourceIndex:{faces, edges}`: the file's own numbering of faces and
+/// edges (OCCT's map order, which FreeCAD's `Face<n>` / `Edge<n>` follow) with the id each face has in the body.
+/// Options: `data` (the text), `heal` as for `importStep`, `unit` (only millimetres: the text has no units; a document
+/// scales its bodies itself).
+fn import_brep_hook(cx: &mut Cx, _name: &str, data: &str) -> Result<(Json, Option<State>), String> {
+    let mut out = ck_server::session::empty_regen_result();
+    let refuse = |out: &mut Json, e: ck_io::step::ImportError| {
+        set_key(out, "errors", Json::Arr(vec![import_err_json(&e)]));
+    };
+    let unit_ok = match cx.msg.get("unit") {
+        None | Some(Json::Null) => true,
+        Some(Json::Str(s)) => matches!(s.as_str(), "mm" | "millimetre" | "millimeter"),
+        Some(j) => j.as_f64() == Some(1.0),
+    };
+    if !unit_ok {
+        refuse(&mut out, ck_io::step::ImportError::new("brepUnit", None, "BRep text has no units and is read as millimetres; only unit \"mm\" (or 1) is accepted"));
+        return Ok((out, None));
+    }
+    match ck_io::brep_text::read_brep(data) {
+        Err(e) => {
+            refuse(&mut out, e);
+            Ok((out, None))
+        }
+        Ok(mut r) => {
+            // the file's own tolerances are on the vertices and edges already; measure the rest the way a native import does
+            ck_topo::region::rebuild_lumps(&mut r.imported.body);
+            ck_heal::heal_with(&mut r.imported.body, &ck_heal::tolerant_only());
+            let f3 = |p: [f64; 3]| Json::Arr(p.iter().map(|&x| Json::Num(if x.is_finite() { x } else { 0.0 })).collect());
+            let faces = Json::Arr(
+                r.faces
+                    .iter()
+                    .map(|f| {
+                        let o = Obj::new().put("index", f.index as f64).put("id", f.name.as_str()).put("part", f.part as f64).put("kind", f.kind);
+                        match &f.status {
+                            Ok(_) => o.put("status", "built").build(),
+                            Err(m) => o.put("status", "refused").put("reason", m.as_str()).build(),
+                        }
+                    })
+                    .collect(),
+            );
+            let edges = Json::Arr(
+                r.edges
+                    .iter()
+                    .map(|e| {
+                        Obj::new()
+                            .put("index", e.index as f64)
+                            .put("faces", Json::Arr(e.faces.iter().map(|&f| Json::Num(f as f64)).collect()))
+                            .put("mid", f3(e.mid))
+                            .put("start", f3(e.start))
+                            .put("end", f3(e.end))
+                            .put("kind", e.kind)
+                            .put("length", e.length)
+                            .put("degenerate", e.degenerate)
+                            .build()
+                    })
+                    .collect(),
+            );
+            let extra = vec![
+                ("format".to_string(), Json::Str("brep".into())),
+                ("root".to_string(), Json::Str(r.root.into())),
+                ("freeCurves".to_string(), Json::Num(r.free_curves as f64)),
+                ("sourceIndex".to_string(), Obj::new().put("faces", faces).put("edges", edges).build()),
+            ];
+            Ok(import_imported(cx, out, r.imported, extra))
         }
     }
 }
@@ -1167,6 +1246,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "probe" => ck_ops::section::probe_reply(&snapshot(cx)?.body, cx.msg),
         "recognize" => recognize_query(cx),
         "fitQuadrics" => fit_quadrics_query(cx),
+        "removeBlends" => remove_blends_query(cx),
         "distance" | "maxDistance" | "checkIntersection" => {
             let body = &snapshot(cx)?.body;
             // `tagB`: measure against the body of another tag (a rebuilt part against the original)
@@ -1221,6 +1301,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "textOutline" => ck_model::sketch::text::outline_reply(cx.msg),
         "equationCurve" => ck_model::sketch::equation::reply(cx.msg),
         "meshDecimate" => crate::mesh_decimate::reply(cx),
+        "meshToFeatures" => crate::mesh_features::reply(cx),
         "loadFont" => ck_model::sketch::text::load_font_reply(cx.msg),
         "unloadFont" => ck_model::sketch::text::unload_font_reply(cx.msg),
         "listFonts" => Ok(ck_model::sketch::text::list_fonts_reply()),
@@ -1236,6 +1317,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "inspect" => inspect(cx),
         "continuity" => Ok(ck_ops::continuity::reply(&snapshot(cx)?.body, &cx.msg)),
         "measure" => Ok(ck_ops::measure::reply(&snapshot(cx)?.body, &cx.msg)),
+        "blendOptions" => ck_model::features::blend_options::reply(&snapshot(cx)?.body, cx.msg),
         "faceRun" => {
             let s = snapshot(cx)?;
             Ok(ck_model::features::press_pull::face_run(&s.body, &cx.msg, &s.ends))
@@ -1553,6 +1635,18 @@ fn recognize_query(cx: &mut Cx) -> Result<Json, String> {
     let (out, rebuilt) = ck_recog::request::run(&snapshot(cx)?.body, cx.msg);
     if let Some(b) = rebuilt {
         let tag = format!("{}.rebuilt", cx.tag());
+        let snap = Snapshot { body: b, sketches: vec![], asm: Default::default(), heal_base: None, surfaces: vec![], ends: vec![] };
+        cx.session.put(&tag, State { has_body: true, data: Some(Box::new(snap)) });
+    }
+    Ok(out)
+}
+
+/// `removeBlends`: the fillets and rounds of the tag's body replaced by the sharp corners of their supports (ck-recog `defillet`);
+/// `opts.minRadius` / `opts.maxRadius` pick a size band. The sharp body is stored under `<tag>.sharp` (the tag's own body stays).
+fn remove_blends_query(cx: &mut Cx) -> Result<Json, String> {
+    let (out, sharp) = ck_recog::defillet::run(&snapshot(cx)?.body, cx.msg);
+    if let Some(b) = sharp {
+        let tag = format!("{}.sharp", cx.tag());
         let snap = Snapshot { body: b, sketches: vec![], asm: Default::default(), heal_base: None, surfaces: vec![], ends: vec![] };
         cx.session.put(&tag, State { has_body: true, data: Some(Box::new(snap)) });
     }

@@ -1424,6 +1424,47 @@ fn ref_point(b: &Body) -> Vec3 {
     }
 }
 
+/// Whether face `f` is a free-form (B-spline) face on a surface that closes on itself (no periodic flag) with exactly one loop that
+/// winds the closed direction once, and no seam edge (no edge walked twice). Such a loop is an open path in uv (its end is a period
+/// from its start); with no second winding loop or seam to bound the other side, the loops do not say which part of the surface the
+/// face occupies, and the boundary integral of [`face_integral`] is the integral of an open path: not an area or a volume term of
+/// any region. Two winding loops (a band) or a seam edge are closed regions and keep the ordinary integral.
+pub fn undefined_wrapping_region(b: &Body, f: FaceId) -> bool {
+    let face = b.face(f);
+    if !matches!(face.surface, Surface::BSpline(_)) {
+        return false;
+    }
+    let (cu, cv) = ck_geom::pcurve::closed_periods(&face.surface);
+    if cu.is_none() && cv.is_none() {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let (mut wu, mut wv) = (0usize, 0usize);
+    for &l in &face.loops {
+        if !b.lp(l).alive {
+            continue;
+        }
+        let cs: Vec<_> = b.lp(l).coedges.iter().copied().filter(|&c| b.coedge(c).alive).collect();
+        for &c in &cs {
+            if !seen.insert(b.coedge(c).edge) {
+                return false;
+            }
+        }
+        let (Some(&first), Some(&last)) = (cs.first(), cs.last()) else { continue };
+        let (a, _) = b.coedge_params(first);
+        let (_, z) = b.coedge_params(last);
+        let (p, q) = (b.coedge_uv(first, a, None), b.coedge_uv(last, z, None));
+        let winds = |d: f64, per: Option<f64>| per.map_or(false, |per| (d.abs() - per).abs() <= 1e-3 * per);
+        if winds(p.x - q.x, cu) {
+            wu += 1;
+        }
+        if winds(p.y - q.y, cv) {
+            wv += 1;
+        }
+    }
+    wu == 1 || wv == 1
+}
+
 /// Per-lump moments (wire lump order) about a common reference point.
 pub fn lump_moments(b: &Body) -> Vec<Moments> {
     let r = ref_point(b);

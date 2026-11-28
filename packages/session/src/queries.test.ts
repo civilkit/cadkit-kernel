@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { angles, check, clearance, closestPoint, describe as describeNames, distance, exportMesh, extrema, heal, importSat, importStep, massProps, maxDistance, meshDecimate, meshToSolid, probe, resolveDescriptions, section, sections, symmetry, thickness, thicknessAt, validate } from './queries.js';
+import { angles, blendOptions, check, clearance, closestPoint, describe as describeNames, distance, exportMesh, extrema, heal, importBrep, importSat, importStep, massProps, maxDistance, meshDecimate, meshToSolid, probe, resolveDescriptions, section, sections, symmetry, thickness, thicknessAt, validate } from './queries.js';
 import { defaultWasmPath as wasmPath } from '../../kernel-client/src/worker.js';
 import type { KernelReply } from '../../kernel-client/src/protocol.js';
 import type { KernelTransport } from '../../driver/src/verify.js';
@@ -85,6 +85,11 @@ describe('queries', () => {
     assert.deepEqual((await importStep(fake({ errors: [], warnings: w }), 'DATA')).warnings, w);
     const is = await importSat(fake({ errors: [] }), 'DATA');
     assert.deepEqual(is.errors, []);
+    const seenB: Record<string, unknown>[] = [];
+    const ib = await importBrep(fake({ errors: [], import: { format: 'brep', sourceIndex: { faces: [], edges: [] } } }, seenB), 'BRP', { heal: false });
+    assert.deepEqual(ib.warnings, []);
+    assert.equal(ib.import?.format, 'brep');
+    assert.deepEqual(seenB[0], { type: 'importBrep', tag: 'imp', name: 'import', data: 'BRP', heal: false });
   });
 
   it('section / sections / probe send the documented messages', async () => {
@@ -110,6 +115,7 @@ describe('queries', () => {
     await clearance(fake({ pairs: [] }, seen), { min: 2, include: 'gap', limit: 5 });
     await symmetry(fake({ planes: [] }, seen), { samples: 500 });
     await extrema(fake({}, seen), { dir: [0, 0, 1], of: 'F2.C1', samples: 8 });
+    await blendOptions(fake({}, seen), [{ faces: ['F2.C1', 'F2.S.e1'], at: [1, 2, 3] }], { kind: 'fillet' });
     assert.deepEqual(seen, [
       { type: 'distance', tag: 'main', a: 'F2.C0', b: [1, 2, 3], tagB: 'o', opts: { samples: 9 } },
       { type: 'maxDistance', tag: 't', tagB: 'o', opts: { samples: 100, both: true } },
@@ -120,6 +126,7 @@ describe('queries', () => {
       { type: 'clearance', tag: 'main', min: 2, opts: { include: 'gap', limit: 5 } },
       { type: 'symmetry', tag: 'main', opts: { samples: 500 } },
       { type: 'extrema', tag: 'main', dir: [0, 0, 1], of: 'F2.C1', opts: { samples: 8 } },
+      { type: 'blendOptions', tag: 'main', picks: [{ faces: ['F2.C1', 'F2.S.e1'], at: [1, 2, 3] }], kind: 'fillet' },
     ]);
   });
 

@@ -54,6 +54,34 @@ pub struct RegenOpts {
     pub feature_time_ms: Option<f64>,
     /// `opts.regenTimeMs`: wall-clock budget of the whole regen in ms (`None` or `<= 0`: unlimited).
     pub regen_time_ms: Option<f64>,
+    /// `opts.validate`: what the central result check does with a bad result (see [`ValidateMode`]).
+    pub validate: ValidateMode,
+}
+
+/// `opts.validate`: the central check of every feature result (`features/central_validate.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValidateMode {
+    /// No check.
+    Off,
+    /// A result with new faults is kept and carries a `resultInvalid` / `resultSuspect` warning (the default).
+    #[default]
+    Warn,
+    /// A result with new topology faults fails the feature (`resultInvalid` error, body rolled back); deeper findings stay warnings.
+    Error,
+}
+
+impl ValidateMode {
+    pub fn from_json(j: Option<&Json>) -> ValidateMode {
+        match j {
+            Some(Json::Bool(false)) => ValidateMode::Off,
+            Some(v) => match v.as_str() {
+                Some("off") => ValidateMode::Off,
+                Some("error") => ValidateMode::Error,
+                _ => ValidateMode::Warn,
+            },
+            None => ValidateMode::Warn,
+        }
+    }
 }
 
 impl RegenOpts {
@@ -70,6 +98,7 @@ impl RegenOpts {
             solve_sketches,
             feature_time_ms: ms("featureTimeMs"),
             regen_time_ms: ms("regenTimeMs"),
+            validate: ValidateMode::from_json(j.and_then(|o| o.get("validate"))),
         }
     }
 }
@@ -130,7 +159,7 @@ pub const KNOWN_TYPES: &[&str] = &[
     "lip", "dome", "splitLine", "draft", "moveFace", "pressPull", "hole", "lpattern", "cpattern", "mirror", "spattern",
     "fillpattern", "curvepattern", "moveBody", "mate", "insertPart", "scale", "surfaceExtrude", "surfaceRevolve",
     "surfacePlanar", "surfaceOffset", "deleteFace", "fill", "knit", "extend", "freeform", "trimSurface", "thicken",
-    "cutWithSurface", "pipeCut", "deleteBody", "editCurve", "projectCurve", "offsetCurve", "compositeCurve", "sweepSurface", "blendSurface", "helix", "thread", "combine", "bodyBoolean", "split", "lipJoint", "knurlBand", "wrap", "importStep",
+    "cutWithSurface", "pipeCut", "deleteBody", "editCurve", "projectCurve", "offsetCurve", "compositeCurve", "sweepSurface", "blendSurface", "helix", "thread", "combine", "bodyBoolean", "split", "lipJoint", "knurlBand", "cellGrid", "wrap", "importStep",
     "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert",
 ];
 
@@ -169,6 +198,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("lipJoint", "nothingToCut"),
     ("bodyBoolean", "nothingToCut"),
     ("knurlBand", "nothingToCut"),
+    ("cellGrid", "nothingToCut"),
     ("wrap", "wrapNoInput"),
     ("frame", "frameInvalid"),
     ("baseFlange", "missingSketch"),
@@ -362,12 +392,50 @@ impl FeatureError {
         self.params.push((k.to_string(), v));
         self
     }
+    /// Plain-language short cause (see `messages`); wins over the registry text for this code.
+    pub fn cause(self, s: &str) -> FeatureError {
+        self.with("cause", Json::Str(s.to_string()))
+    }
+    /// What to do about it, fitted to this case; wins over the registry text.
+    pub fn action(self, s: &str) -> FeatureError {
+        self.with("action", Json::Str(s.to_string()))
+    }
+    /// `error`, `warning` or `info`.
+    pub fn severity(self, s: crate::messages::Sev) -> FeatureError {
+        self.with("severity", Json::Str(s.as_str().to_string()))
+    }
+    /// Entity ids the UI highlights (never printed).
+    pub fn at(self, ids: &[&str]) -> FeatureError {
+        self.with("where", Json::Arr(ids.iter().map(|s| Json::Str(s.to_string())).collect()))
+    }
+    /// Editor fields to focus.
+    pub fn fields(self, f: &[&str]) -> FeatureError {
+        self.with("fields", Json::Arr(f.iter().map(|s| Json::Str(s.to_string())).collect()))
+    }
+    /// A number for the UI: `values.<name> = {v, unit}`.
+    pub fn value(mut self, name: &str, v: f64, unit: &str) -> FeatureError {
+        let mut o = vec![("v".to_string(), Json::Num(v))];
+        if !unit.is_empty() {
+            o.push(("unit".into(), Json::Str(unit.to_string())));
+        }
+        match self.params.iter_mut().find(|(k, _)| k == "values") {
+            Some((_, Json::Obj(m))) => m.push((name.to_string(), Json::Obj(o))),
+            _ => self.params.push(("values".into(), Json::Obj(vec![(name.to_string(), Json::Obj(o))]))),
+        }
+        self
+    }
+    /// The params as sent on the wire: ours plus cause, action, values, severity, where, fields.
+    pub fn wire_params(&self, default_sev: crate::messages::Sev) -> Vec<(String, Json)> {
+        crate::messages::wire_params(self, default_sev)
+    }
     /// Trace form: `code` or `code {"k":v}` (oracle span labels).
     pub fn describe(&self) -> String {
-        if self.params.is_empty() {
+        // The user-facing wire fields (cause, action, severity, values, where, fields) are not part of the label.
+        let kv: Vec<(String, Json)> = self.params.iter().filter(|(k, _)| !crate::messages::WIRE_FIELDS.contains(&k.as_str())).cloned().collect();
+        if kv.is_empty() {
             self.code.clone()
         } else {
-            format!("{} {}", self.code, ck_json::to_string(&Json::Obj(self.params.clone())))
+            format!("{} {}", self.code, ck_json::to_string(&Json::Obj(kv)))
         }
     }
 }
@@ -381,11 +449,15 @@ pub struct RegenError {
 
 impl RegenError {
     pub fn to_json(&self) -> Json {
+        self.to_json_sev(crate::messages::Sev::Error)
+    }
+    /// `default_sev`: the severity of a code the registry does not know (the warnings list passes `Warning`).
+    pub fn to_json_sev(&self, default_sev: crate::messages::Sev) -> Json {
         Json::Arr(vec![
             Json::Str(self.feature.clone()),
             Json::Obj(vec![
                 ("code".into(), Json::Str(self.error.code.clone())),
-                ("params".into(), Json::Obj(self.error.params.clone())),
+                ("params".into(), Json::Obj(self.error.wire_params(default_sev))),
             ]),
         ])
     }
@@ -536,7 +608,7 @@ impl RegenResult {
                 m.push(("assembly".into(), a.clone()));
             }
             if !self.warnings.is_empty() {
-                m.push(("warnings".into(), Json::Arr(sorted(&self.warnings, |e| &e.feature).into_iter().map(|e| e.to_json()).collect())));
+                m.push(("warnings".into(), Json::Arr(sorted(&self.warnings, |e| &e.feature).into_iter().map(|e| e.to_json_sev(crate::messages::Sev::Warning)).collect())));
             }
         }
         out
@@ -602,6 +674,8 @@ pub struct RegenState<'p> {
     pub sketch_status: bool,
     /// `opts.solveSketches`.
     pub solve_sketches: bool,
+    /// `opts.validate`.
+    pub validate: ValidateMode,
 }
 
 impl<'p> RegenState<'p> {
@@ -1061,7 +1135,8 @@ fn budget_error(e: FeatureError) -> FeatureError {
     };
     let mut out = FeatureError::new(code);
     if e.code != code && !e.code.ends_with("BudgetExceeded") {
-        out = out.with("cause", Json::Str(e.code.clone()));
+        // (not `cause`: that name is the user-facing cause sentence, and a raw code like `booleanFailed` is not one)
+        out = out.with("stoppedIn", Json::Str(e.code.clone()));
     }
     let hint = match which {
         Which::Regen => "the whole document used up its time budget (opts.regenTimeMs); this feature was not run. Simplify the model, reduce pattern counts, or raise regenTimeMs",
@@ -1117,6 +1192,8 @@ fn run_feature(state: &mut RegenState, exec: &mut dyn FeatureExec, f: &Feature) 
                 return Err(FeatureError::new(codes::INSERT_PART_MISSING));
             }
         }
+        // a hole may sit on a face instead of a sketch plane (hole_face.rs)
+        "hole" if crate::features::hole_face::is_face_hole(f) => {}
         t if SKETCH_CONSUMERS.contains(&t) => {
             let ok = f.raw.get("sketch").and_then(|s| s.as_str()).map_or(false, |s| state.sketch(s).is_some());
             if !ok {
@@ -1150,7 +1227,7 @@ pub fn regen(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec) -> Regen
 /// every feature.
 pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, resume: Option<Resume>, mut ck: Option<&mut dyn Checkpoint>) -> RegenResult {
     let res = expr::resolve_variables(&part.variables);
-    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches };
+    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate };
     let mut start = 0;
     if let Some(r) = resume {
         start = r.next;
@@ -1219,10 +1296,55 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_budget_error_does_not_put_a_raw_code_in_the_cause() {
+        use ck_core::budget::{expired, set_clock, Scope, Which};
+        thread_local! { static T: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
+        fn fake() -> f64 {
+            T.with(|t| t.get())
+        }
+        set_clock(fake);
+        T.with(|t| t.set(0.0));
+        let _s = Scope::start(Which::Feature, Some(100.0));
+        T.with(|t| t.set(150.0));
+        assert!(expired());
+        let e = budget_error(FeatureError::new("booleanFailed"));
+        assert_eq!(e.code, codes::FEATURE_BUDGET);
+        assert!(e.params.iter().all(|(k, _)| k != "cause"), "{:?}", e.params);
+        let wire = e.wire_params(crate::messages::Sev::Error);
+        let cause = wire.iter().find(|(k, _)| k == "cause").and_then(|(_, v)| v.as_str().map(str::to_string)).unwrap_or_default();
+        assert!(!cause.contains("booleanFailed"), "{cause}");
+    }
+
+    /// The regen reply as the oracle sent it: the user-text fields added later (`cause`, `action`, `values`,
+    /// `severity`, `where`, `fields`; see messages.rs, tests/error_messages.rs) are taken out of every error and
+    /// warning, so these tests keep pinning the legacy wire form and prove the new fields are additive.
     fn run(src: &str, opts: &str) -> String {
         let part = Part::parse(src).unwrap();
         let o = ck_json::parse(opts).unwrap();
-        ck_json::to_string(&regen(&part, &RegenOpts::from_json(Some(&o)), &mut NoGeometry).to_json())
+        let mut j = regen(&part, &RegenOpts::from_json(Some(&o)), &mut NoGeometry).to_json();
+        if let Json::Obj(m) = &mut j {
+            for (k, v) in m.iter_mut() {
+                if k != "errors" && k != "warnings" {
+                    continue;
+                }
+                let Json::Arr(list) = v else { continue };
+                for e in list.iter_mut() {
+                    if let Json::Arr(pair) = e {
+                        if let Some(Json::Obj(o)) = pair.get_mut(1) {
+                            for (ok, ov) in o.iter_mut() {
+                                if ok == "params" {
+                                    if let Json::Obj(ps) = ov {
+                                        ps.retain(|(pk, _)| !["cause", "action", "values", "severity", "where", "fields"].contains(&pk.as_str()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ck_json::to_string(&j)
     }
 
     const EMPTY: &str = r#"{"errors":[],"components":[],"planes":[],"markers":[],"sketches":[],"sketches3":[],"curves":[],"body":null,"surfaces":[]}"#;

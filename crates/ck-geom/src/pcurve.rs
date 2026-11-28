@@ -339,6 +339,32 @@ pub fn unwrap_near(x: f64, near: f64, period: f64) -> f64 {
 /// - axial line on cylinder/cone (u const), circle about the axis on a
 ///   cylinder/cone/sphere/torus (v const, u = t + phase).
 /// Returns None when not an exact pair.
+/// A B-spline edge `c` that is the profile of a linear extrusion carried by `h` along `dir` (the rim of an extruded spline wall,
+/// the same parameter on both): its pcurve is the straight line `v = h` with `u = t`. Checked on samples of the shared
+/// parameter range; `None` when the edge is anything else.
+fn extrusion_rim_line(profile: &Curve, dir: Vec3, c: &Curve) -> Option<Curve2> {
+    let (t0, t1) = c.range();
+    let (p0, p1) = profile.range();
+    let dd = dir.dot(dir);
+    if !(t1 > t0) || !(dd > 0.0) || t0 < p0 - 1e-12 || t1 > p1 + 1e-12 {
+        return None;
+    }
+    let mut h = 0.0;
+    for k in 0..=16 {
+        let t = t0 + (t1 - t0) * k as f64 / 16.0;
+        let d = c.eval(t) - profile.eval(t);
+        let hk = d.dot(dir) / dd;
+        if k == 0 {
+            h = hk;
+        }
+        let tol = 1e-9 * (1.0 + c.eval(t).len());
+        if (hk - h).abs() * dd.sqrt() > tol || (d - dir * hk).len() > tol {
+            return None;
+        }
+    }
+    Some(Curve2::Line { o: Vec2::new(0.0, h), d: Vec2::new(1.0, 0.0) })
+}
+
 pub fn exact_pcurve(surf: &Surface, c: &Curve, tol: f64) -> Option<Curve2> {
     match (surf, c) {
         (Surface::Plane { frame }, Curve::Line { o, d }) => {
@@ -393,6 +419,7 @@ pub fn exact_pcurve(surf: &Surface, c: &Curve, tol: f64) -> Option<Curve2> {
             let s = if cf.z.dot(frame.z) > 0.0 { 1.0 } else { -1.0 };
             Some(Curve2::Line { o: Vec2::new(u0, v0), d: Vec2::new(s, 0.0) })
         }
+        (Surface::Extrusion { profile, dir }, Curve::BSpline(_)) if matches!(**profile, Curve::BSpline(_)) => extrusion_rim_line(profile, *dir, c),
         (Surface::Revolution { axis_o, axis, .. }, Curve::Circle { frame: cf, r: cr }) => {
             // circle about the axis of revolution: u = ±t + phase on a profile parameter v0 (iso-v line)
             if cf.z.cross(*axis).len() > tol || (cf.o - *axis_o).cross(*axis).len() > tol {

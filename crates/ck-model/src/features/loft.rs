@@ -428,7 +428,7 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         }
     }
     if !*surface && *op == Op::Cut && br.body.is_none() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let guides = guides_of(state, f)?;
     let guided = !guides.is_empty();

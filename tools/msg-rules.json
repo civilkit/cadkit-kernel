@@ -1,0 +1,15 @@
+{
+  "note": "Message-quality rules shared by the kernel test (crates/ck-model/tests/error_messages.rs). See the message-quality SPEC, section 6.",
+  "limits": { "cause": 110, "action": 100, "visible": 200, "sig_digits": 4 },
+  "forbidden_words": [
+    "coedge", "pcurve", "tangent chain", "closed spline", "free-form curve", "rim", "torus", "nurbs", "b-rep", "brep", "manifold",
+    "euler", "tessellat", "degenerate", "knot", "weld", "epsilon", "g0", "g1", "g2", "parametri", "periodic", "seam",
+    "spine", "station", "kernel", "wasm", "json", "regen", "null", "undefined", "nan", "stack", "exception", "autofuzzy",
+    "refdiff", "ck-", "zone section", "patch fit", "half space", "singular"
+  ],
+  "alarm_words": ["broke", "broken", "corrupt", "crash", "fatal", "destroyed", "invalid solid", "lost your"],
+  "engine_blame": ["the kernel", "the engine", "the solver", "the builder"],
+  "glossary_forbidden": ["rounding", "tangent chain", "cannot", "(s)", "oops", "sorry", "please"],
+  "generic_fallbacks": ["undo the last change, or adjust the values of this feature"],
+  "non_imperative_starts": ["the", "a", "an", "this", "that", "there", "it", "they", "your", "you"]
+}

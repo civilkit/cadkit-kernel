@@ -165,7 +165,7 @@ fn pull_one(body: &Body, face: FaceId, d: f64, taper: Taper, fid: &str) -> Resul
 
 pub fn exec_press_pull(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     if br.body.is_none() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let names: Vec<String> = f
         .raw

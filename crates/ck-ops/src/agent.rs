@@ -289,6 +289,7 @@ pub fn exact_bbox(body: &Body, mesh: bool) -> (Vec3, Vec3) {
             add(Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
         }
     }
+    crate::bbox::widen_by_faces(body, &mut lo, &mut hi);
     (lo, hi)
 }
 

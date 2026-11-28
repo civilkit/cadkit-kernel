@@ -15,7 +15,7 @@
 //! differences over a 6-vector twist of each floating component) and reads
 //! the rank and null space off the eigen decomposition of `JᵀJ`.
 
-use super::mate::{comp_box, find_ref, knorm, plane_normal, rows, MateRec, Rec, Row, Xf, MATE_CONFLICT, MATE_FIXED, MATE_GEOMETRY, MATE_SAME_BODY};
+use super::mate::{comp_box, find_ref, knorm, plane_normal, rows, MateRec, Rec, Row, Xf, MATE_CENTER_NOT_PARALLEL, MATE_CENTER_NOT_PLANAR, MATE_CENTER_SAME_FACE, MATE_CENTER_SPLIT, MATE_CONFLICT, MATE_FIXED, MATE_GEOMETRY, MATE_SAME_BODY};
 use super::{Brep, FeatureKind, MateKind as K};
 use crate::regen::{self, FeatureError, RegenState};
 use crate::Feature;
@@ -274,12 +274,42 @@ fn recs_connector(asm: &super::mate::Assembly, m: &MateRec, e: &Ext) -> Result<V
     })
 }
 
+/// `center`: the part's two faces (`moving`, `m2`) centred between the reference's two faces (`target`, `t2`).
+fn recs_center(b: &Body, m: &MateRec, e: &Ext) -> Result<Vec<Rec>, FeatureError> {
+    let (m2, t2) = (e.m2.as_deref(), e.t2.as_deref());
+    let (Some(m2), Some(t2)) = (m2, t2) else { return Err(FeatureError::new(regen::codes::MISSING_REFERENCE)) };
+    let plane = |id: &str| match geo(b, id) {
+        Some(G::Plane { o, n }) => Ok((o, n)),
+        _ => Err(FeatureError::new(MATE_CENTER_NOT_PLANAR)),
+    };
+    let (p1, n1) = plane(&m.moving)?;
+    let (p2, n2) = plane(m2)?;
+    let (q1, t1) = plane(&m.target)?;
+    let (q2, t2n) = plane(t2)?;
+    for ((id1, id2), (o1, o2, na, nb)) in [((m.moving.as_str(), m2), (p1, p2, n1, n2)), ((m.target.as_str(), t2), (q1, q2, t1, t2n))] {
+        let same_id = matches!((find_ref(b, id1), find_ref(b, id2)), (Some(x), Some(y)) if x == y);
+        if same_id || (na.dot(nb).abs() > 1.0 - 1e-9 && na.dot(o2 - o1).abs() < 1e-9) {
+            return Err(FeatureError::new(MATE_CENTER_SAME_FACE));
+        }
+        if na.dot(nb).abs() < 1.0 - 1e-6 {
+            return Err(FeatureError::new(MATE_CENTER_NOT_PARALLEL));
+        }
+    }
+    // the mid-plane of the part's two faces on the mid-plane of the reference's two faces: the signed distances of the part's faces
+    // to their walls are equal whatever the gap (a Distance mate keeps one of them fixed instead)
+    let (mid_m, mid_t) = ((p1 + p2).scale(0.5), (q1 + q2).scale(0.5));
+    Ok(vec![Rec::Dir { a: n1, b: t1, s: sgn(n1.dot(t1)) }, Rec::PtPlane { p: mid_m, q: mid_t, n: t1, d: 0.0 }])
+}
+
 /// Records of an extended mate for its mover (the body is at the current
 /// pose).
 pub fn recs_ext(asm: &super::mate::Assembly, b: &Body, m: &MateRec) -> Result<Vec<Rec>, FeatureError> {
     let e = m.ext.as_deref().ok_or_else(|| gerr("no extension"))?;
     if m.kind.is_connector_joint() {
         return recs_connector(asm, m, e);
+    }
+    if m.kind == K::Center {
+        return recs_center(b, m, e);
     }
     let g = |id: &str| geo(b, id).ok_or_else(|| FeatureError::new(MATE_GEOMETRY));
     let gm = g(&m.moving)?;
@@ -628,7 +658,23 @@ pub fn exec_ext(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
         return exec_connector_mate(br, state, f);
     }
     let s = |r: &Option<super::Ref>| r.as_ref().map(|r| r.as_str().to_string());
-    let (ra, rb) = (s(a), s(b));
+    let (mut ra, mut rb, mut ra2, mut rb2, mut rc) = (s(a), s(b), s(a2), s(b2), s(c));
+    if *kind == K::Center {
+        // wire: `a`, `b` the reference faces, `c`, `d` the part's faces. Inside, the part is the first side (`a`, `a2`), so it
+        // moves unless it is fixed.
+        let rd = f.raw.get("d").and_then(Json::as_str).map(str::to_string);
+        let (ref_a, ref_b, part_c, part_d) = (ra.take(), rb.take(), rc.take(), rd);
+        for r in [&ref_a, &ref_b, &part_c, &part_d] {
+            if !r.as_deref().is_some_and(|r| br.component_of(r).is_some()) {
+                return Err(FeatureError::new(regen::codes::MISSING_REFERENCE));
+            }
+        }
+        let comp = |r: &Option<String>| r.as_deref().and_then(|r| br.component_of(r));
+        if comp(&ref_a) != comp(&ref_b) || comp(&part_c) != comp(&part_d) {
+            return Err(FeatureError::new(MATE_CENTER_SPLIT));
+        }
+        (ra, rb, ra2, rb2) = (part_c, ref_a, part_d, ref_b);
+    }
     let ca = ra.as_deref().and_then(|r| br.component_of(r));
     let cb = rb.as_deref().and_then(|r| br.component_of(r));
     let (Some(ca), Some(cb)) = (ca, cb) else { return Err(FeatureError::new(regen::codes::MISSING_REFERENCE)) };
@@ -636,7 +682,6 @@ pub fn exec_ext(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
         return Err(FeatureError::new(MATE_SAME_BODY));
     }
     let (ra, rb) = (ra.unwrap(), rb.unwrap());
-    let (ra2, rb2, rc) = (s(a2), s(b2), s(c));
     for r in [&ra2, &rb2, &rc].into_iter().flatten() {
         if br.component_of(r).is_none() {
             return Err(FeatureError::new(regen::codes::MISSING_REFERENCE));
@@ -722,7 +767,7 @@ pub fn exec_ext(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
         ..Ext::default()
     };
     let body = br.body.as_ref().unwrap();
-    {
+    if *kind != K::Center {
         let gm = geo(body, &moving).ok_or_else(|| gerr("unsupported face geometry"))?;
         let gt = geo(body, &target).ok_or_else(|| gerr("unsupported face geometry"))?;
         let axis = |g: G| g.dir().map(|d| (g.pt(), d)).unwrap_or((g.pt(), Vec3::new(0.0, 0.0, 1.0)));
@@ -765,6 +810,16 @@ pub fn exec_ext(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
             err = err.with("mates", Json::Arr(std::iter::once(new.id.clone()).chain(with.iter().cloned()).map(Json::Str).collect()));
         }
         return Err(err);
+    }
+    if matches!(kind, K::Hinge | K::Slot) {
+        // a drive value is measured from the pose the mate left the parts in (0 = assembled), so the creation pose is the solved one
+        let (mi, b) = (br.asm.mates.len() - 1, br.body.as_ref().unwrap());
+        let am = br.asm.mates[mi].clone();
+        if let (Some(gm), Some(gt)) = (geo(b, &am.moving), geo(b, &am.target)) {
+            let axis = |g: G| g.dir().map(|d| (g.pt(), d)).unwrap_or((g.pt(), Vec3::new(0.0, 0.0, 1.0)));
+            let cr = Creation { pm0: br.asm.components[mover].place, pt0: br.asm.components[tc].place, ax_m: axis(gm), ax_t: axis(gt) };
+            br.asm.mates[mi].ext.as_mut().unwrap().creation = Some(cr);
+        }
     }
     super::mate::update_dof(br);
     Ok(())
@@ -815,40 +870,50 @@ pub fn apply_posts(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
     Ok(moved)
 }
 
-/// Motion drive of a hinge (turn about its axis) or a slot (slide along it),
-/// both measured from the creation pose, relative to the target component.
-fn drive_post(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
-    let e = m.ext.as_deref().unwrap();
-    let (Some(want), Some(cr)) = (e.drive, e.creation) else { return Ok(false) };
+/// Current drive value of a hinge (rotation in radians) or slot (slide in mm), measured from the creation pose relative to the
+/// target component; `None` for other mates (or one without a creation pose).
+pub fn drive_value(br: &Brep, m: &MateRec) -> Option<f64> {
+    let e = m.ext.as_deref()?;
+    let cr = e.creation?;
     let (pm, pt) = (br.asm.components[m.mover].place, br.asm.components[e.tc].place);
     let (dm, dt) = (pm.compose(&inv(&cr.pm0)), pt.compose(&inv(&cr.pt0)));
     match m.kind {
-        K::Hinge => {
-            // rotation of the mover relative to the target, read in the creation frame
-            let rel = inv(&dt).compose(&dm);
-            let cur = dtheta(&rel, &Xf::IDENTITY, cr.ax_t.1);
-            let diff = wrap_pi(want - cur);
-            if diff.abs() < 1e-10 {
-                return Ok(false);
-            }
-            let (o, d) = cur_axis(&pt, &cr.pt0, cr.ax_t);
-            move_comp(br, m.mover, &axis_rot(o, d, diff));
-            Ok(true)
+        K::Hinge => Some(dtheta(&inv(&dt).compose(&dm), &Xf::IDENTITY, cr.ax_t.1)),
+        K::Slot => {
+            let u = dt.vec(cr.ax_m.1.cross(cr.ax_t.1)).try_normalize()?;
+            Some(u.dot(dm.point(cr.ax_m.0) - dt.point(cr.ax_m.0)))
         }
-        _ => {
-            // slide direction: pin axis x wall normal, carried with the target
-            let u = dt.vec(cr.ax_m.1.cross(cr.ax_t.1));
-            let Some(u) = u.try_normalize() else { return Err(gerr("slot: the pin is parallel to the wall")) };
-            let o = cr.ax_m.0;
-            let cur = u.dot(dm.point(o) - dt.point(o));
-            let diff = want - cur;
-            if diff.abs() < 1e-9 {
-                return Ok(false);
-            }
-            move_comp(br, m.mover, &Xf::translation(u.scale(diff)));
-            Ok(true)
-        }
+        _ => None,
     }
+}
+
+/// Motion drive of a hinge (turn about its axis) or a slot (slide along it): the mover is placed completely, riding on its target
+/// wherever the target has gone (the target's displacement since creation) and then turned / slid by the drive value measured from
+/// the creation pose. So a driven mover follows its target at any depth of a chain, and its own value is exactly the drive.
+fn drive_post(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
+    let e = m.ext.as_deref().unwrap();
+    let (Some(want), Some(cr)) = (e.drive, e.creation) else { return Ok(false) };
+    let dt = br.asm.components[e.tc].place.compose(&inv(&cr.pt0));
+    let local = match m.kind {
+        // turn about the target's creation axis
+        K::Hinge => axis_rot(cr.ax_t.0, cr.ax_t.1, want),
+        _ => {
+            // slide direction (creation frame): pin axis x wall normal
+            let Some(u) = cr.ax_m.1.cross(cr.ax_t.1).try_normalize() else { return Err(gerr("slot: the pin is parallel to the wall")) };
+            Xf::translation(u.scale(want))
+        }
+    };
+    let wanted = dt.compose(&local).compose(&cr.pm0);
+    let here = br.asm.components[m.mover].place;
+    // (placements carry solver noise of about 1e-10, so compare the placements, not a step that is never exactly the identity)
+    if wanted.r.iter().zip(&here.r).all(|(a, b)| (a - b).abs() < 1e-8) && wanted.t.iter().zip(&here.t).all(|(a, b)| (a - b).abs() < 1e-7) {
+        return Ok(false);
+    }
+    let step = wanted.compose(&inv(&here));
+    move_comp(br, m.mover, &step);
+    // take the exact placement: composing `step` onto a placement that carries noise would grow the noise pose after pose
+    br.asm.components[m.mover].place = wanted;
+    Ok(true)
 }
 
 fn couple(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {

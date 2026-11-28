@@ -11,14 +11,14 @@ const FIELD_TABLE = `| type | key fields |
 | sketch | plane(front=top XY, top=XZ, right=ZY), points[{id,x,y}], entities[line(p1,p2),circle(c,r),arc], constraints[{type,id,refs,value?}; dimensions distance/hdist/vdist/pldist/radius/diameter/raddiff/angle/arclength (arc length in mm, one arc; a circle = circumference), driven:true = measured only] |
 | extrude | op(add/cut), sketch, end(blind/mid/throughBoth), depth, flip |
 | revolve | op, sketch, axis(sketch line id, defaults to first line), end, angle |
-| fillet | radius, edges[{faces:[a,b],at:[x,y,z]}], startOffset/endOffset (round stops short of the edge ends; start = the end nearer the pick; not with propagate), setback (distance each round runs before the corner patch at a vertex where three rounds meet) |
+| fillet | radius, edges[{faces:[a,b],at:[x,y,z]}], startOffset/endOffset (round stops short of the edge ends; start = the end nearer the pick; not with propagate), setback (distance each round runs before the corner patch at a vertex where three rounds meet); cornerStyle mitre (default) or smooth (a round of a whole rim of an extruded profile with a sharp corner: the two rim rounds meet in a patch tangent to both and the walls, not in a crease; a chamfer refuses smooth); profile circular/conic/chord/curvature, filletType variable/fullRound; query blendOptions {kind fillet/chamfer, picks[{faces,at}]} says which of these and which chamfer types the picked edges take now, each refusal with a one-sentence reason |
 | chamfer | chamferType(equal/angleDistance/distanceDistance/vertex/variable), distance, distance2, angle, edges, startOffset/endOffset, variable: startDistance (at the pick end) and endDistance |
 | shell | faces[] (empty = whole body), thickness, outward |
-| hole | sketch of point entities (sk.point(x,y) -> {type:"point",p}), kind(simple/cbore/csink), diameter, end(blind/through/upToNext/upToFace/offsetFromFace), depth (blind only), endRef (face, upToFace/offsetFromFace), offset, tip |
+| hole | sketch of point entities (sk.point(x,y) -> {type:"point",p}), kind(simple/cbore/csink), diameter, end(blind/through/upToNext/upToFace/offsetFromFace), depth (blind only), endRef (face, upToFace/offsetFromFace), offset, tip. OR on a face instead of a sketch: face (name), at ([x,y,z] or a list, snapped to the face) and for a cylinder face around (deg) / alongAxis (mm); the hole drills along the local surface normal (planes, cylinders, cones, spheres, free-form faces) |
 | draft | neutral, faces[], angle |
 | rib | sketch(open chain), thickness |
 | lip | kind, faces[], edges[], width, height |
-| thread | face (cylindrical hole wall or shaft, e.g. "F3.S.e2"), standard(metric/metric-fine/UNC/UNF/BSP/NPT/Tr/Acme), size ("M6", "1/4-20", "G1/4"; list them with the threadData tool), class, length(number or "full"), hand, start, modeled(bool; false = cosmetic callout + diameter check) |
+| thread | face (cylindrical hole wall or shaft, e.g. "F3.S.e2"), standard(metric/metric-fine/UNC/UNF/BSP/NPT/Tr/Acme), size ("M6", "1/4-20", "G1/4"; list them with the threadData tool), class, length(number or "full"), hand, start, modeled(bool; false = cosmetic callout + diameter check), end("plain" default | "chamfer": modeled only, 45 degree lead chamfer on a shaft end or countersink at a hole mouth, at each open end the thread reaches; a failed cut keeps the plain end with a threadEndFallback warning) |
 | helix | sketch, definedBy(pitchRevs), pitch, revolutions, height |
 | sweep/loft | op, sketch(+path) / sketches[] |
 | lpattern/cpattern | seeds[], dir/axis, spacing/count, angle, equal, reverse |
@@ -30,6 +30,7 @@ const FIELD_TABLE = `| type | key fields |
 | dome/splitLine/scale/axis/mate/deleteBody/deleteFace | see @ck-cad/part-model |
 | sheetRules | name, thickness, kFactor, bendRadius, relief*, cornerRelief, hemGap, gap, active; optional bendTable [{radiusRatio (inside radius / thickness), angle? (deg; every row or none), k}] = k-factor by bend, linear between rows, no extrapolation; a bend outside it is refused bendOutsideTable {radiusRatio, angleDeg, detail, hint}; the flat pattern, export, unfold use the per-bend k |
 | sheet features | surfaceExtrude/Revolve/Planar/Offset, trimSurface, knit, fill, thicken, extend |
+| wrap | sketch, profiles[], face (CYLINDER faces only), op(add/cut), depth, method(auto/wrap; project is not built yet: wrapFaceUnsupported), alongAxis, around, rotation, taper, flip. Walls stand radial: use a face hole for a round clearance hole |
 | projectCurve | sketch \| curve (earlier curve feature), faces[] (empty = all), degree 2..9 (3), tolerance (0.001 mm), direction both/forward/reverse. One fitted curve in \`curves[]\`; several pieces = projectCurveSeveral |
 | freeform/editCurve/pipeCut/cutWithSurface | see @ck-cad/part-model |
 | insertPart/patterns | nested part, placement dx/dy/dz/axis/angle |`;
@@ -51,9 +52,19 @@ away from the sketch plane by default; flip it to drill into the body:
 const c = p.sketch('Centres', 'front', (sk) => { sk.point(50, 30); });
 p.hole({ sketch: c, diameter: 8, flip: true });
 \`\`\`
+### hole on a curved face (along the surface normal)
+Skip the sketch plane: name the face and say where. Each hole drills along the local normal; a counterbore floor is flat across the hole axis.
+\`\`\`js
+p.add({ type: 'hole', id: 'H1', face: 'F2.S.e2', around: 15, alongAxis: 15, size: 'M3', end: 'blind', depth: 15 });
+// six radial holes round the cylinder wall (cpattern accepts a hole as a seed)
+p.add({ type: 'cpattern', id: 'C1', seeds: ['H1'], axis: { kind: 'face', id: 'F2.S.e2' }, count: 6, angle: 150, equal: true });
+// any face: a curve lying on it (projectCurve), copies turned to the local normal
+p.add({ type: 'curvepattern', id: 'C2', seeds: ['H1'], path: { kind: 'curve', id: 'P1' }, face: 'F2.S.e2', orientation: 'normal', count: 6, equal: true });
+\`\`\`
 ### shell
 Shell faces[] empty hollows the whole body; list faces to keep them open.
 Thickness must stay below the thinnest wall (else shellTooThick).
+faceThickness: [{ face: 'F2.C1', thickness: 5 }] gives a face its own wall (inward shells; not an open face).
 ### numeric expressions
 A numeric field may be a number, a string such as "20+20" or "=w*2" (variables
 by name), or "1in" (units cm, m, in). A string with a comma is refused
@@ -102,6 +113,11 @@ re-points a reference.
 ${RECIPES}
 
 ## Error codes and usual fixes
+Each error and warning is [featureId, {code, params}]. params.detail and params.hint are for you (ids, field
+names, the largest size that builds); params.cause and params.action are the plain sentences a person sees, with
+params.values (numbers), params.severity (error, warning, info), params.where (entity ids) and params.fields
+(fields to change). Act on detail and hint; do not repeat cause and action to the user as your own diagnosis.
+The registry of every code and its texts is docs/error_codes.json.
 ${fixes}
 
 ## Design rules (manufacturability)

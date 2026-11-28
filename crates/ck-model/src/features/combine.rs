@@ -458,7 +458,7 @@ fn renumber(b: &mut Body) {
 }
 
 pub fn exec_combine(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(body) = br.body.as_ref() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(body) = br.body.as_ref() else { return Err(crate::messages::no_body()) };
     let spec = parse(&f.raw)?;
     let out = combine_bodies(body, &spec, &f.id, br.fuzz, br.auto_fuzz, br.retry_perturb)?;
     br.spans.extend(out.spans);
@@ -520,6 +520,6 @@ pub fn preview(body: &Body, msg: &Json) -> Json {
             }
             ob.build()
         }
-        Err(e) => Obj::new().put("ok", false).put("error", Json::Obj(vec![("code".into(), Json::Str(e.code.clone())), ("params".into(), Json::Obj(e.params.clone()))])).build(),
+        Err(e) => Obj::new().put("ok", false).put("error", Json::Obj(vec![("code".into(), Json::Str(e.code.clone())), ("params".into(), Json::Obj(e.wire_params(crate::messages::Sev::Error)))])).build(),
     }
 }

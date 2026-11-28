@@ -125,3 +125,13 @@ fn walls_that_collide_are_refused_not_invalid() {
     assert!(errors.is_empty() || errors[0].starts_with("S:"), "{errors:?}");
     assert!(valid || !errors.is_empty());
 }
+
+/// A blind hole's wall is refused by name (its floor is a disc, the hole does not exit), never accepted with a wrong body.
+#[test]
+fn blind_hole_wall_is_refused_by_name() {
+    let src = part(&[(20.0, 20.0, 8.0)], 2.0, 1).replace(r#""kind":"simple","diameter":8,"end":"through""#, r#""kind":"simple","diameter":8,"end":"blind","depth":10"#);
+    assert!(src.contains(r#""end":"blind""#));
+    let (errors, _, _) = build(&src);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("S:") && errors[0].contains("shellUnsupported") && errors[0].contains("blind hole"), "{errors:?}");
+}

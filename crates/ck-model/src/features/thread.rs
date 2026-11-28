@@ -19,6 +19,10 @@
 //!   2 x clearance), an external thread's groove goes `clearance` deeper (the bolt's diameters shrink by
 //!   2 x clearance). Negative = tighter, the reverse. `|clearance|` above [`CLEARANCE_MAX`] is `invalidValue`.
 //!   The groove stays under 0.9 pitch wide, so a shaft well over the loosened major falls back to cosmetic.
+//! * `end`: `"plain"` (default, the groove just stops at the end) or `"chamfer"` (modeled only): a 45 degree lead
+//!   chamfer at each open end the thread reaches. External: the shaft end is cut by a cone from the root (minor)
+//!   diameter at the end face out to the shaft surface. Internal: a countersink from the major diameter at the mouth
+//!   down to the bore. A failed cut leaves the plain end and a `threadEndFallback` warning. The entry says `end`.
 //! * Cosmetic (`modeled` false, the default): the geometry is untouched; the
 //!   regen result gets an entry in `threads` and, when the face diameter does not
 //!   fit the thread, a WARNING `threadDiameterMismatch` in `warnings` (not an
@@ -40,6 +44,7 @@ pub const THREAD_SIZE_UNKNOWN: &str = "threadSizeUnknown";
 pub const THREAD_FACE_NOT_CYLINDER: &str = "threadFaceNotCylinder";
 pub const THREAD_DIAMETER_MISMATCH: &str = "threadDiameterMismatch";
 pub const THREAD_MODEL_FALLBACK: &str = "threadModelFallback";
+pub const THREAD_END_FALLBACK: &str = "threadEndFallback";
 
 /// Largest `|clearance|` (mm), the same bound the kit's thread panel uses.
 pub const CLEARANCE_MAX: f64 = 1.0;
@@ -156,6 +161,8 @@ struct Req {
     modeled: bool,
     /// Signed printed-fit clearance, mm (positive = looser).
     clearance: f64,
+    /// `end: "chamfer"`: a 45 degree lead chamfer (external) or countersink (internal) at each open end of a modeled thread.
+    chamfer: bool,
 }
 
 fn parse(state: &RegenState, f: &Feature) -> Result<Req, FeatureError> {
@@ -187,6 +194,11 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Req, FeatureError> {
     if !clearance.is_finite() || clearance.abs() > CLEARANCE_MAX {
         return Err(FeatureError::new(codes::INVALID_VALUE).with("field", Json::Str("clearance".into())).with("max", Json::Num(CLEARANCE_MAX)));
     }
+    let chamfer = match s("end").as_deref() {
+        None | Some("plain") => false,
+        Some("chamfer") => true,
+        Some(_) => return Err(FeatureError::new(codes::INVALID_VALUE).with("field", Json::Str("end".into())).with("options", Json::Str("plain, chamfer".into()))),
+    };
     Ok(Req {
         face,
         standard: s("standard").unwrap_or_default(),
@@ -197,6 +209,7 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Req, FeatureError> {
         start,
         modeled: crate::sketch::jtruthy(f.raw.get("modeled")),
         clearance,
+        chamfer,
     })
 }
 
@@ -311,6 +324,7 @@ fn build(br: &mut Brep, state: &mut RegenState, id: &str, req: &Req, spec: &'sta
         warnings.push(w);
     }
     let mut modeled = false;
+    let mut chamfered = false;
     if req.modeled {
         let (root, suffix) = match id.split_once('@') {
             Some((r, s)) => (r, s),
@@ -324,7 +338,19 @@ fn build(br: &mut Brep, state: &mut RegenState, id: &str, req: &Req, spec: &'sta
         eff.minor_external += d;
         eff.pitch_dia += d;
         match model::apply(br, state, root, suffix, &eff, cf, &pl, req.left) {
-            Ok(()) => modeled = true,
+            Ok(()) => {
+                modeled = true;
+                if req.chamfer {
+                    match model::end_chamfer(br, root, suffix, &eff, cf, &pl) {
+                        Ok(n) => chamfered = n > 0,
+                        Err(why) => warnings.push(
+                            FeatureError::new(THREAD_END_FALLBACK)
+                                .with("reason", Json::Str(why.clone()))
+                                .with("hint", Json::Str(format!("the thread {} keeps its plain end: {why}", spec.designation))),
+                        ),
+                    }
+                }
+            }
             Err(why) => warnings.push(
                 FeatureError::new(THREAD_MODEL_FALLBACK)
                     .with("reason", Json::Str(why.clone()))
@@ -359,6 +385,9 @@ fn build(br: &mut Brep, state: &mut RegenState, id: &str, req: &Req, spec: &'sta
     }
     if req.clearance != 0.0 {
         entry = entry.put("clearance", round6(req.clearance));
+    }
+    if chamfered {
+        entry = entry.put("end", "chamfer");
     }
     for (k, v) in extra {
         entry = entry.put(k, v.clone());
@@ -463,6 +492,7 @@ pub fn carry(br: &mut Brep, state: &mut RegenState, src: &Json, x: &Xform, label
         start: Some(top),
         modeled: src.get_bool("modelRequested") == Some(true) || src.get_bool("modeled") == Some(true),
         clearance: src.get_f64("clearance").unwrap_or(0.0),
+        chamfer: src.get_str("end") == Some("chamfer"),
     };
     let (entry, warnings) = build(br, state, &new_id, &req, spec, &cf, &extra);
     state.result.put_thread(&new_id, entry);
@@ -634,6 +664,98 @@ pub mod model {
             f.name = FaceName::other(id, &format!("T{k}"));
         }
         Ok((body, gr))
+    }
+
+
+    /// The ring a lead chamfer removes at one end, as the revolved triangle `(r, s)` (`s` inward from the end face).
+    /// External: the material outside the 45 degree cone that starts at `r_end` on the end face and meets the shaft
+    /// radius `rad`. Internal: the material inside the cone that opens to `r_mouth` on the end face and meets the bore
+    /// radius `rad`. Returns the triangle and the volume of the revolved solid (Pappus, the part inside the body).
+    fn end_tri(internal: bool, rad: f64, r_edge: f64, e: f64, depth_cap: f64) -> Option<([(f64, f64); 3], f64)> {
+        if internal {
+            // r_edge = mouth radius; the cone r = r_edge - s reaches the bore at c = r_edge - rad
+            let c = r_edge - rad;
+            if !(c > 1e-6) || c > depth_cap {
+                return None;
+            }
+            let r_in = rad - 0.5 * e.min(rad);
+            let tri = [(r_in, -e), (r_edge + e, -e), (r_in, r_edge - r_in)];
+            // volume between the bore and the cone, s in [0, c]: pi/3 * c * (r_edge^2 + r_edge rad + rad^2) - pi rad^2 c
+            let v = std::f64::consts::PI * c * ((r_edge * r_edge + r_edge * rad + rad * rad) / 3.0 - rad * rad);
+            Some((tri, v))
+        } else {
+            // r_edge = radius of the cone on the end face; the cone r = r_edge + s reaches the shaft at c = rad - r_edge
+            let c = rad - r_edge;
+            if !(c > 1e-6) || c > depth_cap {
+                return None;
+            }
+            let tri = [(r_edge - e, -e), (rad + e, -e), (rad + e, rad - r_edge + e)];
+            let v = std::f64::consts::PI * c * (rad * rad - (r_edge * r_edge + r_edge * rad + rad * rad) / 3.0);
+            Some((tri, v))
+        }
+    }
+
+    /// `end: "chamfer"`: cut the 45 degree lead chamfer (external) or countersink (internal) at each open end the
+    /// thread reaches. Returns how many ends were cut (0 when the thread reaches no open end). The cut is checked
+    /// against the cone's own volume.
+    pub fn end_chamfer(br: &mut Brep, id: &str, suffix: &str, spec: &ThreadSpec, cf: &CylFace, pl: &Placement) -> Result<usize, String> {
+        let p = spec.pitch;
+        let e = 0.1 * p;
+        // the end face sits at s = 0 from the start; the far end at s = length, looking back along -dir
+        let mut ends: Vec<(&str, Vec3, Vec3)> = vec![];
+        if pl.start_open {
+            ends.push(("E0", pl.start, pl.dir));
+        }
+        if pl.far_open {
+            ends.push(("E1", pl.start + pl.dir * pl.length, -pl.dir));
+        }
+        let (rad, r_edge) = if cf.internal { (cf.radius, 0.5 * spec.major) } else { (cf.radius, (0.5 * spec.minor_external - 0.03 * p).max(0.0)) };
+        let cap = 0.5 * pl.length;
+        let Some((tri, want)) = end_tri(cf.internal, rad, r_edge, e, cap) else {
+            return if ends.is_empty() { Ok(0) } else { Err("the chamfer does not fit: the shaft or bore is not wider than the thread's minor / major diameter, or the thread is too short".to_string()) };
+        };
+        let before = br.body.clone().ok_or("no solid")?;
+        let v0 = ck_topo::mass::mass_props(&before).volume;
+        let bad0 = ck_check::validate(&before, 1e-6).len();
+        let mut n = 0;
+        for (tag, o, d) in ends {
+            let x0 = radial_for(d);
+            let fr = Frame { o, x: x0, y: d, z: x0.cross(d) };
+            let segs: Vec<ProfileSeg> = (0..3)
+                .map(|i| {
+                    let (a, b) = (tri[i], tri[(i + 1) % 3]);
+                    ProfileSeg::line(&format!("t{i}"), Vec2::new(a.0, a.1), Vec2::new(b.0, b.1))
+                })
+                .collect();
+            let prof = Profile::new(fr, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
+            let mut tool = ck_topo::make::revolve::revolve(&format!("{id}.{tag}"), &prof, o, d, 0.0, std::f64::consts::TAU).map_err(|e| format!("the chamfer tool could not be built ({e})"))?;
+            for f in tool.faces.iter_mut().filter(|f| f.alive) {
+                let k = match &f.name.role {
+                    Role::Side(t) => t.trim_start_matches('t').parse::<u32>().unwrap_or(0),
+                    Role::Cap(k) => 3 + *k,
+                    _ => continue,
+                };
+                f.name = FaceName::other(id, &format!("{tag}{k}"));
+            }
+            if !suffix.is_empty() {
+                tool.push_instance(suffix);
+            }
+            if let Err(err) = br.combine(&tool, Combine::Cut, false) {
+                br.body = Some(before);
+                return Err(format!("the chamfer could not be cut ({})", err.describe()));
+            }
+            n += 1;
+        }
+        let after = br.body.as_ref().unwrap();
+        let dv = v0 - ck_topo::mass::mass_props(after).volume;
+        let want = want * n as f64;
+        let ok = dv > 0.2 * want && dv < 1.3 * want && ck_check::validate(after, 1e-6).len() <= bad0 && after.num_lumps() == before.num_lumps();
+        if !ok {
+            let why = format!("the chamfer removed {} mm3, expected about {}, or left an invalid solid", super::fmt(dv), super::fmt(want));
+            br.body = Some(before);
+            return Err(why);
+        }
+        Ok(n)
     }
 
     pub fn apply(br: &mut Brep, state: &mut RegenState, id: &str, suffix: &str, spec: &ThreadSpec, cf: &CylFace, pl: &Placement, left: bool) -> Result<(), String> {

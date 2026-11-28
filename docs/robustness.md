@@ -50,7 +50,7 @@ instance loop. A feature that fails while a limit is running out reports the lim
 
 | code | when | params |
 |---|---|---|
-| `featureBudgetExceeded` | a feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `cause` (the code the feature would have reported) |
+| `featureBudgetExceeded` | a feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `stoppedIn` (the code the feature would have reported; not `cause`, which is the user-facing sentence) |
 | `regenBudgetExceeded` | the document ran past `regenTimeMs`; this and the following features were not run | same |
 | `booleanBudgetExceeded` | a boolean was stopped by a limit, or a failing boolean that had already run 12 s did not start its three robust retries | `budgetMs`, `elapsedMs`, `hint` |
 | `thickenFailed` (new details) | thicken: an edge has no offset image, the offset boundary does not chain, the offset vertices do not weld (sheet extremely large or small against the tolerance), or the volume is not positive | `detail` (message plus hint) |

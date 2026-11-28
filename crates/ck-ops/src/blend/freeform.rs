@@ -951,7 +951,7 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
 
 /// True when the selected edges include a closed ring of 2 or more links, joined tangentially all round (no corner), every
 /// link a free-form curve on an extruded wall.
-fn smooth_freeform_ring(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
+pub fn smooth_freeform_ring(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
     let eids: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
     let mut left: Vec<EdgeId> = eids.clone();
     while !left.is_empty() {
@@ -1457,7 +1457,30 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
                 // (name the faces the end runs into: at a blade root it is the hub, at the sharp tip of a drafted
                 // pocket the floor or a cone, and the remedy differs)
                 let kinds: Vec<&str> = fs.iter().map(|&f| b.face(f).surface.kind()).collect();
-                if fs.iter().any(|&f| matches!(b.face(f).surface, Surface::Torus { .. })) {
+                if let Some(tf) = fs.iter().copied().find(|&f| matches!(b.face(f).surface, Surface::Torus { .. })) {
+                    // The end runs into the torus of an earlier round. The ball can follow the faces only as far as the
+                    // flat face the torus rises from (the plate top an earlier round of its rim edge starts on): past
+                    // that plane the contact leaves the plane face the round rolls on. The tool runs on along the faces
+                    // to the end and is trimmed to that plane, its cap flush with it.
+                    let nd = &nodes[if end == 0 { 0 } else { nodes.len() - 1 }];
+                    let t_out = if end == 0 { -nd.st.t } else { nd.st.t };
+                    let tedges = b.face_edges(tf);
+                    let el = &ctx.links[if end == 0 { 0 } else { ctx.links.len() - 1 }];
+                    let base = b.face_ids().filter(|&g| g != tf && g != el.f1 && g != el.f2).find_map(|g| {
+                        let Surface::Plane { frame } = &b.face(g).surface else { return None };
+                        let n = b.planar_normal(g);
+                        let shares = b.face_edges(g).iter().any(|e| tedges.contains(e));
+                        (shares && n.dot(t_out) > 0.99).then_some((frame.o, n))
+                    });
+                    if let Some((o, n)) = base {
+                        let behind = (nd.st.p - o).dot(n) > 1e-3 * r;
+                        let sec_beyond = secs[if end == 0 { 0 } else { secs.len() - 1 }].pts.iter().all(|p| (*p - o).dot(n) > 1e-6);
+                        let inside = nodes.iter().any(|m| (m.st.p - o).dot(n) < -1e-3 * r);
+                        if behind && sec_beyond && inside {
+                            trims.push((o, -n));
+                            continue;
+                        }
+                    }
                     // the end runs into the torus of an earlier round (a round of the top edge of a plate that this edge
                     // meets): the ball would have to leave the face onto that blend, and no corner patch joins the two
                     let p = b.vertex(ev).p;

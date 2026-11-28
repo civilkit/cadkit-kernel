@@ -114,7 +114,7 @@ struct Panel3 {
 }
 
 pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let body = br.body.clone().ok_or_else(|| FeatureError::new(codes::NOTHING_TO_CUT))?;
+    let body = br.body.clone().ok_or_else(|| crate::messages::no_body())?;
     let hint = "convert a bent plate of constant thickness: planar panels and cylindrical bends";
     let mut rule = rule_of(br, f)?;
     let faces: Vec<FaceId> = body.face_ids().collect();

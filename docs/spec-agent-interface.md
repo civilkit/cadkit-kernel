@@ -574,6 +574,17 @@ and boolean machinery.
   lengths (the flat groove end).
 - Check: `tools/thread_check.mjs`, `crates/ck-model/tests/thread_feature.rs`.
 
+### Thread end treatment (`end`)
+
+`end` (modeled threads only): `"plain"` (default, byte-identical to leaving it out: the groove just stops at the end
+face) or `"chamfer"`: a 45 degree lead chamfer at each open end the thread reaches. On a shaft the end is cut by a cone
+that starts on the end face at the root (minor) diameter less 0.03 pitch and meets the shaft surface, so the crest is
+cut away to the root; in a hole the mouth gets a countersink opening to the major diameter at the end face and meeting
+the bore. A thread that stops short of an open end (a `length`) gets no chamfer at that end. The chamfer is checked
+against the volume of its cone; a failed cut keeps the plain thread and warns `threadEndFallback {reason}`. The
+`threads` entry gets `"end":"chamfer"` when it was cut. Any other value is `invalidValue {field:"end"}`. A runout
+(thread depth fading over about one pitch) and modelled taper are not built yet.
+
 ### Threads in patterns and mirrors
 
 A pattern (`lpattern`, `cpattern`) or `mirror` carries the threads of its seeds onto every
@@ -1113,12 +1124,15 @@ column is the remaining freedom of a free component mated to a fixed one):
 | `lock` | | any face of each component | relative pose when the mate is made, kept when either moves | 0 |
 | `symmetric` | `c` (planar mirror face) | plane+plane, cylinder+cylinder, sphere+sphere | `a` is the mirror image of `b` about `c` (`c`'s component is treated as fixed) | plane pair 3 |
 | `width` | `a2`, `b2` | `a`, `a2` parallel planes of the tab; `b`, `b2` parallel planes of the slot | tab mid-plane on slot mid-plane, normals parallel | 3 |
+| `center` | `c`, `d` (here `a`, `b` are the two reference faces and `c`, `d` the two faces of the part to centre) | all four planar; `a`, `b` parallel and different, `c`, `d` parallel and different, on two components (`a`, `b` on one, `c`, `d` on the other) | mid-plane of `c`, `d` on the mid-plane of `a`, `b` (signed distance of `c` to `a` equals that of `d` to `b`), normals kept parallel; the part moves unless it is fixed (then the reference does). Re-solved on every regen, so the part stays centred when the gap changes (a `distance` mate keeps its offset from one wall) | 3 |
 | `hinge` | `a2`, `b2` optional, `distance` (stop offset) | cylinders / cones (concentric); `a2` / `b2` planes (axial stop) | concentric axes, stop faces in contact | 1 rotation (2 without the stop) |
 | `slot` | `b2` optional, `flip` | `a` pin (cylinder), `b` (and `b2`) planar slot wall(s) | pin axis parallel to the walls and centred between `b` and `b2` (or resting on `b`) | 4 |
 | `screw` | `pitch` (length per turn, default 1), `angle` (drive, degrees, may exceed 360), `flip` (left hand) | `a` screw and `b` nut cylinders | concentric, and advance = pitch * turns; with `angle` the nut is placed that far along the thread | 1 helical; 0 with `angle` |
 | `gear` | `ratio` (turns of `a` per turn of `b`, default 1), `angle` (drive of `a`, degrees), `flip` (same direction) | `a` driver and `b` follower axes (cylinders) | `b` turns `-angle / ratio` about its axis, measured from the pose when the mate was made | one coupling row, one more with `angle` |
 | `rackPinion` | `radius` (pitch radius), `angle` (drive of the pinion), `dir` (unit vector, for a planar rack), `flip` | `a` pinion (cylinder), `b` rack: cylinder (its axis is the travel direction) or plane with `dir` | rack travel = radius * pinion angle | one coupling row |
 | `limits` | `of` (`"distance"` default, or `"angle"`), `min`, `max` (length, or degrees) | two planes (distance along `b`'s normal), or two directions (angle) | the measured value is clamped into the range, by translating the mover (distance) or rotating it about the origin of face `a` (angle); inside the range the mate consumes no freedom | 6 inside the range |
+
+`center` errors (all on the mate, `params` empty): `mateCenterNotPlanar` (one of the four faces is not a plane), `mateCenterSameFace` (a pair is one face, or two faces in one plane), `mateCenterNotParallel` (a pair is not parallel), `mateCenterSplit` (the faces of a pair are on different components); a missing `c` or `d` is `missingReference`, reference and part on one component `mateSameBody`, both fixed `mateFixed`, and a `center` the earlier mates of the part contradict is `mateConflict`.
 
 Couplings (`gear`, `rackPinion`, `screw`) are measured from the placements the components have when the mate
 is made (after the earlier mates were solved), so a later mate that moves the driver drags the follower. The
@@ -1135,6 +1149,7 @@ Examples:
 {"type":"mate","id":"F7","kind":"gear","a":"F2.S.e1@F2.1","b":"F2.S.e1@F3.1","ratio":2,"angle":40}
 {"type":"mate","id":"F8","kind":"screw","a":"F2.S.e1@F1.1","b":"F2.S.e1@F2.1","pitch":2,"angle":1080}
 {"type":"mate","id":"F9","kind":"limits","a":"F2.C0@F2.1","b":"F2.C1@F1.1","min":0,"max":15}
+{"type":"mate","id":"F10","kind":"center","a":"F2.C0@F1.1","b":"F2.C1@F1.1","c":"F2.C0@F2.1","d":"F2.C1@F2.1"}
 {"type":"mate","id":"F6","kind":"width","a":"F2.C0@F2.1","a2":"F2.C1@F2.1","b":"F2.C0@F1.1","b2":"F2.C1@F1.1"}
 ```
 

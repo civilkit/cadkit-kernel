@@ -41,7 +41,7 @@ An error entry is `["F3", {"code": "blendOverflow", "params": {...}}]`: the feat
 - **A failing feature produces no output.** Its result is not applied, and the body is as it was before the feature.
 - **The run continues.** The following features execute against the unchanged body. A feature that depended on the failed one then fails for its own reason, typically `missingReference`, `missingEdge` or `missingSketch`. The reply does not link the two errors; there is no `blockedBy` field. The way to find the root cause is to read the errors in the order of the features (not the order in the reply, which is sorted by the id string) and to take the first one in feature order.
 - **Failures that never reach the geometry.** `unknownFeature` (the type is not one the kernel knows, with `params.type`), `missingSketch` (the sketch id is not an earlier sketch), `insertPartMissing`, `badExpression`, and `invalidValue`.
-- **A time budget** turns whatever failure happened while the limit was running out into the budget error, with the code the feature would have reported in `params.cause`.
+- **A time budget** turns whatever failure happened while the limit was running out into the budget error, with the code the feature would have reported in `params.stoppedIn` (`params.cause` stays the user-facing sentence).
 
 The `debug: true` flag on a regeneration request adds a `trace` array of spans with the feature labels, for example `F3 fillet: blendOverflow {...}` with its nested `F3: Fillet(30.0, Circular) of 1 edge`, and one span for each stage of a boolean.
 

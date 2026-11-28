@@ -2180,7 +2180,7 @@ fn exact_plane_spline(surf: &Surface, c: &Curve) -> Option<Curve2> {
     })))
 }
 
-fn edge_pcurve(b: &Body, e: EdgeId, surf: &Surface) -> Option<Curve2> {
+pub(crate) fn edge_pcurve(b: &Body, e: EdgeId, surf: &Surface) -> Option<Curve2> {
     let ed = b.edge(e);
     if let Some(p) = exact_plane_spline(surf, &ed.curve) {
         return Some(p);

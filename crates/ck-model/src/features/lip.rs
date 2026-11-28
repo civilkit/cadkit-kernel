@@ -70,7 +70,7 @@ pub(super) fn base_id(name: &str) -> String {
 
 pub fn exec_lip(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Lip { kind, faces, edges, .. } = &f.kind else { unreachable!() };
-    let Some(body) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(body) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let rim_bases: Vec<String> = faces.iter().map(|r| base_id(r.as_str())).collect();
     let rim_faces: Vec<FaceId> = body.face_ids().filter(|&x| rim_bases.contains(&base_id(&body.face_id_str(x)))).collect();
     if faces.is_empty() || rim_faces.is_empty() {

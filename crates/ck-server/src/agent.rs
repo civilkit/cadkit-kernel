@@ -27,6 +27,11 @@ pub fn fit_quadrics(cx: &mut Cx) -> Result<Json, String> {
     null_or_query(cx, "fitQuadrics")
 }
 
+/// `{type:"removeBlends", tag, opts?:{minRadius, maxRadius}}`: fillets and rounds replaced by the sharp corners of their supports.
+pub fn remove_blends(cx: &mut Cx) -> Result<Json, String> {
+    null_or_query(cx, "removeBlends")
+}
+
 /// `{type:"resolve", tag, descriptions:[{kind:"face", ...}]}`
 pub fn resolve(cx: &mut Cx) -> Result<Json, String> {
     null_or_query(cx, "resolve")

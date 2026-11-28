@@ -385,7 +385,7 @@ fn resolve_pick(pk: &Pick, model: &Model, t: f64) -> Result<(usize, bool), Featu
 
 /// The sheet model of the part, or the error for a flange feature that cannot go on it.
 fn live_model(br: &Brep, what: &str) -> Result<Model, FeatureError> {
-    let Some(model) = br.sheet.model.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(model) = br.sheet.model.clone() else { return Err(crate::messages::no_sheet()) };
     if br.body.as_ref().map(body_sig) != Some(model.sig) {
         return Err(unsupported("another feature changed the sheet body", "sheet features must follow the base flange and other sheet features directly (cutting across bends comes later)"));
     }
@@ -927,7 +927,7 @@ fn exec_fold_legacy(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
 
 /// `unfold`: the body becomes the flat sheet.
 pub fn exec_unfold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(mut model) = br.sheet.model.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(mut model) = br.sheet.model.clone() else { return Err(crate::messages::no_sheet()) };
     if br.body.as_ref().map(body_sig) != Some(model.sig) {
         return Err(unsupported("another feature changed the sheet body", "unfold directly after the sheet features"));
     }
@@ -943,7 +943,7 @@ pub fn exec_unfold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
 
 /// `refold`: the folded sheet again, rebuilt from the bend rows of the model.
 pub fn exec_refold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(mut model) = br.sheet.model.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(mut model) = br.sheet.model.clone() else { return Err(crate::messages::no_sheet()) };
     if !model.unfolded {
         return Err(unsupported("there is no unfolded sheet to refold", "unfold the sheet first"));
     }
@@ -1756,7 +1756,7 @@ fn exec_fold_tree(br: &mut Brep, state: &mut RegenState, f: &Feature, mut model:
 /// Turn the legacy model of the part into its panel tree and rebuild the solid from the tree. The solid, the flat pattern and the
 /// bend table do not change (the conversion is exact); features made afterwards work on the tree. For tests and tools.
 pub fn convert_to_tree(br: &mut Brep) -> Result<(), FeatureError> {
-    let Some(mut model) = br.sheet.model.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(mut model) = br.sheet.model.clone() else { return Err(crate::messages::no_sheet()) };
     model.tree = Some(tree_of(&model)?);
     rebuild(br, &mut model)?;
     br.sheet.model = Some(model);

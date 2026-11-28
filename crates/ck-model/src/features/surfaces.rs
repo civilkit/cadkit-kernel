@@ -540,9 +540,25 @@ pub fn exec_delete_face(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> 
     for n in &names {
         del.push(body.find_face(n).ok_or_else(|| crate::refs::missing_face([&body], n))?);
     }
-    let mode = f.raw.get("mode").and_then(|m| m.as_str()).unwrap_or("delete");
-    if mode != "delete" {
-        return Err(FeatureError::new(&super::extrude::todo("deleteFace fill/heal")));
+    // a mode that is not a text is invalid, never read as "delete" (absent or null is the default)
+    let mode = match f.raw.get("mode") {
+        None | Some(Json::Null) => "delete",
+        Some(Json::Str(m)) => m.as_str(),
+        Some(_) => return Err(FeatureError::new(codes::INVALID_VALUE).with("field", Json::Str("mode".into())).with("detail", Json::Str("mode is a text: delete | heal".into()))),
+    };
+    match mode {
+        "delete" => {}
+        "heal" => {
+            // a solid only: the neighbours of a deleted sheet face have nothing to close against
+            if slot != Slot::Solid {
+                return Err(FeatureError::new("healUnsupported").with("detail", Json::Str("heal works on solid bodies; a surface body has no inside to close".into())));
+            }
+            let healed = super::delete_face_heal::heal(&body, &del)?;
+            br.body = Some(healed);
+            return Ok(());
+        }
+        "fill" => return Err(FeatureError::new(&super::extrude::todo("deleteFace fill"))),
+        m => return Err(FeatureError::new(codes::INVALID_VALUE).with("field", Json::Str("mode".into())).with("detail", Json::Str(format!("unknown mode {m} (delete | heal)")))),
     }
     let keep: Vec<FaceId> = body.face_ids().filter(|x| !del.contains(x)).collect();
     let out = sf::sheet::sheet(&body, &keep);

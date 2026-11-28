@@ -2,6 +2,7 @@ pub mod body;
 pub mod check;
 pub mod codec;
 pub mod edit;
+pub mod exactness;
 pub mod facekey;
 pub mod make;
 pub mod mass;

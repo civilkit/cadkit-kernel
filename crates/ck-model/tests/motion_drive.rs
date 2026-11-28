@@ -196,3 +196,133 @@ fn bad_drivers_are_named() {
     let e = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F1", 1.0)])]).err().unwrap();
     assert_eq!(e.0, motion::UNKNOWN_DRIVER, "an insertPart is not a mate");
 }
+
+// ------------------------------------------------------------------------------ serial hinges
+
+/// A link: two pins 50 mm apart, rigid in one part (A: F2 at x = 0, B: F4 at x = 50), both along y.
+fn link() -> String {
+    r#"{"format":"ck-part","version":1,"features":[
+{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c","r":5}],"constraints":[]},
+{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10},
+{"type":"sketch","id":"F3","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":50,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c","r":5}],"constraints":[]},
+{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":10}]}"#
+        .replace('\n', "")
+}
+/// Links L1 (fixed) .. L4, hinge Mi joining the A pin of link i+1 to the B pin of link i; the inserts come in `order`.
+fn lamp(order: &[usize]) -> Vec<String> {
+    let l = link();
+    let mut f = vec![];
+    for &i in order {
+        let id = format!("L{i}");
+        let extra = if i == 1 { r#","fixed":true"#.to_string() } else { format!(r#","dx":{},"dy":{},"dz":{}"#, 50 * (i - 1), 10 * (i - 1), 3 * (i - 1)) };
+        f.push(ins(&id, &l, &extra));
+    }
+    for i in 2..=4 {
+        let (c, p) = (format!("L{i}"), format!("L{}", i - 1));
+        f.push(mate(
+            &format!("M{}", i - 1),
+            "hinge",
+            &format!("F2.S.e1@{c}.1"),
+            &format!("F4.S.e1@{p}.1"),
+            &format!(r#","a2":"F2.C0@{c}.1","b2":"F4.C1@{p}.1""#),
+        ));
+    }
+    f
+}
+fn about_y(o: Vec3, deg: f64) -> Xf {
+    // the sign of the hinge driver: `ang_y` of the placement is the driver value
+    let r = Xf::rotation(Vec3::new(0.0, 1.0, 0.0), deg.to_radians());
+    Xf::translation(o).compose(&r).compose(&Xf::translation(Vec3::new(-o.x, -o.y, -o.z)))
+}
+fn xf_close(a: &Xf, b: &Xf, tol: f64) -> bool {
+    a.r.iter().zip(&b.r).all(|(x, y)| (x - y).abs() < tol) && a.t.iter().zip(&b.t).all(|(x, y)| (x - y).abs() < tol)
+}
+/// Analytic placements of L1..L4 for the hinge angles (degrees) `a`: link k+1 turns about the B pin of link k, carried by the links before it.
+fn lamp_expected(r: &Run, a: [f64; 3]) -> Vec<Xf> {
+    let place0 = |i: usize| r.asm.components[r.asm.components.iter().position(|c| c.id == format!("L{i}")).unwrap()].place;
+    let mut t = Xf::IDENTITY;
+    let mut out = vec![place0(1)];
+    for k in 1..=3 {
+        let pv = place0(k).point(Vec3::new(50.0, 0.0, 0.0));
+        t = t.compose(&about_y(pv, a[k - 1]));
+        out.push(t.compose(&place0(k + 1)));
+    }
+    out
+}
+fn check_lamp(r: &Run, p: &motion::Pose, a: [f64; 3]) {
+    assert!(p.error.is_none(), "{a:?}: {:?}", p.error);
+    for (k, want) in lamp_expected(r, a).iter().enumerate() {
+        let got = place_of(p, &format!("L{}", k + 1));
+        assert!(xf_close(got, want, 1e-6), "{a:?} link {}: got {got:?} want {want:?}", k + 1);
+    }
+}
+fn lamp_poses() -> Vec<([f64; 3], Vec<(String, f64)>)> {
+    let all = |a: [f64; 3]| pose(&[("M1", a[0]), ("M2", a[1]), ("M3", a[2])]);
+    vec![
+        ([30.0, 0.0, 0.0], pose(&[("M1", 30.0)])),
+        ([0.0, 25.0, 0.0], pose(&[("M2", 25.0)])),
+        ([0.0, 0.0, -40.0], pose(&[("M3", -40.0)])),
+        ([30.0, 25.0, -40.0], all([30.0, 25.0, -40.0])),
+        ([-50.0, 60.0, 15.0], all([-50.0, 60.0, 15.0])),
+        ([120.0, -30.0, 90.0], all([120.0, -30.0, 90.0])),
+        ([0.0, 0.0, 0.0], all([0.0, 0.0, 0.0])),
+    ]
+}
+
+#[test]
+fn chained_hinges_follow_the_analytic_pose() {
+    let r = run(&lamp(&[1, 2, 3, 4]));
+    for (a, p) in lamp_poses() {
+        let ps = motion::solve_poses(&r.body, &r.asm, &[p]).unwrap();
+        check_lamp(&r, &ps[0], a);
+    }
+}
+
+#[test]
+fn chained_hinges_in_one_request_hold_what_the_pose_does_not_list() {
+    let r = run(&lamp(&[1, 2, 3, 4]));
+    // every pose from the one before: M1 listed alone turns the whole arm, M2 and M3 keep their relative angle
+    let ps = motion::solve_poses(
+        &r.body,
+        &r.asm,
+        &[pose(&[("M1", 10.0), ("M2", 20.0), ("M3", 30.0)]), pose(&[("M1", 45.0)]), pose(&[("M2", -15.0)]), pose(&[("M3", 0.0)])],
+    )
+    .unwrap();
+    check_lamp(&r, &ps[0], [10.0, 20.0, 30.0]);
+    check_lamp(&r, &ps[1], [45.0, 20.0, 30.0]);
+    check_lamp(&r, &ps[2], [45.0, -15.0, 30.0]);
+    check_lamp(&r, &ps[3], [45.0, -15.0, 0.0]);
+}
+
+#[test]
+fn chained_hinges_do_not_depend_on_insertion_order() {
+    for order in [[1, 4, 3, 2], [1, 3, 2, 4], [1, 4, 2, 3]] {
+        let r = run(&lamp(&order));
+        for (a, p) in lamp_poses() {
+            let ps = motion::solve_poses(&r.body, &r.asm, &[p]).unwrap();
+            check_lamp(&r, &ps[0], a);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------ distance driver
+
+fn distance_doc(d: f64) -> Vec<String> {
+    let mut f = two_cyls();
+    f.push(mate("F3", "distance", "F2.C0@F2.1", "F2.C1@F1.1", &format!(r#","distance":{d}"#)));
+    f.push(mate("F4", "concentric", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""));
+    f
+}
+
+#[test]
+fn a_driven_distance_mate_moves_the_part() {
+    let r = run(&distance_doc(5.0));
+    let ps = motion::solve_poses(&r.body, &r.asm, &[pose(&[]), pose(&[("F3", 20.0)]), pose(&[("F3", 2.0)]), pose(&[])]).unwrap();
+    assert!(ps.iter().all(|p| p.error.is_none()), "{:?}", ps.iter().map(|p| p.error.clone()).collect::<Vec<_>>());
+    let y = |i: usize| place_of(&ps[i], "F2").t[1];
+    assert!(near(y(1) - y(0), 15.0, 1e-6), "driven to 20 from 5: moved {} (y {} -> {})", y(1) - y(0), y(0), y(1));
+    assert!(near(y(2) - y(0), -3.0, 1e-6), "{}", y(2) - y(0));
+    assert!(near(y(3), y(2), 1e-6), "an unlisted distance driver stays");
+    // the doc's own value is what the model has
+    assert!(near(place_of(&ps[0], "F2").t[1], r.asm.components[1].place.t[1], 1e-6));
+}

@@ -78,8 +78,8 @@ fn a_refused_round_over_names_a_radius_without_being_asked() {
     };
     let (param, v, unit, hint) = max_size(&f(35.0));
     assert_eq!((param.as_str(), unit.as_str()), ("radius", "mm"));
-    // both contacts run off at 35 (the wall is 2 high, the top 30 wide); a round that keeps one contact on its face builds
-    assert!(v > 25.0 && v < 35.0, "{v}");
+    // the wall is 2 high: a larger round only builds by running off it (a warning), so the offered size stays at the wall
+    assert!(v > 1.0 && v <= 2.0 + 1e-9, "{v}");
     assert!(hint.contains(&format!("{v}")), "{hint}");
     assert!(f(v).is_empty(), "builds at {v}");
 }

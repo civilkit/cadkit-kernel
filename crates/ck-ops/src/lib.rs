@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod blend;
 pub mod boolean;
+pub mod bbox;
 pub mod bvh;
 pub mod contain;
 pub mod continuity;

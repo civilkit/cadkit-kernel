@@ -161,6 +161,31 @@ pub fn loop_issues(b: &Body, tol: f64) -> Vec<Issue> {
     out
 }
 
+/// Is `code` one of the topology checks of the central result check (tier 1)? The others (edge and vertex
+/// deviation, loop crossings, folds, tessellation) are tier 2: dearer, and they have had false positives on spline geometry.
+pub fn is_tier1(code: &str) -> bool {
+    matches!(
+        code,
+        "SHELL_OPEN" | "SHELL_NONMANIFOLD" | "SHELL_ORIENTATION" | "SHELL_EMPTY" | "EDGE_UNUSED" | "LOOP_OPEN" | "LOOP_EMPTY" | "FACE_NO_LOOP" | "VOLUME_NONPOSITIVE" | "SOLID_MULTIPLE_OUTERS"
+    )
+}
+
+/// The central result check of a feature. Tier 1 (`deep` false): shell topology, loop closure and the solid checks.
+/// Tier 2 (`deep` true): everything `validate_ctl` runs (adds edge / vertex deviation and loop crossings). Each check is
+/// timed and left out once `ctl`'s limit ran out, so it can degrade but never stall a regen.
+pub fn validate_tier(b: &Body, tol: f64, deep: bool, ctl: &Ctl) -> Vec<Issue> {
+    if deep {
+        return validate_ctl(b, tol, DEFAULT_TOL_CAP, false, ctl);
+    }
+    let mut out = vec![];
+    ctl.stage("shell", || shell::check(b, &mut out));
+    ctl.stage("loops", || wire::check(b, tol, false, ctl, &mut out));
+    ctl.stage("solids", || solid::check(b, &mut out));
+    ctl.skip("edges");
+    ctl.skip("loopCrossings");
+    out
+}
+
 /// `validate_cap` under `ctl`: each check is timed and skipped once the limit ran out. `quick` runs only the topology
 /// and bounding checks (shell, loop closure, edge and vertex deviation); it leaves out the planar loop self-intersection
 /// test (`loopCrossings`) and the solid checks (`solids`), which integrate the volume.

@@ -39,7 +39,7 @@ read that many bytes at `ck_reply()`.
   `bad request: msg must be an object`, `message without a type`, `unknown request <type>`.
 
 The kernel answers 64 request types (the `REQUEST_TYPES` table in `crates/ck-server/src/lib.rs`), for example
-`ping`, `regen`, `massProps`, `measure`, `step`, `importStep`, `validate`, `heal`, `inspect`, `describe`,
+`ping`, `regen`, `massProps`, `measure`, `step`, `importStep`, `importBrep`, `validate`, `heal`, `inspect`, `describe`,
 `resolve`, `check`, `refDiff`, `section`, `probe` and the `dfm*` queries. Feature operations (extrude, fillet,
 shell and so on) are not request types: they are feature types inside the part document sent with `regen`.
 A part is a JSON document with `format: "ck-part"` and a `features` array; see `book/src/format/`.
@@ -78,7 +78,66 @@ first keys are always present:
 the edges, the silhouette and the display mesh. Optional keys follow when they have content: `threads`,
 `limits`, `assembly`, `warnings`, `cacheStats`, `partVersionNewer`. Options in `opts` include `upTo`
 (regenerate only the first n features), `solveSketches`, `sketchStatus`, `featureTimeMs`, `regenTimeMs`,
-`autoHeal`, `noCache`, `noView` and `cacheStats`. The complete field list is in `book/src/protocol/regen.md`.
+`autoHeal`, `noCache`, `noView`, `cacheStats` and `validate`. The complete field list is in `book/src/protocol/regen.md`.
+
+### Result check (`opts.validate`)
+
+After every feature that changed the body, the kernel judges the result and blames the feature only for faults it added
+(compared with the body after the previous feature, so imported defects are not repeated). `opts.validate` is `"off"`,
+`"warn"` (default) or `"error"`. Topology faults (open or non-manifold shell, open loop, inside-out solid) give a
+`resultInvalid` entry; deeper findings (edge or vertex off its surface, crossing loops; only on bodies under 300 faces)
+give `resultSuspect`. Both carry `detail`, `check` (the first fault's code), `entity` and `count`. In `warn` both are
+warnings and the body is kept. In `error` a `resultInvalid` fails the feature (the body rolls back); `resultSuspect`
+stays a warning. The check stops after 300 ms, so it can only skip deeper checks, never time out a regen.
+
+## `cellGrid`: vents, grilles and perforations
+
+One feature cuts a regular grid of cells through a flat face or round the wall of a cylinder (`crates/ck-model/src/features/cell_grid.rs`,
+tests `crates/ck-model/tests/cell_grid.rs`). It is a cut: the cells are built as one tool (a lump per cell) and removed in a single boolean, so
+there is one history entry, one set of parameters and stable names however many cells there are. Round a cylinder the cell outlines are laid on the
+developed wall by the `wrap` machinery (walls radial, cells keep their arc length at the face radius).
+
+```jsonc
+{"type":"cellGrid","id":"G","face":"F2.C1",              // a planar or cylindrical face (name or {face})
+ "shape":"hex","size":8,"web":1.5,"margin":4,           // rect | circle | hex | slot
+ "stagger":true,"angle":0,"depth":"through",
+ "area":{"width":60,"height":40,"offset":[0,0]}}         // or "sketch":"S3" (+ "profiles"), or "rows":4,"columns":6
+```
+
+| field | meaning |
+|---|---|
+| `face` | required. A planar face (cells go against its outward normal), or a cylindrical face, outside or a bore (cells go into the wall) |
+| `shape`, `size` | `rect`: `size` number (square) or `[width, height]`; `circle`: diameter; `hex`: distance across flats (two flats parallel to the grid x axis); `slot`: `[length, width]`, long side along x, round ends |
+| `web` | wall left between neighbouring cells (default half the smaller cell size). Sets the pitch: `size + web` in x and y; for a staggered hexagon the honeycomb pitch `(size + web) * 0.866` by `size + web` |
+| `pitch` | `[px, py]` (or one number) between cell centres; wins over `web` |
+| `stagger` | every second column moves half a row pitch (default true for `hex`) |
+| `margin` | clear distance from the area boundary to every cell (default `web`) |
+| `angle` | degrees, turns grid and cells about the area centre |
+| `rows` + `columns` | exactly that many, centred on the area; both or neither. Without them the grid fills the area with the most whole cells (lattice offsets for even and odd counts are tried) |
+| `area` | `{width, height, offset:[dx,dy]}`: a rectangle centred on the face bounding box middle, moved by `offset`; omitted sides default to the face size. No `area` and no `sketch`: the whole face (cells stay `margin` from its edges and holes) |
+| `sketch`, `profiles` | flat faces only: the closed regions of a sketch in the plane of the face are the area (a hole in a region stays uncut) |
+| `depth` | a number (blind, mm) or `"through"` / absent. Round a cylinder "through" measures the wall at the cells and stops 15 % (at least 0.1 mm) beyond it |
+| `keepPartial` | `true` is refused (`invalidValue`): only whole cells are cut |
+
+Cylinder: `area.width` is arc length (mm) at the face radius, `height` is along the axis, `offset` is `[arc, axial]` from the angle 0 of the face and the
+middle of its length. Without `width` the area is a RING: the column count is `floor(circumference / px)` (made even for a staggered grid so the
+pattern closes), the pitch is widened to `circumference / columns`, and the seam of the face falls between two columns. A ring cannot be turned.
+
+Names. The walls of a cell are `<id>.S.c<j>r<i>e<k>`: column `j` and row `i` counted from the middle of the lattice (a minus sign is written `m`,
+`cm2r1e0`), `e<k>` the k-th edge of the outline (rect 0-3, circle 0, hex 0-5, slot 0-3: bottom line, right arc, top line, left arc). A cell keeps its
+name when the web, size or area change as long as it stays at the same lattice position. Blind flat cells also leave floors `<id>.C1~<n>` (n over the cells in row-major order).
+The regen `markers` carry `[id, {cells, columns, rows, pitch:[px,py], shape, surface:"plane"|"cylinder"}]` (the live cell count).
+
+Errors (each has a cause and an action in the registry): `nothingToCut` (no body), `missingReference` (face), `invalidValue {field, detail}` (bad parameter),
+`cellGridFaceUnsupported {faceKind}` (not flat or cylindrical), `cellGridCellsOverlap {gap, pitch, size}` (cells larger than their pitch: the
+wall between two neighbours is 0 or negative), `cellGridWebTooThin {gap, min}` (wall under 0.02 mm), `cellGridEmpty` (no whole cell fits),
+`cellGridOutsideFace {cells}` (the counts or area need more room than the face gives), `cellGridTooMany {count, max}` (over 1000 cells),
+`cellGridSolid` (a through cut on a solid cylinder: give a depth), `cellGridFailed {detail}` (the cut would leave an invalid body or split it, the depth
+reaches the axis, a tool could not be built) and the boolean errors. A failed feature leaves the body as it was. Round a cylinder, hexagon, circle and
+slot cells have curved or slanted tool walls built as B-spline rails within 0.001 mm (`wrapApproximated` warning when the fit stops early); rectangles are exact.
+
+Limits: whole cells only (no `keepPartial`); no cell shapes from a sketch (a Voronoi or sketched cell is C01); cylinders only (no cones, spheres, free-form
+faces); a sketch outline only on flat faces.
 
 ## Local service
 

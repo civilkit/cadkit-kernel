@@ -218,6 +218,14 @@ export interface DraftFeature {
   [key: string]: unknown;
 }
 
+/** One face of a shell that has its own wall (instead of the shell's `thickness`). */
+export interface ShellFaceThickness {
+  /** Face name (not one of the open `faces`). */
+  face: string;
+  /** Wall at this face, > 0 (mm or an expression). */
+  thickness: Expr;
+}
+
 export interface ShellFeature {
   type: 'shell';
   id: string;
@@ -225,6 +233,8 @@ export interface ShellFeature {
   faces: string[];
   thickness: Expr;
   outward?: boolean;
+  /** Own walls for some faces, e.g. `[{ face: 'F2.C1', thickness: 5 }]`; every other face keeps `thickness`. Inward shells only. */
+  faceThickness?: ShellFaceThickness[];
   [key: string]: unknown;
 }
 
@@ -232,7 +242,16 @@ export interface HoleFeature {
   type: 'hole';
   id: string;
   name?: string;
+  /** Sketch of point entities (a hole in the sketch plane's normal). Null / absent with `face`. */
   sketch: string | null;
+  /** On a face instead of a sketch: the hole drills along the local surface normal at each place (docs/hole-on-face.md). */
+  face?: string;
+  /** `face` holes: world point(s) [x, y, z] snapped to the face (one point, or a list; `points` is the same). */
+  at?: [number, number, number] | Array<[number, number, number]>;
+  points?: Array<[number, number, number]>;
+  /** `face` holes on a cylinder: degrees about its axis and mm along it (moving `at` when given, else absolute). */
+  around?: Expr;
+  alongAxis?: Expr;
   standard?: string;
   size?: string;
   fit?: 'normal' | 'tap' | 'close' | 'loose' | string;
@@ -388,8 +407,10 @@ export interface CurvePatternFeature {
   startFraction?: Expr;
   /** Run the path from its other end (the original `reverse`). */
   flip?: boolean;
-  /** `fixed` (default) or `tangent` (the original `align: true`). */
-  orientation?: 'fixed' | 'tangent';
+  /** `fixed` (default), `tangent` (the original `align: true`) or `normal`: the path lies on `face` and each copy is turned to the local face normal. */
+  orientation?: 'fixed' | 'tangent' | 'normal';
+  /** `orientation: 'normal'`: the face the path lies on. */
+  face?: string;
   [key: string]: unknown;
 }
 
@@ -562,7 +583,7 @@ export interface MateFeature {
   name?: string;
   kind:
     | 'coincident' | 'concentric' | 'distance' | 'angle' | 'parallel'
-    | 'perpendicular' | 'tangent' | 'lock' | 'symmetric' | 'width'
+    | 'perpendicular' | 'tangent' | 'lock' | 'symmetric' | 'width' | 'center'
     | 'hinge' | 'slot' | 'screw' | 'gear' | 'rackPinion' | 'limits'
     | 'fastened' | 'revolute' | 'slider' | 'cylindrical' | 'planar'
     | string;
@@ -571,8 +592,10 @@ export interface MateFeature {
   /** Second face of the mover / target side (width, hinge stop, slot wall). */
   a2?: string | null;
   b2?: string | null;
-  /** Mirror face of `symmetric`. */
+  /** Mirror face of `symmetric`; for `center` the part's first face (`a`, `b` = the two reference faces, `c`, `d` = the part's two faces). */
   c?: string | null;
+  /** `center`: the part's second face. */
+  d?: string | null;
   distance?: Expr;
   /** Mate-level local offset `[dx, dy, dz]` (or scalar Z offset) for connector mates. */
   offset?: [Expr, Expr, Expr] | Expr;
@@ -1000,6 +1023,46 @@ export interface ThreadFeature {
   hand?: 'right' | 'left';
   start?: 'top' | 'bottom';
   modeled?: boolean;
+  /** modeled threads: 'chamfer' = 45 degree lead chamfer (shaft) or countersink (hole) at each open end; default 'plain' */
+  end?: 'plain' | 'chamfer';
+  [key: string]: unknown;
+}
+
+/**
+ * A grid of cells (vents, grilles, perforations) cut through a planar face or round a cylindrical wall as one feature.
+ * Walls are named `<id>.S.c<j>r<i>e<k>`. See docs/kernel-interface.md, "cellGrid".
+ */
+export interface CellGridFeature {
+  type: 'cellGrid';
+  id: string;
+  name?: string;
+  /** a planar or cylindrical face */
+  face: string | { face: string };
+  shape?: 'rect' | 'circle' | 'hex' | 'slot';
+  /** rect: number or [w, h]; circle: diameter; hex: across flats; slot: [length, width] */
+  size: Expr | [Expr, Expr];
+  /** wall between neighbouring cells; sets the pitch */
+  web?: Expr;
+  /** [px, py] or one number between cell centres (wins over web) */
+  pitch?: Expr | [Expr, Expr];
+  /** every second column shifted half a row pitch (default true for hex) */
+  stagger?: boolean;
+  /** clear distance from the area boundary (default web) */
+  margin?: Expr;
+  /** degrees */
+  angle?: Expr;
+  /** both or neither: exact counts instead of filling the area */
+  rows?: Expr;
+  columns?: Expr;
+  /** rectangle centred on the face (cylinder: width is arc length, absent width = full ring) */
+  area?: { width?: Expr; height?: Expr; offset?: [Expr, Expr] };
+  /** flat faces: closed regions of a sketch in the face plane are the area */
+  sketch?: string;
+  profiles?: string[];
+  /** blind depth in mm, or 'through' (default) */
+  depth?: Expr | 'through';
+  /** refused when true: only whole cells are cut */
+  keepPartial?: boolean;
   [key: string]: unknown;
 }
 
@@ -1332,7 +1395,7 @@ export type KnownFeature =
   | DeleteFaceFeature | ThickenFeature | CutWithSurfaceFeature | PipeCutFeature
   | FreeformFeature | EditCurveFeature | ProjectCurveFeature | OffsetCurveFeature | CompositeCurveFeature | SweepSurfaceFeature | BlendSurfaceFeature | ExtendFeature
   | DomeFeature | SplitLineFeature | MoveFaceFeature | PressPullFeature | MoveBodyFeature
-  | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
+  | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | CellGridFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
   | TorusFeature | PipeFeature | CoilFeature | BoundingSolidFeature
   | SheetRulesFeature | BaseFlangeFeature | ContourFlangeFeature | EdgeFlangeFeature | HemFeature | FoldFeature
   | UnfoldFeature | RefoldFeature | SheetConvertFeature | SheetCutFeature | SheetCornerFeature;
@@ -1346,7 +1409,7 @@ export const FEATURE_TYPES = [
   'surfaceOffset', 'knit', 'fill', 'insertPart', 'mate', 'plane',
   'deleteBody', 'deleteFace', 'thicken', 'cutWithSurface', 'pipeCut',
   'freeform', 'editCurve', 'projectCurve', 'offsetCurve', 'compositeCurve', 'sweepSurface', 'blendSurface', 'extend', 'dome', 'splitLine',
-  'moveFace', 'pressPull', 'moveBody', 'scale', 'axis', 'connector', 'thread', 'combine', 'split', 'lipJoint', 'sphere', 'knurlBand', 'wrap', 'importStep', 'repairPart', 'frame',
+  'moveFace', 'pressPull', 'moveBody', 'scale', 'axis', 'connector', 'thread', 'combine', 'split', 'lipJoint', 'sphere', 'knurlBand', 'cellGrid', 'wrap', 'importStep', 'repairPart', 'frame',
   'torus', 'pipe', 'coil', 'boundingSolid',
   'sheetRules', 'baseFlange', 'edgeFlange', 'hem', 'fold', 'contourFlange', 'unfold', 'refold', 'sheetConvert', 'sheetCut', 'sheetCorner',
 ] as const;

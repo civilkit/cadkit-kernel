@@ -25,7 +25,7 @@ The feature default is large so that a result does not depend on machine load: a
 
 | Code | When | Parameters |
 |---|---|---|
-| `featureBudgetExceeded` | A feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `cause` (the code the feature would have reported) |
+| `featureBudgetExceeded` | A feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `stoppedIn` (the code the feature would have reported; `cause` is the user-facing sentence) |
 | `regenBudgetExceeded` | The document ran past `regenTimeMs`; this and the following features did not run | the same |
 | `booleanBudgetExceeded` | A boolean was stopped by a limit, or a failing boolean that had already run 12 s did not start its three robust retries | `budgetMs`, `elapsedMs`, `hint` |
 

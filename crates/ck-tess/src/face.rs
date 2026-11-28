@@ -1507,6 +1507,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     let cell = snap_tol.max(1e-12);
     let mut cells: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::default();
     let key = |p: Vec3| -> (i64, i64, i64) { ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64) };
+    let is_cone = matches!(surf, Surface::Cone { .. });
     for (_, v) in tri.cdt.inside_tris() {
         if strict_plane {
             let c = (0..3).fold(Vec2::ZERO, |acc, k| acc + from_c(tri.cdt.pts[v[k] as usize]) * (1.0 / 3.0));
@@ -1569,10 +1570,23 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             continue;
         }
         let (pa, pb, pc) = (out.pts[ids[0] as usize], out.pts[ids[1] as usize], out.pts[ids[2] as usize]);
-        if (pb - pa).cross(pc - pa).len2() <= 0.0 {
+        let cr = (pb - pa).cross(pc - pa).len2();
+        if cr <= 0.0 {
             continue; // degenerate (pole)
         }
+        // A triangle of the fan at a cone's apex whose other two corners lie on one generator has no area, but its cross product is
+        // rounding noise: the same seam (or cut line) segment is covered by such a triangle on each side of the strip, and the
+        // noise kept one and dropped the other (a mesh edge used once, a different one for different last bits of the uv). Both
+        // go, together: the segment then belongs to no triangle on either side.
+        if is_cone && cr.sqrt() <= 1e-6 * apex_sliver_scale(pa, pb, pc) && ids.iter().any(|&i| at_pole(surf, out.uv[i as usize], true, false)) {
+            continue;
+        }
         out.tris.push(if sense { ids } else { [ids[0], ids[2], ids[1]] });
+    }
+    if is_cone {
+        if let (Some(c), Some(per)) = (cu, pu) {
+            conform_apex_lines(surf, &mut out, c, per);
+        }
     }
     if out.tris.is_empty() {
         // The CDT classified nothing as inside: a sliver face (a crescent a tenth of a millimetre wide between a circle
@@ -1606,6 +1620,84 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         }
     }
     Ok(out)
+}
+
+/// A cone's seam or cut line carries a run of samples that doubles toward the apex, and the apex is one point that every
+/// generator reaches. A triangle edge that runs from a sample on that line to the apex (or to a farther sample) passes the samples in
+/// between, and whether the triangles on the other side of the line (the same line again, a period on) use the same long edge
+/// or the short pieces depends on which of the cocircular diagonals the CDT chose: a mesh edge used by one triangle only, in a
+/// different place for different last bits of the parameters. Every edge on the line is split at the samples it passes, so
+/// both sides end in the pieces between consecutive samples, whatever the CDT chose. The area does not change.
+fn conform_apex_lines(surf: &Surface, out: &mut FaceMesh, c: f64, per: f64) {
+    let eps = 1e-9 * per;
+    let side = |u: f64| if (u - c).abs() <= eps { Some(0usize) } else if (u - (c + per)).abs() <= eps { Some(1) } else { None };
+    let n = out.uv.len();
+    // the pole's v: some vertex of a side line that does not move with u
+    let Some(apex_v) = (0..n).find(|&i| side(out.uv[i].x).is_some() && at_pole(surf, out.uv[i], true, false)).map(|i| out.uv[i].y) else { return };
+    let is_apex = |i: u32| (out.uv[i as usize].y - apex_v).abs() <= 1e-9 * (1.0 + apex_v.abs());
+    let mut line: [Vec<(f64, u32)>; 2] = [vec![], vec![]];
+    for i in 0..n {
+        if let (Some(sd), false) = (side(out.uv[i].x), is_apex(i as u32)) {
+            line[sd].push((out.uv[i].y, i as u32));
+        }
+    }
+    for l in line.iter_mut() {
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    // v of the end of the edge on the line, and the line (None: not on one)
+    let on_line = |i: u32, j: u32| -> Option<usize> {
+        match (is_apex(i), is_apex(j)) {
+            (true, true) => None,
+            (true, false) => side(out.uv[j as usize].x),
+            (false, true) => side(out.uv[i as usize].x),
+            (false, false) => side(out.uv[i as usize].x).filter(|&a| side(out.uv[j as usize].x) == Some(a)),
+        }
+    };
+    let all = std::mem::take(&mut out.tris);
+    let mut done: Vec<[u32; 3]> = Vec::with_capacity(all.len());
+    for t0 in all {
+        // (each piece is checked again: a piece may have a second edge on a line; the pieces get shorter, so this ends)
+        let mut todo = vec![t0];
+        let mut guard = 0usize;
+        'tri: while let Some(t) = todo.pop() {
+            guard += 1;
+            if guard > 4096 {
+                done.push(t);
+                continue;
+            }
+            for e in 0..3 {
+                let (i, j, k) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                let Some(sd) = on_line(i, j) else { continue };
+                let (vi, vj) = (out.uv[i as usize].y, out.uv[j as usize].y);
+                let (lo, hi) = (vi.min(vj), vi.max(vj));
+                let tol_v = 1e-9 * (1.0 + lo.abs().max(hi.abs()));
+                let mut mid: Vec<u32> = line[sd].iter().filter(|&&(v, id)| v > lo + tol_v && v < hi - tol_v && id != i && id != j).map(|&(_, id)| id).collect();
+                if mid.is_empty() {
+                    continue;
+                }
+                if vi > vj {
+                    mid.reverse();
+                }
+                // pushed last piece first, so that the pieces come out in order from `i` to `j`
+                let mut chain = vec![i];
+                chain.extend(&mid);
+                chain.push(j);
+                for w in chain.windows(2).rev() {
+                    todo.push([w[0], w[1], k]);
+                }
+                continue 'tri;
+            }
+            done.push(t);
+        }
+    }
+    out.tris = done;
+}
+
+/// Product of the two longest sides of a triangle: its doubled area over this is the sine of its smallest angle.
+fn apex_sliver_scale(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let mut l = [a.dist(b), b.dist(c), c.dist(a)];
+    l.sort_by(|x, y| y.total_cmp(x));
+    l[0] * l[1]
 }
 
 /// The vertex order of `segs` when they form exactly one simple closed cycle (every vertex used twice), else `None`.
@@ -1697,8 +1789,11 @@ fn metric_scale(surf: &Surface, ur: (f64, f64), vr: (f64, f64)) -> (f64, f64) {
         _ => {
             let (du, dv) = surf.domain();
             let mid = |a: (f64, f64)| if a.0.is_finite() && a.1.is_finite() { (a.0 + a.1) * 0.5 } else { 0.0 };
-            let _ = (ur, vr);
-            let (a, b) = surf.partials(mid(du), mid(dv));
+            // A surface of revolution is measured over the face's own parameter box: its domain middle can sit on the axis (a
+            // circle profile that passes within a hair of it has its far side there), where |Su| is 0 and the face's uv metric
+            // would collapse to a sliver, which the triangulation cannot recover (the mesh then covers many times the face).
+            let (mu, mv) = if matches!(surf, Surface::Revolution { .. }) && [ur.0, ur.1, vr.0, vr.1].iter().all(|x| x.is_finite()) { ((ur.0 + ur.1) * 0.5, (vr.0 + vr.1) * 0.5) } else { (mid(du), mid(dv)) };
+            let (a, b) = surf.partials(mu, mv);
             let f = |x: f64| if x.is_nan() { 1e-9 } else { x.max(1e-9) };
             (f(a.len()), f(b.len()))
         }

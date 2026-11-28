@@ -363,7 +363,7 @@ pub fn exec_sweep(br: &Brep, state: &mut RegenState, f: &Feature) -> Result<Tool
     let profile = sketch_profile(sk)?;
     let combine = Combine::of(*op);
     if combine == Combine::Cut && br.body.is_none() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     if *surface {
         return Err(FeatureError::new(&todo("surface sweep (open profile -> sheet body)")));

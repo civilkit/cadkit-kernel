@@ -200,6 +200,96 @@ describe('session ops (pure)', () => {
   });
 });
 
+describe('verify reuses the last regen', () => {
+  function counting() {
+    const counts: Record<string, number> = {};
+    const k = fake();
+    const kernel: KernelTransport = { request: (m) => { counts[m.type as string] = (counts[m.type as string] ?? 0) + 1; return k.request(m); } };
+    return { kernel, counts };
+  }
+  it('sends no second regen when the document is unchanged, and does after edit / undo / setExpect / a foreign regen', async () => {
+    const { kernel, counts } = counting();
+    const s = new Session(plateDoc(), kernel, 't', 'tag');
+    await s.regenReport();                                  // what Session.open does
+    assert.equal(counts.regen, 1);
+    const v1 = await s.verify();
+    assert.equal(counts.regen, 1, 'unchanged: no regen');
+    assert.equal(counts.validate, 1);
+    assert.equal(counts.check, 1, 'validate and check run once');
+    assert.equal(v1.ok, true);
+    await s.verify();
+    assert.equal(counts.regen, 1);
+    assert.equal(counts.check, 1, 'a clean report of the same document and expectation is replayed');
+    await s.verify([{ kind: 'volume', min: 1 }]);
+    assert.equal(counts.check, 2, 'another expectation is checked');
+    assert.equal(counts.regen, 1);
+    const e = await s.edit([{ op: 'set', id: 'F2', path: 'depth', value: 5 }], 'x');
+    assert.equal(e.ok, true);
+    const afterEdit = counts.regen;
+    await s.verify();
+    assert.equal(counts.regen, afterEdit, 'edit regen is the one verify reuses');
+    await s.undo();
+    const afterUndo = counts.regen;
+    assert.ok(afterUndo > afterEdit, 'undo regens');
+    await s.verify();
+    assert.equal(counts.regen, afterUndo, 'verify after undo reuses undo regen');
+    const checks = counts.check;
+    await s.verify();
+    assert.equal(counts.check, checks, 'second verify after undo replays');
+    s.setExpect([{ kind: 'valid' }]);
+    await s.verify();
+    assert.equal(counts.regen, afterUndo + 1, 'setExpect changes the document: regen');
+    await (s as unknown as { kernel: KernelTransport }).kernel.request({ type: 'regen', tag: 'tag', part: plateDoc() });   // a viewer regens the tag directly
+    const before = counts.regen;
+    await s.verify();
+    assert.equal(counts.regen, before + 1, 'foreign regen on the tag drops the kept reply');
+  });
+  it('a report whose validate or check did not answer is never replayed', async () => {
+    let failValidate = true;
+    const counts: Record<string, number> = {};
+    const base = fake();
+    const kernel: KernelTransport = {
+      request: async (m) => {
+        counts[m.type as string] = (counts[m.type as string] ?? 0) + 1;
+        if (m.type === 'validate' && failValidate) return { ok: false, error: 'out of budget' };
+        return base.request(m);
+      },
+    };
+    const s = new Session(plateDoc(), kernel, 't', 'tag');
+    await s.regenReport();
+    await s.verify();
+    await s.verify();
+    assert.equal(counts.validate, 2, 'a validate that did not answer is asked again');
+    failValidate = false;
+    await s.verify();
+    await s.verify();
+    assert.equal(counts.validate, 3, 'once validate answers and the report is clean, it is replayed');
+  });
+  it('forgetReplies, a failing edit and an edit that changes the document drop the replayed report', async () => {
+    const { kernel, counts } = counting();
+    const s = new Session(plateDoc(), kernel, 't', 'tag');
+    await s.verify();
+    await s.verify();
+    assert.equal(counts.check, 1);
+    s.forgetReplies();
+    await s.verify();
+    assert.equal(counts.regen, 2, 'forgetReplies: the regen is asked again');
+    assert.equal(counts.check, 2, 'and the report is made again');
+    const bad = await s.edit([{ op: 'set', id: 'F2', path: 'depth', value: 7 }], 'y');
+    assert.equal(bad.ok, true);
+    const c = counts.check;
+    await s.verify();
+    assert.equal(counts.check, c + 1, 'a changed document is checked again, never answered with the old report');
+  });
+  it('a failed regen is still reported by verify', async () => {
+    const kernel: KernelTransport = { request: async (m) => (m.type === 'regen' ? { ok: false, error: 'boom' } : { ok: true, result: {} }) };
+    const s = new Session(plateDoc(), kernel, 't', 'tag');
+    const v = await s.verify();
+    assert.equal(v.ok, false);
+    assert.equal(v.hints[0].code, 'regenFailed');
+  });
+});
+
 describe('session live', { skip: !existsSync(wasmPath()) && 'no wasm built' }, () => {
   it('edits depth, diffs volume, undoes', async () => {
     const { Part } = await import('../../builder/src/index.js');

@@ -30,6 +30,7 @@ pub const COMMIT: &str = concat!("ck ", env!("CK_WASM_COMMIT"));
 pub mod drag;
 pub mod engine;
 pub mod mesh_decimate;
+pub mod mesh_features;
 pub mod profile_q;
 pub mod refdiff;
 pub mod regen_cache;

@@ -57,7 +57,7 @@ pub(super) fn volume(b: &Body) -> f64 {
 
 /// Resolve the face names (dedup, split families by base id).
 pub(super) fn resolve(br: &Brep, names: &[String]) -> Result<Vec<FaceId>, FeatureError> {
-    let body = br.body.as_ref().ok_or_else(|| FeatureError::new(codes::NOTHING_TO_CUT))?;
+    let body = br.body.as_ref().ok_or_else(|| crate::messages::no_body())?;
     let mut ids: Vec<FaceId> = vec![];
     for n in names {
         if let Some(g) = body.find_face(n) {
@@ -241,7 +241,7 @@ pub(super) fn apply_prism(body: &Body, f: FaceId, prism: &Body, d: f64, fid: &st
 
 /// Rebuild the pcurves `offset_body` dropped (exact for the analytic pairs; the
 /// periodic branch follows the old pcurve when there was one).
-fn restore_pcurves(out: &mut Body, src: &Body) {
+pub(super) fn restore_pcurves(out: &mut Body, src: &Body) {
     use ck_geom::Vec2;
     for c in 0..out.coedges.len() {
         let cid = ck_topo::body::CoedgeId(c as u32);
@@ -373,6 +373,12 @@ pub fn move_faces(body: &Body, ids: &[FaceId], dist: &[f64]) -> Result<Body, Fea
     }
 }
 
+/// The number of `TESSELLATION_OPEN` issues of `b`'s mesh.
+fn mesh_open(b: &Body) -> usize {
+    let m = ck_tess::mesh::tessellate(b).mesh;
+    ck_check::tessellation::check_mesh_why(b, &m.positions, &m.tri_face, &m.failed, &m.failed_why).len()
+}
+
 fn attempt(body: &Body, ids: &[FaceId], dist: &[f64], carried: &[(FaceId, ck_geom::Vec3)]) -> Result<Body, FeatureError> {
     use ck_ops::offset::FaceMove;
     let mv = |f: FaceId| {
@@ -415,6 +421,12 @@ fn attempt(body: &Body, ids: &[FaceId], dist: &[f64], carried: &[(FaceId, ck_geo
         let i = &issues[0];
         return Err(failed(format!("the result is not valid ({} {})", i.code, i.entity)));
     }
+    // a result whose faces do not close when meshed (a wall pushed past a neighbouring side leaves a face with no triangles or a
+    // mesh edge used once) passes the loop checks above but is not a solid
+    let open_after = mesh_open(&out);
+    if open_after > 0 && open_after > mesh_open(body) {
+        return Err(failed("the result is not a closed solid (its faces do not meet along every edge)"));
+    }
     // the volume must move the way the faces do
     let (v0, v1) = (volume(body), volume(&out));
     let grow = dist.iter().all(|&d| d >= 0.0);
@@ -428,7 +440,7 @@ fn attempt(body: &Body, ids: &[FaceId], dist: &[f64], carried: &[(FaceId, ck_geo
 
 pub fn exec_move_face(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     if br.body.is_none() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let names: Vec<String> = f
         .raw
@@ -489,7 +501,11 @@ pub fn exec_move_face(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Res
             Err(e) => Err(e),
         };
     }
-    let out = match move_faces(body, &ids, &dist) {
+    let moved = match move_faces(body, &ids, &dist) {
+        Err(e) if e.code == "moveFaceFailed" => step_fallback(body, &ids, &dist, &f.id).ok_or(e),
+        r => r,
+    };
+    let out = match moved {
         Ok(b) => b,
         // an offset that cannot be made this far: the largest distance that moves (same sign as asked)
         Err(e) if e.code == "moveFaceFailed" && translate.is_none() => {
@@ -509,4 +525,18 @@ pub fn exec_move_face(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Res
     };
     br.body = Some(out);
     Ok(())
+}
+
+/// A single planar face, every neighbour of it planar, that the neighbours cannot follow to `d` (an edge shrinks to nothing or
+/// reverses, the result is not valid): the step build joins or cuts the face's own prism. `None` when that does not apply or
+/// does not build either (the caller reports the first error).
+fn step_fallback(body: &Body, ids: &[FaceId], dist: &[f64], fid: &str) -> Option<Body> {
+    if ids.len() != 1 || !matches!(body.face(ids[0]).surface, Surface::Plane { .. }) {
+        return None;
+    }
+    let all_flat = body.face_edges(ids[0]).into_iter().flat_map(|e| body.edge_faces(e)).all(|g| matches!(body.face(g).surface, Surface::Plane { .. }));
+    if !all_flat {
+        return None;
+    }
+    step_move(body, ids[0], dist[0], fid).ok()
 }

@@ -204,12 +204,18 @@ fn triples(b: &Body, eids: &[EdgeId], r: f64) -> Vec<Triple> {
 
 /// `Some(result)` when the selection holds a concave vertex of this kind and the staged build was tried.
 pub fn try_fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
+    use super::dispatch::{decline, BlendPath::ConcaveVertex};
     if edges.len() < 3 || EDGE_RADII.with(|c| c.borrow().is_some()) {
+        decline(ConcaveVertex, "fewer than three picks, or a radius per edge");
         return None;
     }
-    let eids: Vec<EdgeId> = edges.iter().map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect::<Option<_>>()?;
+    let Some(eids) = edges.iter().map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect::<Option<Vec<EdgeId>>>() else {
+        decline(ConcaveVertex, "a pick edge was not found");
+        return None;
+    };
     let ts = triples(b, &eids, r);
     if ts.is_empty() {
+        decline(ConcaveVertex, "no concave vertex of three picked fillets with a free-form edge");
         return None;
     }
     let res = staged(b, edges, &eids, &ts, r, feature, tol);
@@ -217,6 +223,7 @@ pub fn try_fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, feature: &
         Ok(x) => Some(Ok(x)),
         Err(e) => {
             dbg(&format!("concave vertex build failed: {} {:?}", e.code, e.detail));
+            decline(ConcaveVertex, "the staged build (corner blocks, free-form strips, rest) failed");
             None
         }
     }

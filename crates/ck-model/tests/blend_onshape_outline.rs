@@ -271,8 +271,11 @@ fn blob_outline_cvspline_through_tight_bends() {
 #[test]
 fn blob_outline_chamfer_and_bottom() {
     let b0 = regen_doc(&doc("spline", "")).0.expect("base");
-    for (name, chamfer, r, face) in [("chamfer 3.7 top", true, 3.7, "F2.C1"), ("round 3.7 bottom", false, 3.7, "F2.C0"), ("chamfer 3.7 bottom", true, 3.7, "F2.C0"), ("chamfer 10 top", true, 10.0, "F2.C1")] {
+    for (name, chamfer, r, face) in [("chamfer 3.7 top", true, 3.7, "F2.C1"), ("round 3.7 bottom", false, 3.7, "F2.C0"), ("chamfer 3.7 bottom", true, 3.7, "F2.C0"), ("chamfer 10 top", true, 10.0, "F2.C1"), ("chamfer 10 bottom", true, 10.0, "F2.C0")] {
         let o = build("spline", chamfer, r, face).unwrap_or_else(|e| panic!("{name}: refused {e:?}"));
+        let m = ck_tess::mesh::tessellate(&o).mesh;
+        let open = ck_check::tessellation::check_mesh(&o, &m.positions, &m.tri_face, &m.failed);
+        assert!(open.is_empty(), "{name}: built with an open display mesh: {:?}", open.iter().map(|i| i.detail.clone()).collect::<Vec<_>>());
         let issues = ck_check::validate(&o, 1e-6);
         eprintln!("{name}: builds, validate {} issues, removed {:.2}", issues.len(), vol(&b0) - vol(&o));
         assert!(issues.is_empty(), "{name}: invalid");
@@ -313,5 +316,21 @@ fn blob_outline_large_rounds() {
         let sw = swept_removal(&b0, "F2.C1", r, 0.3);
         eprintln!("large round {r}: builds, valid, removed {got:.1} vs swept estimate {sw:.1} ({:+.2}%)", 100.0 * (got - sw) / sw);
         assert!((got - sw).abs() <= 0.01 * sw, "round {r}: volume {got} vs {sw}");
+    }
+}
+
+/// Both rims of the blob in one feature: chamfers of 3.7 and 10 and a round of 3.7 build, validate and mesh closed.
+#[test]
+fn blob_outline_both_rims_build_and_mesh_closed() {
+    let b0 = regen_doc(&doc("spline", "")).0.expect("base");
+    let edges = [picks(&b0, "F2.C1"), picks(&b0, "F2.C0")].concat().join(",");
+    for (name, ty, key, s) in [("chamfer 3.7", "chamfer", "distance", 3.7), ("chamfer 10", "chamfer", "distance", 10.0), ("round 3.7", "fillet", "radius", 3.7)] {
+        let (out, errs) = regen_doc(&doc("spline", &format!(r#",{{"id":"F3","type":"{ty}","{key}":{s},"edges":[{edges}]}}"#)));
+        assert!(errs.is_empty(), "{name} both rims: {errs:?}");
+        let o = out.unwrap();
+        assert!(ck_check::validate(&o, 1e-6).is_empty(), "{name} both rims: invalid");
+        let m = ck_tess::mesh::tessellate(&o).mesh;
+        let open = ck_check::tessellation::check_mesh(&o, &m.positions, &m.tri_face, &m.failed);
+        assert!(open.is_empty(), "{name} both rims: open display mesh {:?}", open.iter().map(|i| i.detail.clone()).collect::<Vec<_>>());
     }
 }

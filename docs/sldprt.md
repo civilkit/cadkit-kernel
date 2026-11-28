@@ -138,6 +138,15 @@ the standard two / four coedge loop; when the two loops share no vertex azimuth 
 edge split points and the second pass splitting those edges for every face that uses them; planar faces order loops by signed
 area (outer first), others by extent; each shell's orientation is fixed by its signed volume (outer positive, cavities negative).
 
+A B-spline face closed in one parameter with no seam edge (a rounded wire, a blend round a closed rim) has its closing isoline moved
+into a gap of the face's non-wrapping loops, so that none of them straddles it (a straddling closed hole has a pcurve that leaves
+the surface's domain, and `Surface::BSpline` is not evaluated periodically). When exactly one loop wraps the closed parameter (the
+rim of the wire's end) it crosses the isoline wherever that is: it is split there in the second pass and starts at the isoline.
+Two wrapping loops get the seam edge as before. A part that now validates is still only accepted as a solid when its display mesh is
+closed and its volume agrees with the B-rep volume; the cable-hook class (a closed spline face with one wrapping rim and a row of
+closed holes along the seam) validates (no `EDGE_OFF_SURFACE`) but its face still meshes with a hole (`TESSELLATION_OPEN`, 2 percent
+volume difference): `ck-tess` does not yet close the boundary of a closed-spline strip with one wound loop plus holes.
+
 ## Results
 
 Run of `node tools/sldprt_check.mjs` over the 41 public sample parts (46 files in the spike set minus the private ones): 39 import, 33 are valid in the kernel, 32 of 37 volume comparisons match. Expected volume = the sldprt2step STEP when it imports valid, else SolidWorks' own STEP (`sw`), tolerance 1e-4 (1e-3 for spline-heavy parts). Notes: the SolidWorks STEP of the cone imports with half the volume in the kernel (the true value is pi r^2 h / 3 = 261.80, which this reader gives); on nist_ftc_06 and nist_ftc_10 this reader is closer to the volume stored in the file by SolidWorks (3.3247e6 and about 1.883e5 mm3) than sldprt2step; the `SW area diff` column compares with the area stored in the file (NIST parts only; the older pendulum parts carry stale mass properties). Timings include tessellation of the reply, on a loaded machine.
@@ -186,7 +195,7 @@ Run of `node tools/sldprt_check.mjs` over the 41 public sample parts (46 files i
 | pend_pole | 3 | 3392.92 | 2318.495 | ok | 15 | 3392.92 (s2s) | 0.0e+0 | - |
 | pend_table_mount | 56 | 52608.15 | 19282.96 | ok | 80 | 52608.15 (s2s) | 2.8e-16 | - |
 
-Not imported: none of the NIST parts (as of 2026-11-15 nist_ctc_02 and nist_ftc_07 both import and are valid; see the table row for nist_ctc_02). Invalid in the strict validator: the two loft parts, nist_ctc_05, nist_ftc_10, pend_bolt, pend_mount_table_sharft_holder (all EDGE_OFF_SURFACE on approximated carriers, deviations at most 1e-3 mm). Private test parts (not in the repo): three import and match sldprt2step; one file made only of surface bodies answers unsupported.body; one with a variable blend is refused (blend deviation above 0.05 mm).
+Not imported: none of the NIST parts (as of 2026-11-15 nist_ctc_02 and nist_ftc_07 both import and are valid; see the table row for nist_ctc_02). The rows marked INVALID EDGE_OFF_SURFACE in the table above (the two loft parts, nist_ctc_05, nist_ftc_10, pend_bolt, pend_mount_table_sharft_holder) were reported valid when re-measured on 26 Nov 2026 with `import_sldprt` + `validate(1e-6)` (the sample set is not in this checkout, so the table rows above are not regenerated and the claim is not re-checked against the current head; the file's tolerant edges carry their own edge tolerance, `build.rs::tolerant_edges`, and `ck-check` has a test that an edge tolerance widens acceptance for that edge only). Private test parts (not in the repo): three import and match sldprt2step; one file made only of surface bodies answers unsupported.body; one with a variable blend is refused (blend deviation above 0.05 mm).
 
 ## Gaps (what this reader does not do)
 

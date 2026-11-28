@@ -13,7 +13,23 @@ export interface KernelTransport {
   request(msg: Record<string, unknown>): Promise<KernelReply>;
 }
 
-export type RegenError = [featureId: string, err: { code: string; params: Record<string, unknown> }];
+/**
+ * The params of a kernel error or warning. `detail` / `hint` are developer and agent text; `cause`, `action`,
+ * `values`, `severity`, `where` and `fields` are the user-facing fields (additive: absent on a code the kernel
+ * has no text for yet). Everything else is code-specific (`maxSize`, `faces`, ...).
+ */
+export type ErrorParams = Record<string, unknown> & {
+  cause?: string;
+  action?: string;
+  values?: Record<string, { v: number; unit?: string }>;
+  severity?: 'error' | 'warning' | 'info';
+  where?: string[];
+  fields?: string[];
+  detail?: string;
+  hint?: string;
+};
+
+export type RegenError = [featureId: string, err: { code: string; params: ErrorParams }];
 
 export interface ValidateIssue {
   code: string;
@@ -31,11 +47,29 @@ export interface CheckResultItem {
   detail?: string;
 }
 
+/** The user-facing text of an error, as the kernel sends it (`params.cause`, `params.action`, ...). */
+export interface UserMessage {
+  /** One plain sentence: what is wrong. */
+  cause: string;
+  /** What to do, fitted to the case; absent for a warning or info with no honest action. */
+  action?: string;
+  severity: 'error' | 'warning' | 'info';
+  /** Numbers for the UI: `{max: {v: 4.2, unit: 'mm'}}`. */
+  values?: Record<string, { v: number; unit?: string }>;
+  /** Entity ids to highlight; never printed. */
+  where?: string[];
+  /** Editor fields to focus. */
+  fields?: string[];
+}
+
 export interface RepairHint {
   /** feature id, or '' when the problem is not feature-attributed (check/trap) */
   feature: string;
   code: string;
+  /** Developer / agent text (the `FIX` table below). Not for people: it names ids, keys and parameters. */
   hint: string;
+  /** The user text from the kernel registry, when the kernel sent one. */
+  user?: UserMessage;
 }
 
 export interface VerifyReport {
@@ -53,10 +87,16 @@ export interface VerifyOpts {
   tol?: number;
   /** check expectations; default [{kind:'valid'}] (validator must be clean) */
   expect?: Array<Record<string, unknown>>;
+  /** The regen reply of exactly this document on this tag, when the caller already holds it and knows the kernel's tag state
+   *  is still that document: verify then skips its own regen request. */
+  regenned?: { errors: RegenError[]; body: { empty?: boolean } | null };
 }
 
-/** Fix guidance per error/issue code. Sources: features field table, ADR 0003. */
-const FIX: Record<string, (feature: string, params: Record<string, unknown>) => string> = {
+/**
+ * Fix guidance per error/issue code, written for the LLM agent (it names ids, JSON keys and parameters). It is
+ * NOT user text: people get the kernel's `cause` / `action` (see `userMessage`). Sources: features field table, ADR 0003.
+ */
+const AGENT_HINT: Record<string, (feature: string, params: Record<string, unknown>) => string> = {
   missingSketch: (f) => `${f}.sketch names a sketch id that does not exist — point it at an existing sketch feature`,
   missingAxis: (f) => `${f}.axis is missing — pass a sketch line entity id (the builder defaults to the sketch's first line)`,
   missingReference: (f) => `${f} references geometry that no longer exists — re-pick the face/edge by name (resolve) and update the ref`,
@@ -88,6 +128,8 @@ const FIX: Record<string, (feature: string, params: Record<string, unknown>) => 
   holeInvalid: (f) => `${f}: hole parameters invalid — check diameter/depth against the stock`,
   holeEndFace: (f, p) =>
     `${f}: ${typeof p.detail === 'string' ? p.detail : 'the hole cannot end at that face'} — ${typeof p.hint === 'string' && p.hint ? p.hint : 'pick a flat face across the hole direction that the hole drills towards, or use end blind with a depth'}`,
+  holePointOffFace: (f, p) =>
+    `${f}: the hole's point is not on the face — ${typeof p.hint === 'string' && p.hint ? p.hint : 'move it onto the face'}`,
   ribNeedsOpenSketch: (f) => `${f}: rib profile must be an open chain — open the sketch profile`,
   ribNoContact: (f) => `${f}: rib does not touch the body — extend the profile to contact`,
   knitNotClosed: (f) => `${f}: sheets do not close — close the gap or relax the tolerance`,
@@ -124,14 +166,39 @@ const FIX: Record<string, (feature: string, params: Record<string, unknown>) => 
   referenceLost: (f) => `${f}: a referenced entity is gone after an edit — pick a replacement ref`,
 };
 
-export function hintFor(feature: string, code: string, params: Record<string, unknown>): RepairHint {
-  const fix = FIX[code];
-  return { feature, code, hint: fix ? fix(feature, params) : `${feature || 'part'}: error ${code}${Object.keys(params).length ? ` ${JSON.stringify(params)}` : ''} — see the features field table` };
+/** The user text the kernel sent with an error or warning, or undefined for a code the kernel has no text for yet. */
+export function userMessage(params: Record<string, unknown>): UserMessage | undefined {
+  const cause = params.cause;
+  if (typeof cause !== 'string' || !cause) return undefined;
+  const sev = params.severity;
+  return {
+    cause,
+    ...(typeof params.action === 'string' && params.action ? { action: params.action } : {}),
+    severity: sev === 'warning' || sev === 'info' ? sev : 'error',
+    ...(params.values && typeof params.values === 'object' ? { values: params.values as UserMessage['values'] } : {}),
+    ...(Array.isArray(params.where) ? { where: params.where.filter((x): x is string => typeof x === 'string') } : {}),
+    ...(Array.isArray(params.fields) ? { fields: params.fields.filter((x): x is string => typeof x === 'string') } : {}),
+  };
 }
+
+/** The agent text for an error (the `hint` of a repair hint), with the user text beside it when the kernel sent one. */
+export function agentHint(feature: string, code: string, params: Record<string, unknown>): RepairHint {
+  const fix = AGENT_HINT[code];
+  const user = userMessage(params);
+  return {
+    feature,
+    code,
+    hint: fix ? fix(feature, params) : `${feature || 'part'}: error ${code}${Object.keys(params).length ? ` ${JSON.stringify(params)}` : ''} — see the features field table`,
+    ...(user ? { user } : {}),
+  };
+}
+
+/** Same as `agentHint` (kept for the callers that use the old name). */
+export const hintFor = agentHint;
 
 /** Every coded fix, sampled for display (powers the authoring guide). */
 export function listFixes(): Array<{ code: string; sample: string }> {
-  return Object.keys(FIX).map((code) => ({ code, sample: FIX[code]('Fn', {}) }));
+  return Object.keys(AGENT_HINT).map((code) => ({ code, sample: AGENT_HINT[code]('Fn', {}) }));
 }
 
 /** Face/edge entity name -> owning feature id (F2.C0 -> F2, P.C0 -> P), else the raw name. */
@@ -158,16 +225,22 @@ export async function verify(
     hints: [{ feature: '', code, hint }],
   });
 
-  let r: KernelReply;
-  try {
-    r = await kernel.request({ type: 'regen', tag, part });
-  } catch (e) {
-    return fail('trap', `regen threw: ${String((e as Error).message ?? e)}`);
+  let errors: RegenError[];
+  let body: { empty?: boolean } | null;
+  if (opts.regenned) {
+    ({ errors, body } = opts.regenned);
+  } else {
+    let r: KernelReply;
+    try {
+      r = await kernel.request({ type: 'regen', tag, part });
+    } catch (e) {
+      return fail('trap', `regen threw: ${String((e as Error).message ?? e)}`);
+    }
+    if (r.trap) return fail('trap', `regen trapped: ${r.trap}`);
+    if (!r.ok) return fail('regenFailed', `regen errored: ${r.error ?? 'unknown'}`);
+    errors = ((r.result as { errors?: RegenError[] }).errors ?? []) as RegenError[];
+    body = (r.result as { body?: { empty?: boolean } | null }).body ?? null;
   }
-  if (r.trap) return fail('trap', `regen trapped: ${r.trap}`);
-  if (!r.ok) return fail('regenFailed', `regen errored: ${r.error ?? 'unknown'}`);
-  const errors = ((r.result as { errors?: RegenError[] }).errors ?? []) as RegenError[];
-  const body = (r.result as { body?: { empty?: boolean } | null }).body ?? null;
   // No body means nothing to check: never report "done" on an empty part.
   const noBody = !body || body.empty === true;
   if (noBody) hints.push({ feature: '', code: 'noBody', hint: 'regen produced no body — the document is empty or every solid feature failed: add or fix a solid feature' });

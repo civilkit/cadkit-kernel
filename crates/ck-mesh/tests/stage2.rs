@@ -109,3 +109,30 @@ fn capsule_end() {
     let k = convert(src, 1.0);
     check(&k, r#"{"cylinder":1,"plane":1,"sphere":1}"#, 5e-3);
 }
+
+/// A disc whose top outer edge is rounded (quarter arc, radius 6): the round along the circular edge is a torus.
+fn rounded_disc(rad: f64) -> String {
+    let (x0, h) = (20.0, 12.0);
+    format!(
+        r#"{{"type":"sketch","id":"S","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"p0","x":0,"y":0}},{{"id":"p1","x":{x0},"y":0}},{{"id":"p2","x":{x0},"y":{y2}}},{{"id":"c","x":{cx},"y":{y2}}},{{"id":"p3","x":{cx},"y":{h}}},{{"id":"p4","x":0,"y":{h}}},{{"id":"a1","x":0,"y":-100}},{{"id":"a2","x":0,"y":100}}],"entities":[{{"id":"e0","type":"line","p1":"p0","p2":"p1"}},{{"id":"e1","type":"line","p1":"p1","p2":"p2"}},{{"id":"e2","type":"arc","c":"c","p1":"p2","p2":"p3"}},{{"id":"e3","type":"line","p1":"p3","p2":"p4"}},{{"id":"e4","type":"line","p1":"p4","p2":"p0"}},{{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}}],"constraints":[]}},{{"type":"revolve","id":"R","op":"add","sketch":"S","axis":"ax","angle":360}}"#,
+        y2 = h - rad,
+        cx = x0 - rad
+    )
+}
+
+#[test]
+fn rounded_disc_torus() {
+    let k = convert(&rounded_disc(6.0), 1.0);
+    check(&k, r#"{"cylinder":1,"plane":2,"torus":1}"#, 5e-3);
+}
+
+/// A boss on a disc with a concave fillet at its foot (radius 4): the fillet is a concave torus between the disc top and the boss.
+pub fn boss_with_foot_fillet() -> String {
+    r#"{"type":"sketch","id":"S","plane":{"kind":"std","id":"front"},"points":[{"id":"p0","x":0,"y":0},{"id":"p1","x":30,"y":0},{"id":"p2","x":30,"y":5},{"id":"p3","x":24,"y":5},{"id":"c","x":24,"y":9},{"id":"p4","x":20,"y":9},{"id":"p5","x":20,"y":15},{"id":"p6","x":0,"y":15},{"id":"a1","x":0,"y":-100},{"id":"a2","x":0,"y":100}],"entities":[{"id":"e0","type":"line","p1":"p0","p2":"p1"},{"id":"e1","type":"line","p1":"p1","p2":"p2"},{"id":"e2","type":"line","p1":"p2","p2":"p3"},{"id":"e3","type":"arc","c":"c","p1":"p4","p2":"p3"},{"id":"e4","type":"line","p1":"p4","p2":"p5"},{"id":"e5","type":"line","p1":"p5","p2":"p6"},{"id":"e6","type":"line","p1":"p6","p2":"p0"},{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}],"constraints":[]},{"type":"revolve","id":"R","op":"add","sketch":"S","axis":"ax","angle":360}"#.to_string()
+}
+
+#[test]
+fn boss_foot_concave_torus() {
+    let k = convert(&boss_with_foot_fillet(), 1.0);
+    check(&k, r#"{"cylinder":2,"plane":3,"torus":1}"#, 5e-3);
+}

@@ -612,7 +612,7 @@ pub fn exec_extrude_ex(state: &RegenState, f: &Feature, body: Option<&Body>, ext
             End::Mid => ExtrudeOpts::mid(depth),
             // upToNext with a body: a `through` tool, trimmed by the caller
             // (`Brep::up_to_next`); without one: nothingToCut (oracle).
-            End::UpToNext if !has_body => return Err(FeatureError::new(codes::NOTHING_TO_CUT)),
+            End::UpToNext if !has_body => return Err(crate::messages::no_body()),
             End::Through | End::ThroughBoth | End::UpToNext => {
                 let l = body.map_or(THROUGH_EMPTY, |b| through_len(sk.frame.o, b));
                 match end {
@@ -658,7 +658,7 @@ pub fn exec_extrude_ex(state: &RegenState, f: &Feature, body: Option<&Body>, ext
         }
     };
     if combine == Combine::Cut && !has_body {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     // `endScale`: the profile scales linearly to this factor at the far end (see `ck_ops::scaled_extrude`)
     let end_scale = state.num(f, "endScale", 1.0)?;
@@ -811,7 +811,7 @@ fn json_pt(j: &Json) -> Option<Vec3> {
     Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))
 }
 
-fn strip_region(n: &ck_topo::body::FaceName) -> String {
+pub(super) fn strip_region(n: &ck_topo::body::FaceName) -> String {
     let mut m = n.clone();
     m.region = None;
     m.id()
@@ -1029,7 +1029,7 @@ pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<T
     }
     let combine = Combine::of(*op);
     if combine == Combine::Cut && !has_body {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let mut a = angle.to_radians();
     if a.abs() >= TAU {
@@ -1059,6 +1059,13 @@ pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<T
     // that is not inside out). A profile on one side is revolved as it always was.
     let (near, far) = super::surface_extrude::split_by_axis_side(&profile, o, d);
     if !far.regions.is_empty() && !near.regions.is_empty() {
+        // Both sets sweep the same ring about the axis, so a near and a far region whose radial and axial ranges overlap would
+        // be counted twice in the appended body: refuse that instead of returning a wrong volume.
+        if let Some((a, b)) = super::surface_extrude::overlapping_sides(&near, &far, o, d) {
+            return Err(FeatureError::new("revolveSidesOverlap")
+                .with("regions", Json::Str(format!("{a} and {b}")))
+                .with("hint", Json::Str("move the regions on the two sides of the axis so that they do not share a radius and a height along the axis, or revolve them in two features".into())));
+        }
         let mut body = revolve(&f.id, &near, o, d, a0, a1).map_err(topo_err)?;
         body.append(&revolve(&f.id, &far, o, -d, -a1, -a0).map_err(topo_err)?);
         return Ok(Tool { body, combine, recipe: None });
@@ -1083,7 +1090,7 @@ pub fn exec_box(state: &RegenState, f: &Feature, has_body: bool) -> Result<Tool,
     }
     let combine = Combine::of(*op);
     if combine == Combine::Cut && !has_body {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let frame = ck_core::linalg::Frame { o: Vec3::new(c.x, c.y, c.z - size.z / 2.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
     let (hx, hy) = (size.x / 2.0, size.y / 2.0);
@@ -1107,7 +1114,7 @@ pub fn exec_sphere(state: &RegenState, f: &Feature, has_body: bool) -> Result<To
     }
     let combine = Combine::of(*op);
     if combine == Combine::Cut && !has_body {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let frame = ck_core::linalg::Frame { o: c, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
     let half = ProfileLoop::new(vec![

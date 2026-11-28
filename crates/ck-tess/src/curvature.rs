@@ -177,6 +177,9 @@ fn spline_params(curve: &Curve, t0: f64, t1: f64, tol: &Tol) -> Vec<f64> {
 /// deviation from the curve is the largest fine-sample sag; half the tolerance keeps it well inside the old bound).
 const MERGE_SAG: f64 = 0.5;
 
+/// Most fine samples one merged run of [`coalesce`] may span.
+const MAX_RUN: usize = 256;
+
 /// Thins a fine, tolerance-satisfying sample list (an interpolated intersection curve carries a knot every fraction of
 /// a millimetre, and one sample per knot span is far finer than the tolerance needs): greedily extends each run of
 /// samples while every dropped sample stays within `MERGE_SAG · chord` of the run's chord and the end tangents turn by
@@ -199,6 +202,12 @@ fn coalesce(c: &Curve, fine: Vec<f64>, tol: &Tol) -> Vec<f64> {
             if ders[i].angle(ders[j]) > tol.angle {
                 break;
             }
+            // (a run is bounded: the check below visits every sample of the run for each extension, so an unbounded run over a
+            // very dense, nearly straight sample list - the edge of a round over a tight bend carries thousands of knots - is
+            // quadratic, tens of seconds; a long straight stretch keeps one sample per MAX_RUN fine ones)
+            if j - i > MAX_RUN {
+                break;
+            }
             let ok = (i + 1..j).all(|k| point_line_dist(pts[k], pts[i], pts[j]) <= lim);
             if !ok {
                 break;
@@ -218,7 +227,11 @@ fn spline_refine(c: &Curve, a: f64, b: f64, tol: &Tol, depth: u32, out: &mut Vec
     let pm = c.eval(m);
     let sag = point_line_dist(pm, pa, pb);
     let ang = c.deriv(a).angle(c.deriv(b));
-    if depth < UV_DEPTH && (sag > tol.chord || ang > tol.angle) {
+    // (a stretch shorter than a quarter of the chord tolerance is not split again for its angle: a kink where the curve's tangent
+    // jumps - the contact curve of a blend over a trimmed swallowtail has dozens - never turns less than the angle tolerance however
+    // finely it is cut, and was cut to the full depth: 131 000 samples on one edge of a 190 mm part, minutes to mesh)
+    let short = pa.dist(pb) <= 0.25 * tol.chord;
+    if depth < UV_DEPTH && (sag > tol.chord || (ang > tol.angle && !short)) {
         spline_refine(c, a, m, tol, depth + 1, out);
         spline_refine(c, m, b, tol, depth + 1, out);
     } else {
@@ -400,6 +413,21 @@ pub fn periodic_cut(vals: &[f64], p: f64) -> Option<f64> {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    /// A very dense sample list of a straight curve is thinned in linear time, to one sample per `MAX_RUN` (it was quadratic: seconds
+    /// to tens of seconds for the edge of a round over a tight bend, which carries thousands of knots).
+    #[test]
+    fn coalesce_of_a_dense_straight_list_is_bounded() {
+        let c = Curve::Line { o: Vec3::new(0.0, 0.0, 0.0), d: Vec3::new(1.0, 0.0, 0.0) };
+        let n = 60_000usize;
+        let fine: Vec<f64> = (0..=n).map(|i| i as f64 * 0.001).collect();
+        let tol = Tol { chord: 0.01, angle: 0.5 };
+        let t = std::time::Instant::now();
+        let out = coalesce(&c, fine.clone(), &tol);
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+        assert_eq!((out[0], *out.last().unwrap()), (fine[0], fine[n]));
+        assert!(out.len() <= n / MAX_RUN + 2 && out.len() >= n / MAX_RUN, "{}", out.len());
+    }
 
     fn cyl_tol(r: f64, h: f64) -> Tol {
         // extruded cylinder bbox: 2r x h x 2r

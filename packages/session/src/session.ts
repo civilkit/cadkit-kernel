@@ -7,8 +7,8 @@ import { emptyPart, FEATURE_TYPES, type PartDoc } from '../../part-model/src/ind
 import { hintFor, verify, type CheckResultItem, type KernelTransport, type RegenError, type VerifyReport } from '../../driver/src/verify.js';
 import type { F3dFeaturesResult } from '../../kernel-client/src/f3d-decoder.js';
 import {
-  angles, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importF3dLazy, importSat, importSkp, importSldprt, importStep, massProps, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
-  type CheckReport, type DescribeItem, type ExportMeshOpts, type ExportMeshReport, type HealReport, type ImportReport, type MeshDecimateOpts, type MeshDecimateResult, type MeshInput, type MeshToSolidOpts, type SkpUp, type MassReport, type ProbeReport,
+  angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importStep, massProps, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
+  type BlendOptionsReport, type BrepImportReport, type CheckReport, type DescribeItem, type ExportMeshOpts, type ExportMeshReport, type HealReport, type ImportReport, type MeshDecimateOpts, type MeshDecimateResult, type MeshInput, type MeshToSolidOpts, type SkpUp, type MassReport, type ProbeReport,
   type AnglesReport, type ClearanceReport, type ClosestPointReport, type DistanceReport, type HausdorffReport, type MaxDistanceReport, type MeasureEntity,
   type SolvePosesReport, type SweepReport,
   type ExtremaReport, type SymmetryReport, type ThicknessAtReport, type ThicknessReport,
@@ -431,6 +431,8 @@ export class Session {
    *  that document (any other regen on the tag drops it). Everything a viewer asks about the committed document after an
    *  edit (body, surfaces, markers, status, mass) is answered from it instead of asking the kernel again. */
   private memoMain: { key: string; res: RegenRes } | null = null;
+  /** The last clean (ok, no hints) verify report, valid only while `memoMain` still holds the very reply it was made from. */
+  private verifyMemo: { res: RegenRes; expect: string; report: VerifyReport } | null = null;
   private massMemo: { key: string; val: { volume: number | null; solids: number } } | null = null;
   /** The reply of the last plain preview: committing the same ops asks the kernel only to move its tag (`noView`). */
   private memoPreview: { key: string; res: RegenRes } | null = null;
@@ -451,6 +453,9 @@ export class Session {
         if (k !== 'request' || typeof v !== 'function') return v;
         return (msg: Record<string, unknown>) => {
           if (msg?.type !== 'refDiff') { this.activity++; this.lastActive = Date.now(); }
+          // a regen on this tag that did not come through Session.regen (a viewer asking the kernel directly) moves the tag's
+          // state: the kept reply no longer describes it (Session.regen re-sets the memo after its own request)
+          if (msg?.type === 'regen' && msg.tag === this.tag) { this.memoMain = null; this.massMemo = null; this.verifyMemo = null; }
           return (v as (m: Record<string, unknown>) => Promise<unknown>).call(t, msg);
         };
       },
@@ -497,7 +502,7 @@ export class Session {
     const mainPlain = tag === this.tag && !opts;
     const key = mainPlain ? JSON.stringify(doc) : '';
     if (mainPlain && this.memoMain?.key === key) return this.memoMain.res;
-    if (tag === this.tag) { this.memoMain = null; this.massMemo = null; }   // the kernel's state of the tag is about to change
+    if (tag === this.tag) { this.memoMain = null; this.massMemo = null; this.verifyMemo = null; }   // the kernel's state of the tag is about to change
     const r = await this.kernel.request({ type: 'regen', tag, part: doc, ...(opts ? { opts } : {}) });
     if (r.trap || !r.ok || !r.result) throw new Error(r.trap ?? (typeof r.error === 'string' ? r.error : 'regen failed'));
     const res = r.result as {
@@ -532,6 +537,7 @@ export class Session {
   forgetReplies(): void {
     this.memoMain = null;
     this.massMemo = null;
+    this.verifyMemo = null;
     this.memoPreview = null;
   }
 
@@ -710,7 +716,7 @@ export class Session {
       const pv = this.memoPreview;
       if (pv && pv.key === key && pv.res.errors.length === 0) {
         // the user is committing what the last preview showed: the kernel only has to adopt the document on its tag
-        this.memoMain = null; this.massMemo = null;
+        this.memoMain = null; this.massMemo = null; this.verifyMemo = null;
         const r = await this.kernel.request({ type: 'regen', tag: this.tag, part: candidate, opts: { noView: true } });
         if (r.trap || !r.ok || !r.result) throw new Error(r.trap ?? (typeof r.error === 'string' ? r.error : 'regen failed'));
         const errors = ((r.result as { errors?: RegenError[] }).errors ?? []) as RegenError[];
@@ -873,8 +879,21 @@ export class Session {
     return { records: popped.map((p) => p.record), resynced };
   }
 
-  verify(expect?: Array<Record<string, unknown>>): Promise<VerifyReport> {
-    return verify(this.kernel, this.doc, { tag: this.tag, expect });
+  async verify(expect?: Array<Record<string, unknown>>): Promise<VerifyReport> {
+    // The regen is the document's plain regen on this tag: answered from the kept reply when the kernel's tag still holds
+    // this exact document (any edit, undo, redo, setExpect or foreign regen on the tag has dropped it). Validate and check
+    // always go to the kernel. A failing regen (trap) falls back to verify's own request, which reports it.
+    let regenned: RegenRes | undefined;
+    try { regenned = await this.regen(this.doc); } catch { regenned = undefined; }
+    const ex = JSON.stringify(expect ?? null);
+    const vm = this.verifyMemo;
+    // a clean report of this exact kernel state and expectation: validate and check are functions of the tag's body only
+    // (only clean reports in which validate and check both answered are kept, so a validate that ran out of its time budget is never replayed; the memo is dropped wherever the kept regen is, so it never holds a stale reply)
+    if (regenned && vm && vm.res === regenned && this.memoMain?.res === regenned && vm.expect === ex) return { ...vm.report, ms: 0 };
+    const report = await verify(this.kernel, this.doc, { tag: this.tag, expect, regenned });
+    // kept only if nothing moved the tag while validate / check ran
+    if (regenned && report.ok && report.hints.length === 0 && report.validate && report.check && this.memoMain?.res === regenned) this.verifyMemo = { res: regenned, expect: ex, report };
+    return report;
   }
 
   /** Save the document as name.ckpart plus the edit log as name.edits.json. */
@@ -1021,6 +1040,11 @@ export class Session {
     return thickness(this.kernel, q, { tag: this.tag });
   }
 
+  /** Which round and chamfer options the picked edges take, each refusal with a plain reason (see `blendOptions`). */
+  blendOptions(picks: { faces: string[]; at?: number[] }[], q?: { kind?: 'fillet' | 'chamfer' }): Promise<BlendOptionsReport> {
+    return blendOptions(this.kernel, picks, q, { tag: this.tag });
+  }
+
   thicknessAt(q: { point: number[] } | { face: string; samples?: number }): Promise<ThicknessAtReport> {
     return thicknessAt(this.kernel, q, { tag: this.tag });
   }
@@ -1061,6 +1085,14 @@ export class Session {
 
   importStep(data: string, name?: string): Promise<ImportReport> {
     return importStep(this.kernel, data, { name });
+  }
+
+  /**
+   * A FreeCAD document's stored shape: `data` is OCCT BRep text (a `.brp` member of the FCStd). The reply's `import.sourceIndex` numbers
+   * faces and edges as FreeCAD does (`Face5` = the face with `index` 5, id `I<part>.F5`).
+   */
+  importBrep(data: string, name?: string): Promise<BrepImportReport> {
+    return importBrep(this.kernel, data, { name });
   }
 
   /** A SolidWorks .SLDPRT part: `data` is the file bytes as base64. */

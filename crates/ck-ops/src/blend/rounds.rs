@@ -8,24 +8,41 @@ use super::{analytic::*, apply::*, chain::*, diag::*, ends::*, find::*, layout::
 
 /// Shared fillet / chamfer driver (see [`fillet`]).
 pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Result<Body, BlendError> {
+    let _scope = super::dispatch::begin();
+    let r = blend_edges_paths(b, edges, spec, feature, tol);
+    super::dispatch::finish(r.is_ok());
+    r
+}
+
+/// The dispatch proper: the builders are tried in this order, and each that declines records why (`dispatch.rs`).
+fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Result<Body, BlendError> {
+    use super::dispatch::{chosen, decline, BlendPath};
     // prototype: a concave vertical edge that ends against a rim fillet, built in place (CK_BLEND_INPLACE=1)
     if super::inplace::enabled() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
-        if let Some(res) = super::inplace::try_pick(b, edges, spec.size(), feature) {
-            let res = res.and_then(|out| super::validity::check(b, out, edges, spec, tol));
-            if res.is_ok() {
-                return res;
+        match super::inplace::try_pick(b, edges, spec.size(), feature) {
+            Some(res) => {
+                let res = res.and_then(|out| super::validity::check(b, out, edges, spec, tol));
+                if res.is_ok() {
+                    chosen(BlendPath::Inplace);
+                    return res;
+                }
+                decline(BlendPath::Inplace, "its build was refused or failed the validity gate");
             }
+            None => decline(BlendPath::Inplace, "not a single concave edge ending under a rim fillet"),
         }
     }
     // the rim of an extruded smooth closed free-form profile: built in place (spline_rim.rs)
     if let Some(res) = super::spline_rim::try_rim(b, edges, spec, feature, tol) {
+        chosen(BlendPath::SplineRim);
         return res;
     }
     // a fillet on a procedural (sweep or blend) face is made on its B-spline, so that the guard judges the result against it too
     if matches!(spec, Spec::Fillet(..)) {
         if let Some(c) = super::freeform::procedural_to_bspline(b, edges) {
+            chosen(BlendPath::ProceduralRetry);
             return blend_edges(&c, edges, spec, feature, tol);
         }
+        decline(BlendPath::ProceduralRetry, "no pick lies on a procedural (sweep or blend) face");
     }
     // a plane-plane-cylinder corner whose patch does not fit at this radius is refused up front, in every pick order, with its
     // reason: a retry (the free-form strip for the vertical edge) would otherwise build the same selection as a mitre in some orders
@@ -90,6 +107,7 @@ pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, featu
     // a selection with wall lines the analytic builder refused: the free-form strips, as before that builder took them
     if first.is_err() && edges.iter().any(|(fa, fb, at)| find_edge(b, fa, fb, *at).is_some_and(|e| super::freeform::needs_freeform(b, e) && super::torus_corner::analytic_wall_edge(b, e))) {
         if let Ok(x) = super::torus_corner::free_walls(attempt) {
+            chosen(BlendPath::FreeWalls);
             return Ok(x);
         }
     }
@@ -104,11 +122,13 @@ pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, featu
         let radii = EDGE_RADII.with(|c| c.borrow().clone()).filter(|v| v.len() == edges.len()).unwrap_or_else(|| vec![spec.size(); edges.len()]);
         if edges.len() == 2 {
             if let Some(Ok(out)) = super::cross::try_crossing(b, edges, [radii[0], radii[1]], feature, tol) {
+                chosen(BlendPath::CrossPair);
                 return Ok(out);
             }
         }
         // several walls at once (cross_multi.rs)
         if let Some(Ok(out)) = super::cross_multi::try_crossing_multi(b, edges, &radii, feature, tol) {
+            chosen(BlendPath::CrossMulti);
             return Ok(out);
         }
     }
@@ -226,6 +246,7 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
     if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && !has_partial_offsets() {
         // a concave vertex of three equal fillets with a free-form edge: staged build with a sphere patch
         if let Some(Ok(done)) = super::concave_vertex::try_fillet(b, edges, r, feature, tol) {
+            super::dispatch::chosen(super::dispatch::BlendPath::ConcaveVertex);
             return Ok(done);
         }
     }
@@ -238,9 +259,12 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
             ));
         }
         if free {
+            super::dispatch::chosen(super::dispatch::BlendPath::Freeform);
             return super::freeform::fillet_freeform(b, edges, r, feature, tol);
         }
+        super::dispatch::decline(super::dispatch::BlendPath::Freeform, "every pick is a line or circle between analytic faces");
     }
+    super::dispatch::chosen(super::dispatch::BlendPath::Analytic);
     // a circle split in arcs by a seam (a lofted cone's rim is two arcs on one surface) is one smooth edge: selecting
     // one arc selects the whole ring, so the blend runs all the way round instead of stopping at the seam vertex
     let expanded;

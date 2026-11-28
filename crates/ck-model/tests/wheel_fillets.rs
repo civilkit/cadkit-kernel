@@ -2,11 +2,9 @@
 //! from radius 50 to 55 (30 deep), the three extrudes fused in that order and then filleted.
 //!
 //! * `wheel_plates_r5_then_r10_vertical.json`: R5 where the plate tops meet the rim, then R10 on the eight vertical
-//!   concave edges (plate side with hub, plate side with rim). The R10 step is refused with `blendUnsupported`
-//!   ("concave chain end is not on a planar face", and a hint that names the earlier round): the four rim-side edges run
-//!   up to y = 10 where the torus of the R5 blend ends them, and no corner patch joins a concave round to another
-//!   round (issue 35, see the tests at the end for what builds and what is refused). The other order (R10 first, then the R5 on the
-//!   plate-top arcs) builds.
+//!   concave edges (plate side with hub, plate side with rim). The four rim-side edges run up to y = 10 where the torus of
+//!   the R5 blend ends them; the R10 follows the faces up to the plate top the torus rises from and is cut off flush
+//!   with it there (issue 35), so it builds. The other order (R10 first, then the R5 on the plate-top arcs) builds too.
 //! * `wheel_plates_r10_hub_edge.json`: R10 on the arcs where the plate tops meet the hub, which stands 1 mm above the
 //!   plates (radius larger than the face it rolls over). It builds as a pair of tori over the hub's top edge.
 use ck_model::features::Brep;
@@ -180,29 +178,30 @@ fn r10_on_the_hub_side_vertical_edges_after_r5_builds() {
     assert!((got - want).abs() < 2e-3 * want, "added {got}, rolling-ball sections give {want}");
 }
 
-/// Issue 35: the rim-side vertical edges run up to the torus of the R5 and end on it. That is refused with its reason and a
-/// hint naming the earlier round, whichever of the selections it is in, and at any radius of either round (a corner of two
-/// rounds is not built); the part keeps the R5 result, valid.
+/// Issue 35: the rim-side vertical edges run up to the torus of the R5. The round follows the faces up to the plate top the
+/// torus rises from and is cut off flush with it there: it builds, valid, whichever of the selections it is in and at any
+/// radius of either round, and adds the rolling-ball section of every edge (planar plane / hub or rim corner areas) over the
+/// plate's depth, as the plain wheel does.
 #[test]
-fn r10_on_the_vertical_edges_after_r5_is_refused_with_the_reason() {
+fn r10_on_the_vertical_edges_after_r5_builds_with_the_ball_sections() {
     let r5_only = build_doc(&doc(&[r5(5.0)]));
     assert!(r5_only.errors.is_empty(), "{:?}", r5_only.errors);
-    for (what, round5, f) in [
-        ("all eight, R10", 5.0, vertical(true, true, 10.0)),
-        ("rim side, R10", 5.0, vertical(false, true, 10.0)),
-        ("all eight, R3", 5.0, vertical(true, true, 3.0)),
-        ("all eight, R10 after R2", 2.0, vertical(true, true, 10.0)),
+    for (what, round5, hub, rim, rad) in [
+        ("all eight, R10", 5.0, true, true, 10.0),
+        ("rim side, R10", 5.0, false, true, 10.0),
+        ("all eight, R3", 5.0, true, true, 3.0),
+        ("all eight, R10 after R2", 2.0, true, true, 10.0),
     ] {
-        let b = build_doc(&doc(&[r5(round5), f]));
-        assert_eq!(b.errors.len(), 1, "{what}: {:?}", b.errors);
-        let e = &b.errors[0];
-        assert!(e.starts_with("F8: blendUnsupported"), "{what}: {e}");
-        assert!(e.contains("concave chain end is not on a planar face"), "{what}: {e}");
-        assert!(e.contains("on the torus of an earlier round"), "{what}: {e}");
-        assert!(e.contains("Leave the edges that run into the earlier round out of this selection"), "{what}: {e}");
-        assert_sound(&b.body, what);
         let kept = build_doc(&doc(&[r5(round5)]));
-        assert!((volume(&b.body) - volume(&kept.body)).abs() < 1e-9, "{what}: the refused fillet changed the part");
+        let b = build_doc(&doc(&[r5(round5), vertical(hub, rim, rad)]));
+        assert!(b.errors.is_empty(), "{what}: {:?}", b.errors);
+        assert_sound(&b.body, what);
+        let want = 4.0 * PLATE * (if hub { hub_section(7.5, rad) } else { 0.0 } + if rim { rim_section(50.0, rad) } else { 0.0 });
+        let got = volume(&b.body) - volume(&kept.body);
+        assert!((got - want).abs() < 2e-3 * want, "{what}: added {got}, rolling-ball sections give {want}");
+        // (nothing outside the rim: the round is thicker than the rim wall is)
+        let (lo, hi) = b.body.bbox();
+        assert!(hi.x.max(hi.z).max(-lo.x).max(-lo.z) < 55.0 + 1e-6, "{what}: material outside the rim: bbox {lo:?} {hi:?}");
     }
     assert!(volume(&r5_only.body) > 0.0);
 }

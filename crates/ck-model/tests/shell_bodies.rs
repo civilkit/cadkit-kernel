@@ -124,6 +124,7 @@ fn shell_opened_at_a_curved_face_is_refused() {
     let (errors, _, valid) = shell_body(fixture!("cone_side_wall_opened"));
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].starts_with("S:") && errors[0].contains("shellUnsupported"), "{errors:?}");
+    assert!(errors[0].contains("separate pieces"), "the refusal names the cause: {errors:?}");
     assert!(valid, "the body before the shell stays valid");
 }
 
@@ -140,4 +141,18 @@ fn shell_opened_at_the_wall_of_a_through_hole() {
 fn shell_of_a_hemisphere_opened_at_the_flat_face() {
     let expect = 2.0 / 3.0 * std::f64::consts::PI * (15.0f64.powi(3) - 13.0f64.powi(3));
     passes(fixture!("halfsphere_flat_opened"), expect);
+}
+
+/// Issue 68: a shell opened at a dome (a curved cap): the cavity runs out through the dome, which stays as the rim of the wall.
+/// Cylinder r15 x 10 with a spherical cap of height 8 (sphere radius 18.0625), 2 mm wall: body less the cavity, which is the
+/// r13 cylinder from y = 2 up to the sphere (its cap above the sphere's y at r = 13 included).
+#[test]
+fn shell_opened_at_a_dome_cap() {
+    let pi = std::f64::consts::PI;
+    let (r, cy) = (18.0625f64, -0.0625f64);
+    let cap = |a: f64, h: f64| pi * h * (3.0 * a * a + h * h) / 6.0;
+    let y13 = cy + (r * r - 169.0).sqrt();
+    let body = pi * 225.0 * 10.0 + cap(15.0, 8.0);
+    let cavity = pi * 169.0 * (y13 - 2.0) + cap(13.0, 18.0 - y13);
+    passes(fixture!("dome_cap_opened"), body - cavity);
 }

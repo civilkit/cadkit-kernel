@@ -20,6 +20,13 @@ pub fn check(b: &Body, tol: f64, crossings: bool, ctl: &crate::Ctl, out: &mut Ve
             }
             continue;
         }
+        if ck_topo::mass::undefined_wrapping_region(b, f) {
+            out.push(Issue {
+                code: "FACE_REGION_UNDEFINED",
+                entity: face_ent(b, f),
+                detail: "this face lies on a free-form surface that closes on itself and has one boundary loop that runs all the way round it, with no second loop or seam on the other side; its boundary does not say which part of the surface belongs to the face, so its area and volume cannot be computed".into(),
+            });
+        }
         for &l in &face.loops {
             if !b.lp(l).alive {
                 continue;

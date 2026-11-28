@@ -37,6 +37,12 @@ pub fn face_run(cx: &mut Cx) -> Result<Json, String> {
     null_or_query(cx, "faceRun")
 }
 
+/// `{type:"blendOptions", tag, kind?, picks:[{faces, at}]}`: for the picked edges, which round and chamfer options the builders
+/// take and why not (see ck-model `blend_options`). Read-only. No body: null.
+pub fn blend_options(cx: &mut Cx) -> Result<Json, String> {
+    null_or_query(cx, "blendOptions")
+}
+
 pub fn mass_props(cx: &mut Cx) -> Result<Json, String> {
     cx.span(MASS_LABEL, |cx| null_or_query(cx, "massProps"))
 }
@@ -199,6 +205,12 @@ pub fn mesh_decimate(cx: &mut Cx) -> Result<Json, String> {
     cx.query("meshDecimate")
 }
 
+/// `{type:"meshToFeatures", positions|positionsF32|..., indices?, opts?:{volumeTol, maxUnexplained, ...meshToSolid opts}}`: mesh to
+/// solid, recognise, rebuild, accept only inside the volume tolerance. Stateless: no tag.
+pub fn mesh_to_features(cx: &mut Cx) -> Result<Json, String> {
+    cx.query("meshToFeatures")
+}
+
 /// The refusal of `step` when the document has no body at all (no solid, no surface).
 pub const STEP_NOTHING_TO_EXPORT: &str = "stepNothingToExport: the document has no bodies to export. Hint: make a solid or a surface first (an extrude, a revolve, a surfaceExtrude, ...); suppressed features and an empty rollback give nothing to write";
 
@@ -209,6 +221,20 @@ pub fn step(cx: &mut Cx) -> Result<Json, String> {
         return Err(STEP_NOTHING_TO_EXPORT.to_string());
     }
     cx.query("step")
+}
+
+/// Extension `{type:"importBrep", tag?, name?, data:"<OCCT BRep text>", heal?, unit?}`: the shape a FreeCAD document stores
+/// (`*.brp`) as the tag's body, with the reply of `importStep` plus `import.sourceIndex` (the file's face and edge numbers).
+pub fn import_brep(cx: &mut Cx) -> Result<Json, String> {
+    let data = cx.msg.get_str("data").ok_or_else(|| "importBrep: data must be the BRep text as a string".to_string())?;
+    let name = cx.msg.get_str("name").unwrap_or("part");
+    let tag = cx.tag();
+    let Some(h) = cx.hooks.import_brep else { return Err(crate::session::todo("importBrep")) };
+    let (result, state) = h(cx, name, data)?;
+    if let Some(st) = state {
+        cx.session.put(&tag, st);
+    }
+    Ok(result)
 }
 
 /// Extension `{type:"importStep", tag?, name?, data:"<STEP text>"}`: parse the

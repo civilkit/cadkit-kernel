@@ -55,7 +55,7 @@ fn invalid(detail: &str, hint: &str) -> FeatureError {
 pub fn exec_rib(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let Some(t) = f.raw.get("target").filter(|t| !matches!(t, Json::Null)) else { return rib_on(br, state, f) };
     if br.body.is_none() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let faces = br.target_faces(t)?;
     let before = br.body.clone();
@@ -85,7 +85,7 @@ pub fn exec_rib(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
 
 fn rib_on(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Rib { sketch, flip, .. } = &f.kind else { unreachable!() };
-    let Some(body) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(body) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let sk = sketch
         .as_ref()
         .and_then(|r| state.sketch(r.as_str()))

@@ -42,6 +42,10 @@ pub const MATE_CONFLICT: &str = "mateConflict";
 pub const MATE_GEOMETRY: &str = "mateGeometry";
 pub const MATE_SAME_BODY: &str = "mateSameBody";
 pub const MATE_FIXED: &str = "mateFixed";
+pub const MATE_CENTER_NOT_PLANAR: &str = "mateCenterNotPlanar";
+pub const MATE_CENTER_SAME_FACE: &str = "mateCenterSameFace";
+pub const MATE_CENTER_NOT_PARALLEL: &str = "mateCenterNotParallel";
+pub const MATE_CENTER_SPLIT: &str = "mateCenterSplit";
 
 /// Index ranges of a component's entities inside the assembly body
 /// (components are appended, so their arenas are contiguous).
@@ -791,7 +795,7 @@ pub(super) fn update_dof(br: &mut Brep) {
 pub fn exec_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Mate { kind, a, b, flip, .. } = &f.kind else { unreachable!() };
     if br.body.is_none() || br.asm.components.is_empty() {
-        return Err(FeatureError::new(regen::codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     if kind.is_extended() {
         return super::mate_kinds::exec_ext(br, state, f);

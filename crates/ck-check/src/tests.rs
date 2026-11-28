@@ -229,3 +229,93 @@ fn fold_detector_finds_a_flat_patch_doubled_back() {
     assert_eq!(fold::surface_fold(&patch([0.0, 1.0, 2.0, 3.0]), (0.0, 1.0), (0.0, 1.0)), None);
     assert!(fold::surface_fold(&patch([0.0, 3.0, -1.0, 3.0]), (0.0, 1.0), (0.0, 1.0)).is_some());
 }
+
+/// A barrel as a rational B-spline: u up the axis (0 to 1), v once round (0 to 2 pi, closed, no periodic flag, no seam edge).
+fn closed_barrel() -> ck_geom::nurbs::bsurf::BSplineSurface {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let ring: [(f64, f64, f64); 9] = [(1.0, 0.0, 1.0), (1.0, 1.0, s), (0.0, 1.0, 1.0), (-1.0, 1.0, s), (-1.0, 0.0, 1.0), (-1.0, -1.0, s), (0.0, -1.0, 1.0), (1.0, -1.0, s), (1.0, 0.0, 1.0)];
+    let (mut ctrl, mut ws) = (vec![], vec![]);
+    for (z, r) in [(0.0, 1.0), (0.5, 1.3), (1.0, 1.0)] {
+        for &(x, y, w) in &ring {
+            ctrl.push(Vec3::new(r * x, r * y, z));
+            ws.push(w);
+        }
+    }
+    let kv: Vec<f64> = [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0].iter().map(|k| k * std::f64::consts::TAU).collect();
+    ck_geom::nurbs::bsurf::BSplineSurface::new(2, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], kv, 3, 9, ctrl, Some(ws)).unwrap()
+}
+
+/// One face of the barrel with `rims` loops that each go once round it (a closed edge on the isoline u = const, its pcurve a line in v).
+fn barrel_face(rims: &[f64]) -> (Body, FaceId) {
+    use ck_geom::curve::Curve;
+    use ck_geom::curve2::Curve2;
+    use ck_geom::surface::Surface;
+    use ck_topo::body::FaceName;
+    let bs = closed_barrel();
+    let surface = Surface::BSpline(Box::new(bs.clone()));
+    let mut b = Body::new();
+    let lump = b.add_lump();
+    let shell = b.add_shell(lump);
+    let f = b.add_face(shell, surface, true, FaceName::other("test", "barrel"));
+    for (k, &u) in rims.iter().enumerate() {
+        let v = b.add_vertex(bs.eval(u, 0.0));
+        let e = b.add_edge(Curve::BSpline(bs.iso_u(u)), 0.0, std::f64::consts::TAU, v, v);
+        let lp = b.add_loop(f);
+        b.add_coedge(lp, e, k % 2 == 1, Some(Curve2::Line { o: ck_geom::Vec2::new(u, 0.0), d: ck_geom::Vec2::new(0.0, 1.0) }));
+    }
+    (b, f)
+}
+
+#[test]
+fn a_face_with_one_loop_round_a_closed_spline_has_no_defined_region() {
+    let (b, f) = barrel_face(&[0.5]);
+    assert!(ck_topo::mass::undefined_wrapping_region(&b, f));
+    let issues = validate(&b, 1e-7);
+    let i = issues.iter().find(|i| i.code == "FACE_REGION_UNDEFINED").expect("FACE_REGION_UNDEFINED");
+    assert_eq!(i.entity, b.face_id_str(f));
+    assert!(i.detail.contains("closes on itself"), "{}", i.detail);
+}
+
+#[test]
+fn a_band_between_two_loops_round_a_closed_spline_keeps_its_region_and_integral() {
+    let (b, f) = barrel_face(&[0.3, 0.7]);
+    assert!(!ck_topo::mass::undefined_wrapping_region(&b, f));
+    assert!(!validate(&b, 1e-7).iter().any(|i| i.code == "FACE_REGION_UNDEFINED"));
+    // the ordinary boundary integral is untouched: the band's area is the quadrature of the surface between the rims
+    let bs = closed_barrel();
+    let (n, mut want) = (400, 0.0);
+    for i in 0..n {
+        for j in 0..n {
+            let (u, v) = (0.3 + 0.4 * (i as f64 + 0.5) / n as f64, std::f64::consts::TAU * (j as f64 + 0.5) / n as f64);
+            let d = bs.derivs(u, v, 1);
+            want += d[1][0].cross(d[0][1]).len() * 0.4 * std::f64::consts::TAU / (n * n) as f64;
+        }
+    }
+    let got = ck_topo::mass::face_integral::<1>(&b, f, 1, &|_, n| [n.len()])[0].abs();
+    assert!((got / want - 1.0).abs() < 1e-3, "band area {got}, quadrature {want}");
+}
+
+/// An edge 5e-5 off one of its faces is invalid at the default edge tolerance and valid when the edge carries a tolerance
+/// of 1e-4 (the edge tolerance, not the model tolerance, is what widens the acceptance, and only for that edge).
+#[test]
+fn edge_tolerance_widens_acceptance_for_that_edge_only() {
+    let mut b = box_body();
+    let e = b.edge_ids().next().unwrap();
+    let c = b.edge_coedges(e)[0];
+    let n = match &b.face(b.coedge_face(c)).surface {
+        ck_geom::surface::Surface::Plane { frame } => frame.z,
+        s => panic!("box face is a {}", s.kind()),
+    };
+    let off = n * 5e-5;
+    match &mut b.edges[e.idx()].curve {
+        ck_geom::curve::Curve::Line { o, .. } => *o = *o + off,
+        c => panic!("box edge is a {}", c.kind()),
+    }
+    assert!(codes(&b).contains(&"EDGE_OFF_SURFACE"), "{:?}", codes(&b));
+    b.edges[e.idx()].tol = 1e-4;
+    assert!(validate(&b, 1e-7).is_empty(), "{:?}", validate(&b, 1e-7));
+    // another edge with the same offset and no tolerance stays invalid
+    let mut b2 = b.clone();
+    b2.edges[e.idx()].tol = 0.0;
+    assert!(codes(&b2).contains(&"EDGE_OFF_SURFACE"));
+}

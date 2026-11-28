@@ -30,6 +30,20 @@ and two flats; at least one spline run).
   3x3 Newton on the strips' own formulas (the rational quadratic section, or the chamfer segment) at 24 values of the section parameter, carried
   as an interpolating cubic with the two pcurves interpolated through the same samples. All edges of the loop must be picked (else the old path).
   Reflex corners are left to the old path.
+- **Smooth corner** (`cornerStyle: "smooth"` on the fillet, default `"mitre"`, rounds only; a chamfer refuses it by name: `unsupported`, its faces are
+  not tangent to the walls). The strips stop where their cap contact curves meet (the same parameters, point `P`, as the mitre) and a patch
+  (`blend/corner_g1.rs`) fills the corner: the strip's own rational quadratic section with the cap-contact row collapsed to `P`, over a base that
+  runs along the first link's wall contact curve to the wall vertex `W0` on the sharp vertical edge and on along the second link's. Every section
+  is a quarter ellipse from the wall (tangent vertical) to `P` (tangent horizontal); at the two ends it is the strip's end circle and `dS/ds` has
+  no component in the section plane, so the patch is G1 to both strips there, tangent to the walls along the base and to the cap at `P`. For a
+  right angle the middle section is the mitre curve itself. Two points have no normal, as they cannot: `W0` (the vertical edge ends in a cone of normals)
+  and the collapsed apex `P`. Topology: each wall contact edge is cut at a new vertex where its strip stops (`W_A`, `W_B`), the stretch to the
+  corner becomes an edge of the patch (and gets a coedge in the wall's loop), each strip ends in its own section arc (no mitre edge).
+  Numbers (`crates/ck-model/tests/blend_spline_corner_g1.rs`, D 60 x 18 / D 60 x 7 / circle 25 with a flat / two flats, rim top, bottom and both,
+  sizes 0.5, 1, 2, 5): every result valid, display mesh closed, mesh volume within 2.3e-3 of the solid's; normals across every edge of a patch agree
+  to under 5e-5 degrees (the mitre's crease on the same shapes: 41 to 125 degrees); volume removed is the mitre's plus 0.00 to 1.0 % (the patch lies
+  inside the mitre's ridge: 3.07 of 686.6 for the D at 5; 1.03 of 102.4 for the acute D at 2) and always below the equal-radius sphere corner's.
+  Sizes the mitre refuses (an acute corner's reach) are refused the same way. Not tested: reflex corners (old path), a corner whose other vertical edge is also picked in the same fillet, arcs (cylinder walls) as a corner link, a corner between two splines.
 - **Vertical corner edges** (round: an exact cylinder whose axis is where the two inward offsets of the walls meet; chamfer: a plane through the points
   at arc length d on each wall) are built in place; the two rim edges are cut back to the contact points and the arc or chord becomes an edge of
   each cap loop. What is left is a loop of splines, lines and arcs that the ring builder rounds.

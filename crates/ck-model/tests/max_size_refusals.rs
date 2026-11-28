@@ -218,7 +218,23 @@ fn fillet_radius() {
     assert!(f(15.0).is_empty(), "a round past the 10 high wall builds");
     let (param, v, unit, _) = max_size(&f(30.0));
     assert_eq!((param.as_str(), unit.as_str()), ("radius", "mm"));
-    assert!(v > 10.0 && v <= 20.0, "{v}");
+    // the offered size stays on the 10 high wall: a larger round builds only by running off it (with a warning)
+    assert!(v > 5.0 && v <= 10.0 + 1e-9, "{v}");
     assert!(f(v).is_empty(), "builds at {v}");
-    assert!(!f(v * 1.03 + 0.04).is_empty(), "refused above {v}");
+}
+
+#[test]
+fn chamfer_distance() {
+    // the same edge as the fillet case: a chamfer of 30 runs off the 10 high wall and the 20 wide top; the largest distance that
+    // builds is named in `maxSize`, as for the fillet (the kit's chamfer panel reads it)
+    let c = |d: f64| {
+        run(&with_box(&format!(
+            r#"{{"type":"chamfer","id":"F90","distance":{d},"edges":[{{"faces":["F2.C1","F2.S.e1"],"at":[20,0,10]}}]}}"#
+        )))
+    };
+    assert!(c(5.0).is_empty(), "a chamfer of 5 builds");
+    let (param, v, unit, _) = max_size(&c(30.0));
+    assert_eq!((param.as_str(), unit.as_str()), ("distance", "mm"));
+    assert!(v > 5.0 && v <= 10.0 + 1e-9, "{v}");
+    assert!(c(v).is_empty(), "builds at {v}");
 }

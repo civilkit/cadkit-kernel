@@ -149,6 +149,22 @@ pub fn shell(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     first
 }
 
+/// [`shell`] where the faces in `over` (face, wall) have their own wall and every other face has `thickness`. An inward
+/// shell of a body without point-ended lofts or a tangent opening only; the other cases are refused with
+/// `shellFaceUnsupported`. One attempt, no search for a wall that works (the walls are not one number): a failure that
+/// is about thickness carries the limit the offset named, if any, but no `max_thickness` it could vouch for.
+pub fn shell_per_face(body: &Body, open: &[FaceId], thickness: f64, over: &[(FaceId, f64)], tol: f64) -> Result<Body, ShellError> {
+    for &(f, v) in over {
+        if open.contains(&f) {
+            return Err(ShellError::detail("shellFaceOpen", format!("face {} is opened, so it has no wall", body.face_id_str(f))));
+        }
+        if !(v > 0.0) || !v.is_finite() {
+            return Err(ShellError::code("invalidValue"));
+        }
+    }
+    shell_try(body, open, thickness, false, tol, 6.0, over)
+}
+
 /// Wall-clock a failing first attempt may take (ms of the host clock) before the search for a wall that works is skipped.
 pub const SEARCH_SKIP_MS: f64 = 3000.0;
 
@@ -260,7 +276,7 @@ fn largest_working_n(body: &Body, open: &[FaceId], thickness: f64, outward: bool
 pub fn shell_once(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64) -> Result<Body, ShellError> {
     let cuts = if outward { vec![] } else { near_pole_cuts(body, thickness, 6.0 * thickness) };
     if cuts.is_empty() {
-        return shell_try(body, open, thickness, outward, tol, 6.0);
+        return shell_try(body, open, thickness, outward, tol, 6.0, &[]);
     }
 
     // The cavity of a point-ended loft is cut off by a plane some wall thicknesses short of the
@@ -269,7 +285,7 @@ pub fn shell_once(body: &Body, open: &[FaceId], thickness: f64, outward: bool, t
     // from near to far.
     let mut first: Option<ShellError> = None;
     for factor in [4.0, 6.0, 8.0, 10.0, 12.0] {
-        match shell_try(body, open, thickness, outward, tol, factor) {
+        match shell_try(body, open, thickness, outward, tol, factor, &[]) {
             Ok(b) => {
                 if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
                     eprintln!("shell: pole cut at {factor} wall thicknesses worked");
@@ -646,13 +662,41 @@ fn shell_rounded_rim(body: &Body, open: &[FaceId], t: f64, tol: f64) -> Result<B
     Ok(cur)
 }
 
-fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64, cut_factor: f64) -> Result<Body, ShellError> {
+fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64, cut_factor: f64, over: &[(FaceId, f64)]) -> Result<Body, ShellError> {
     if !(thickness > 0.0) || !thickness.is_finite() {
         return Err(ShellError::code("invalidValue"));
     }
     for &f in open {
-        if !matches!(body.face(f).surface, Surface::Plane { .. } | Surface::BSpline(_)) && !(!outward && is_through_hole_wall(body, f)) {
+        if !matches!(body.face(f).surface, Surface::Plane { .. } | Surface::BSpline(_)) && !(!outward && (is_through_hole_wall(body, f) || is_convex_cap(body, f))) {
             return Err(ShellError::detail("shellUnsupported", format!("opened face {} is not planar", body.face_id_str(f))));
+        }
+    }
+    // Opening a curved cap removes its faces from the body: if the faces that stay no longer hang together (the side wall
+    // of a cone or cylinder between its two end faces), the wall would be separate plates, not one shell.
+    if !outward {
+        for &f in open.iter().filter(|&&f| is_convex_cap(body, f)) {
+            let (mut seen, mut stack) = (vec![false; body.face_ids().map(|g| g.idx()).max().map_or(0, |m| m + 1)], vec![]);
+            let rest: Vec<FaceId> = body.face_ids().filter(|g| !open.contains(g)).collect();
+            if let Some(&first) = rest.first() {
+                seen[first.idx()] = true;
+                stack.push(first);
+                while let Some(g) = stack.pop() {
+                    for e in body.face_edges(g) {
+                        for h in body.edge_faces(e) {
+                            if !open.contains(&h) && !seen[h.idx()] {
+                                seen[h.idx()] = true;
+                                stack.push(h);
+                            }
+                        }
+                    }
+                }
+                if rest.iter().any(|g| !seen[g.idx()]) {
+                    return Err(ShellError::detail(
+                        "shellUnsupported",
+                        format!("opening {} leaves the faces that stay in separate pieces (the side wall holds the body together): the shell would be loose plates", body.face_id_str(f)),
+                    ));
+                }
+            }
         }
     }
     // A loft ended by a point section has a pole: the surface collapses to the apex, where its
@@ -671,7 +715,16 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
             ),
         ));
     }
+    if !over.is_empty() && !near_poles.is_empty() {
+        return Err(ShellError::detail("shellFaceUnsupported", "a per-face thickness is not supported on a body with a point-ended loft apex"));
+    }
     if let Some((open_face, neighbour)) = rim_tangent_to_open_face(body, open) {
+        if !over.is_empty() {
+            return Err(ShellError::detail(
+                "shellFaceUnsupported",
+                format!("a per-face thickness is not supported when the opened face {open_face} meets {neighbour} tangentially (a rounded rim)"),
+            ));
+        }
         if !outward && near_poles.is_empty() {
             match shell_rounded_rim(body, open, thickness, tol) {
                 Ok(b) => return Ok(b),
@@ -691,6 +744,9 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     }
     let is_open = |f: FaceId| open.contains(&f);
     let t = thickness;
+    if !over.is_empty() && outward {
+        return Err(ShellError::detail("shellFaceUnsupported", "a per-face thickness is only supported for an inward shell"));
+    }
     // closed-spline walls carry a two-lap profile: cut it to one lap per face / edge first
     let unrolled = crate::offset::single_lap_body(body);
     let body = &unrolled;
@@ -704,7 +760,8 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     // one keeps the free-form neighbours' continuation past their domain
     // (second-order, so neighbouring fillets and walls drift apart with the
     // square of the distance) inside the fit tolerance for thick walls.
-    let ov = (0.25 * t).max(t.min(10.0 * tol));
+    let tmax = over.iter().fold(t, |m, &(_, v)| m.max(v));
+    let ov = (0.25 * tmax).max(tmax.min(10.0 * tol));
     // volume of the body beyond the cutting plane(s): the cavity lost to the cut is part of it
     let mut tail_vol = 0.0;
     let (base, cavity, trim_pairs) = if outward {
@@ -712,7 +769,8 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
         let cav = offset_body(body, &|f| if is_open(f) { ov } else { 0.0 }).map_err(from_offset)?;
         (base, cav, None)
     } else if near_poles.is_empty() {
-        let cav = offset_body(body, &|f| if is_open(f) { ov } else { -t }).map_err(from_offset)?;
+        let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(t, |&(_, v)| v);
+        let cav = offset_body(body, &|f| if is_open(f) { ov } else { -wall(f) }).map_err(from_offset)?;
         (body.clone(), cav, None)
     } else {
         // the open faces and the cut planes, as (outward normal, plane constant)
@@ -913,35 +971,57 @@ struct PoleCut {
 }
 
 /// Outward normal and plane constant of a planar face.
-/// The wall of a through hole: a concave cylinder (its outward normal points to the axis) whose rims all lie on planes.
+/// The wall of a through hole: a concave cylinder (its outward normal points to the axis) whose rims all lie on planes
+/// that continue past the rim (a blind hole's floor is only the disc the rim closes, so it is not a through wall).
 /// Opening the body there is built (the cavity's wall is the same cylinder one overshoot nearer the axis); every other
 /// curved face stays refused.
+/// A sphere or cone face (a dome, or a tapered wall). Cylinders and tori stay refused: they are the walls of rounds and holes.
+pub fn is_convex_cap(body: &Body, f: FaceId) -> bool {
+    matches!(body.face(f).surface, Surface::Sphere { .. } | Surface::Cone { .. })
+}
+
 pub fn is_through_hole_wall(body: &Body, f: FaceId) -> bool {
+    hole_wall(body, f) == Some(true)
+}
+
+/// A concave cylinder wall ending on planes only that is not a through wall: the wall of a blind hole.
+pub fn is_blind_hole_wall(body: &Body, f: FaceId) -> bool {
+    hole_wall(body, f) == Some(false)
+}
+
+/// `Some(through)` for a concave cylinder whose rims all lie on planes, `None` for anything else.
+fn hole_wall(body: &Body, f: FaceId) -> Option<bool> {
     let face = body.face(f);
-    let Surface::Cylinder { frame, .. } = &face.surface else { return false };
+    let Surface::Cylinder { frame, .. } = &face.surface else { return None };
     let mut rims = 0;
+    let mut through = true;
     for e in body.face_edges(f) {
         if body.is_seam(e) {
             continue; // `edge_faces` lists a seam's one face once
         }
         let fs = body.edge_faces(e);
         if fs.len() != 2 {
-            return false;
+            return None;
         }
         let g = if fs[0] == f { fs[1] } else { fs[0] };
         if !matches!(body.face(g).surface, Surface::Plane { .. }) {
-            return false;
+            return None;
+        }
+        // a floor that is only the disc closed by this rim (a blind hole) is not an outer face of the body: the hole
+        // does not exit there, opening its wall would not remove a tube
+        if body.face_edges(g).into_iter().filter(|&ge| !body.is_seam(ge)).all(|ge| body.edge_faces(ge).contains(&f)) {
+            through = false;
         }
         rims += 1;
     }
     if rims < 2 {
-        return false;
+        return None;
     }
     let ed = body.edge(body.face_edges(f).into_iter().find(|&e| !body.is_seam(e)).unwrap());
     let p = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
     let (u, v, _) = face.surface.closest_point(p);
     let radial = p - frame.o - frame.z * (p - frame.o).dot(frame.z);
-    body.outward_normal(f, u, v).dot(radial) < 0.0
+    (body.outward_normal(f, u, v).dot(radial) < 0.0).then_some(through)
 }
 
 fn plane_of(body: &Body, f: FaceId) -> Option<(Vec3, f64)> {

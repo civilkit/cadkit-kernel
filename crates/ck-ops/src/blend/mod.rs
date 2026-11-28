@@ -46,9 +46,11 @@ pub mod build;
 mod chain;
 mod concave_vertex;
 pub mod corner;
+pub mod corner_g1;
 pub mod cross;
 pub mod cross_multi;
 mod diag;
+pub mod dispatch;
 mod ends;
 mod find;
 pub mod freeform;
@@ -87,3 +89,4 @@ impl BlendError {
 }
 
 pub use build::fillet;
+pub use dispatch::{path_log, reset_path_log, BlendPath, Decline, PathTrace};

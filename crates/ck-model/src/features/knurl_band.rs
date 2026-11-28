@@ -593,7 +593,7 @@ pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
 }
 
 pub fn exec_knurl_band(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(before) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(before) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let spec = parse(state, f)?;
     let tool = tool(&f.id, &spec)?;
     br.combine(&tool, Combine::Cut, true)?;

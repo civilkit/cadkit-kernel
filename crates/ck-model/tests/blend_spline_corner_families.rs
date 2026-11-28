@@ -66,7 +66,7 @@ fn spline_and_line_families_build_or_refuse_by_name() {
             match &j {
                 Ok(()) => built += 1,
                 Err(e) if e.starts_with("refused") => {
-                    if !o.errors.iter().all(|x| x.contains("blendUnsupported") || x.contains("blendFailed") || x.contains("blendOverflow")) {
+                    if !o.errors.iter().all(|x| x.contains("blendUnsupported") || x.contains("blendFailed") || x.contains("blendOverflow") || x.contains("blendTooLarge")) {
                         unnamed.push(format!("{tag}: {:?}", o.errors));
                     }
                     let why: String = o.errors.first().map(|x| x.split("detail").nth(1).unwrap_or(x).chars().skip(8).take(70).collect()).unwrap_or_default();

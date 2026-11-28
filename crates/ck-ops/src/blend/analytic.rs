@@ -273,6 +273,21 @@ fn blend_edge_hint_inner0(
                     }
                     None => {
                         dbg_fail(&format!("non-circle edge {}", ed.curve.kind()));
+                        if chamfer && matches!(ed.curve, Curve::BSpline(_)) {
+                            // an equal-distance chamfer of a smooth spline rim is built elsewhere (spline_rim.rs); the other forms say so
+                            // (an equal-distance chamfer is the form the spline rim builder takes: when the request is that, the edge is
+                            // refused for the reason the builder gave, not for the form of the chamfer)
+                            if let (Spec::Chamfer(d, super::model::ChamferLeg::Dist(d2)), Some(why)) = (spec, super::dispatch::declined_reason(super::dispatch::BlendPath::SplineRim)) {
+                                if (d - d2).abs() <= 1e-12 * d.abs().max(1.0) {
+                                    return Err(super::diag::unsupported_hint(
+                                        &format!("an equal-distance chamfer is not built on this free-form edge: the spline rim builder does not take it ({why})"),
+                                        "chamfer only whole rims of an extruded smooth outline, or use a round, or chamfer before the free-form face is made",
+                                    ));
+                                }
+                            }
+                            let (detail, hint) = super::spline_rim::spec_not_supported(spec);
+                            return Err(super::diag::unsupported_hint(&detail, &hint));
+                        }
                         return Err(super::diag::unsupported_hint(
                             &format!("a {} on this {} edge is not supported: only straight and circular edges are blended this way", if chamfer { "chamfer" } else { "round" }, ed.curve.kind()),
                             "a round runs along free-form chains of edges; a chamfer needs a straight or circular edge",

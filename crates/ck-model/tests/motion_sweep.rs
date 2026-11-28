@@ -311,3 +311,21 @@ fn a_part_pushed_wholly_inside_another_is_a_contact() {
     let c = ps[1].contact.as_ref().expect("12 mm is past the slot end (8 mm)");
     assert!(c.a == "F1" && c.b == "F2" || c.a == "F2" && c.b == "F1");
 }
+
+/// A tolerance far below float resolution used to bisect forever once lo and hi were adjacent floats. The sweep must end, in a
+/// bounded number of solves, and still stop at the limit (at that resolution it may read as the limit or as the solver refusing). Run on a thread so a regression fails instead of hanging the suite.
+#[test]
+fn a_tiny_tolerance_ends_the_bisection() {
+    for tol in [1e-20, 1e-300, 5e-324] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = run_text(include_str!("fixtures/assembly-hinge-door.ckpart"));
+            let o = SweepOpts { tol, contact: motion::ContactOpts { check: false, ..Default::default() }, ..SweepOpts::default() };
+            let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, 180.0, &o).unwrap();
+            let _ = tx.send((s.reached, s.poses_solved, format!("{:?}", s.stop)));
+        });
+        let (reached, solved, stop) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("sweep did not end for a tiny tolerance");
+        assert!(!stop.starts_with("Range") && near(reached, 110.0, 1e-3), "tol {tol}: reached {reached}, {stop}");
+        assert!(solved <= 200 + 64 + 2, "tol {tol}: {solved} solves");
+    }
+}

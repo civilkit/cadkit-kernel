@@ -351,7 +351,7 @@ pub fn path_ref(f: &Feature) -> Option<GeomRef> {
 }
 
 /// Instance transforms of a `curvepattern` (copy k = 1..count), or the refusal.
-pub fn path_instances(br: &Brep, state: &RegenState, f: &Feature, mid: Vec3, count_of: impl Fn(f64) -> Result<usize, FeatureError>) -> Result<Vec<Xform>, FeatureError> {
+pub fn path_instances(br: &Brep, state: &RegenState, f: &Feature, mid: Vec3, seed_axis: Option<(Vec3, Vec3)>, count_of: impl Fn(f64) -> Result<usize, FeatureError>) -> Result<Vec<Xform>, FeatureError> {
     let segs = super::sweep::path_segs(br, state, path_ref(f).as_ref())?;
     let on = |k: &str| matches!(f.raw.get(k), Some(Json::Bool(true)));
     // `reverse` and `align` are the original format's names of `flip` and `orientation: "tangent"`
@@ -408,18 +408,92 @@ pub fn path_instances(br: &Brep, state: &RegenState, f: &Feature, mid: Vec3, cou
             .with("maxSpacing", num(round6((len - start) / gaps)))
             .with("hint", Json::Str(format!("the last copy lies {} mm along a path {} mm long: use a spacing of at most {} mm, fewer copies or an earlier start", round6(last), round6(len), round6((len - start) / gaps)))));
     }
-    let tangent = match f.raw.get("orientation").and_then(|v| v.as_str()).unwrap_or(if on("align") { "tangent" } else { "fixed" }) {
+    let orientation = f.raw.get("orientation").and_then(|v| v.as_str()).unwrap_or(if on("align") { "tangent" } else { "fixed" });
+    if orientation == "normal" {
+        return normal_instances(br, f, &walk, start, spacing, count, len, seed_axis);
+    }
+    let tangent = match orientation {
         "fixed" => false,
         "tangent" => true,
-        other => return Err(invalid("orientation", &format!("unknown orientation `{other}` (fixed or tangent)"))),
+        other => return Err(invalid("orientation", &format!("unknown orientation `{other}` (fixed, tangent or normal)"))),
     };
     Ok((1..count).map(|k| walk.carry(start, (start + spacing * k as f64).min(len), tangent)).collect())
+}
+
+/// `orientation: "normal"` with `face`: the path lies on that face; each copy is carried along the path and then turned about its
+/// own place by the least turn that takes the face normal at the seed's place onto the face normal at the copy's place (a hole
+/// seed then drills along the local normal everywhere; the roll about the normal is not turned, a round tool does not show it).
+#[allow(clippy::too_many_arguments)]
+fn normal_instances(br: &Brep, f: &Feature, walk: &Walk, start: f64, spacing: f64, count: usize, len: f64, seed_axis: Option<(Vec3, Vec3)>) -> Result<Vec<Xform>, FeatureError> {
+    let Some(body) = br.body.as_ref() else { return Err(FeatureError::new(codes::MISSING_REFERENCE).with("field", Json::Str("face".into()))) };
+    if f.raw.get("face").is_none_or(|v| matches!(v, Json::Null)) {
+        return Err(invalid("face", "orientation normal needs `face`: the face the path lies on, whose normal the copies follow").with("hint", Json::Str("give the face name, e.g. \"face\": \"F2.S.e2\"".into())));
+    }
+    let (cands, ..) = super::hole_face::candidates(f, body)?;
+    let normal = |p: Vec3| super::hole_face::normal_near(body, &cands, p);
+    let (mut a0, _) = walk.at(start);
+    let mut n0 = normal(a0).ok_or_else(|| {
+        FeatureError::new(super::hole_face::HOLE_POINT_OFF_FACE)
+            .with("at", Json::Arr(vec![num(a0.x), num(a0.y), num(a0.z)]))
+            .with("hint", Json::Str("the seed's place on the path is not on the face named in `face`".into()))
+    })?;
+    // a drilled hole as seed: its own place and axis (the side of it that points out of the face) are the reference, not the
+    // path's start (a hair away from it)
+    if let Some((c, ax)) = seed_axis {
+        if let Some(nc) = normal(c) {
+            a0 = c;
+            n0 = if ax.dot(nc) >= 0.0 { ax } else { -ax };
+        }
+    }
+    let mut out = vec![];
+    for k in 1..count {
+        let s = (start + spacing * k as f64).min(len);
+        let (ak, _) = walk.at(s);
+        let go = Xform::translation(ak - a0);
+        let nk = normal(ak).ok_or_else(|| {
+            FeatureError::new(super::hole_face::HOLE_POINT_OFF_FACE)
+                .with("at", Json::Arr(vec![num(ak.x), num(ak.y), num(ak.z)]))
+                .with("copy", num(k as f64 + 1.0))
+                .with("hint", Json::Str("this copy's place on the path is not on the face named in `face`: the path must lie on the face".into()))
+        })?;
+        out.push(normal_turn(ak, n0, nk).compose(&go));
+    }
+    Ok(out)
+}
+
+/// The turn about `at` that carries the seed's unit normal `n0` onto the copy's `nk`. Normals that agree need none; normals
+/// exactly opposite (no axis from their cross product) take a half turn about any axis perpendicular to them, so the copy still
+/// faces the way the surface does.
+fn normal_turn(at: Vec3, n0: Vec3, nk: Vec3) -> Xform {
+    let axis = n0.cross(nk);
+    let sin = axis.len();
+    if sin >= 1e-12 {
+        return Xform::rotation(at, axis, sin.atan2(n0.dot(nk)));
+    }
+    if n0.dot(nk) >= 0.0 {
+        return Xform::rotation(at, Vec3::Z, 0.0);
+    }
+    let seed = if n0.x.abs() < 0.6 { Vec3::X } else { Vec3::Y };
+    let perp = n0.cross(seed).normalize();
+    Xform::rotation(at, perp, std::f64::consts::PI)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ck_geom::Frame;
+
+    #[test]
+    fn opposite_normals_take_a_half_turn_and_equal_ones_none() {
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        for n0 in [Vec3::Z, Vec3::X, Vec3::new(1.0, 1.0, 0.0).normalize()] {
+            let t = normal_turn(at, n0, -n0);
+            assert!((t.apply_vec(n0) + n0).len() < 1e-12, "{n0:?}");
+            assert!((t.apply_point(at) - at).len() < 1e-12);
+            let id = normal_turn(at, n0, n0);
+            assert!((id.apply_vec(n0) - n0).len() < 1e-12);
+        }
+    }
 
     #[test]
     fn a_quarter_arc_turns_a_quarter() {

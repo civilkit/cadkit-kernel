@@ -65,7 +65,7 @@ fn len(state: &RegenState, f: &Feature, keys: &[&str]) -> Result<f64, FeatureErr
 fn combine_of(f: &Feature, has_body: bool) -> Result<Combine, FeatureError> {
     let c = Combine::of(super::op(&f.raw));
     if c == Combine::Cut && !has_body {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     Ok(c)
 }
@@ -264,7 +264,7 @@ pub fn exec_bounding_solid(br: &Brep, state: &RegenState, f: &Feature) -> Result
         return Err(bad("the padding is 0 or more"));
     }
     if br.body.is_none() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let (faces, surf) = super::move_body::select(br, f)?;
     if !surf.is_empty() {
@@ -289,7 +289,7 @@ pub fn exec_dome(br: &Brep, state: &RegenState, f: &Feature) -> Result<Tool, Fea
         .get("face")
         .and_then(|v| v.as_str())
         .or_else(|| f.raw.get("faces").and_then(|a| a.as_arr()).and_then(|a| (a.len() == 1).then(|| a[0].as_str()).flatten()));
-    let Some(b) = br.body.as_ref() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(b) = br.body.as_ref() else { return Err(crate::messages::no_body()) };
     let Some(name) = name else {
         return Err(if f.raw.get("face").is_none() && f.raw.get("faces").is_none() { FeatureError::new(codes::NOTHING_TO_CUT) } else { bad("a dome takes one face") });
     };

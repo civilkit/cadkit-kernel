@@ -70,6 +70,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     // Extension: shape healing (ck-heal) of the current body.
     ("heal", geometry::heal),
     ("importStep", geometry::import_step),
+    // Extension: OCCT BRep text (the shapes stored in a FreeCAD document) -> a body in the tag's state, importStep's reply plus the file's face and edge numbers.
+    ("importBrep", geometry::import_brep),
     // Extension: ACIS SAT import -> a body in the tag's state.
     ("importSat", geometry::import_sat),
     // Extension: SolidWorks part (.SLDPRT, base64) import -> a body in the tag's state.
@@ -90,9 +92,12 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("meshToSolid", geometry::mesh_to_solid),
     // Extension: quadric decimation of a triangle mesh within a deviation tolerance (stateless).
     ("meshDecimate", geometry::mesh_decimate),
+    ("meshToFeatures", geometry::mesh_to_features),
     ("inspect", query::inspect),
     // Extension: Press Pull panel facts of flat faces (centre, normal, reach, the feature end they move with).
     ("faceRun", geometry::face_run),
+    // Extension: which Fillet / Chamfer options the builders take for picked edges, with a plain reason for each refusal.
+    ("blendOptions", geometry::blend_options),
     ("continuity", query::continuity),
     ("curvatureAt", curvature::curvature_at),
     ("curvatureMap", curvature::curvature_map),
@@ -105,6 +110,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("recognize", agent::recognize),
     // Extension: facet fans of an imported mesh body refit as cylinders and cones (ck-ops fit_quadrics).
     ("fitQuadrics", agent::fit_quadrics),
+    // Extension: fillets and rounds replaced by the sharp corners of their supports (ck-recog defillet).
+    ("removeBlends", agent::remove_blends),
     ("describe", agent::describe),
     ("refDiff", agent::ref_diff),
     // Extensions: verification (docs/agent-queries.md "section / sections / probe"), read-only.

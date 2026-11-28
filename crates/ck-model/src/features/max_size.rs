@@ -26,6 +26,44 @@ static BLEND_SEARCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// to [`MAX_BUILDS`] more times, which is quick on a part of this size and slow on a big assembly.
 pub const BLEND_SEARCH_MAX_FACES: usize = 600;
 
+static BIG_FACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(BLEND_SEARCH_MAX_FACES);
+
+/// Faces above which a refused fillet still searches, but with the reduced budget of [`BigBudget`] (default
+/// [`BLEND_SEARCH_MAX_FACES`]; a test lowers it).
+pub fn big_body_faces() -> usize {
+    BIG_FACES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_big_body_faces(n: usize) {
+    BIG_FACES.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Most builds, and longest time in ms, the size search of a body above [`big_body_faces`] may spend: one build of such
+/// a body can take seconds, so the search stops after a few builds or once the clock is past the limit, and answers only
+/// with a size that was built.
+pub const BIG_BUILDS: usize = 6;
+pub const BIG_MS: f64 = 3000.0;
+
+/// Wraps a build predicate with the [`BIG_BUILDS`] / [`BIG_MS`] budget: once spent every further size counts as refused.
+pub struct BigBudget {
+    n: usize,
+    started: Option<f64>,
+}
+
+impl BigBudget {
+    pub fn new() -> BigBudget {
+        BigBudget { n: 0, started: ck_core::budget::mark() }
+    }
+    /// Whether another build may start.
+    pub fn allow(&mut self) -> bool {
+        if self.n >= BIG_BUILDS || ck_core::budget::since(self.started) > BIG_MS {
+            return false;
+        }
+        self.n += 1;
+        true
+    }
+}
+
 /// Whether a refused fillet searches for its largest size. On by default (bodies up to [`BLEND_SEARCH_MAX_FACES`]
 /// faces); a client that finds the extra builds too slow turns it off.
 pub fn blend_search_enabled() -> bool {
@@ -150,25 +188,27 @@ pub fn sweep_around(asked: f64, found: f64, mut builds: impl FnMut(f64) -> bool)
 /// old wording and `maxSize` = the largest size that built). Otherwise `maxSize` is still the largest size that was built, and
 /// the hint lists the sizes that build and the ones refused and says smaller sizes are not guaranteed to build; `sizeChecks
 /// {builds, refused}` carries the same lists.
-pub fn with_blend_sizes(fe: FeatureError, found: f64, sweep: &Sweep) -> FeatureError {
+pub fn with_blend_sizes(fe: FeatureError, param: &str, found: f64, sweep: &Sweep) -> FeatureError {
     let mut built = sweep.built.clone();
     built.push(found);
     built.sort_by(|a, b| a.total_cmp(b));
     let top = *built.last().unwrap();
     if !sweep.refused.iter().any(|r| *r < top) {
-        return with_max_size(fe, "radius", top, "mm");
+        return with_max_size(fe, param, top, "mm");
     }
     let list = |v: &[f64]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
+    let noun = words(param);
+    let many = if param == "radius" { "radii" } else { "sizes" };
     let say = format!(
-        "a radius of {top} mm builds (checked: builds at {} mm; refused at {} mm); larger radii may fail and smaller ones are not guaranteed to build",
+        "a {noun} of {top} mm builds (checked: builds at {} mm; refused at {} mm); larger {many} may fail and smaller ones are not guaranteed to build",
         list(&built),
         list(&sweep.refused)
     );
     let nums = |v: &[f64]| Json::Arr(v.iter().map(|x| Json::from(*x)).collect());
-    let mut fe = with_max_size(fe, "radius", top, "mm");
+    let mut fe = with_max_size(fe, param, top, "mm");
     // (replace the monotonic wording with the checked one)
     if let Some((_, Json::Str(h))) = fe.params.iter_mut().find(|(k, _)| k == "hint") {
-        let old = format!("the largest radius that builds is {top} mm");
+        let old = format!("the largest {noun} that builds is {top} mm");
         *h = match h.rfind(&old) {
             Some(i) => format!("{}{}{}", &h[..i], say, &h[i + old.len()..]),
             None => format!("{h}; {say}"),
@@ -249,6 +289,7 @@ fn words(param: &str) -> &str {
         "cskDiameter" => "countersink diameter",
         "draft" | "angle" => "draft angle",
         "thin.thickness" => "wall thickness",
+        p if p.starts_with("faceThickness[") => "wall thickness of that face",
         p => p,
     }
 }
@@ -270,6 +311,21 @@ pub fn with_max_size(mut fe: FeatureError, param: &str, value: f64, unit: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_big_body_search_spends_at_most_six_builds() {
+        let mut b = BigBudget::new();
+        let mut built = 0;
+        let v = largest_that_builds(12.0, None, |x| {
+            if !b.allow() {
+                return false;
+            }
+            built += 1;
+            x <= 10.0
+        });
+        assert!(built <= BIG_BUILDS, "{built}");
+        assert!(v.is_some_and(|v| v <= 10.0));
+    }
 
     #[test]
     fn the_smallest_size_search_grows_from_the_asked_size_and_names_a_built_value() {
@@ -317,7 +373,7 @@ mod tests {
         });
         assert!(calls <= SWEEP_BUILDS, "{calls}");
         assert!(sw.built.iter().all(|x| ok(*x)) && sw.refused.iter().all(|x| !ok(*x)), "{sw:?}");
-        let fe = with_blend_sizes(FeatureError::new("blendFailed"), found, &Sweep { built: vec![0.5, 3.4], refused: vec![2.0, 2.8] });
+        let fe = with_blend_sizes(FeatureError::new("blendFailed"), "radius", found, &Sweep { built: vec![0.5, 3.4], refused: vec![2.0, 2.8] });
         let h = fe.params.iter().find(|(k, _)| k == "hint").unwrap().1.as_str().unwrap().to_string();
         assert!(h.contains("a radius of 3.4 mm builds") && h.contains("refused at 2, 2.8") && h.contains("not guaranteed"), "{h}");
         assert!(!h.contains("largest radius"), "{h}");
@@ -335,7 +391,7 @@ mod tests {
             x <= 10.0
         });
         assert!(calls <= SWEEP_BUILDS && !sw.built.is_empty(), "{calls} {sw:?}");
-        let fe = with_blend_sizes(FeatureError::new("blendFailed"), found, &sw);
+        let fe = with_blend_sizes(FeatureError::new("blendFailed"), "radius", found, &sw);
         let h = fe.params.iter().find(|(k, _)| k == "hint").unwrap().1.as_str().unwrap().to_string();
         assert!(h.contains("the largest radius that builds is"), "{h}");
         assert!(!fe.params.iter().any(|(k, _)| k == "sizeChecks"));

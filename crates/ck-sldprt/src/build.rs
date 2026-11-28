@@ -154,9 +154,16 @@ struct B<'a> {
     vedges: Option<HashMap<usize, Vec<usize>>>,
 }
 
+type ProjectKey = (u64, u64, [u64; 2], [u64; 3]);
+thread_local! {
+    /// Ball-centre projections already found ([`B::project_offsets`]); emptied at the start of every build.
+    static PROJECT_MEMO: std::cell::RefCell<HashMap<ProjectKey, Option<Vec3>>> = std::cell::RefCell::new(HashMap::new());
+}
+
 /// Build the kernel body of one or more IRs (all solid bodies end up as lumps of one body).
 pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
     let _ = limits;
+    PROJECT_MEMO.with(|m| m.borrow_mut().clear());
     let mut splits: HashMap<usize, Vec<Vec3>> = HashMap::new();
     let mut last_err = None;
     for pass in 0..4 {
@@ -806,7 +813,7 @@ impl<'a> B<'a> {
     /// Tangent foot of a rolling ball of offset `off` centred at `q` on `sup`. When a cylinder or sphere is offset
     /// inward past its axis/centre (`off < -r`), the ball encloses the support and its tangent foot is on the far
     /// (antipodal) side rather than the nearest point.
-    fn blend_foot(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>) -> (f64, f64, Vec3) {
+    fn blend_foot(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>) -> (f64, f64, Vec3) {
         match sup {
             Surface::Cylinder { r, .. } if off < -*r => {
                 let (u, v, _) = sup.closest_point(q);
@@ -825,22 +832,77 @@ impl<'a> B<'a> {
                 }
             }
             _ => match hint {
-                Some(h) => sup.closest_point_near(q, h),
-                None => sup.closest_point(q),
+                Some(h) => sup.closest_point_near_fp(q, h, fp),
+                None => sup.closest_point_fp(q, fp),
             },
+        }
+    }
+
+    /// The content hash of a B-spline support, taken once per projection (not once per foot: the closest-point search
+    /// would hash the whole control net on every call). `None` for the other surfaces.
+    fn fp_of(s: &Surface) -> Option<u64> {
+        match s {
+            Surface::BSpline(b) => Some(b.fingerprint()),
+            _ => None,
         }
     }
 
     /// Alternating projection of `p` onto the two support surfaces offset by `off` along their natural normals
     /// (the locus of the rolling ball's centre).
     fn project_offsets(sup: &[Rc<Surface>; 2], off: [f64; 2], p: Vec3) -> Option<Vec3> {
+        // The projection is a pure function of the two supports' content, the offsets and the point, and it is asked for
+        // again and again: a blend that is the support of another is built a second time for it, and a face whose
+        // vertices are off its blend builds it again wider. Memoised per content (a B-spline by its fingerprint, an
+        // analytic surface by its parameters), for supports of those kinds only and only when one of them is a B-spline
+        // (the analytic pairs are cheap). The answers are the very ones the search gives.
+        let memo_key = match (Self::support_key(&sup[0]), Self::support_key(&sup[1])) {
+            (Some(a), Some(b)) if matches!(*sup[0], Surface::BSpline(_)) || matches!(*sup[1], Surface::BSpline(_)) => {
+                Some((a, b, [off[0].to_bits(), off[1].to_bits()], [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]))
+            }
+            _ => None,
+        };
+        if let Some(k) = memo_key {
+            if let Some(r) = PROJECT_MEMO.with(|m| m.borrow().get(&k).copied()) {
+                return r;
+            }
+        }
+        let r = Self::project_offsets_search(sup, off, p);
+        if let Some(k) = memo_key {
+            PROJECT_MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 1 << 20 {
+                    m.clear();
+                }
+                m.insert(k, r);
+            });
+        }
+        r
+    }
+
+    /// Content key of a support for [`Self::project_offsets`]'s memo: the fingerprint of a B-spline, a hash of the
+    /// parameters of a plane, cylinder, cone, sphere or torus; `None` for any other surface.
+    fn support_key(s: &Surface) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        match s {
+            Surface::BSpline(b) => Some(b.fingerprint()),
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. } => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                format!("{s:?}").hash(&mut h);
+                Some(h.finish())
+            }
+            _ => None,
+        }
+    }
+
+    fn project_offsets_search(sup: &[Rc<Surface>; 2], off: [f64; 2], p: Vec3) -> Option<Vec3> {
+        let mut hint: [Option<(f64, f64)>; 2] = [None, None];
         let mut c = p;
         // the first foot on each support is the global closest point; the iteration moves the centre a little each
         // round, so the later feet are found by Newton from the previous one (`closest_point_near` takes the global
         // search again whenever that foot is not a stationary point of the distance)
-        let mut hint: [Option<(f64, f64)>; 2] = [None, None];
+        let fps = [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])];
         let foot_of = |k: usize, q: Vec3, hint: &mut [Option<(f64, f64)>; 2]| -> (f64, f64, Vec3) {
-            let r = Self::blend_foot(&sup[k], off[k], q, hint[k]);
+            let r = Self::blend_foot(&sup[k], off[k], q, hint[k], fps[k]);
             hint[k] = Some((r.0, r.1));
             r
         };
@@ -996,8 +1058,9 @@ impl<'a> B<'a> {
         if centres.len() < 2 {
             return Err(gerr(format!("blend #{nid}: spine too short")));
         }
+        let fps = [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])];
         let feet_of = |c: Vec3| -> Option<(Vec3, Vec3)> {
-            let f = [Self::blend_foot(&sup[0], off[0], c, None).2, Self::blend_foot(&sup[1], off[1], c, None).2];
+            let f = [Self::blend_foot(&sup[0], off[0], c, None, fps[0]).2, Self::blend_foot(&sup[1], off[1], c, None, fps[1]).2];
             let (f0, f1) = if swap { (f[1], f[0]) } else { (f[0], f[1]) };
             let (r0, r1) = (c.dist(f0), c.dist(f1));
             let ok = (r0 - r1).abs() <= 0.02 * r0.max(r1) + 1e-9 && (expect == 0.0 || ((r0 - expect).abs() <= 0.02 * expect && (r1 - expect).abs() <= 0.02 * expect));
@@ -1707,7 +1770,7 @@ impl<'a> B<'a> {
     /// the face (its pcurves would otherwise run off the domain). A band between two loops that each wrap once gets a
     /// seam edge along the closing isoline, moved through a vertex of the first loop; the other loop is split where
     /// it crosses (recorded for the next pass), and the loops get explicit pcurves on the two sides of the seam.
-    fn closed_spline_face(&mut self, surface: &mut Surface, loops: Vec<Vec<Ce>>) -> Vec<Vec<Ce>> {
+    fn closed_spline_face(&mut self, surface: &mut Surface, mut loops: Vec<Vec<Ce>>) -> Vec<Vec<Ce>> {
         if !matches!(surface, Surface::BSpline(_)) || loops.iter().flatten().any(|c| c.pc.is_some()) {
             return loops;
         }
@@ -1740,10 +1803,15 @@ impl<'a> B<'a> {
                 return loops;
             }
             winds.push(w.round() as i32);
-            xs.extend(uv.iter().map(|q| comp(*q)));
+            // (a loop that wraps the closed parameter spans all of it wherever the isoline is: only the others place it)
+            if w.round() as i32 == 0 {
+                xs.extend(uv.iter().map(|q| comp(*q)));
+            }
         }
         let lo = lo_of(surface);
-        if winds.iter().all(|&w| w == 0) {
+        // no loop wraps (the closing isoline goes into a gap of the face), or exactly one does: a band round the
+        // closed parameter with holes in it, whose closed edges must not straddle the isoline
+        if winds.iter().all(|&w| w == 0) || (winds.iter().filter(|&&w| w != 0).count() == 1 && !xs.is_empty()) {
             // the widest gap between the face's parameters, folded into one period
             let mut f: Vec<f64> = xs.iter().map(|x| (x - lo).rem_euclid(per)).collect();
             f.sort_by(f64::total_cmp);
@@ -1761,6 +1829,30 @@ impl<'a> B<'a> {
             }
             if let Some(s) = rotate_closed(surface, d, lo + best.1) {
                 *surface = s;
+                // the one loop that wraps runs once round the closed parameter, so it crosses the isoline wherever that
+                // is put: split it there (the next pass), so that each of its edges stays inside the surface's domain
+                if let Some(w) = winds.iter().position(|&w| w != 0) {
+                    let lo2 = lo_of(surface);
+                    let on_iso = |p: Vec3| {
+                        let (u, v) = surface.closest_param(p);
+                        let x = (comp(Vec2::new(u, v)) - lo2).rem_euclid(per);
+                        x.min(per - x) < 1e-7 * per && surface.eval(u, v).dist(p) < 1e-3
+                    };
+                    // (with a vertex on the isoline the loop starts there, so that it runs the whole width of the domain)
+                    if let Some(k) = (0..loops[w].len()).find(|&k| on_iso(self.vpos(self.ce_start(&loops[w][k])))) {
+                        loops[w].rotate_left(k);
+                    } else {
+                        for ce in &loops[w] {
+                            if ce.ir_edge == usize::MAX {
+                                continue;
+                            }
+                            if let Some(p) = self.iso_crossing(surface, d, per, lo2, ce) {
+                                self.need_split.push((ce.ir_edge, p));
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             return loops;
         }
@@ -2782,6 +2874,95 @@ mod tests {
         }
     }
 
+
+    /// A ball centre asked for again is answered from the memo with exactly what the search found, a different offset
+    /// or point is not mistaken for a remembered one, and the support content (not its address) is the key.
+    #[test]
+    fn a_remembered_ball_centre_is_the_one_the_search_found() {
+        let ctrl = vec![
+            Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 1.0), Vec3::new(0.0, 20.0, 0.0),
+            Vec3::new(10.0, 0.0, 1.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(10.0, 20.0, 1.0),
+            Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 1.0), Vec3::new(20.0, 20.0, 0.0),
+        ];
+        let kv = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Rc::new(Surface::BSpline(Box::new(BSplineSurface::new(2, 2, kv.clone(), kv, 3, 3, ctrl, None).unwrap())));
+        let wall = Rc::new(Surface::Plane { frame: frame_from(Vec3::new(5.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)) });
+        let sup = [patch.clone(), wall.clone()];
+        // (a copy of the same surface at another address)
+        let sup2 = [Rc::new((*patch).clone()), Rc::new((*wall).clone())];
+        let mut found = 0;
+        let mut seen = vec![];
+        for off in [[1.0, 1.0], [1.5, 1.0]] {
+            for k in 0..8 {
+                let p = Vec3::new(5.0, 2.0 + 2.0 * k as f64, 1.0);
+                let fresh = B::project_offsets_search(&sup, off, p);
+                assert_eq!(fresh, B::project_offsets(&sup, off, p));
+                assert_eq!(fresh, B::project_offsets(&sup, off, p));
+                assert_eq!(fresh, B::project_offsets(&sup2, off, p));
+                found += fresh.is_some() as usize;
+                seen.push(fresh);
+            }
+        }
+        assert!(found >= 8, "only {found} ball centres found: {seen:?}");
+        let both: Vec<_> = (0..8).filter_map(|k| Some((seen[k]?, seen[8 + k]?))).collect();
+        assert!(both.iter().any(|(a, b)| a.dist(*b) > 1e-6), "an offset of 1.5 gave the answers of 1.0");
+    }
+
+    /// A tube face closed in u whose boundary is one ring round the tube plus a closed hole straddling the closing
+    /// isoline (the end of a rounded wire with a dimple on the seam): the isoline moves into the gap beside the hole, the
+    /// ring (which crosses it wherever it is) is split there for the next pass, and every pcurve then stays inside the
+    /// domain -- none is dropped and nothing is loosened. Before, the hole's pcurve ran out of the domain below u = 0.
+    #[test]
+    fn a_closed_hole_on_the_seam_of_a_band_with_one_wrapping_ring_moves_the_isoline() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ring_pts = [(1., 0., 1.), (1., 1., h), (0., 1., 1.), (-1., 1., h), (-1., 0., 1.), (-1., -1., h), (0., -1., 1.), (1., -1., h), (1., 0., 1.)];
+        let mut ctrl = vec![];
+        let mut ws = vec![];
+        for &(x, y, w) in &ring_pts {
+            for z in [0.0, 4.0] {
+                ctrl.push(Vec3::new(x, y, z));
+                ws.push(w);
+            }
+        }
+        let ku = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+        let tube = BSplineSurface::new(2, 1, ku, vec![0.0, 0.0, 1.0, 1.0], 9, 2, ctrl, Some(ws)).unwrap();
+        let mut surface = Surface::BSpline(Box::new(tube));
+        assert!(ck_geom::pcurve::closed_periods(&surface).0.is_some());
+        let ir = Ir { schema: "test".into(), ..Default::default() };
+        let mut b = builder(&ir);
+        // the ring: a circle of the tube at z = 1, its vertex a quarter turn from the closing isoline (angle 0)
+        let at = |a: f64, z: f64| Vec3::new(a.cos(), a.sin(), z);
+        let rv = b.body.add_vertex(at(std::f64::consts::FRAC_PI_2, 1.0));
+        let circle = Curve::circle_x(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0), 1.0);
+        let ring = b.body.add_edge(circle, 0.0, TAU, rv, rv);
+        // the hole: a closed curve on the tube round the point (angle 0, z = 2.5), 0.4 rad across
+        let pts: Vec<Vec3> = (0..=24).map(|k| {
+            let f = TAU * (k % 24) as f64 / 24.0;
+            at(0.4 * f.cos(), 2.5 + 0.5 * f.sin())
+        }).collect();
+        let fit = b.fit_points(&pts).unwrap();
+        let (t0, t1) = fit.domain();
+        let hv = b.body.add_vertex(pts[0]);
+        let hole = b.body.add_edge(Curve::BSpline(fit), t0, t1, hv, hv);
+        let loops = vec![vec![Ce { ir_edge: 0, ..Ce::new(ring, false) }], vec![Ce { ir_edge: 1, ..Ce::new(hole, false) }]];
+        let out = b.closed_spline_face(&mut surface, loops);
+        assert_eq!(out.len(), 2);
+        // the isoline is now away from the hole: all of its points lie inside one turn of the new domain, no jump
+        let Surface::BSpline(bs) = &surface else { panic!("still a spline") };
+        let ((u0, u1), _) = bs.domain();
+        assert!((u1 - u0 - 1.0).abs() < 1e-9, "one turn: [{u0}, {u1}]");
+        let us: Vec<f64> = pts.iter().map(|p| surface.closest_param(*p).0).collect();
+        assert!(us.iter().all(|&u| u > u0 + 1e-3 && u < u1 - 1e-3), "{us:?} in [{u0}, {u1}]");
+        let spread = us.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - us.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(spread < 0.5, "the hole is one piece in uv: spread {spread}");
+        // the ring crosses the closing isoline: one split asked for, on the ring, on the isoline
+        assert_eq!(b.need_split.len(), 1, "{:?}", b.need_split);
+        let p = b.need_split[0].1;
+        assert!((p.z - 1.0).abs() < 1e-6 && (p.x * p.x + p.y * p.y - 1.0).abs() < 1e-6, "{p:?}");
+        let (u, _) = surface.closest_param(p);
+        let x = (u - u0).rem_euclid(1.0);
+        assert!(x.min(1.0 - x) < 1e-6, "split at u = {u}, isoline at {u0}");
+    }
 
     #[test]
     fn an_edge_ending_at_the_closing_point_runs_its_own_way() {

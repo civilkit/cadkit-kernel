@@ -119,6 +119,7 @@ pub struct AnalyticReport {
     pub cylinders: usize,
     pub cones: usize,
     pub spheres: usize,
+    pub tori: usize,
     /// Planar faces that are facets of a curved surface (they meet a neighbour at a smooth angle) left unfitted.
     pub faceted: usize,
     pub tol: f64,
@@ -150,6 +151,8 @@ pub fn report_json(a: &AnalyticReport) -> Json {
             }
             if f.kind == "cone" {
                 o = o.put("halfAngle", f.half_angle);
+            } else if f.kind == "torus" {
+                o = o.put("minorRadius", f.radius);
             } else {
                 o = o.put("radius", f.radius);
             }
@@ -163,6 +166,7 @@ pub fn report_json(a: &AnalyticReport) -> Json {
         .put("cylinders", a.cylinders as f64)
         .put("cones", a.cones as f64)
         .put("spheres", a.spheres as f64)
+        .put("tori", a.tori as f64)
         .put("faceted", a.faceted as f64)
         .put("tol", a.tol)
         .put("fitTol", a.fit_tol)
@@ -184,6 +188,8 @@ pub enum Prim {
     /// Radius grows along `a` from the apex: r(h) = h tan(ang).
     Cone { apex: Vec3, a: Vec3, ang: f64 },
     Sphere { c: Vec3, r: f64 },
+    /// Ring torus: tube centres on the circle of radius `major` about the axis `a` through `o`; tube radius `minor`.
+    Torus { o: Vec3, a: Vec3, major: f64, minor: f64 },
 }
 
 impl Prim {
@@ -192,6 +198,7 @@ impl Prim {
             Prim::Cyl { .. } => "cylinder",
             Prim::Cone { .. } => "cone",
             Prim::Sphere { .. } => "sphere",
+            Prim::Torus { .. } => "torus",
         }
     }
     /// Signed distance (positive outside / away from the axis).
@@ -205,6 +212,11 @@ impl Prim {
                 rho * ang.cos() - h * ang.sin()
             }
             Prim::Sphere { c, r } => p.dist(c) - r,
+            Prim::Torus { o, a, major, minor } => {
+                let q = p - o;
+                let (h, rho) = (q.dot(a), q.reject(a).len());
+                ((rho - major) * (rho - major) + h * h).sqrt() - minor
+            }
         }
     }
     fn dist(&self, p: Vec3) -> f64 {
@@ -219,6 +231,11 @@ impl Prim {
                 rad * ang.cos() - a * ang.sin()
             }
             Prim::Sphere { c, .. } => (p - c).try_normalize().unwrap_or(Vec3::Z),
+            Prim::Torus { o, a, major, .. } => {
+                let q = p - o;
+                let rad = q.reject(a).try_normalize().unwrap_or(a.any_perp().normalize());
+                (q - rad * major).try_normalize().unwrap_or(rad)
+            }
         }
     }
     fn params(&self) -> Vec<f64> {
@@ -226,6 +243,7 @@ impl Prim {
             Prim::Cyl { o, a, r } => vec![o.x, o.y, o.z, a.x, a.y, a.z, r],
             Prim::Cone { apex, a, ang } => vec![apex.x, apex.y, apex.z, a.x, a.y, a.z, ang],
             Prim::Sphere { c, r } => vec![c.x, c.y, c.z, r],
+            Prim::Torus { o, a, major, minor } => vec![o.x, o.y, o.z, a.x, a.y, a.z, major, minor],
         }
     }
     fn with(&self, x: &[f64]) -> Prim {
@@ -234,6 +252,7 @@ impl Prim {
             Prim::Cyl { .. } => Prim::Cyl { o: v(0), a: v(3).try_normalize().unwrap_or(Vec3::Z), r: x[6] },
             Prim::Cone { .. } => Prim::Cone { apex: v(0), a: v(3).try_normalize().unwrap_or(Vec3::Z), ang: x[6] },
             Prim::Sphere { .. } => Prim::Sphere { c: v(0), r: x[3] },
+            Prim::Torus { .. } => Prim::Torus { o: v(0), a: v(3).try_normalize().unwrap_or(Vec3::Z), major: x[6], minor: x[7] },
         }
     }
 }
@@ -535,10 +554,135 @@ fn fit_cone(d: &Data) -> Option<Prim> {
     best.map(|b| b.1)
 }
 
+/// Smallest-eigenvalue eigenvector of a symmetric n x n matrix (cyclic Jacobi).
+fn min_eigvec(m: &[Vec<f64>]) -> Vec<f64> {
+    let n = m.len();
+    let mut a = m.to_vec();
+    let mut v: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect()).collect();
+    for _ in 0..60 {
+        let off: f64 = (0..n).flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j))).map(|(i, j)| a[i][j] * a[i][j]).sum();
+        if off < 1e-24 {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q].abs() < 1e-300 {
+                    continue;
+                }
+                let th = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = th.signum() / (th.abs() + (th * th + 1.0).sqrt());
+                let (c, sn) = (1.0 / (t * t + 1.0).sqrt(), t / (t * t + 1.0).sqrt());
+                for k in 0..n {
+                    let (akp, akq) = (a[k][p], a[k][q]);
+                    a[k][p] = c * akp - sn * akq;
+                    a[k][q] = sn * akp + c * akq;
+                }
+                for k in 0..n {
+                    let (apk, aqk) = (a[p][k], a[q][k]);
+                    a[p][k] = c * apk - sn * aqk;
+                    a[q][k] = sn * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let (vkp, vkq) = (v[k][p], v[k][q]);
+                    v[k][p] = c * vkp - sn * vkq;
+                    v[k][q] = sn * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let k = (0..n).min_by(|&i, &j| a[i][i].total_cmp(&a[j][j])).unwrap();
+    (0..n).map(|i| v[i][k]).collect()
+}
+
+/// Circle through three 2D points: centre, radius.
+fn circle3(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> Option<((f64, f64), f64)> {
+    let d = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+    if d.abs() < 1e-18 {
+        return None;
+    }
+    let (a2, b2, c2) = (a.0 * a.0 + a.1 * a.1, b.0 * b.0 + b.1 * b.1, c.0 * c.0 + c.1 * c.1);
+    let ux = (a2 * (b.1 - c.1) + b2 * (c.1 - a.1) + c2 * (a.1 - b.1)) / d;
+    let uy = (a2 * (c.0 - b.0) + b2 * (a.0 - c.0) + c2 * (b.0 - a.0)) / d;
+    Some(((ux, uy), ((a.0 - ux).powi(2) + (a.1 - uy).powi(2)).sqrt()))
+}
+
+/// Torus from facets: `samples` are (facet point, unit facet normal, weight), `pts` surface points. The axis is the line that
+/// meets every normal line (a surface of revolution: smallest eigenvector of the Plucker incidence form); the tube circle in
+/// the (radius, height) half plane is found by a deterministic 3-point consensus (the set may hold points of a neighbouring
+/// wall) and refit on its inliers. `tol` is the consensus distance.
+fn fit_torus(samples: &[(Vec3, Vec3, f64)], pts: &[Vec3], scale: f64, tol: f64) -> Option<Prim> {
+    if samples.len() < 6 || pts.len() < 8 || !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let c0 = centroid(pts);
+    let mut a6 = vec![vec![0.0; 6]; 6];
+    for &(p, n, w) in samples {
+        let m = (p - c0).cross(n) / scale;
+        let row = [m.x, m.y, m.z, n.x, n.y, n.z];
+        for i in 0..6 {
+            for j in 0..6 {
+                a6[i][j] += w * row[i] * row[j];
+            }
+        }
+    }
+    // the form is (direction, moment): a line meets a normal line when direction . moment_n + moment . n = 0
+    let e = min_eigvec(&a6);
+    // row = (moment_n, n) pairs with (direction, moment): the first half of the eigenvector is the axis direction
+    let axis = Vec3::new(e[0], e[1], e[2]).try_normalize()?;
+    let (x, y) = { let x = axis.any_perp().normalize(); (x, axis.cross(x)) };
+    let p2: Vec<(f64, f64)> = pts.iter().map(|&p| ((p - c0).dot(x), (p - c0).dot(y))).collect();
+    let ((cx, cy), _) = circle2(&p2)?;
+    let o = c0 + x * cx + y * cy;
+    let prof: Vec<(f64, f64)> = pts.iter().map(|&p| { let q = p - o; (q.reject(axis).len(), q.dot(axis)) }).collect();
+    work::spend(prof.len() * 80);
+    let n = prof.len();
+    let mut best: Option<(usize, ((f64, f64), f64))> = None;
+    let mut seed = 0x9e3779b9u64;
+    let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize };
+    for _ in 0..80 {
+        let (i, j, k) = (next() % n, next() % n, next() % n);
+        if i == j || j == k || i == k {
+            continue;
+        }
+        let Some((c, r)) = circle3(prof[i], prof[j], prof[k]) else { continue };
+        if !(r > 0.0 && r < 0.3 * scale) {
+            continue;
+        }
+        let cnt = prof.iter().filter(|q| (((q.0 - c.0).powi(2) + (q.1 - c.1).powi(2)).sqrt() - r).abs() <= tol).count();
+        if best.as_ref().is_none_or(|b| cnt > b.0) {
+            best = Some((cnt, (c, r)));
+        }
+    }
+    let dbg = std::env::var("CK_MESH_DEBUG").is_ok();
+    if dbg {
+        eprintln!("fit_torus: samples {} pts {} axis {axis:?} o {o:?} best {best:?} tol {tol:e}", samples.len(), pts.len());
+    }
+    let (cnt, (c, r)) = best?;
+    if cnt < 6 {
+        return None;
+    }
+    let inl: Vec<(f64, f64)> = prof.iter().copied().filter(|q| (((q.0 - c.0).powi(2) + (q.1 - c.1).powi(2)).sqrt() - r).abs() <= tol).collect();
+    let ((rho0, h0), minor) = circle2(&inl).unwrap_or((c, r));
+    let mut t = Prim::Torus { o: o + axis * h0, a: axis, major: rho0, minor };
+    // the axis from the normals is only approximate: refit on the points near the surface, narrowing the band
+    for k in [20.0, 6.0, 2.0, 1.0] {
+        let ip: Vec<Vec3> = pts.iter().copied().filter(|&p| t.dist(p) <= k * tol).collect();
+        if ip.len() < 8 {
+            break;
+        }
+        t = refine(t, &ip, scale);
+        if dbg {
+            eprintln!("  torus refine band {k}: {} pts -> {t:?}", ip.len());
+        }
+    }
+    Some(t)
+}
+
 fn plausible(p: &Prim, diag: f64) -> bool {
     match *p {
         Prim::Cyl { r, a, .. } => r.is_finite() && r > 0.0 && r < 2.0 * diag && a.is_finite(),
         Prim::Sphere { r, c } => r.is_finite() && r > 0.0 && r < 2.0 * diag && c.is_finite(),
+        Prim::Torus { o, a, major, minor } => o.is_finite() && a.is_finite() && major.is_finite() && minor.is_finite() && minor > 0.0 && major > 1.2 * minor && major < 4.0 * diag && minor < 2.0 * diag,
         Prim::Cone { ang, apex, a } => ang.is_finite() && ang > 0.5f64.to_radians() && ang < 85f64.to_radians() && apex.is_finite() && a.is_finite(),
     }
 }
@@ -614,18 +758,23 @@ impl Seg<'_> {
         let near: Vec<u32> = self.smooth[seed as usize].iter().copied().filter(|&q| similar(q)).collect();
         let mut inits: Vec<Vec<u32>> = vec![];
         inits.push(std::iter::once(seed).chain(near.iter().copied()).collect());
-        // breadth first up to 24 regions
+        // breadth first up to 24 regions (a torus: up to 6000, its ring must be seen all round to find the axis)
+        let cap = if kind == 3 { 6000 } else { 24 };
         let mut wide: Vec<u32> = vec![seed];
+        let mut in_wide: std::collections::HashSet<u32> = std::collections::HashSet::from([seed]);
         let mut k = 0;
-        while k < wide.len() && wide.len() < 24 {
-            work::spend(wide.len());
+        while k < wide.len() && wide.len() < cap {
+            work::spend(if kind == 3 { 8 } else { wide.len() });
             let r = wide[k];
             for &q in &self.smooth[r as usize] {
-                if wide.len() < 24 && similar(q) && !wide.contains(&q) {
+                if wide.len() < cap && similar(q) && in_wide.insert(q) {
                     wide.push(q);
                 }
             }
             k += 1;
+        }
+        if kind == 3 {
+            return self.grow_from(seed, kind, claimed, wide);
         }
         inits.push(wide);
         if near.len() > 2 {
@@ -670,8 +819,16 @@ impl Seg<'_> {
                 (_, Some(prev)) => refine(prev, d.pts, self.diag),
                 (0, None) => fit_cylinder(&d)?,
                 (1, None) => fit_cone(&d)?,
+                (3, None) => {
+                    let step = (set.len() as f64 / 600.0).max(1.0);
+                    let sm: Vec<(Vec3, Vec3, f64)> = (0..set.len().min(600)).map(|i| set[(i as f64 * step) as usize]).map(|r| (self.rg.point[r as usize], self.rg.normal[r as usize], self.rg.area[r as usize])).collect();
+                    fit_torus(&sm, &pts, self.diag, 10.0 * self.fit_tol)?
+                }
                 _ => fit_sphere(&d)?,
             };
+            if kind == 3 && std::env::var("CK_MESH_DEBUG").is_ok() {
+                eprintln!("  grow torus {q:?} plausible {}", plausible(&q, self.diag));
+            }
             if !plausible(&q, self.diag) {
                 return None;
             }
@@ -685,13 +842,15 @@ impl Seg<'_> {
                 return None;
             }
             // connected to the seed through what is kept
+            let keep_set: std::collections::HashSet<u32> = keep.iter().copied().collect();
+            let mut conn_set: std::collections::HashSet<u32> = std::collections::HashSet::from([seed]);
             let mut conn = vec![seed];
             let mut i = 0;
             while i < conn.len() {
                 let r = conn[i];
-                work::spend(keep.len() + conn.len());
+                work::spend(self.smooth[r as usize].len() + 1);
                 for &q2 in &self.smooth[r as usize] {
-                    if keep.contains(&q2) && !conn.contains(&q2) {
+                    if keep_set.contains(&q2) && conn_set.insert(q2) {
                         conn.push(q2);
                     }
                 }
@@ -911,6 +1070,19 @@ fn circle_on(p: &Prim, pts: &[Vec3], ftol: f64, itol: f64, closed: bool) -> Opti
             }
             (c + n * d, n, (r * r - d * d).sqrt())
         }
+        Prim::Torus { o, a, .. } => {
+            let rr = pts.iter().map(|&q| (q - o).reject(a).len()).sum::<f64>() / pts.len() as f64;
+            if a.cross(n).len() * rr > ftol {
+                return None;
+            }
+            let h = (cen - o).dot(a);
+            let c = o + a * h;
+            // the parallel must lie on the torus
+            if p.dist(c + a.any_perp().normalize() * rr) > ftol {
+                return None;
+            }
+            (c, a, rr)
+        }
     };
     let d = |q: Vec3| { let v = q - c; (v.reject(n).len() - r).abs().max(v.dot(n).abs()) };
     let ends = if closed { itol } else { ftol };
@@ -943,7 +1115,7 @@ fn line_on(p: &Prim, pts: &[Vec3], ftol: f64, itol: f64) -> Option<(Vec3, Vec3)>
             let d = if (e - s).dot(g) >= 0.0 { g } else { -g };
             (apex + g * (s - apex).dot(g), d)
         }
-        Prim::Sphere { .. } => return None,
+        Prim::Sphere { .. } | Prim::Torus { .. } => return None,
     };
     (run_ok(pts, ftol, itol, &|q: Vec3| (q - o).reject(d).len())).then_some((o, d))
 }
@@ -1260,6 +1432,7 @@ fn periodic_faces(bd: &mut Builder, g: &Graph) -> Result<(), Vec<usize>> {
         let (o, z) = match p {
             Prim::Cyl { o, a, .. } => (o, a),
             Prim::Cone { apex, a, .. } => (apex, a),
+            Prim::Torus { o, a, .. } => (o, a),
             Prim::Sphere { c, .. } => {
                 // the axis of its circles (they must share it)
                 let mut ax: Option<Vec3> = None;
@@ -1313,7 +1486,7 @@ fn periodic_faces(bd: &mut Builder, g: &Graph) -> Result<(), Vec<usize>> {
             continue;
         }
         let poles: Vec<Vec3> = match (rings.len(), p) {
-            (2, Prim::Cyl { .. }) | (2, Prim::Cone { .. }) | (2, Prim::Sphere { .. }) => vec![],
+            (2, Prim::Cyl { .. }) | (2, Prim::Cone { .. }) | (2, Prim::Sphere { .. }) | (2, Prim::Torus { .. }) => vec![],
             (1, Prim::Cone { apex, .. }) => vec![apex],
             (1, Prim::Sphere { c, r }) => {
                 // the pole on the side of the face: where its facets are
@@ -1416,6 +1589,14 @@ fn periodic_faces(bd: &mut Builder, g: &Graph) -> Result<(), Vec<usize>> {
                     let lat = |q: Vec3| { let d = q - c; d.dot(z).atan2(d.dot(fr.x)) };
                     (Curve::Circle { frame: mf, r }, lat(a), lat(b))
                 }
+                Prim::Torus { o, major, minor, .. } => {
+                    // meridian (tube circle) in the plane of x and z; t = angle from the radial direction, the short way
+                    let tc = o + fr.x * major;
+                    let mf = Frame { o: tc, x: fr.x, y: z, z: fr.x.cross(z) };
+                    let lat = |q: Vec3| { let d = q - tc; d.dot(z).atan2(d.dot(fr.x)) };
+                    let t0 = lat(a);
+                    (Curve::Circle { frame: mf, r: minor }, t0, t0 + wrap(lat(b) - t0))
+                }
                 _ => {
                     let d = (b - a).normalize();
                     (Curve::Line { o: a, d }, 0.0, a.dist(b))
@@ -1464,6 +1645,10 @@ fn pcurve_line(bd: &Builder, fr: &Frame, p: &Prim, c: (usize, bool)) -> Option<(
     let vof = |q: Vec3| -> f64 {
         match p {
             Prim::Sphere { c: cc, r } => ((q - *cc).dot(fr.z) / r).clamp(-1.0, 1.0).asin(),
+            Prim::Torus { major, .. } => {
+                let d = q - fr.o;
+                d.dot(fr.z).atan2(d.reject(fr.z).len() - major)
+            }
             _ => (q - fr.o).dot(fr.z),
         }
     };
@@ -1475,7 +1660,7 @@ fn pcurve_line(bd: &Builder, fr: &Frame, p: &Prim, c: (usize, bool)) -> Option<(
         }
         Curve::Circle { frame: cf, .. } => {
             // a meridian (sphere seam): its plane holds the axis, t is the latitude
-            if !matches!(p, Prim::Sphere { .. }) || cf.z.dot(fr.z).abs() > 1e-6 {
+            if !matches!(p, Prim::Sphere { .. } | Prim::Torus { .. }) || cf.z.dot(fr.z).abs() > 1e-6 {
                 return None;
             }
             let u = theta(fr, cf.o + cf.x);
@@ -1523,6 +1708,7 @@ fn emit(bd: &Builder, m: &Closed) -> (Body, Vec<ck_topo::body::FaceId>) {
                 let s = match *p {
                     Prim::Cyl { r, .. } => Surface::Cylinder { frame: fr, r },
                     Prim::Sphere { r, .. } => Surface::Sphere { frame: fr, r },
+                    Prim::Torus { major, minor, .. } => Surface::Torus { frame: fr, major, minor },
                     Prim::Cone { apex, a, ang } => Surface::Cone { frame: fr, r: (fr.o - apex).dot(a) * ang.tan(), semi_angle: ang },
                 };
                 (s, *sense > 0.0, Some(fr))
@@ -1534,6 +1720,7 @@ fn emit(bd: &Builder, m: &Closed) -> (Body, Vec<ck_topo::body::FaceId>) {
             let l = b.add_loop(face);
             // periodic faces: pcurves continuous along the loop (out of a pole the angle jumps back the loop's turns)
             let mut cur_u: Option<f64> = None;
+            let mut cur_v: Option<f64> = None;
             // a full sphere's loop is its seam twice: one side at 2 pi, the other at 0
             let full = lp.len() == 2 && lp[0].0 == lp[1].0;
             let wind = match (&f.geo, fr) {
@@ -1566,6 +1753,13 @@ fn emit(bd: &Builder, m: &Closed) -> (Body, Vec<ck_topo::body::FaceId>) {
                                     o.x += TAU;
                                 }
                             }
+                        }
+                        if matches!(p, Prim::Torus { .. }) {
+                            // v is periodic: keep it continuous along the loop
+                            if let Some(v) = cur_v {
+                                o.y += TAU * ((v - (o.y + d.y * ts)) / TAU).round();
+                            }
+                            cur_v = Some(o.y + d.y * te);
                         }
                         cur_u = Some(o.x + d.x * te);
                         Curve2::Line { o, d }
@@ -1708,7 +1902,11 @@ pub fn refit(m: &Closed, rg: &Regions, p: &FitParams, diag: f64, plane_tol: f64,
             let su = s as usize;
             eprintln!("seed {s}: tris {} area {:.3} normal {:?} smooth {:?} areas {:?}", seg.tris[su].len(), rg.area[su], rg.normal[su], seg.smooth[su], seg.smooth[su].iter().map(|&q| rg.area[q as usize]).collect::<Vec<_>>());
         }
-        for kind in 0..3 {
+        for kind in 0..4 {
+            // a torus is tried unless a cylinder, cone or sphere already took a large share of the neighbourhood
+            if kind == 3 && best.as_ref().is_some_and(|b| b.3 >= 2000) {
+                continue;
+            }
             let got = seg.grow(s, kind, &claimed);
             if dbg {
                 eprintln!("seed {s} kind {kind}: {:?}", got.as_ref().map(|g| (g.0, g.1.len())));
@@ -1968,6 +2166,7 @@ pub fn refit(m: &Closed, rg: &Regions, p: &FitParams, diag: f64, plane_tol: f64,
                         Prim::Cyl { .. } => rep.cylinders += 1,
                         Prim::Cone { .. } => rep.cones += 1,
                         Prim::Sphere { .. } => rep.spheres += 1,
+                        Prim::Torus { .. } => rep.tori += 1,
                     }
                     let (mut mx, mut s2, mut n) = (0.0f64, 0.0, 0usize);
                     for &r in &f.regions {
@@ -1982,6 +2181,7 @@ pub fn refit(m: &Closed, rg: &Regions, p: &FitParams, diag: f64, plane_tol: f64,
                         Prim::Cyl { o, a, r } => (a, o, r, 0.0),
                         Prim::Cone { apex, a, ang } => (a, apex, 0.0, ang),
                         Prim::Sphere { c, r } => (Vec3::Z, c, r, 0.0),
+                        Prim::Torus { o, a, minor, .. } => (a, o, minor, 0.0),
                     };
                     rep.fitted.push(Fitted { kind: pr.name(), face: body.face_id_str(fids[fi]), triangles: f.triangles, axis, origin, radius, half_angle: half, max_residual: mx, rms_residual: (s2 / n.max(1) as f64).sqrt() });
                 }
@@ -2003,6 +2203,15 @@ pub fn refit(m: &Closed, rg: &Regions, p: &FitParams, diag: f64, plane_tol: f64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_eigvec_of_a_matrix_with_nan_does_not_panic() {
+        let m = vec![vec![f64::NAN, 0.0, 0.0], vec![0.0, 1.0, 0.0], vec![0.0, 0.0, 2.0]];
+        assert_eq!(min_eigvec(&m).len(), 3);
+        let ok = vec![vec![3.0, 0.0], vec![0.0, 1.0]];
+        let v = min_eigvec(&ok);
+        assert!(v[1].abs() > 0.99 && v[0].abs() < 1e-9);
+    }
 
     /// Facets (triangles: 3 corners, normal, area) of a patch of `p` over (u, v) in [u0, u1] x [v0, v1].
     fn patch(eval: &dyn Fn(f64, f64) -> Vec3, u: (f64, f64), v: (f64, f64), n: usize, outward: Vec3) -> (Vec<Vec3>, Vec<(Vec3, f64)>) {
@@ -2051,5 +2260,19 @@ mod tests {
         let (pts, nrm) = patch(&sph, (0.0, 0.4), (0.1, 0.5), 3, Vec3::new(1.0, 2.0, 3.0));
         let p = fit_sphere(&Data { pts: &pts, normals: &nrm, scale: 20.0 }).unwrap();
         assert!(pts.iter().all(|&q| p.dist(q) < 1e-8), "{p:?}");
+    }
+
+    #[test]
+    fn torus_fit_refuses_degenerate_scale_and_nan_samples() {
+        let pts: Vec<Vec3> = (0..12).map(|i| Vec3::new(i as f64, (i * i) as f64 * 0.1, 0.0)).collect();
+        let good: Vec<(Vec3, Vec3, f64)> = pts.iter().map(|&p| (p, Vec3::new(0.0, 0.0, 1.0), 1.0)).collect();
+        // a zero or non-finite model scale (all points coincident, or an empty box) gives no torus and no panic
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(fit_torus(&good, &pts, scale, 0.1).is_none(), "scale {scale}");
+        }
+        // a zero-area facet gives a NaN normal and weight: no panic, no fit
+        let mut bad = good.clone();
+        bad[3] = (pts[3], Vec3::new(f64::NAN, f64::NAN, f64::NAN), f64::NAN);
+        assert!(fit_torus(&bad, &pts, 10.0, 0.1).is_none());
     }
 }

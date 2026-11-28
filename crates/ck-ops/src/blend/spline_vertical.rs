@@ -7,7 +7,7 @@
 //! points, the seam edge is replaced by one seam edge on each wall, and the new face closes the gap; the arc (or chord) on each cap
 //! becomes an edge of the cap's loop. What is left is a loop of splines, lines and arcs the rim builder (`spline_rim.rs`) then rounds.
 
-use super::spline_rim::{find_ring, nm, offset_meet, offset_terms, refuse, Miss, Ring, Sec, R};
+use super::spline_rim::{find_ring, miss, nm, offset_meet, offset_terms, refuse, Ring, Sec, R};
 use ck_geom::curve::Curve;
 use ck_geom::curve2::Curve2;
 use ck_geom::surface::Surface;
@@ -21,7 +21,7 @@ fn ring_at(b: &Body, v: VertexId, s: EdgeId) -> Option<Ring> {
             continue;
         }
         if let Ok(ring) = find_ring(b, x) {
-            if ring.seam.get(&v) == Some(&s) {
+            if !ring.concave && ring.seam.get(&v) == Some(&s) {
                 return Some(ring);
             }
         }
@@ -56,12 +56,12 @@ struct EndGeom {
 }
 
 fn end_geom(b: &Body, v: VertexId, s: EdgeId, fa: FaceId, size: f64, chamfer: bool) -> R<EndGeom> {
-    let Some(ring) = ring_at(b, v, s) else { return nm(line!()) };
+    let Some(ring) = ring_at(b, v, s) else { return nm("no ring at the vertical edge's vertex") };
     let dir = ring.dir;
     let find = |face: FaceId| ring.links.iter().position(|l| b.coedge_face(l.c_wall) == face && (b.edge(l.e).v0 == v || b.edge(l.e).v1 == v));
     let faces = b.edge_faces(s);
     let fb = if faces[0] == fa { faces[1] } else { faces[0] };
-    let (Some(ka), Some(kb)) = (find(fa), find(fb)) else { return nm(line!()) };
+    let (Some(ka), Some(kb)) = (find(fa), find(fb)) else { return nm("vertical edge's walls are not links of the ring") };
     let (la, lb) = (&ring.links[ka], &ring.links[kb]);
     let (ea, eb) = (la.e, lb.e);
     let (eda, edb) = (b.edge(ea), b.edge(eb));
@@ -71,12 +71,12 @@ fn end_geom(b: &Body, v: VertexId, s: EdgeId, fa: FaceId, size: f64, chamfer: bo
     let (_, nb, _, gb, _) = offset_terms(&edb.curve, tb0, dir, lb.sig);
     let (tga, tgb) = (ga.normalize() * if hia { -1.0 } else { 1.0 }, gb.normalize() * if hib { -1.0 } else { 1.0 });
     if (na - nb).len() < 1e-6 || tgb.dot(na) > -1e-9 || tga.dot(nb) > -1e-9 {
-        return nm(line!());
+        return nm("vertical edge walls do not meet in a convex corner");
     }
     let cos_th = na.dot(nb).clamp(-1.0, 1.0);
     let (ia, ib) = (if hia { -1.0 } else { 1.0 }, if hib { -1.0 } else { 1.0 });
-    let sa = Sec { c: &eda.curve, dir, sig: la.sig, u_in: ring.u_in, r: size, chamfer: false };
-    let sb = Sec { c: &edb.curve, dir, sig: lb.sig, u_in: ring.u_in, r: size, chamfer: false };
+    let sa = Sec { c: &eda.curve, dir, sig: la.sig, u_in: ring.u_in, r: size, h: size, chamfer: false };
+    let sb = Sec { c: &edb.curve, dir, sig: lb.sig, u_in: ring.u_in, r: size, h: size, chamfer: false };
     let (ta, tb, c) = if chamfer {
         // the point at arc length `size` from the corner along each wall
         let walk = |ed: &ck_topo::body::Edge, t0: f64, hi: bool| -> R<f64> {
@@ -110,7 +110,7 @@ fn end_geom(b: &Body, v: VertexId, s: EdgeId, fa: FaceId, size: f64, chamfer: bo
     }
     let pa = eda.curve.eval(ta);
     let pb = edb.curve.eval(tb);
-    let Surface::Plane { frame } = b.face(ring.cap).surface.clone() else { return nm(line!()) };
+    let Surface::Plane { frame } = b.face(ring.cap).surface.clone() else { return nm("cap is not a plane") };
     // the normals at the contact points (they differ from the corner's on a curved wall)
     let (na2, nb2) = if chamfer { (na, nb) } else { ((pa - c).normalize(), (pb - c).normalize()) };
     let cos2 = na2.dot(nb2).clamp(-1.0, 1.0);
@@ -124,10 +124,10 @@ pub(super) fn round(b: &mut Body, list: &[(EdgeId, f64, u32)], chamfer: bool, fe
     let mut made: Vec<EdgeId> = vec![];
     for &(s, size, idx) in list {
         let sd = b.edge(s).clone();
-        let Curve::Line { o: so, d: sdir } = sd.curve else { return nm(line!()) };
+        let Curve::Line { o: so, d: sdir } = sd.curve else { return nm("vertical edge is not a line") };
         let faces = b.edge_faces(s);
         if faces.len() != 2 {
-            return nm(line!());
+            return nm("vertical edge does not have two faces");
         }
         let (fa, fb) = (faces[0], faces[1]);
         let ends = [end_geom(b, sd.v0, s, fa, size, chamfer)?, end_geom(b, sd.v1, s, fa, size, chamfer)?];
@@ -136,9 +136,9 @@ pub(super) fn round(b: &mut Body, list: &[(EdgeId, f64, u32)], chamfer: bool, fe
         let mut vb = vec![];
         let mut arcs = vec![];
         for g in &ends {
-            let cap_loop = b.face(g.cap).loops.iter().copied().find(|&l| b.lp(l).coedges.iter().any(|&c| b.coedge(c).edge == g.ea)).ok_or(Miss::NotMine)?;
+            let cap_loop = b.face(g.cap).loops.iter().copied().find(|&l| b.lp(l).coedges.iter().any(|&c| b.coedge(c).edge == g.ea)).ok_or_else(|| miss("edge or coedge lookup failed"))?;
             let pos_of = |e: EdgeId| b.lp(cap_loop).coedges.iter().position(|&c| b.coedge(c).edge == e);
-            let (pa_pos, pb_pos) = (pos_of(g.ea).ok_or(Miss::NotMine)?, pos_of(g.eb).ok_or(Miss::NotMine)?);
+            let (pa_pos, pb_pos) = (pos_of(g.ea).ok_or_else(|| miss("edge or coedge lookup failed"))?, pos_of(g.eb).ok_or_else(|| miss("edge or coedge lookup failed"))?);
             let ca: CoedgeId = b.lp(cap_loop).coedges[pa_pos];
             let a_first = b.coedge_end(ca) == g.v;
             let (v_a, v_b) = (b.add_vertex(g.pa), b.add_vertex(g.pb));
@@ -178,14 +178,14 @@ pub(super) fn round(b: &mut Body, list: &[(EdgeId, f64, u32)], chamfer: bool, fe
         let sa_e = b.add_edge(Curve::Line { o: so + off_a, d: sdir }, sd.t0, sd.t1, va[0], va[1]);
         let sb_e = b.add_edge(Curve::Line { o: so + off_b, d: sdir }, sd.t0, sd.t1, vb[0], vb[1]);
         for (face, ne, off, tpar) in [(fa, sa_e, off_a, ends[0].ta), (fb, sb_e, off_b, ends[0].tb)] {
-            let c: CoedgeId = b.edge_coedges(s).into_iter().find(|&c| b.coedge_face(c) == face).ok_or(Miss::NotMine)?;
+            let c: CoedgeId = b.edge_coedges(s).into_iter().find(|&c| b.coedge_face(c) == face).ok_or_else(|| miss("edge or coedge lookup failed"))?;
             b.edges[s.idx()].coedges.retain(|&x| x != c);
             b.coedges[c.idx()].edge = ne;
             b.edges[ne.idx()].coedges.push(c);
             let new_pc = match (&b.coedge(c).pcurve, &b.face(face).surface) {
                 (Some(Curve2::Line { o, d }), Surface::Extrusion { .. }) => Some(Curve2::Line { o: Vec2::new(tpar, o.y), d: *d }),
                 (Some(Curve2::Line { o, d }), Surface::Plane { frame }) => Some(Curve2::Line { o: *o + Vec2::new(off.dot(frame.x), off.dot(frame.y)), d: *d }),
-                _ => return nm(line!()),
+                _ => return nm("wall pcurve kind not handled"),
             };
             b.coedges[c.idx()].pcurve = new_pc;
         }

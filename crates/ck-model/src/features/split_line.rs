@@ -272,7 +272,7 @@ fn sketch_cutter(state: &RegenState, f: &Feature, id: &str) -> Result<Cutter, Fe
 }
 
 pub fn exec_split_line(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let Some(mut body) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
+    let Some(mut body) = br.body.clone() else { return Err(crate::messages::no_body()) };
     let names: Vec<&str> = f.raw.get("faces").and_then(|a| a.as_arr()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
     if names.is_empty() {
         return Err(invalid("faces", "name the faces to split"));

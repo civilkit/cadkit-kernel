@@ -35,7 +35,7 @@ fn verdict(o: &Outcome, j: &Result<(), String>) -> String {
 
 /// A refusal names the limit (a blend error code), never an unnamed failure.
 fn named(o: &Outcome) -> bool {
-    !o.errors.is_empty() && o.errors.iter().all(|e| e.contains("blendUnsupported") || e.contains("blendFailed") || e.contains("blendOverflow"))
+    !o.errors.is_empty() && o.errors.iter().all(|e| e.contains("blendUnsupported") || e.contains("blendFailed") || e.contains("blendOverflow") || e.contains("blendTooLarge"))
 }
 
 /// Builds and matches the estimate: panics with the reason otherwise.

@@ -38,7 +38,7 @@ use super::{Brep, FeatureKind, HoleKind};
 use crate::regen::{codes, FeatureError, RegenState};
 use crate::sketch::SketchEntity;
 use crate::Feature;
-use ck_core::linalg::Frame;
+use ck_core::linalg::{Frame, Vec3};
 use ck_geom::curve2::Curve2;
 use ck_geom::Vec2;
 use ck_topo::body::Body;
@@ -205,10 +205,21 @@ fn end_face_plane(state: &mut RegenState, f: &Feature, body: &Body, end: super::
     Ok((p0, out))
 }
 
+/// One drilling location: the centre, the direction into the part, the plane of the hole section and the axis' place in it.
+struct Site {
+    pw: Vec3,
+    down: Vec3,
+    sec: Frame,
+    u: f64,
+    /// the tool starts this far above the surface (see `hole_face::Site::lift`)
+    lift: f64,
+}
+
 /// `hole`.
 pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Hole { size, fit, kind, tip, flip, end, .. } = &f.kind else { unreachable!() };
-    let sk = f.raw.get("sketch").and_then(|s| s.as_str()).and_then(|s| state.sketch(s)).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
+    let on_face = super::hole_face::is_face_hole(f);
+    let sk = if on_face { None } else { Some(f.raw.get("sketch").and_then(|s| s.as_str()).and_then(|s| state.sketch(s)).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?) };
     malformed_fields(f, end)?;
     // GUESS (not an oracle option): a plain `diameter` instead of a standard `size`. A simple hole always may;
     // a counterbore / countersink may when no table size applies, and then its step or cone must be given
@@ -264,25 +275,27 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     if d <= 0.0 {
         return Err(hint(FeatureError::new(HOLE_INVALID), "the hole diameter must be greater than zero (a standard `size`, or a positive `diameter`)"));
     }
-    let pts: Vec<[f64; 2]> = sk
-        .sketch
-        .entities
-        .iter()
-        .filter_map(|e| match e {
-            SketchEntity::Point { p, .. } => sk.sketch.point_xy(p),
-            _ => None,
-        })
-        .collect();
-    if pts.is_empty() {
+    // sketch holes: the points of the sketch and its frame; face holes: found below, once the body and the head size are known
+    let sketch_pts: Option<(Vec<[f64; 2]>, Frame)> = sk.map(|sk| {
+        let pts = sk
+            .sketch
+            .entities
+            .iter()
+            .filter_map(|e| match e {
+                SketchEntity::Point { p, .. } => sk.sketch.point_xy(p),
+                _ => None,
+            })
+            .collect();
+        (pts, sk.frame)
+    });
+    if sketch_pts.as_ref().is_some_and(|(p, _)| p.is_empty()) {
         return Err(FeatureError::new(HOLE_NO_POINTS));
     }
-    let Some(body) = br.body.clone() else { return Err(FeatureError::new(codes::NOTHING_TO_CUT)) };
-    let fr = sk.frame;
+    let Some(body) = br.body.clone() else { return Err(crate::messages::no_body()) };
     if let Some(w) = downgrade {
         state.result.warnings.retain(|x| x.feature != f.id);
         state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
-    let down = if *flip { fr.z } else { -fr.z };
     let r = d / 2.0;
     // counterbore: explicit fields beat the table (absent: table, as before)
     let (mut cbore_d, mut cbore_h) = (row[4], row[5]);
@@ -318,6 +331,36 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         csk = Some((head / 2.0, (ang / 2.0).to_radians()));
     }
     let depth = state.num(f, "depth", 0.0)?;
+    // the drilling locations: (world centre, drilling direction, section frame, offset of the axis in that frame)
+    let sites: Vec<Site> = match &sketch_pts {
+        Some((pts, fr)) => {
+            let down = if *flip { fr.z } else { -fr.z };
+            let head = if *kind == HoleKind::Cbore { cbore_d / 2.0 } else { csk.map_or(r, |c| c.0.max(r)) };
+            pts.iter()
+                .map(|p| Site {
+                    pw: fr.o + fr.x * p[0] + fr.y * p[1],
+                    down,
+                    // section plane: through the hole axis, x = sketch x, y = down
+                    sec: Frame { o: fr.o + fr.y * p[1], x: fr.x, y: -down, z: fr.x.cross(-down) },
+                    u: p[0],
+                    // a sketch plane tangent to a curved face: start the tool above it, as the placed hole does
+                    lift: super::hole_face::sketch_lift(&body, fr.o + fr.x * p[0] + fr.y * p[1], down, head),
+                })
+                .collect()
+        }
+        None => {
+            let head = if *kind == HoleKind::Cbore { cbore_d / 2.0 } else { csk.map_or(r, |c| c.0.max(r)) };
+            let mut v = vec![];
+            for st in super::hole_face::sites(state, f, &body, head)? {
+                let down = if *flip { st.n } else { -st.n };
+                // any direction across the axis will do for the section plane of a round hole
+                let seed = if down.x.abs() < 0.6 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+                let x = (seed - down * seed.dot(down)).normalize();
+                v.push(Site { pw: st.p, down, sec: Frame { o: st.p, x, y: -down, z: x.cross(-down) }, u: 0.0, lift: st.lift });
+            }
+            v
+        }
+    };
     if *end == super::End::Blind && !(depth > 0.0) {
         return Err(hint(
             FeatureError::new(HOLE_INVALID).with("field", ck_json::Json::Str("depth".into())).with("detail", ck_json::Json::Str("a blind hole needs a depth above 0".into())),
@@ -325,18 +368,18 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         ));
     }
     use super::End;
-    let multi = pts.len() > 1;
-    let centres: Vec<ck_core::linalg::Vec3> = pts.iter().map(|p| fr.o + fr.x * p[0] + fr.y * p[1]).collect();
+    let multi = sites.len() > 1;
+    let centres: Vec<ck_core::linalg::Vec3> = sites.iter().map(|s| s.pw).collect();
     // A counterbore / countersink head that covers the whole face (every corner of the part's box, seen along the axis, lies
     // inside the head disc) is no hole: the cbore skims a layer off the part and the cone eats all of it.
     if matches!(kind, HoleKind::Cbore) || csk.is_some() {
         let head_r = if *kind == HoleKind::Cbore { cbore_d / 2.0 } else { csk.map_or(0.0, |c| c.0) };
         let (lo, hi) = super::body_box(&body);
-        for c in &centres {
+        for (ci, c) in centres.iter().enumerate() {
             let mut far: f64 = 0.0;
             for k in 0..8 {
                 let v = ck_core::linalg::Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z }) - *c;
-                far = far.max((v - down * v.dot(down)).len());
+                far = far.max((v - sites[ci].down * v.dot(sites[ci].down)).len());
             }
             if head_r >= far {
                 let (code, field, what) = if *kind == HoleKind::Cbore { (HOLE_CBORE_INVALID, "cboreDiameter", "counterbore") } else { (HOLE_CSK_DIAMETER, "cskDiameter", "countersink") };
@@ -355,7 +398,9 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     let lens: Vec<(f64, bool)> = match end {
         End::Blind => centres
             .iter()
-            .map(|&pw| {
+            .enumerate()
+            .map(|(ci, &pw)| {
+                let down = sites[ci].down;
                 // a blind hole that ends where it comes out the far side is a through hole there (see `exits_at_floor`)
                 if depth > 0.0 && exits_at_floor(&body, pw, down, depth) {
                     (depth + exit_run_on(&body), true)
@@ -368,6 +413,7 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             let cont = ck_ops::contain::Containment::new(&body, super::TOL);
             let mut v = vec![];
             for (k, &pw) in centres.iter().enumerate() {
+                let down = sites[k].down;
                 let t = first_exit(&body, &cont, pw, down).ok_or_else(|| {
                     hint(
                         FeatureError::new(super::extrude::UP_TO_NEXT_NONE)
@@ -383,8 +429,7 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         }
         End::UpToFace | End::OffsetFromFace => {
             let (p0, n) = end_face_plane(state, f, &body, *end)?;
-            let c = down.dot(n);
-            if c.abs() < 1e-9 {
+            if sites.iter().any(|s| s.down.dot(n).abs() < 1e-9) {
                 return Err(hint(
                     FeatureError::new(HOLE_END_FACE).with("detail", ck_json::Json::Str("the end face is parallel to the hole axis, so the hole never reaches its plane".into())),
                     "pick a face across the hole direction (for example parallel to the sketch), or use end blind with a depth",
@@ -392,7 +437,8 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             }
             let mut v = vec![];
             for (k, &pw) in centres.iter().enumerate() {
-                let t = (p0 - pw).dot(n) / c;
+                let down = sites[k].down;
+                let t = (p0 - pw).dot(n) / down.dot(n);
                 if !(t > 1e-9) {
                     return Err(hint(
                         FeatureError::new(HOLE_END_FACE)
@@ -422,12 +468,13 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     // the shortest hole of all the points: the bound of a counterbore depth / countersink cone (`maxSize`)
     let shortest = || lens.iter().map(|&(l, exits)| if *end == End::Blind && exits { depth } else { l }).fold(f64::INFINITY, f64::min);
     let mut parts: Vec<(Body, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))> = Vec::new();
-    for (k, p) in pts.iter().enumerate() {
+    for (k, site) in sites.iter().enumerate() {
         let pw = centres[k];
+        let down = site.down;
         let (len, exits) = lens[k];
-        // section plane: through the hole axis, x = sketch x, y = down
-        let sec = Frame { o: fr.o + fr.y * p[1], x: fr.x, y: -down, z: fr.x.cross(-down) };
-        let u = p[0];
+        let sec = site.sec;
+        let u = site.u;
+        let top = site.lift;
         let mut segs = vec![];
         let (rw, top_tag);
         if *kind == HoleKind::Cbore {
@@ -441,8 +488,8 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
                 let max = super::max_size::floor_nice(shortest() - 1e-6);
                 return Err(if max > 0.0 { super::max_size::with_max_size(e, "cboreDepth", max, "mm") } else { e });
             }
-            segs.push(line(Vec2::new(u, 0.0), Vec2::new(u + cr, 0.0), "h0"));
-            segs.push(line(Vec2::new(u + cr, 0.0), Vec2::new(u + cr, -(cd)), "h1"));
+            segs.push(line(Vec2::new(u, top), Vec2::new(u + cr, top), "h0"));
+            segs.push(line(Vec2::new(u + cr, top), Vec2::new(u + cr, -(cd)), "h1"));
             segs.push(line(Vec2::new(u + cr, -(cd)), Vec2::new(u + r, -(cd)), "h2"));
             rw = cd;
             top_tag = "h3";
@@ -457,13 +504,14 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
                 let max = super::max_size::floor_nice(2.0 * (r + (shortest() - 1e-6) * half.tan()));
                 return Err(if max > 2.0 * r { super::max_size::with_max_size(e, "cskDiameter", max, "mm") } else { e });
             }
-            segs.push(line(Vec2::new(u, 0.0), Vec2::new(u + hr, 0.0), "h0"));
-            segs.push(line(Vec2::new(u + hr, 0.0), Vec2::new(u + r, -cd), "K0"));
+            let hr_top = hr + top * half.tan();
+            segs.push(line(Vec2::new(u, top), Vec2::new(u + hr_top, top), "h0"));
+            segs.push(line(Vec2::new(u + hr_top, top), Vec2::new(u + r, -cd), "K0"));
             rw = cd;
             top_tag = "h1";
         } else {
-            segs.push(line(Vec2::new(u, 0.0), Vec2::new(u + r, 0.0), "h0"));
-            rw = 0.0;
+            segs.push(line(Vec2::new(u, top), Vec2::new(u + r, top), "h0"));
+            rw = -top;
             top_tag = "h1";
         }
         let bot = if *kind == HoleKind::Cbore { "h4" } else { "h2" };
@@ -471,10 +519,10 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         if tip_at(exits) {
             let h = r / TIP_HALF.to_radians().tan();
             segs.push(line(Vec2::new(u + r, -(len)), Vec2::new(u, -(len + h)), bot));
-            segs.push(line(Vec2::new(u, -(len + h)), Vec2::new(u, 0.0), "axis"));
+            segs.push(line(Vec2::new(u, -(len + h)), Vec2::new(u, top), "axis"));
         } else {
             segs.push(line(Vec2::new(u + r, -(len)), Vec2::new(u, -(len)), bot));
-            segs.push(line(Vec2::new(u, -(len)), Vec2::new(u, 0.0), "axis"));
+            segs.push(line(Vec2::new(u, -(len)), Vec2::new(u, top), "axis"));
         }
         let prof = Profile::new(sec, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
         let mut b = revolve(&f.id, &prof, pw, down, 0.0, std::f64::consts::TAU).map_err(|e| FeatureError::new(&e))?;

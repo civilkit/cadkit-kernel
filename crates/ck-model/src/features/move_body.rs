@@ -252,7 +252,7 @@ pub(super) fn select(br: &Brep, f: &Feature) -> Result<(Vec<FaceId>, Vec<usize>)
 
 pub fn exec_move_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     if br.body.is_none() && br.surfs.is_empty() {
-        return Err(FeatureError::new(codes::NOTHING_TO_CUT));
+        return Err(crate::messages::no_body());
     }
     let copy = crate::sketch::jtruthy(f.raw.get("copy"));
     let copy_name = if copy { super::bodies::body_name(&f.raw)? } else { None };

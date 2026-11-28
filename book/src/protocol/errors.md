@@ -144,6 +144,7 @@ The variable table of the part (`variables`) is resolved before the features run
 | `emptyProfile`, `openProfile` | The profile has no region or is not closed. |
 | `extrudeDirectionInPlane` | The extrusion direction lies in the sketch plane. |
 | `zeroAngle`, `revolveAxisNotInPlane`, `revolveDegenerate` | A revolve with a zero angle, an axis that is not in the sketch plane, or a profile that is degenerate about the axis. |
+| `revolveSidesOverlap` | A revolve with regions on both sides of the axis whose swept rings share a radius and a height along the axis (`params.regions` names the pair), which would count that ring twice. `params.hint` says how to separate them. |
 | `draftTooLarge` | A drafted extrude: the taper closes to a point, or an edge turns over. `params.detail`; for an extrude of one circle `params.maxHeight` is the greatest depth that works. |
 | `draftUnsupported` | A twisted extrude combined with a draft or `upToNext`; a drafted `rib` whose sketch is not one straight line; a `draft` feature whose direction is skewed against the neutral plane or whose neutral plane cuts through the profile; or a face that is not a plane, a cylinder or a cylindrical cone (`params.detail` names the face and its surface kind). |
 | `twistUnsupported` | A twisted extrusion whose direction is not the sketch normal. |
@@ -195,6 +196,10 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `mateConflict` | The solver rejected the mate; it is dropped and the components return to the pose before it. `params.mates` lists the mate and its neighbours. |
 | `mateGeometry` | The faces or edges of the mate have no geometry the mate kind can use. |
 | `mateSameBody` | Both sides of the mate belong to the same component. |
+| `mateCenterNotPlanar` | A `center` mate face is not a plane. |
+| `mateCenterSameFace` | A pair of `center` faces is one face, or two faces in one plane. |
+| `mateCenterNotParallel` | A pair of `center` faces is not parallel. |
+| `mateCenterSplit` | The two faces of a `center` pair are on different components. |
 | `mateFixed` | Both components are fixed, or the mate needs a floating component (for `rackPinion` the rack). |
 
 ### Ribs and lips
