@@ -80,6 +80,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("sldprtHistory", geometry::sldprt_history),
     // Extension: component tree of a SolidWorks assembly (.SLDASM), read only.
     ("sldasmTree", geometry::sldasm_tree),
+    // Extension: thumbnail and stored display mesh of a SolidWorks part (no geometry read), read only.
+    ("sldprtPreview", geometry::sldprt_preview),
     // Extension: the saved results of the expensive imports (importBody), for the app to keep with the document.
     ("builtExport", geometry::built_export),
     // Extension: SketchUp (.skp, base64) import -> a surface body of planar faces in the tag's state.

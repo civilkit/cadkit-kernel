@@ -155,7 +155,6 @@ Sizes as above. "Decision" means the owner has to choose before work starts.
 | Joints for the Woodwork plugin (a small joint feature) | M | `docs/memo-kinematic-joints-in-the-part-document.md`: about 3 to 5 days kernel plus 3 to 5 days GUI; six product questions in the memo |
 | Curvature-continuous (G2) corner patch for overhang corners | M to L | `docs/memo-curvature-continuous-corner-patch.md`: the memo's advice is to accept G1 |
 | Reference meshes kept in exports, with a measure tool | M | Asked for by the GUI team; imported meshes stay meshes today and are not exported |
-| `combine` union of bodies that do not touch: join by default? | S | Today they stay separate with the `unionDisjoint` warning; `"disjoint":"join"` merges them. Changing the default breaks documents that select the tools by name (`union_identical_prisms`) |
 
 ### 9b. Kernel work queued
 

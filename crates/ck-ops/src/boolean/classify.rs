@@ -361,6 +361,17 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
                 prev = out.last().copied();
             }
         }
+        // A piece that starts on a pole, moved to another u than the piece before it reached the pole with (the seam
+        // down of a pointed cone's side, walked seam up, seam down, base circle: the twin traversals sit a period
+        // apart): the pole is a line in uv, so run along it from the u the loop came in with. Without it the polygon
+        // closed diagonally from the seam up's start to the seam down's apex and left out half the face (a point
+        // inside the cone, its ray crossing the side there, read as outside).
+        if start > 0 && start < out.len() {
+            let (a, p) = (out[start - 1], out[start]);
+            if s.is_pole(p.x, p.y) && (a.x - p.x).abs() > 1e-9 && !(s.is_pole(a.x, a.y) && (a.y - p.y).abs() <= 1e-9) {
+                out.insert(start, Vec2::new(a.x, p.y));
+            }
+        }
     }
     // the loop's true end point (the samples stop one chord short of it): the
     // winding in u is read from it, so a loop that ends on a circle piece
@@ -499,7 +510,7 @@ pub fn face_loops_uv(b: &Body, f: FaceId) -> Vec<Vec<Vec2>> {
 /// As [`face_loops_uv`] with the finer circle sampling of [`Solid`], memoised by the exact content of the face
 /// (surface, sense, per loop the coedges' curves, ranges and directions; repeated edges by first position): the
 /// faces a boolean leaves alone are probed again by the next one.
-fn face_loops_uv_fine(b: &Body, f: FaceId) -> Vec<Vec<Vec2>> {
+pub(crate) fn face_loops_uv_fine(b: &Body, f: FaceId) -> Vec<Vec<Vec2>> {
     thread_local! {
         static MEMO: std::cell::RefCell<ck_core::memo::Memo<std::rc::Rc<Vec<Vec<Vec2>>>>> = std::cell::RefCell::new(ck_core::memo::Memo::new(1 << 20));
     }
@@ -625,7 +636,7 @@ pub fn point_in_face(b: &Body, f: FaceId, p: Vec3, tol: f64) -> Where {
 /// than that, such as the 2e-4 stretch of a tool's edge left between its corner and the rim it crosses, is placed on
 /// the wrong side. `None` when no such edge is within reach, when the point is near the end of the edge (a corner:
 /// the neighbour edge takes part) or when two edges are in reach: the polygon test decides.
-fn rim_side(b: &Body, f: FaceId, p: Vec3, u: f64, v: f64) -> Option<bool> {
+pub(crate) fn rim_side(b: &Body, f: FaceId, p: Vec3, u: f64, v: f64) -> Option<bool> {
     let face = b.face(f);
     let mut best: Option<(f64, Vec3, Vec3)> = None; // (distance, foot, travel direction)
     let mut n_near = 0;

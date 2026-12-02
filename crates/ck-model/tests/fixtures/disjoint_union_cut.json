@@ -1,0 +1,242 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "bodyRules": 2,
+ "name": "disjoint-union-name",
+ "features": [
+  {
+   "type": "sketch",
+   "id": "F1",
+   "name": "A sketch",
+   "plane": {
+    "kind": "std",
+    "id": "top"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 0,
+     "y": 0
+    },
+    {
+     "id": "p2",
+     "x": 10,
+     "y": 0
+    },
+    {
+     "id": "p3",
+     "x": 10,
+     "y": 10
+    },
+    {
+     "id": "p4",
+     "x": 0,
+     "y": 10
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "line",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "id": "e2",
+     "type": "line",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "id": "e3",
+     "type": "line",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "id": "e4",
+     "type": "line",
+     "p1": "p4",
+     "p2": "p1"
+    }
+   ],
+   "constraints": [],
+   "visible": false
+  },
+  {
+   "type": "extrude",
+   "id": "F2",
+   "op": "newBody",
+   "sketch": "F1",
+   "end": "blind",
+   "depth": 10,
+   "name": "A",
+   "body": "D"
+  },
+  {
+   "type": "sketch",
+   "id": "F3",
+   "name": "B sketch",
+   "plane": {
+    "kind": "std",
+    "id": "top"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 20,
+     "y": 0
+    },
+    {
+     "id": "p2",
+     "x": 30,
+     "y": 0
+    },
+    {
+     "id": "p3",
+     "x": 30,
+     "y": 10
+    },
+    {
+     "id": "p4",
+     "x": 20,
+     "y": 10
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "line",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "id": "e2",
+     "type": "line",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "id": "e3",
+     "type": "line",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "id": "e4",
+     "type": "line",
+     "p1": "p4",
+     "p2": "p1"
+    }
+   ],
+   "constraints": [],
+   "visible": false
+  },
+  {
+   "type": "extrude",
+   "id": "F4",
+   "op": "newBody",
+   "sketch": "F3",
+   "end": "blind",
+   "depth": 10,
+   "name": "B",
+   "body": "__tool4"
+  },
+  {
+   "type": "combine",
+   "id": "F5",
+   "name": "B",
+   "op": "union",
+   "target": {
+    "body": "D"
+   },
+   "tools": [
+    {
+     "body": "__tool4"
+    }
+   ],
+   "keepTools": false
+  },
+  {
+   "type": "plane",
+   "id": "F6",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "top"
+   },
+   "offset": -1,
+   "visible": false
+  },
+  {
+   "type": "sketch",
+   "id": "F7",
+   "name": "C sketch",
+   "plane": {
+    "kind": "feature",
+    "id": "F6"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 25,
+     "y": 5
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "circle",
+     "c": "p1",
+     "r": 2
+    }
+   ],
+   "constraints": [],
+   "visible": false
+  },
+  {
+   "type": "extrude",
+   "id": "F8",
+   "op": "newBody",
+   "sketch": "F7",
+   "end": "blind",
+   "depth": 12,
+   "name": "C",
+   "body": "__tool8"
+  },
+  {
+   "type": "combine",
+   "id": "F9",
+   "name": "C",
+   "op": "cut",
+   "target": {
+    "body": "D"
+   },
+   "tools": [
+    {
+     "body": "__tool8"
+    }
+   ],
+   "keepTools": false
+  }
+ ],
+ "seq": 1
+}

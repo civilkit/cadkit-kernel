@@ -86,6 +86,12 @@ pub(super) fn foot_plane(b: &Body, e: EdgeId, faces: [FaceId; 2], tol: f64) -> O
             return false;
         }
         let Surface::Plane { frame } = &b.face(g).surface else { return false };
+        // (the plane of the edge's own planar face again, e.g. the half of a boss's base that overhangs the plate it stands on:
+        // that is not a plate the wall stands on, the round belongs between the wall and the edge's own face)
+        let twin = faces.iter().any(|&f| matches!(&b.face(f).surface, Surface::Plane { frame: fr } if fr.z.cross(frame.z).len() < 1e-9 && (fr.o - frame.o).dot(frame.z).abs() <= 1e-7 * (1.0 + rad)));
+        if twin {
+            return false;
+        }
         frame.z.cross(axis).len() < 1e-9
             && (p0 - frame.o).dot(frame.z).abs() <= 1e-7 * (1.0 + rad)
             && (c - p0).dot(frame.z).abs() <= 1e-7 * (1.0 + rad)
@@ -712,12 +718,18 @@ fn blend_edge_hint_inner0(
             if convex && chamfer && ORIGINAL.with(|o| o.borrow().as_ref().is_some_and(|ob| ob.find_face(&b.face_id_str(f)).is_some_and(|fo| point_in_face(ob, fo, t, tol) != Where::Out))) {
                 continue;
             }
-            if !convex && !tangent && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
-                if let Some(c) = overflow_clip(b, f, e, pm_s, t, b.bbox(), tol) {
+            if !convex && !tangent && matches!(spec, Spec::Fillet(_, FilletProfile::Circular) | Spec::Chamfer(..)) {
+                if let Some(c) = overflow_clip(b, f, e, pm_s, t, b.bbox(), &junc.sel_pts, chamfer, tol) {
                     if super::diag::on() {
                         eprintln!("{}: contact leaves {} past its far edge; trimmed by the next face continued", name.id(), b.face_id_str(f));
                     }
-                    overflow.push(c);
+                    for c in c {
+                        // (the same plane twice would cut the tool along its own clip face)
+                        let again = matches!(&c, OverflowClip::Half(o, n) if overflow.iter().any(|x| matches!(x, OverflowClip::Half(o2, n2) if (*n - *n2).len() < 1e-9 && (*o - *o2).dot(*n).abs() < 1e-9 * (1.0 + r))));
+                        if !again {
+                            overflow.push(c);
+                        }
+                    }
                     continue;
                 }
             }
@@ -885,11 +897,23 @@ fn blend_edge_hint_inner0(
     }
     // chamfer: an end whose only other face is a plane square to the edge that leans toward the material (a vertical edge that
     // stops on the top of the lower step): the tool stops flush on it; run on, it cuts into the material behind
+    // (an end face that leans toward the material AND is oblique to the edge, a tapered pocket's sloped end wall under the
+    // rim edge: the tool runs on past the vertex and is trimmed by that wall's plane, on the void side, so the chamfer ends on the
+    // wall at every depth, not on a square plane through the vertex)
+    let mut oblique_reflex: Vec<(Vec3, Vec3)> = vec![];
     if convex && circ.is_none() && chamfer {
         for (v, out, which) in [(ed.v0, -dir, 0usize), (ed.v1, dir, 1usize)] {
-            if reflex_end_plane(b, v, &faces, out).is_some_and(|n| n.cross(dir).len() < 1e-9) {
-                if which == 0 { m0 = 0.0 } else { m1 = 0.0 }
+            match reflex_end_plane(b, v, &faces, out) {
+                Some(n) if n.cross(dir).len() < 1e-9 => {
+                    if which == 0 { m0 = 0.0 } else { m1 = 0.0 }
+                }
+                Some(n) => oblique_reflex.push((b.vertex(v).p, n)),
+                None => {}
             }
+        }
+        // (only a rim edge that leans into such a wall at BOTH ends, a tapered pocket's rim, a lone pick with no junction)
+        if oblique_reflex.len() != 2 || !junc.flush.is_empty() || junc.sel_pts.len() != 1 || !junc.shared.is_empty() {
+            oblique_reflex.clear();
         }
     }
     // an end that runs into the blend faces of an earlier feature (the convex rim of a tower after its wall coves were rounded):
@@ -954,7 +978,7 @@ fn blend_edge_hint_inner0(
         }
     }
     // reflex corner shared with another selected edge: run on past the vertex, clip to the bisector plane
-    let mut clips: Vec<(Vec3, Vec3)> = vec![];
+    let mut clips: Vec<(Vec3, Vec3)> = oblique_reflex;
     if circ.is_none() {
         let mm = if convex { margin } else { r.max(len * 0.05) + 1.0 };
         for &(q, da, db) in &junc.mitre {
@@ -1021,6 +1045,29 @@ fn blend_edge_hint_inner0(
                     m1 = mm;
                 }
                 clips.extend(ns.into_iter().map(|n| (pv, -n)));
+            }
+        }
+    }
+    // a concave straight round whose end face goes on tangentially into a cylinder under the round's footprint (a plate's top
+    // rolling up into a bend beside the edge): the round follows the chain, bounded by the cylinder carried on along its axis,
+    // not by the plane of the end face. The tool runs on past that end and the air beyond the chain is cut from it
+    let mut chain_cuts: Vec<Body> = vec![];
+    if !convex && circ.is_none() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
+        let section = [ta - pm, tb - pm, Vec3::ZERO];
+        for (v, od, which) in [(ed.v0, -dir, 0usize), (ed.v1, dir, 1usize)] {
+            if (if which == 0 { m0 } else { m1 }) != 0.0 || (if which == 0 { has_start } else { has_end }) {
+                continue;
+            }
+            if let Some((run_on, cut)) = tangent_chain_end(b, v, &faces, od, &section, tol) {
+                if super::diag::on() {
+                    eprintln!("{}: the end at {:?} goes on tangentially into a cylinder: the tool runs on {run_on:.6} and follows it", name.id(), b.vertex(v).p);
+                }
+                if which == 0 {
+                    m0 = run_on;
+                } else {
+                    m1 = run_on;
+                }
+                chain_cuts.push(cut);
             }
         }
     }
@@ -1388,6 +1435,9 @@ fn blend_edge_hint_inner0(
     }
     for c in &overflow {
         tool = c.apply(&tool, tol)?;
+    }
+    for cut in &chain_cuts {
+        tool = crate::boolean::boolean(&tool, cut, Op::Cut, tol).map(|r| r.body).map_err(|_| BlendError::code("blendFailed"))?;
     }
     // an overhang corner's vertex: the tool must not run on past it (a convex tool's margin
     // would cut material on the far side of the vertex outside the zone, where the corner

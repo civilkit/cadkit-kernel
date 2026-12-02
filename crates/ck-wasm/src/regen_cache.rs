@@ -170,6 +170,10 @@ pub struct Entry {
     axes: Vec<(String, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))>,
     snap: BrepSnap,
     last_used: u64,
+    /// What building this state took (host clock, ms; 0 without a clock): the whole chain from the first feature, and its
+    /// slowest single feature. A lookup serves the entry only to a request whose time limits that build would have met.
+    cum_ms: f64,
+    max_ms: f64,
     /// Shared pieces this entry holds (pointer, bytes) and its own bytes.
     pieces: Vec<(usize, usize)>,
 }
@@ -204,6 +208,22 @@ pub struct Hit {
     pub result: RegenResult,
     pub axes: Vec<(String, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))>,
     pub snap: BrepSnap,
+    /// The build time of the state (see [`Entry`]); a run that continues from this hit adds its own time to it.
+    pub cum_ms: f64,
+    pub max_ms: f64,
+}
+
+/// Time limits a hit must fit (`RegenOpts::effective_limits`: `(feature, regen)`, `None` = unlimited).
+#[derive(Clone, Copy, Default)]
+pub struct Limits {
+    pub feature_ms: Option<f64>,
+    pub regen_ms: Option<f64>,
+}
+
+impl Limits {
+    fn admit(&self, cum_ms: f64, max_ms: f64) -> bool {
+        self.regen_ms.is_none_or(|l| cum_ms <= l) && self.feature_ms.is_none_or(|l| max_ms <= l)
+    }
 }
 
 fn ptr<T: ?Sized>(r: &Rc<T>) -> usize {
@@ -279,17 +299,30 @@ impl RegenCache {
 
     /// Longest cached prefix `i` (1..keys.len()), restored as a [`Hit`].
     pub fn lookup(&mut self, keys: &[Key]) -> Option<Hit> {
+        self.lookup_within(keys, Limits::default())
+    }
+
+    /// Like [`lookup`](Self::lookup), but only an entry whose build time meets `limits` is served: a state that took longer
+    /// than the request's limit is rebuilt, so the limit applies to it as to a cold run (a shorter prefix may still serve).
+    pub fn lookup_within(&mut self, keys: &[Key], limits: Limits) -> Option<Hit> {
         self.stats.lookups += 1;
         self.tick += 1;
         let tick = self.tick;
         for i in (1..keys.len()).rev() {
             if let Some(e) = self.entries.get_mut(&keys[i]) {
+                if !limits.admit(e.cum_ms, e.max_ms) {
+                    continue;
+                }
                 e.last_used = tick;
                 self.stats.hits += 1;
-                return Some(Hit { next: i, result: (*e.result).clone(), axes: e.axes.clone(), snap: e.snap.clone() });
+                return Some(Hit { next: i, result: (*e.result).clone(), axes: e.axes.clone(), snap: e.snap.clone(), cum_ms: e.cum_ms, max_ms: e.max_ms });
             }
         }
         None
+    }
+
+    fn times(&self, k: &Key) -> Option<(f64, f64)> {
+        self.entries.get(k).map(|e| (e.cum_ms, e.max_ms))
     }
 
     /// The shared state of an entry (used to chain snapshots), touching it.
@@ -302,7 +335,7 @@ impl RegenCache {
         })
     }
 
-    fn insert(&mut self, key: Key, result: Rc<RegenResult>, axes: Vec<(String, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))>, snap: BrepSnap) {
+    fn insert(&mut self, key: Key, result: Rc<RegenResult>, axes: Vec<(String, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))>, snap: BrepSnap, times: (f64, f64)) {
         if self.entries.contains_key(&key) {
             return;
         }
@@ -316,7 +349,7 @@ impl RegenCache {
             }
             slot.1 += 1;
         }
-        self.entries.insert(key, Entry { result, axes, snap, last_used: self.tick, pieces });
+        self.entries.insert(key, Entry { result, axes, snap, last_used: self.tick, cum_ms: times.0, max_ms: times.1, pieces });
         self.stats.stored += 1;
         self.evict_to_cap(Some(key));
     }
@@ -370,6 +403,10 @@ pub struct Recorder {
     keys: Vec<Key>,
     stride: usize,
     prev: Option<(Rc<RegenResult>, BrepSnap)>,
+    /// Build time so far (chain total and slowest feature, ms) and the clock reading at the last checkpoint.
+    cum_ms: f64,
+    max_ms: f64,
+    last: Option<f64>,
 }
 
 impl Recorder {
@@ -377,12 +414,23 @@ impl Recorder {
     /// first new snapshot).
     pub fn new(keys: Vec<Key>, resumed: Option<(RegenResult, BrepSnap)>) -> Recorder {
         let stride = (keys.len().saturating_sub(1)).div_ceil(MAX_CHECKPOINTS).max(1);
-        Recorder { keys, stride, prev: resumed.map(|(r, s)| (Rc::new(r), s)) }
+        Recorder { keys, stride, prev: resumed.map(|(r, s)| (Rc::new(r), s)), cum_ms: 0.0, max_ms: 0.0, last: ck_core::budget::mark() }
+    }
+
+    /// The run continues from a state that took `cum_ms` to build (slowest feature `max_ms`).
+    pub fn resumed_times(mut self, cum_ms: f64, max_ms: f64) -> Recorder {
+        self.cum_ms = cum_ms;
+        self.max_ms = max_ms;
+        self
     }
 }
 
 impl Checkpoint for Recorder {
     fn after(&mut self, i: usize, ran: bool, state: &RegenState, exec: &mut dyn FeatureExec) {
+        let took = ck_core::budget::since(self.last);
+        self.last = ck_core::budget::mark();
+        self.cum_ms += took;
+        self.max_ms = self.max_ms.max(took);
         // a time limit ran out: the failure depends on the machine and the moment, not on the document, so neither this
         // state nor any after it is stored (a later run of the same document must get its own chance)
         if state.result.errors.iter().any(|e| e.error.code.ends_with("BudgetExceeded")) {
@@ -395,6 +443,10 @@ impl Checkpoint for Recorder {
         }
         // an identical prefix is already stored: just continue from it
         if let Some(p) = with(|c| c.touch(&key)) {
+            // the stored state keeps its own build time
+            if let Some((c, m)) = with(|c| c.times(&key)) {
+                (self.cum_ms, self.max_ms) = (c, m);
+            }
             self.prev = Some(p);
             return;
         }
@@ -405,7 +457,7 @@ impl Checkpoint for Recorder {
             let Some(snap) = exec.save(self.prev.as_ref().map(|p| &p.1)) else { return };
             (Rc::new(state.result.clone()), snap)
         };
-        with(|c| c.insert(key, result.clone(), state.axes.clone(), snap.clone()));
+        with(|c| c.insert(key, result.clone(), state.axes.clone(), snap.clone(), (self.cum_ms, self.max_ms)));
         self.prev = Some((result, snap));
     }
 }

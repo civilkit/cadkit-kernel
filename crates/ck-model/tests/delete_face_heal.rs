@@ -380,3 +380,86 @@ fn deleting_a_fillet_or_chamfer_round_a_lofted_rim_gives_back_the_sharp_rim() {
         assert!((vol(&b) - v0).abs() < 1e-6 * v0, "{kind}: {} vs {v0}", vol(&b));
     }
 }
+
+// ------------------------------------------------------------------------------ several through holes at once
+
+fn four_circles(id: &str, plane: &str, r: f64) -> String {
+    let c = [(8.0, 7.0), (32.0, 7.0), (32.0, 23.0), (8.0, 23.0)];
+    let pts: Vec<String> = c.iter().enumerate().map(|(i, (x, y))| format!(r#"{{"id":"c{i}","x":{x},"y":{y}}}"#)).collect();
+    let ents: Vec<String> = (0..4).map(|i| format!(r#"{{"type":"circle","id":"k{i}","c":"c{i}","r":{r}}}"#)).collect();
+    format!(r#"{{"type":"sketch","id":"{id}","plane":{plane},"constraints":[],"points":[{}],"entities":[{}]}}"#, pts.join(","), ents.join(","))
+}
+
+fn heal_all_walls(base: &str, prefix: &str, want: f64) {
+    let (b, errs) = run(base);
+    assert!(errs.is_empty(), "{errs:?}");
+    let walls: Vec<String> = names(&b.unwrap()).into_iter().filter(|n| n.starts_with(prefix)).collect();
+    assert!(walls.len() >= 4, "{walls:?}");
+    let refs: Vec<&str> = walls.iter().map(|s| s.as_str()).collect();
+    let (b, errs) = del(base, &refs);
+    assert!(errs.is_empty(), "{errs:?}");
+    let b = b.unwrap();
+    clean(&b);
+    assert!((vol(&b) - want).abs() < 1e-6 * want, "{} vs {want}", vol(&b));
+}
+
+#[test]
+fn deleting_the_walls_of_four_through_holes_closes_all_four() {
+    let base = format!(r#"{},{},{{"type":"extrude","id":"E2","op":"cut","sketch":"S2","end":"through"}}"#, slab(), four_circles("S2", r#"{"kind":"face","id":"E1.C1"}"#, 3.0));
+    heal_all_walls(&base, "E2.", SLAB_VOL);
+}
+
+#[test]
+fn deleting_four_hole_walls_on_a_filleted_plate_closes_them() {
+    // the holes go through a plate with a filleted edge: the heal only has to close the holes in the caps, so the rest of the
+    // part is left as it is
+    let base = format!(
+        r#"{},{{"type":"fillet","id":"G1","radius":2,"edges":[{{"faces":["E1.C1","E1.S.e1"],"at":[20,0,10]}}]}},{},{{"type":"extrude","id":"E2","op":"cut","sketch":"S2","end":"through"}}"#,
+        slab(),
+        four_circles("S2", r#"{"kind":"face","id":"E1.C1"}"#, 3.0)
+    );
+    let (b, errs) = run(&format!(r#"{},{{"type":"fillet","id":"G1","radius":2,"edges":[{{"faces":["E1.C1","E1.S.e1"],"at":[20,0,10]}}]}}"#, slab()));
+    assert!(errs.is_empty(), "{errs:?}");
+    let want = vol(&b.unwrap());
+    heal_all_walls(&base, "E2.", want);
+}
+
+#[test]
+fn deleting_four_hole_walls_on_a_part_with_a_spike_closes_them() {
+    // a free-form spike (a closed spline lofted to a point) stands on the plate between the holes: its point is a face the
+    // corner re-solve cannot take ("degenerate surface point"). The holes are closed in the caps they cross without re-solving
+    // the rest of the part, so the spike does not stop the heal.
+    let n = 8;
+    let pts: Vec<String> = (0..n)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::TAU / n as f64;
+            let r = 2.5 + 0.4 * (3.0 * a).cos();
+            format!(r#"{{"id":"p{i}","x":{:.9},"y":{:.9}}}"#, 20.0 + r * a.cos(), 15.0 + r * a.sin())
+        })
+        .collect();
+    let ids: Vec<String> = (0..n).map(|i| format!(r#""p{i}""#)).collect();
+    let spike = format!(
+        r#"{{"type":"plane","id":"P1","mode":"offset","base":{{"kind":"std","id":"top"}},"offset":10}},{{"type":"sketch","id":"S3","plane":{{"kind":"feature","id":"P1"}},"points":[{}],"entities":[{{"type":"spline","id":"e1","pts":[{}],"closed":true}}],"constraints":[]}},{{"type":"plane","id":"P2","mode":"offset","base":{{"kind":"std","id":"top"}},"offset":18}},{{"type":"sketch","id":"S4","plane":{{"kind":"feature","id":"P2"}},"points":[{{"id":"q","x":20,"y":15}}],"entities":[{{"type":"point","id":"e1","p":"q"}}],"constraints":[]}},{{"type":"loft","id":"L3","op":"add","sketches":["S3","S4"]}}"#,
+        pts.join(","),
+        ids.join(",")
+    );
+    let with_spike = format!("{},{spike}", slab());
+    let (b, errs) = run(&with_spike);
+    assert!(errs.is_empty(), "{errs:?}");
+    let want = vol(&b.unwrap());
+    assert!(want > SLAB_VOL + 10.0, "{want}");
+    let base = format!(r#"{with_spike},{},{{"type":"extrude","id":"E2","op":"cut","sketch":"S2","end":"through"}}"#, four_circles("S2", r#"{"kind":"face","id":"E1.C1"}"#, 3.0));
+    heal_all_walls(&base, "E2.", want);
+    // the faces away from the holes are left exactly as they were (not refitted by a re-solve)
+    let (src, _) = run(&base);
+    let src = src.unwrap();
+    let walls: Vec<String> = names(&src).into_iter().filter(|n| n.starts_with("E2.")).collect();
+    let refs: Vec<&str> = walls.iter().map(|s| s.as_str()).collect();
+    let (b, _) = del(&base, &refs);
+    let b = b.unwrap();
+    for f in b.face_ids() {
+        let n = b.face_id_str(f);
+        let g = src.find_face(&n).unwrap_or_else(|| panic!("{n} not in the source"));
+        assert_eq!(format!("{:?}", b.face(f).surface), format!("{:?}", src.face(g).surface), "{n} changed");
+    }
+}

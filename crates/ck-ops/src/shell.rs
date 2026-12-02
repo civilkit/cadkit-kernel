@@ -662,6 +662,56 @@ fn shell_rounded_rim(body: &Body, open: &[FaceId], t: f64, tol: f64) -> Result<B
     Ok(cur)
 }
 
+/// A hemispherical dome (a sphere face whose rim is a great circle) joined tangentially to a cylinder wall of its own
+/// radius, opened: the cavity offset on every face (the seam stays tangent, so the offset is exact) leaves a thin layer
+/// of dome over it; a prism of the cavity wall's cross-section, from the seam plane up past the pole, removes that layer
+/// and the dome stays as the top of the wall. `None` when the opening is not that shape.
+fn shell_tangent_dome(body: &Body, open: &[FaceId], t: f64, tol: f64) -> Option<Result<Body, ShellError>> {
+    use ck_geom::curve2::Curve2;
+    use ck_geom::Vec2;
+    use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    let [f] = open else { return None };
+    let Surface::Sphere { frame: sf, r: sr } = &body.face(*f).surface else { return None };
+    // the cylinder wall the dome is tangent to along its rim, and that wall's other rim
+    let seam = body.face_edges(*f).into_iter().find(|&e| !body.is_seam(e))?;
+    let g = body.edge_faces(seam).into_iter().find(|&g| g != *f)?;
+    let Surface::Cylinder { frame: cf, r: cr } = &body.face(g).surface else { return None };
+    let (axis, centre) = (cf.z, sf.o);
+    if (cr - sr).abs() > 1e-9 * sr || (centre - cf.o).cross(axis).len() > 1e-9 * sr {
+        return None;
+    }
+    let ed = body.edge(seam);
+    let p = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+    if (p - centre).dot(axis).abs() > 1e-9 * sr {
+        return None; // the rim is not a great circle: a taller or shallower cap is not tangent
+    }
+    let other = body.face_edges(g).into_iter().find(|&e| e != seam && !body.is_seam(e))?;
+    let oe = body.edge(other);
+    let q = oe.curve.eval(0.5 * (oe.t0 + oe.t1));
+    let up = if (q - centre).dot(axis) > 0.0 { -axis } else { axis };
+    let fail = |m: String| ShellError::detail("shellFailed", m);
+    let run = || -> Result<Body, ShellError> {
+        let cavity = offset_body(body, &|_| -t).map_err(from_offset)?;
+        let cut = {
+            let _skip = crate::boolean::imprint::skip_pairs(body.face_ids().zip(cavity.face_ids()).filter(|(a, b)| a == b).collect());
+            boolean(body, &cavity, Op::Cut, tol)
+        };
+        let cur = cut.map_err(|e| fail(format!("the cavity could not be cut out of the shape: {e}")))?.body;
+        let frame = ck_core::linalg::Frame::from_normal(centre, up);
+        let circle = ProfileSeg { tag: "dome".into(), curve: Curve2::circle(Vec2::new(0.0, 0.0), sr - t), t0: 0.0, t1: std::f64::consts::TAU, rev: false };
+        let profile = Profile::new(frame, vec![ProfileRegion { outer: ProfileLoop::new(vec![circle]), holes: vec![] }]);
+        profile.validate().map_err(|e| fail(format!("the opening does not close: {e}")))?;
+        let prism = extrude("shellRim", &profile, ExtrudeOpts { s0: 0.0, s1: sr + t + 1.0, dir: None, draft: 0.0 }).map_err(|e| fail(format!("the opening could not be built: {e}")))?;
+        let mut cur = boolean(&cur, &prism, Op::Cut, tol).map_err(|e| fail(format!("the opening could not be cut: {e}")))?.body;
+        cur.number_split_faces();
+        if ck_check::validate(&cur, 1e-6).len() > ck_check::validate(body, 1e-6).len() {
+            return Err(fail("the hollowed body is not valid".into()));
+        }
+        Ok(cur)
+    };
+    Some(run())
+}
+
 fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64, cut_factor: f64, over: &[(FaceId, f64)]) -> Result<Body, ShellError> {
     if !(thickness > 0.0) || !thickness.is_finite() {
         return Err(ShellError::code("invalidValue"));
@@ -726,6 +776,16 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
             ));
         }
         if !outward && near_poles.is_empty() {
+            if let Some(r) = shell_tangent_dome(body, open, thickness, tol) {
+                match r {
+                    Ok(b) => return Ok(b),
+                    Err(e) => {
+                        if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
+                            eprintln!("shell (tangent dome) failed: {:?}", e.detail);
+                        }
+                    }
+                }
+            }
             match shell_rounded_rim(body, open, thickness, tol) {
                 Ok(b) => return Ok(b),
                 Err(e) => {

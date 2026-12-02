@@ -37,6 +37,11 @@ pub struct ImportOptions {
     /// are not parts of the design, and bodies that only own a face or an edge the design refers
     /// to (not top-level) are not parts either.
     pub all_bodies: bool,
+    /// The design's bodies as they were right after the history operation of this number (a timeline item's
+    /// `_f3d.result_no` is the number of the delta state it made): the document's history blob (`.smbh`) is rolled back
+    /// over every later state and its top-level bodies at that state are read. Only for a document with exactly one
+    /// history blob holding that state (else `f3d.state`); `all_bodies` and `history` do not apply.
+    pub state: Option<i64>,
 }
 
 impl Default for ImportOptions {
@@ -45,6 +50,7 @@ impl Default for ImportOptions {
             convert: ConvertOptions::default(),
             history: false,
             all_bodies: false,
+            state: None,
         }
     }
 }
@@ -196,6 +202,9 @@ fn same_signature(a: &(usize, usize, usize, [f64; 6]), b: &(usize, usize, usize,
 
 /// Imports blobs already read from a container.
 pub fn import_blobs(blobs: &[Blob], opts: &ImportOptions) -> Result<Import, ImportError> {
+    if let Some(n) = opts.state {
+        return import_state(blobs, opts, n);
+    }
     let mut imp = Import::default();
     let mut read = Vec::new();
     for blob in blobs {
@@ -218,7 +227,11 @@ pub fn import_blobs(blobs: &[Blob], opts: &ImportOptions) -> Result<Import, Impo
         .filter(|(b, r)| b.history && r.bodies.iter().any(|cb| cb.top_level))
         .map(|(b, _)| doc_of(b))
         .collect();
-    let (mut twins, mut earlier, mut internal) = (0usize, 0usize, 0usize);
+    let (mut twins, mut earlier, mut internal, mut moved) = (0usize, 0usize, 0usize, 0usize);
+    // the design bodies already read from a history blob, by document: a body made into a component of its own
+    // (`ComponentFromBodies`) stays in the history blob of the component it came from as well, at the same place, so the
+    // same body in a second history blob of the document is read once
+    let mut read_design: std::collections::HashMap<String, Vec<(usize, (usize, usize, usize, [f64; 6]))>> = std::collections::HashMap::new();
     for (blob, r) in blobs.iter().zip(&read) {
         let bi = imp.blobs.len();
         imp.blobs.push(BlobInfo {
@@ -245,6 +258,15 @@ pub fn import_blobs(blobs: &[Blob], opts: &ImportOptions) -> Result<Import, Impo
                 if !blob.history && history_docs.contains(&doc_of(blob)) {
                     earlier += 1;
                     continue;
+                }
+                if blob.history {
+                    let sig = signature(&cb.body);
+                    let seen = read_design.entry(doc_of(blob)).or_default();
+                    if seen.iter().any(|(b, s)| *b != imp.blobs.len() - 1 && same_signature(s, &sig)) {
+                        moved += 1;
+                        continue;
+                    }
+                    seen.push((imp.blobs.len() - 1, sig));
                 }
             } else if blob.history && !opts.history {
                 let sig = signature(&cb.body);
@@ -295,6 +317,14 @@ pub fn import_blobs(blobs: &[Blob], opts: &ImportOptions) -> Result<Import, Impo
         }
         imp.warnings.push(format!("Not read as parts of the design: {} (opts.allBodies reads them).", parts.join(" and ")));
     }
+    if moved > 0 {
+        imp.warnings.push(format!(
+            "{moved} bod{} of a history blob {} the same as one of another history blob of the document (a body made into a component of its own stays in both) and {} read once.",
+            if moved == 1 { "y" } else { "ies" },
+            if moved == 1 { "is" } else { "are" },
+            if moved == 1 { "was" } else { "were" },
+        ));
+    }
     if twins > 0 {
         imp.warnings.push(format!(
             "{twins} bod{} of a history blob (.smbh) {} identical to {} in a plain blob (.smb) and {} read once (opts.history reads them again).",
@@ -303,6 +333,89 @@ pub fn import_blobs(blobs: &[Blob], opts: &ImportOptions) -> Result<Import, Impo
             if twins == 1 { "one" } else { "ones" },
             if twins == 1 { "was" } else { "were" },
         ));
+    }
+    Ok(imp)
+}
+
+/// The top-level bodies of the document's history blob right after its delta state `n` ([`ImportOptions::state`]).
+fn import_state(blobs: &[Blob], opts: &ImportOptions, n: i64) -> Result<Import, ImportError> {
+    let bad = |message: String| ImportError { code: "f3d.state", message };
+    let mut found = Vec::new();
+    for blob in blobs.iter().filter(|b| b.history) {
+        let file = crate::asm::AsmFile::parse(&blob.data).map_err(|e| asm_error(&blob.entry, e))?;
+        let history = crate::asm::history::History::parse(&file).map_err(|e| bad(format!("{}: {e}", blob.entry)))?;
+        if let Some(h) = history
+            && h.states.iter().any(|s| s.id == n)
+        {
+            found.push((blob, file, h));
+        }
+    }
+    let (blob, file, history) = match found.len() {
+        1 => found.pop().expect("one"),
+        0 => return Err(bad(format!("no history blob of the document has the state {n}"))),
+        k => return Err(bad(format!("{k} history blobs of the document have a state {n}; the state does not say which"))),
+    };
+    // the states after `n` (they come first, newest first) are undone
+    let steps = history.states.iter().take_while(|s| s.id != n).count();
+    let view = history.view(steps);
+    // the bodies: the live top-level ones, and those a later operation deleted (their copies stand for them)
+    let mut records: Vec<usize> = crate::convert::body_records(&file).into_iter().filter(|(_, top)| *top).map(|(r, _)| r).collect();
+    for s in history.states.iter().take(steps) {
+        for &(before, after) in &s.bulletins {
+            if let (Some(c), None) = (before, after)
+                && file.records.get(c).is_some_and(|r| r.type_name == "body")
+                && !records.contains(&c)
+            {
+                records.push(c);
+            }
+        }
+    }
+    records.retain(|r| view.get(r) != Some(&None));
+    let mut imp = Import::default();
+    imp.blobs.push(BlobInfo {
+        entry: blob.entry.clone(),
+        guid: blob.guid.clone(),
+        history: true,
+        asm_version: format!("{} (BinaryFile{})", file.header.asm_version, file.header.int_size),
+        bodies: records.len(),
+        truncated: file.truncated.as_ref().map(|e| e.to_string()),
+    });
+    let short = blob_label(blob);
+    for record in records {
+        let cb = crate::convert::convert_body_at(&file, record, &opts.convert, Some(&view));
+        let tag = format!("b0r{record}s{n}");
+        let mut ib = ImportedBody {
+            blob: 0,
+            record,
+            tag: tag.clone(),
+            top_level: true,
+            label: format!("{short} body {record} at state {n}"),
+            lumps: vec![],
+            faces_total: cb.body.faces.len(),
+            faces_built: 0,
+            skipped: vec![],
+            issues: cb.issues.clone(),
+            unknown_edges: cb.unknown_edges,
+            tolerances_set: 0,
+            over_tolerance: 0,
+            splits: 0,
+            error: None,
+        };
+        if cb.body.faces.is_empty() {
+            continue;
+        }
+        match build_body(&mut imp.body, &cb.body, &tag) {
+            Ok(b) => {
+                ib.lumps = b.lumps;
+                ib.faces_built = b.faces_built;
+                ib.skipped = b.skipped;
+                ib.tolerances_set = b.tolerances_set;
+                ib.over_tolerance = b.over_tolerance;
+                ib.splits = b.splits;
+            }
+            Err(e) => ib.error = Some(e),
+        }
+        imp.bodies.push(ib);
     }
     Ok(imp)
 }

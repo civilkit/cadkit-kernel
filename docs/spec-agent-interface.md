@@ -852,24 +852,33 @@ A document can hold several lumps (separate bodies: a feature that does not touc
 ```
 
 - `op`: `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`), `split`.
-- `target` (also `a`): exactly one lump, as a face name (bare string or `{face}`: the lump holding that face),
-  `{lump: n}` (index in `massProps {bodies:true}` order) or `{body: name}` (`ambiguousBody` when several lumps have the
-  name). `tools` (also `tool`, `b`): one or more lumps, same selectors (`{body}` takes every lump with the name);
-  a tool may not be the target. `body` (optional): the name of the result lump, default the target's name.
+- `target` (also `a`): a face name (bare string or `{face}`: the lump holding that face), `{lump: n}` (index in
+  `massProps {bodies:true}` order) or `{body: name}`: every lump with the name (a body is the set of lumps that carry its
+  name; a cut or an intersect acts on each lump, a union fuses what it can). `split` takes one lump only
+  (`ambiguousBody` when several lumps have the name). `tools` (also `tool`, `b`): one or more lumps, same selectors
+  (`{body}` takes every lump with the name); a tool may not be the target. `body` (optional): the name of the result
+  (every lump of it; the first piece of a `split`), default the target's name.
 - `union`: target united with each tool in turn (the arrangement is binary, so the n-ary union is sequential in the listed
   order; tools that overlap each other still end up in one lump). `cut`: target minus each tool. `intersect`: target inside
   every tool. `split`: the target cut into the part outside all tools and the part inside them (two lumps; the tools are
   united first).
 - `keepTools` (default false): tool lumps stay as they were next to the result; otherwise they are consumed.
-- `union` of tools that do not touch the target (or each other): a boolean union cannot fuse them. By default they stay
-  separate lumps under their own names (documents written earlier select them by name afterwards, so this is kept) and the
-  warning `unionDisjoint {tools:[name | "lump n"], kept}` lists them. `"disjoint":"join"` makes the union ONE body of
-  several lumps: the tools are consumed (no body of their name is left), every lump of the result takes the result name
-  (`body`, else the target's; unnamed stays unnamed, a consumed tool's name never comes back), and `{body: name}`,
-  `deleteBody` (by name: every lump with the name) and `massProps {bodies:true}` see it as that one body. With
+- `union` of tools that do not touch the target (or each other): a boolean union cannot fuse them, so the union is ONE
+  body of several lumps: the tools are consumed, every lump of the result takes the result name (`body`, else the
+  target's; unnamed stays unnamed), and `{body: name}` (combine, a targeted extrude / hole cut, `deleteBody`, `moveBody`,
+  `scale`) and `massProps {bodies:true}` see it as that one body. The warning `unionDisjoint {tools:[name | "lump n"],
+  kept}` lists the tools that touched nothing. A later `{body}` selection by such a consumed tool's own name, while no
+  lump carries that name, selects the lumps the tool became (documents written while those tools kept their own names
+  still work). `"disjoint":"keep"` keeps that older rule: the tools stay separate lumps under their own names
+  (`"disjoint":"join"`, the older opt-in, is the default now). That default, and the naming of every piece of a cut,
+  apply to documents with `"bodyRules": 2` at the top (every new document; see the book's Versions chapter); a document
+  without it keeps the older rules (`disjoint` defaults to `"keep"`, a one-lump cut names its first piece only), so it
+  regenerates as it was written. A cut or an intersect that leaves nothing of a lump of its target warns
+  `combineLumpDropped {op, lumps}`. With
   `keepTools: true` a tool that touches nothing is not merged either way (merging would have duplicated it as a second
   lump); it stays as the kept tool under its own name and is listed with `kept: true`. A union where every tool touches is
-  unchanged (one lump, no warning). Tests: `crates/ck-model/tests/body_identity.rs`.
+  unchanged (one lump, no warning). The pieces a cut falls into all keep the body's name. Tests:
+  `crates/ck-model/tests/body_identity.rs`, `crates/ck-model/tests/disjoint_union_name.rs`.
 - A `cut` none of whose tools removes anything from the target (a tool that misses it, is tangent, touches only along
   an edge or a point, sits a hair away, or lies wholly inside a cavity) is not an error: the result is the target
   unchanged (same faces, names, lump) and the warning `cutNoEffect {tools: [name or "lump n", ..], kept: bool}` lists the
@@ -957,7 +966,7 @@ Decision record: `docs/adr/0004-multiple-bodies-in-one-part.md` (step 1). Tests:
     that lump (its origin) and the feature that asked for the name.
   - `missingReference {name, nearest:[names]}`: a `{body}` selector matches no lump; `nearest` are up to three existing
     names, closest first.
-  - `ambiguousBody {name, candidates:[{lump, face}]}`: `combine.target` named several lumps (`lump` is the wire index,
+  - `ambiguousBody {name, candidates:[{lump, face}]}`: the target of a `split` named several lumps (`lump` is the wire index,
     `face` one face id of it).
   - `invalidValue {detail, hint?}`: `newBody` on a feature that does not take it, `body` that is not a non-empty string,
     `body` without `newBody` on extrude / revolve / loft / sweep.
@@ -1694,10 +1703,10 @@ A round or chamfer whose size is larger than the face it rolls onto now builds w
 Wire fields of `fillet` and `chamfer` (numbers or `=expression`, mm; absent or 0 = off):
 
 - `startOffset`, `endOffset` (fillet and chamfer): the blend runs along only part of each picked edge. `startOffset` is the distance from the end of the edge NEARER the pick point `at`, `endOffset` from the other end (the convention of `radii: [near, far]`; a pick near the middle of the edge is ambiguous, so pick near the end you mean). They are per feature, applying to every edge of `edges`; to blend different edges differently use two features. The blend ends in a flat cut square to the edge. Circular edges are offset along the arc (a closed ring has its seam as the start).
-- `setback` (fillet only): the distance along each edge from a vertex where exactly three selected edges meet between planes to the corner patch `V<k>`. Absent or 0: automatic (the rolling-ball sphere for equal rounds). The natural setback of equal rounds on a right-angle corner is the radius; a smaller request is raised to it, a larger one builds a free-form six-sided setback patch; unequal radii with a setback are blended by that patch instead of a mitre. The upper limit is 0.45 of the shortest of the three edges.
+- `setback` (fillet only): the distance along each edge from a vertex where exactly three selected edges meet between planes to the corner patch `V<k>`. Absent or 0: automatic (the rolling-ball sphere for equal rounds). The natural setback of equal rounds on a right-angle corner is the radius; a smaller request is raised to it, a larger one builds the G1 setback patch (three B-spline faces `V<k>`, `V<k>b`, `V<k>c`, tangent to the rounds and the faces; the rounds stop at the setback; docs/blend-vertex-g1.md), with the earlier six-sided harmonic patch as the fallback. Unequal radii get that G1 patch at an automatic setback even without `setback` (before: a mitre and `cornerNotTangent`, still the fallback when the patch cannot be made). The upper limit is 0.45 of the shortest of the three edges.
 
 Errors, all `invalidValue {field, detail, hint}` (`field` is `startOffset`, `endOffset` or `setback`): negative or non-finite value; `startOffset` + `endOffset` not below the edge length (adds `length`, the edge length in mm; `field` is `startOffset` when that alone uses the edge up, else `endOffset`); offsets together with `propagate: true`. `blendUnsupported {detail, hint}`: offsets on a free-form edge. A setback that cannot be built at a vertex is the underlying blend error (`blendTooLarge`, `blendUnsupported`) with the vertex in `detail`.
 
-Warnings (`[featureId, {code, params}]`): `blendSetbackAdjusted {requested, applied, min, max, detail}` (the setback was outside the range these radii and edges allow; `applied` was used), `blendSetbackUnused {requested, detail}` (no vertex of the selection took a setback patch). `blendRanOffFace` is unchanged and still applies to a partial blend larger than the face beside it. Faces: unchanged (`B<k>` per edge, `V<k>` per corner patch).
+Warnings (`[featureId, {code, params}]`): `blendSetbackAdjusted {requested, applied, min, max, detail}` (the setback was outside the range these radii and edges allow; `applied` was used), `blendSetbackUnused {requested, detail}` (no vertex of the selection took a setback patch). `blendRanOffFace` is unchanged and still applies to a partial blend larger than the face beside it. Faces: `B<k>` per edge, `V<k>` per corner patch (`V<k>`, `V<k>b`, `V<k>c` for a G1 setback patch).
 
 Checks: `crates/ck-model/tests/blend_setback.rs` (closed-form volumes: partial round 8000 - 25 (4 - pi) = 7978.5398, partial chamfer 8000 - 20 x 2 = 7960, the sphere corner), `tools/blend_corpus.mjs` section 11, `docs/blend-corpus.md`.

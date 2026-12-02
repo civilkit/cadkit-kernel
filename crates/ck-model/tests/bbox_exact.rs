@@ -43,7 +43,7 @@ fn body(features: &str) -> ck_topo::body::Body {
 }
 
 fn boxes(b: &ck_topo::body::Body) -> ((ck_core::linalg::Vec3, ck_core::linalg::Vec3), (ck_core::linalg::Vec3, ck_core::linalg::Vec3)) {
-    (ck_ops::agent::exact_bbox(b, false), ck_tess::mesh::tessellate(b).mesh.bbox().expect("a mesh"))
+    ({ let (l, h, _) = ck_ops::agent::exact_bbox(b, false); (l, h) }, ck_tess::mesh::tessellate(b).mesh.bbox().expect("a mesh"))
 }
 
 /// The box must hold every mesh vertex (the mesh lies on the surface) and stay within `slack` of it (the mesh only
@@ -134,6 +134,10 @@ fn widening_stops_when_the_budget_is_spent() {
     let _scope = ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(5.0));
     let ((_, hi), _) = boxes(&cap);
     assert!(hi.z < 5.0 + 1e-6, "the search ran past a spent budget: {hi:?}");
+    // the short box says so, in the function and in the facts reply
+    assert!(!ck_ops::agent::exact_bbox(&cap, false).2, "a box cut short by the budget must not claim to be complete");
+    let reply = ck_ops::agent::check(&cap, &ck_json::parse(r#"{"expect":[{"kind":"faces","equals":1}]}"#).unwrap(), &|| 0);
+    assert_eq!(reply.get("measured").and_then(|m| m.get_bool("boundsPartial")), Some(true), "{reply:?}");
 }
 
 /// K-L7: a budget that is not spent changes nothing (same box as with no clock at all).
@@ -147,5 +151,8 @@ fn a_roomy_budget_leaves_the_box_unchanged() {
     let _scope = ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(1e6));
     let ((lo1, hi1), _) = boxes(&cap);
     assert_eq!((lo0, hi0), (lo1, hi1));
+    assert!(ck_ops::agent::exact_bbox(&cap, false).2, "a budget that is not spent leaves the box complete");
+    let reply = ck_ops::agent::check(&cap, &ck_json::parse(r#"{"expect":[{"kind":"faces","equals":1}]}"#).unwrap(), &|| 0);
+    assert!(reply.get("measured").is_some_and(|m| m.get("boundsPartial").is_none()), "{reply:?}");
     assert!((hi1.z - 10.0).abs() < 1e-6);
 }

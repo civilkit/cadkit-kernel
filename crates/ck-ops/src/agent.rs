@@ -112,6 +112,8 @@ pub struct Facts {
     pub lo: Vec3,
     pub hi: Vec3,
     pub diag: f64,
+    /// False when the work budget stopped the exact-bounds search: `lo` / `hi` may then be too small.
+    pub bounds_complete: bool,
 }
 
 /// Concave cylinder (material outside: the outward normal points at the axis) and hole barrel (a concave
@@ -244,7 +246,8 @@ fn face_fact(body: &Body, f: FaceId, light: bool) -> FaceFact {
 
 /// Exact-ish bounds: edge ends, exact circle-arc extrema, sampled other
 /// curves, plus (when `mesh`) the display mesh if a face is free-form / spherical.
-pub fn exact_bbox(body: &Body, mesh: bool) -> (Vec3, Vec3) {
+/// The third value is `complete`: false when the work budget stopped the face search, so the box may be too small.
+pub fn exact_bbox(body: &Body, mesh: bool) -> (Vec3, Vec3, bool) {
     let inf = f64::INFINITY;
     let (mut lo, mut hi) = (Vec3::new(inf, inf, inf), Vec3::new(-inf, -inf, -inf));
     let mut add = |p: Vec3| {
@@ -289,8 +292,8 @@ pub fn exact_bbox(body: &Body, mesh: bool) -> (Vec3, Vec3) {
             add(Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
         }
     }
-    crate::bbox::widen_by_faces(body, &mut lo, &mut hi);
-    (lo, hi)
+    let complete = crate::bbox::widen_by_faces(body, &mut lo, &mut hi);
+    (lo, hi, complete)
 }
 
 /// What `check` reads of the facts: the counts of faces / edges / holes / inner loops and the bounds. Exactly the
@@ -303,6 +306,7 @@ struct CheckFacts {
     inner_loops: usize,
     lo: Vec3,
     hi: Vec3,
+    bounds_complete: bool,
 }
 
 fn check_facts(body: &Body) -> CheckFacts {
@@ -320,11 +324,11 @@ fn check_facts(body: &Body) -> CheckFacts {
         }
         edges += 1;
     }
-    let (mut lo, mut hi) = exact_bbox(body, false);
+    let (mut lo, mut hi, bounds_complete) = exact_bbox(body, false);
     if !(lo.is_finite() && hi.is_finite()) {
         (lo, hi) = (Vec3::ZERO, Vec3::ZERO);
     }
-    CheckFacts { faces, edges, holes, inner_loops, lo, hi }
+    CheckFacts { faces, edges, holes, inner_loops, lo, hi, bounds_complete }
 }
 
 pub fn gather(body: &Body) -> Facts {
@@ -420,12 +424,12 @@ fn gather_with(body: &Body, want: Option<&Want>) -> Facts {
             body: body.edge_faces(e).first().and_then(|&f| body.lump(body.face_lump(f)).name.clone()),
         });
     }
-    let (mut lo, mut hi) = exact_bbox(body, false);
+    let (mut lo, mut hi, bounds_complete) = exact_bbox(body, false);
     if !(lo.is_finite() && hi.is_finite()) {
         (lo, hi) = (Vec3::ZERO, Vec3::ZERO);
     }
     let diag = if lo.is_finite() && hi.is_finite() { (hi - lo).len() } else { 0.0 };
-    Facts { faces, edges, lo, hi, diag }
+    Facts { faces, edges, lo, hi, diag, bounds_complete }
 }
 
 // ---------------------------------------------------------------- describe
@@ -1003,6 +1007,8 @@ pub struct Measured {
     pub com: Vec3,
     pub lo: Vec3,
     pub hi: Vec3,
+    /// False when `lo` / `hi` may be too small (the work budget ran out); the reply then carries `boundsPartial`.
+    pub bounds_complete: bool,
     pub faces: usize,
     pub edges: usize,
     pub vertices: usize,
@@ -1020,6 +1026,7 @@ pub fn measure_body(body: &Body, facts: &Facts) -> Measured {
         com: mp.com,
         lo: facts.lo,
         hi: facts.hi,
+        bounds_complete: facts.bounds_complete,
         faces: facts.faces.len(),
         edges: facts.edges.len(),
         vertices: body.vertex_ids().count(),
@@ -1041,6 +1048,7 @@ fn measure_fast(body: &Body) -> Measured {
         com: mp.com,
         lo: cf.lo,
         hi: cf.hi,
+        bounds_complete: cf.bounds_complete,
         faces: cf.faces,
         edges: cf.edges,
         vertices: body.vertex_ids().count(),
@@ -1112,7 +1120,7 @@ fn check_impl(body: &Body, msg: &Json, valid_issues: &dyn Fn() -> usize, legacy:
     // `measured` block
     let skip = msg.get_bool("measured") == Some(false) && exps.iter().all(|e| e.get_str("kind") == Some("valid"));
     let mut m = if skip {
-        Measured { volume: 0.0, area: 0.0, com: Vec3::ZERO, lo: Vec3::ZERO, hi: Vec3::ZERO, faces: 0, edges: 0, vertices: 0, solids: 0, holes: 0, inner_loops: 0 }
+        Measured { volume: 0.0, area: 0.0, com: Vec3::ZERO, lo: Vec3::ZERO, hi: Vec3::ZERO, bounds_complete: true, faces: 0, edges: 0, vertices: 0, solids: 0, holes: 0, inner_loops: 0 }
     } else if legacy {
         measure_body(body, &gather(body))
     } else {
@@ -1120,7 +1128,7 @@ fn check_impl(body: &Body, msg: &Json, valid_issues: &dyn Fn() -> usize, legacy:
     };
     if exps.iter().any(|e| e.get_str("kind") == Some("bbox")) {
         // free-form faces need the display mesh; only paid for when a bbox is asked
-        (m.lo, m.hi) = exact_bbox(body, true);
+        (m.lo, m.hi, m.bounds_complete) = exact_bbox(body, true);
     }
     let mut results = vec![];
     for (i, e) in exps.iter().enumerate() {
@@ -1223,9 +1231,14 @@ fn check_impl(body: &Body, msg: &Json, valid_issues: &dyn Fn() -> usize, legacy:
     if skip {
         return o.build();
     }
+    let mut measured = Obj::new();
+    if !m.bounds_complete {
+        // the exact-bounds search ran out of budget: the box is a lower bound only
+        measured = measured.put("boundsPartial", true);
+    }
     o.put(
             "measured",
-            Obj::new()
+            measured
                 .put("volume", rnd(m.volume))
                 .put("area", rnd(m.area))
                 .put("com", vj(m.com))

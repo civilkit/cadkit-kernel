@@ -54,7 +54,7 @@ pub fn start_body(imp: &ck_sldprt::SldprtImport, tags: &[Vec<(i64, i64)>]) -> Op
     if imp.sheets > 0 || imp.body.num_faces() == 0 {
         return None;
     }
-    let s = ck_model::features::import_body::sort_sldprt(imp.body.clone(), &imp.parts, "F1", Some("F1"));
+    let s = ck_model::features::import_body::sort_sldprt_named(imp.body.clone(), &imp.parts, &imp.part_names, "F1", Some("F1"));
     if !s.surfaces.is_empty() || s.solid.num_faces() != imp.body.num_faces() {
         return None;
     }
@@ -223,6 +223,24 @@ fn undo_block(t: &Tagged, o: &Outcome, src: &HashSet<i64>, limit: usize) -> Bloc
                     keep.push((a, b, s.sw_id, s.name.clone(), Some(tools)));
                     continue;
                 }
+                if blend("hole") {
+                    // a hole wizard step: its walls are deleted from the starting body and the gap healed (the plug
+                    // lies inside the hole's tool, so the hole run again on the healed body cuts the same solid)
+                    let mut next = || {
+                        fresh += 1;
+                        format!("U{fresh}")
+                    };
+                    // (where the heal does not regenerate, `checked_block`: the plug as a solid of its own)
+                    let tools = if PLUGS.with(|p| p.borrow().contains(&s.sw_id)) {
+                        let m = model.get_or_insert_with(|| Model::new(t.body));
+                        hole_plug_solid(&o.features[a..b], wall_length(m, &t.tags, s.sw_id), &mut next)
+                    } else {
+                        hole_plug(t, s.sw_id, &mut next)
+                    };
+                    let Some(tools) = tools else { break };
+                    keep.push((a, b, s.sw_id, s.name.clone(), Some(tools)));
+                    continue;
+                }
                 if let [f] = solid[..] {
                     if f.get_str("type") == Some("mirror") && matches!(f.get("body"), Some(Json::Bool(true))) {
                         let m = model.get_or_insert_with(|| Model::new(t.body));
@@ -280,7 +298,89 @@ fn undo_block(t: &Tagged, o: &Outcome, src: &HashSet<i64>, limit: usize) -> Bloc
     Block { feats: out, steps: keep.len(), of }
 }
 
+/// The undo of a hole step: a `deleteFace` (heal) of the faces the step left on the file's solid, named as faces of
+/// the starting body (`S0.I<k>F<n>`). Healing lets the neighbouring faces run on across the hole, so the plug is the
+/// material between the hole's walls: inside the hole's tool, which the hole run again on the healed body takes away
+/// whole (`(B + P) - T = B` for a plug `P` inside the tool `T` of a hole cut from `B`). `None` when the starting body
+/// does not match the file's solid face for face.
+fn hole_plug(t: &Tagged, id: i64, next: &mut dyn FnMut() -> String) -> Option<Vec<Json>> {
+    let start = t.start.as_ref()?;
+    if start.faces.len() != t.body.faces.len() {
+        return None;
+    }
+    let faces: Vec<Json> = t
+        .body
+        .face_ids()
+        .filter(|f| t.tags.get(f.idx()).is_some_and(|v| v.iter().any(|x| x.0 == id)))
+        .map(|f| {
+            let n = start.face_id_str(f);
+            Json::Str(n.strip_prefix("F1.").map_or(n.clone(), |r| format!("S0.{r}")))
+        })
+        .collect();
+    if faces.is_empty() {
+        return None;
+    }
+    Some(vec![Obj::new().put("type", "deleteFace").put("id", next().as_str()).put("faces", Json::Arr(faces)).put("mode", "heal").build()])
+}
+
+/// The undo of a hole step whose walls do not heal over (a hole between two parallel faces: its neighbours never meet):
+/// the plug as a solid, a circle of the hole's diameter at each of its points extruded along the hole for its depth and
+/// added. The plug is the hole's own tool, so the hole run again on the plugged body cuts the same solid. Simple holes
+/// with a flat end only: blind ones, and through holes whose walls on the file's solid are all `through` long (the plug
+/// of a through hole is as long as its wall: the hole left the body there). `None` for any other: the block ends before
+/// the step.
+fn hole_plug_solid(feats: &[Json], through: Option<f64>, next: &mut dyn FnMut() -> String) -> Option<Vec<Json>> {
+    let mut out = vec![];
+    let holes: Vec<&Json> = feats.iter().filter(|f| f.get_str("type") == Some("hole")).collect();
+    if holes.is_empty() {
+        return None;
+    }
+    for h in holes {
+        let flat = !matches!(h.get("tip"), Some(Json::Bool(true)));
+        if !(h.get_str("kind") == Some("simple") && matches!(h.get_str("end"), Some("blind" | "through")) && flat) {
+            return None;
+        }
+        let d = h.get_f64("diameter")?;
+        let depth = if h.get_str("end") == Some("through") { through? } else { h.get_f64("depth")? };
+        let sk = feats.iter().find(|f| f.get_str("type") == Some("sketch") && f.get_str("id") == h.get_str("sketch"))?;
+        let circles: Vec<Json> = sk
+            .get("entities")?
+            .as_arr()?
+            .iter()
+            .filter(|e| e.get_str("type") == Some("point"))
+            .filter_map(|e| Some(Obj::new().put("type", "circle").put("id", e.get_str("id")?).put("c", e.get_str("p")?).put("r", crate::jn(d / 2.0)).build()))
+            .collect();
+        if circles.is_empty() || !(d > 0.0 && depth > 0.0) {
+            return None;
+        }
+        let sid = next();
+        out.push(Obj::new().put("type", "sketch").put("id", sid.as_str()).put("plane", sk.get("plane")?.clone()).put("points", sk.get("points")?.clone()).put("entities", Json::Arr(circles)).put("constraints", Json::Arr(vec![])).build());
+        // (a hole runs against its sketch normal unless flipped, an added extrude along it)
+        let flip = !matches!(h.get("flip"), Some(Json::Bool(true)));
+        out.push(ck_recog::emit::extrude(&next(), &sid, "add", depth, flip, false));
+    }
+    Some(out)
+}
+
+/// The length along its axis of every cylinder wall the step `id` left on the file's solid, when they are all one length
+/// (the walls of the through holes of one hole step in a plate); `None` when the step left no cylinder or they differ.
+fn wall_length(m: &Model, tags: &[Vec<(i64, i64)>], id: i64) -> Option<f64> {
+    let mut len: Option<f64> = None;
+    for &g in m.faces.iter().filter(|g| tags.get(g.idx()).is_some_and(|v| v.iter().any(|x| x.0 == id))) {
+        let ck_recog::model::Kind::Cyl { a, .. } = m.kind(g) else { return None };
+        let (lo, hi) = crate::face_points(m, g).iter().fold((f64::INFINITY, f64::NEG_INFINITY), |acc, p| (acc.0.min(p.dot(*a)), acc.1.max(p.dot(*a))));
+        let l = hi - lo;
+        if !(l > 1e-9) || len.is_some_and(|x| (x - l).abs() > 1e-6 * (1.0 + l)) {
+            return None;
+        }
+        len = Some(l);
+    }
+    len
+}
+
 thread_local! {
+    /// The hole steps of one part whose heal did not regenerate: undone by a plug of their own ([`rebuild`] clears it).
+    static PLUGS: std::cell::RefCell<HashSet<i64>> = std::cell::RefCell::new(HashSet::new());
     /// The regen errors of the undo blocks checked by the readings of one part ([`rebuild`] clears it).
     static BLOCKS: std::cell::RefCell<HashMap<String, Vec<String>>> = std::cell::RefCell::new(HashMap::new());
 }
@@ -306,11 +406,19 @@ fn checked_block(t: &Tagged, o: &Outcome, src: &HashSet<i64>, f0: &Json, limit: 
                 e
             }
         };
+        if std::env::var("UNDO_DEBUG").is_ok() {
+            eprintln!("UNDO_DEBUG block of {} step(s): errors {:?}", b.steps, errs);
+        }
         // (the undo of the step nearest the sources that fails: the block keeps the steps before it)
         let order: Vec<i64> = o.steps.iter().map(|s| s.sw_id).collect();
         let Some(k) = errs.iter().filter_map(|e| e.split(':').next().and_then(|id| b.of.get(id.trim()))).filter_map(|id| order.iter().position(|x| x == id)).min() else {
             return b;
         };
+        // a hole whose walls do not heal over: once more with the plug as a solid
+        let healed = |f: &Json| f.get_str("type") == Some("deleteFace") && f.get_str("id").and_then(|id| b.of.get(id)) == Some(&order[k]);
+        if b.feats.iter().any(healed) && PLUGS.with(|p| p.borrow_mut().insert(order[k])) {
+            continue;
+        }
         let i0 = o.steps.iter().position(|s| src.contains(&s.sw_id)).unwrap_or(0);
         limit = o.steps[i0 + 1..k].iter().zip(&o.ranges[i0 + 1..k]).filter(|(s, r)| s.status == Status::Rebuilt && !src.contains(&s.sw_id) && r.0 < r.1).count();
     }
@@ -358,6 +466,7 @@ pub fn rebuild(t: &Tagged) -> Option<Outcome> {
     let start = t.start.as_ref()?;
     let src = sources(t.features, &t.tags)?;
     BLOCKS.with(|m| m.borrow_mut().clear());
+    PLUGS.with(|p| p.borrow_mut().clear());
     let (names, all) = names(t, start, &src);
     let f1 = Obj::new().put("type", "importBody").put("id", "S0").put("name", "Imported body").put("format", "sldprt").put("blob", "").put("replace", true).build();
     let read = |undo: &[Json], undone: usize| {
@@ -381,6 +490,13 @@ pub fn rebuild(t: &Tagged) -> Option<Outcome> {
     for _ in 0..4 {
         let o = read(&undo, undone);
         let own = own_steps(&o, &src);
+        if std::env::var("UNDO_DEBUG").is_ok() {
+            eprintln!("UNDO_DEBUG pass undone {undone} own {:?} exact {} close {} fallback {:?}", own, o.exact(), o.close(), o.fallback);
+            for s in &o.steps {
+                eprintln!("UNDO_DEBUG   {:?} {} {}", s.status, s.name, s.note.chars().take(160).collect::<String>());
+            }
+            eprintln!("UNDO_DEBUG   errors {:?}", o.errors);
+        }
         if own.is_empty() {
             break;
         }
@@ -474,4 +590,60 @@ fn finish(t: &Tagged, mut o: Outcome, undone: usize, src: &HashSet<i64>) -> Opti
 pub fn kept(o: &Outcome) -> usize {
     let n = if o.exact() || o.close() { o.steps.len() } else { o.prefix };
     o.steps[..n.min(o.steps.len())].iter().filter(|s| s.status == Status::Rebuilt).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plug of a blind hole through a plate: added to the plate with the hole, it gives the plate back, and the hole
+    /// run again on it the plate with the hole.
+    #[test]
+    fn a_hole_plug_fills_the_hole() {
+        let plate = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"p1","x":-30,"y":-20},{"id":"p2","x":30,"y":-20},{"id":"p3","x":30,"y":20},{"id":"p4","x":-30,"y":20}],"entities":[{"id":"e1","type":"line","p1":"p1","p2":"p2"},{"id":"e2","type":"line","p1":"p2","p2":"p3"},{"id":"e3","type":"line","p1":"p3","p2":"p4"},{"id":"e4","type":"line","p1":"p4","p2":"p1"}],"constraints":[]},
+{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":4},
+{"type":"plane","id":"F3","mode":"offset","base":{"kind":"std","id":"top"},"offset":4}"#;
+        let hole = r#"{"type":"sketch","id":"F4","plane":{"kind":"feature","id":"F3"},"points":[{"id":"p1","x":10,"y":0},{"id":"p2","x":-12,"y":5}],"entities":[{"type":"point","id":"e1","p":"p1"},{"type":"point","id":"e2","p":"p2"}],"constraints":[]},
+{"type":"hole","id":"F5","sketch":"F4","kind":"simple","diameter":8,"end":"blind","depth":4}"#;
+        let arr = |s: &str| match ck_json::parse(&format!("[{s}]")).unwrap() {
+            Json::Arr(a) => a,
+            _ => unreachable!(),
+        };
+        let vol = |fs: &[Json]| {
+            let (b, errs) = ck_recog::rebuild::rebuild(fs).unwrap();
+            assert!(errs.is_empty(), "{errs:?}");
+            ck_topo::mass::mass_props(&b.unwrap()).volume
+        };
+        let (base, holed) = (arr(plate), arr(&format!("{plate},{hole}")));
+        let mut n = 0;
+        let plug = hole_plug_solid(&arr(hole), None, &mut || {
+            n += 1;
+            format!("U{n}")
+        })
+        .expect("a simple blind hole has a plug");
+        assert_eq!(plug.iter().map(|f| f.get_str("type").unwrap()).collect::<Vec<_>>(), ["sketch", "extrude"]);
+        let (v0, v1) = (vol(&base), vol(&holed));
+        assert!(v1 < v0 - 300.0);
+        let mut plugged = holed.clone();
+        plugged.extend(plug.iter().cloned());
+        assert!((vol(&plugged) - v0).abs() < 1e-6 * v0, "plugged {} plate {v0}", vol(&plugged));
+        // the hole again, on the plugged body
+        let again: Vec<Json> = arr(hole).into_iter().map(|f| super::retag(&f, &[("F4".to_string(), "G4".to_string()), ("F5".to_string(), "G5".to_string())].into_iter().collect())).collect();
+        plugged.extend(again);
+        assert!((vol(&plugged) - v1).abs() < 1e-6 * v0);
+        // a through hole has none unless its wall length on the file's solid is known; with it, the same plug
+        let through = arr(&hole.replace(r#""end":"blind","depth":4"#, r#""end":"through""#));
+        assert!(hole_plug_solid(&through, None, &mut || "U".into()).is_none());
+        let mut n = 0;
+        let plug2 = hole_plug_solid(&through, Some(4.0), &mut || {
+            n += 1;
+            format!("U{n}")
+        })
+        .expect("a simple through hole with a known wall length has a plug");
+        let mut plugged = holed.clone();
+        plugged.extend(plug2);
+        assert!((vol(&plugged) - v0).abs() < 1e-6 * v0, "plugged {} plate {v0}", vol(&plugged));
+        // a countersunk hole has none
+        assert!(hole_plug_solid(&arr(&hole.replace(r#""kind":"simple""#, r#""kind":"countersink""#)), Some(4.0), &mut || "U".into()).is_none());
+    }
 }

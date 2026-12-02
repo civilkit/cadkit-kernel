@@ -190,6 +190,10 @@ pub fn build(feature: &str, geo: &Geo, regions: &[RegionIn], r_base: f64, r_top:
     let base_low = hsign > 0.0;
     let fr = geo.frame();
     for (ri, reg) in regions.iter().enumerate() {
+        // a long build (hundreds of regions) must end at the time limit: the caller turns this into the budget error
+        if ck_core::budget::poll() {
+            return Err(invalid("the time limit ran out while the tool was built".to_string()));
+        }
         let lump = body.add_lump();
         let shell = body.add_shell(lump);
         let rtag = if multi { Some(ri as u32 + 1) } else { None };
@@ -309,7 +313,7 @@ pub fn build(feature: &str, geo: &Geo, regions: &[RegionIn], r_base: f64, r_top:
         }
     }
     body.number_split_faces();
-    let (_, vol) = ck_topo::orient::orient_body_volume(&mut body);
+    let (_, vol) = ck_topo::orient::orient_body_volume_quick(&mut body);
     if !(vol > 0.0) {
         return Err(invalid(format!("the tool has volume {vol}")));
     }

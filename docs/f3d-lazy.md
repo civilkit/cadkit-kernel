@@ -56,7 +56,7 @@ Same ABI as the kernel, so `WasmHost` (kernel-client) hosts it unchanged:
 
 - exports: `memory`, `ck_alloc(n) -> ptr`, `ck_request(ptr, len) -> u32`, `ck_reply() -> ptr`, `ck_commit() -> ptr`,
   `ck_commit_len() -> u32` (`"ck <revision>"`, the same build id rule as the kernel);
-- imports (module `env`): `ck_panic(ptr, len)`, `ck_now() -> f64`, `ck_unix_ms() -> f64`;
+- imports (module `env`): `ck_panic(ptr, len)`, `ck_now() -> f64`, `ck_unix_ms() -> f64` (no `ck_host`);
 - requests: the kernel's envelope `{"id":n,"msg":{...}}`, replies framed like the kernel's (`{"ok":true,"result":...,"ms":0}`).
   It keeps no state between requests. A trap (panic = abort) re-instantiates in `WasmHost`.
 

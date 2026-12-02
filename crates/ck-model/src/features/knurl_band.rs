@@ -11,6 +11,15 @@
 //!   `pyramid` (axial V grooves crossed by ring V grooves; `ringPitch`, default the groove pitch, is rounded to a whole number
 //!   of rings over the band). `count` grooves round the circumference (per hand for a diamond), `depth` (default pitch / 4),
 //!   `angle` included angle of the V in degrees (default 90).
+//! * Cone or frustum: `radius2` is the radius at `to` (`radius` stays the radius at `from`; absent or equal = a cylinder, exactly as
+//!   before). The radius varies linearly with the axial coordinate. `count` grooves stay round the circumference, so the pitch narrows
+//!   towards the small end, and the pattern is the cylinder's pattern scaled with the local radius: `depth` (measured along the
+//!   surface normal) and `angle` hold at the `from` end and the depth, groove width and ring pitch shrink with the radius, so the
+//!   V angle is the same everywhere and a diamond keeps its `helixAngle` (its grooves are constant angle spirals on the cone). The
+//!   lattice is laid in conformal coordinates of the cone (arc at the `from` radius, and the axial coordinate w = r0 sec / k ln(r / r0)
+//!   for the slope k = (radius2 - radius) / (to - from)); the groove bottoms are placed radially, depth / cos(half angle) below the
+//!   cone. Refused: `radius2` not positive, a radius below max(0.5 mm, a tenth of the larger one) at the small end (the apex), a half
+//!   angle above 45 degrees (`MAX_HALF_ANGLE`), a depth too deep for the lands (with `maxSize`).
 //! * The knurled surface is a known piecewise linear function of the position on the band (groove depth = the deeper of the
 //!   two groove sets), so its facets are generated directly: one lattice cell is a fixed set of triangles, cells are clipped to
 //!   the band. The facets plus a closed polygonal envelope above the cylinder form a tool solid whose faces never meet each other,
@@ -60,9 +69,14 @@ pub struct Spec {
     pub o: Vec3,
     pub d: Vec3,
     pub ex: Vec3,
+    /// Radius at `from`.
     pub radius: f64,
+    /// Radius at `to`; equal to `radius` for a cylinder.
+    pub radius2: f64,
     pub from: f64,
     pub len: f64,
+    /// Length of the band in the lattice's axial coordinate (`len` for a cylinder, see [`Spec::z_of_w`]).
+    pub wlen: f64,
     pub count: usize,
     pub depth: f64,
     /// Half width of a groove at the surface (arc length).
@@ -70,6 +84,42 @@ pub struct Spec {
     /// Diamond: tan(helix angle). Pyramid: axial ring spacing.
     pub slope: f64,
     pub rings: usize,
+}
+
+/// Smallest radius at the small end, and the steepest half angle (degrees) of the cone, that the facets are built for.
+pub const MIN_RADIUS: f64 = 0.5;
+pub const MAX_HALF_ANGLE: f64 = 45.0;
+
+impl Spec {
+    pub fn is_cone(&self) -> bool {
+        (self.radius2 - self.radius).abs() > 1e-9 * self.radius
+    }
+    /// Radius change per unit of axial length.
+    pub fn slope_k(&self) -> f64 {
+        if self.is_cone() {
+            (self.radius2 - self.radius) / self.len
+        } else {
+            0.0
+        }
+    }
+    /// sec of the cone's half angle (1 for a cylinder).
+    pub fn sec(&self) -> f64 {
+        let k = self.slope_k();
+        (1.0 + k * k).sqrt()
+    }
+    /// Axial position (from the band start) of the lattice coordinate `w`: the lattice is conformal on the cone, so along the axis
+    /// it follows w = r0 sec / k ln(r / r0).
+    pub fn z_of_w(&self, w: f64) -> f64 {
+        if !self.is_cone() {
+            return w;
+        }
+        let k = self.slope_k();
+        let r = self.radius * (k * w / (self.radius * self.sec())).exp();
+        (r - self.radius) / k
+    }
+    pub fn radius_at(&self, z: f64) -> f64 {
+        self.radius + self.slope_k() * z
+    }
 }
 
 fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
@@ -108,6 +158,27 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
     if !(to > from) {
         return Err(bad("to", "must be greater than from"));
     }
+    let radius2 = if f.raw.get("radius2").is_some() { num("radius2", radius)? } else { radius };
+    let len0 = to - from;
+    let cone = (radius2 - radius).abs() > 1e-9 * radius;
+    let sec = if cone { (1.0 + ((radius2 - radius) / len0).powi(2)).sqrt() } else { 1.0 };
+    if cone {
+        let (rmin, rmax) = (radius.min(radius2), radius.max(radius2));
+        let k = (radius2 - radius) / len0;
+        let apex = if k != 0.0 { from - radius / k } else { f64::INFINITY };
+        if !(radius2 > 0.0) {
+            return Err(bad("radius2", &format!("must be positive: this cone reaches its apex at {apex:.3} on the axis, so the band cannot end at radius {radius2}")));
+        }
+        let floor = MIN_RADIUS.max(0.1 * rmax);
+        if rmin < floor {
+            return Err(bad("radius2", &format!("the small end of the band has radius {rmin:.3}, too close to the apex (at {apex:.3} on the axis) to knurl; keep it at {floor:.3} mm or more")));
+        }
+        let half_angle = k.abs().atan().to_degrees();
+        if half_angle > MAX_HALF_ANGLE {
+            let need = if k < 0.0 { radius - len0 * MAX_HALF_ANGLE.to_radians().tan() } else { radius + len0 * MAX_HALF_ANGLE.to_radians().tan() };
+            return Err(bad("radius2", &format!("the cone's half angle is {half_angle:.1} degrees, steeper than the {MAX_HALF_ANGLE} the facets are built for; {} radius2 {:.3} or the band shorter", if k < 0.0 { "use at least" } else { "use at most" }, need)));
+        }
+    }
     let pattern = match f.raw.get_str("pattern").unwrap_or("diamond") {
         "diamond" => Pattern::Diamond,
         "pyramid" => Pattern::Pyramid,
@@ -141,21 +212,23 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
             Pattern::Pyramid => num("ringPitch", pitch).unwrap_or(pitch).min(pitch),
             Pattern::Diamond => pitch,
         };
-        let max = super::max_size::floor_nice((0.9 * spacing / (2.0 * (angle / 2.0).tan())).min(radius - 1e-6));
+        let max = super::max_size::floor_nice((0.9 * spacing / (2.0 * (angle / 2.0).tan())).min(radius / sec - 1e-6));
         if max > 0.0 && max < depth {
             super::max_size::with_max_size(e, "depth", max, "mm")
         } else {
             e
         }
     };
-    if !(depth > 0.0) || depth >= radius {
-        return Err(deepest(bad("depth", "positive and smaller than the radius")));
+    // (on a cone the groove is cut radially, depth * sec deep, at every radius in proportion, so the smallest radius is judged by the same test)
+    if !(depth > 0.0) || depth * sec >= radius {
+        return Err(deepest(bad("depth", if cone { "positive and smaller than the radius at the from end (over the cone's secant)" } else { "positive and smaller than the radius" })));
     }
     if !(angle > 0.0 && angle < std::f64::consts::PI) {
         return Err(bad("angle", "between 0 and 180 degrees"));
     }
     let half = depth * (angle / 2.0).tan();
-    let len = to - from;
+    let len = len0;
+    let wlen = if cone { radius * sec / ((radius2 - radius) / len0) * (radius2 / radius).ln() } else { len };
     // grooves must leave a land between them (the helper's rule: 2 half <= 0.9 of the spacing)
     if 2.0 * half > 0.9 * pitch {
         let max_n = (0.9 * circ / (2.0 * half)).floor();
@@ -174,11 +247,11 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
             if !(rp > 2.0 * half / 0.9) {
                 return Err(bad("ringPitch", "too small for the groove width"));
             }
-            let m = ((len / rp).floor() as usize).max(1);
-            (len / m as f64, m)
+            let m = ((wlen / rp).floor() as usize).max(1);
+            (wlen / m as f64, m)
         }
     };
-    Ok(Spec { pattern, o, d, ex, radius, from, len, count, depth, half, slope, rings })
+    Ok(Spec { pattern, o, d, ex, radius, radius2, from, len, wlen, count, depth, half, slope, rings })
 }
 
 /// Welds points by position (a cell hash, as the importers do).
@@ -271,7 +344,7 @@ fn lattice(s: &Spec, half: f64, kx: usize, ky: usize, place: &dyn Fn(f64, f64, f
         Pattern::Diamond => {
             let m = s.slope;
             let mut cells = vec![];
-            let a_hi = (2.0 * m * s.len / p).ceil() as i64 + 2;
+            let a_hi = (2.0 * m * s.wlen / p).ceil() as i64 + 2;
             for a in -2..=a_hi {
                 // cells (i, j) with j - i = a and i + j = b in [0, 2 count)
                 let mut b = if a.rem_euclid(2) == 0 { 0 } else { 1 };
@@ -409,9 +482,19 @@ pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
     }
     let ey = s.d.cross(s.ex);
     let rad_of = |h: f64| r + lift - h * (dd + lift) / s.depth;
-    let place = |u: f64, z: f64, h: f64| -> Vec3 {
+    // `w` is the lattice's axial coordinate (the axial coordinate on a cylinder). On a cone the point is on the radial line at that
+    // axial position, `sec` times the depth (the depth along the normal) and scaled with the local radius.
+    let (cone, sec) = (s.is_cone(), s.sec());
+    let place = |u: f64, w: f64, h: f64| -> Vec3 {
         let th = u / r;
-        s.o + s.d * (s.from + z) + (s.ex * th.cos() + ey * th.sin()) * rad_of(h)
+        let (z, rad) = if cone {
+            let z = s.z_of_w(w);
+            let rz = s.radius_at(z);
+            (z, rz + (lift - h * (dd + lift) / s.depth) * (rz / r) * sec)
+        } else {
+            (w, rad_of(h))
+        };
+        s.o + s.d * (s.from + z) + (s.ex * th.cos() + ey * th.sin()) * rad
     };
     let polys = lattice(s, half, kx, ky, &place);
     if polys.len() * 2 > MAX_FACETS {
@@ -502,11 +585,13 @@ pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
     }
     // envelope: a polygon round the axis, apothem above the lifted lands
     let e = (0.25 * s.depth).max(0.1);
-    let apothem = r + lift + e;
     let kk = 24usize.max(s.count.min(96));
-    let circ_r = apothem / (std::f64::consts::PI / kk as f64).cos();
     let mut env: [Vec<u32>; 2] = [vec![], vec![]];
     for (side, z) in [0.0, s.len].into_iter().enumerate() {
+        // (a frustum on a cone: the facets stand (lift) above the cone in proportion to the local radius)
+        let rz = s.radius_at(z);
+        let apothem = if cone { rz + (lift + e) * (rz / r) * sec } else { r + lift + e };
+        let circ_r = apothem / (std::f64::consts::PI / kk as f64).cos();
         for k in 0..kk {
             let th = std::f64::consts::TAU * k as f64 / kk as f64;
             env[side].push(weld.add(s.o + s.d * (s.from + z) + (s.ex * th.cos() + ey * th.sin()) * circ_r));

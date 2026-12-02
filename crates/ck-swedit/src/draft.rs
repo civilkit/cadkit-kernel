@@ -565,10 +565,21 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     let mut why: Vec<String> = vec![];
     let mut loops: Option<(Vec<Loop2>, &str)> = None;
     // a cap at the sketch level carries the sketch's own profile
-    for &g in if level == lo { &cap_lo } else { &cap_hi } {
+    let at_level = if level == lo { &cap_lo } else { &cap_hi };
+    for &g in at_level {
         match cap_outline(m, g, &side_set, &fr) {
-            Ok(l) => {
-                loops = Some((l, "cap outline"));
+            Ok(mut l) => {
+                // (a cap a later cut split into pieces: the loops of the other pieces that border only the sides, a
+                // pocket of the profile inside a groove the cut ran round it, belong to the profile too)
+                let mut src = "cap outline";
+                for &h in at_level.iter().filter(|&&h| h != g) {
+                    let more = crate::profile::cap_side_loops(m, h, &side_set, &fr);
+                    if !more.is_empty() {
+                        src = "cap outline and its pieces";
+                    }
+                    l.extend(more);
+                }
+                loops = Some((l, src));
                 break;
             }
             Err(e) => why.push(format!("cap: {e}")),
@@ -610,10 +621,12 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     cx.tree.push(sk.json());
     let eid2 = cx.tree.ids.next();
     debug_assert_eq!(eid, eid2);
+    let caps: Vec<FaceId> = c0.iter().chain(c1.iter()).copied().collect();
+    let (separate, target) = crate::profile::body_scope(cx, f, &r.sides, &caps, cut);
     let mut o = Obj::new()
         .put("type", "extrude")
         .put("id", eid.as_str())
-        .put("op", if cut { "cut" } else { "add" })
+        .put("op", if cut { "cut" } else if separate { "newBody" } else { "add" })
         .put("sketch", sid.as_str())
         .put("end", "blind")
         .put("depth", n(len))
@@ -623,6 +636,9 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     }
     if flip {
         o = o.put("flip", true);
+    }
+    if let Some(t) = target {
+        o = o.put("target", t.as_str());
     }
     cx.tree.push(o.build());
     for &g in &r.sides {

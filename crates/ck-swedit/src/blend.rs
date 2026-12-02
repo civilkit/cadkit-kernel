@@ -111,14 +111,130 @@ fn plane_cyl_corner(m: &Model, a: FaceId, b: FaceId, g: Vec3) -> Option<Vec3> {
     Some(foot + v.normalize() * r)
 }
 
+thread_local! {
+    static ALL_EDGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a blend takes every edge of the rebuilt body that lies under one of its strips, not only the one at the strip's
+/// pick point (returns the previous setting; on for the reading from the file's states, `staged.rs`).
+pub fn all_edges(on: bool) -> bool {
+    ALL_EDGES.with(|x| x.replace(on))
+}
+
 struct Pick {
     a: FaceId,
     b: FaceId,
     at: Vec3,
-    /// Radius, or the chamfer distance on `a`.
+    /// Radius, or the chamfer distance on `a`; for a variable fillet the radius at the end of the edge nearer `at`.
     param: f64,
-    /// Chamfer distance on `b` (equal to `param` for a fillet).
+    /// Chamfer distance on `b` (equal to `param` for a fillet); for a variable fillet the radius at the far end.
     param2: f64,
+    /// A variable fillet: its radius law (`"smooth"` or `"linear"`).
+    law: Option<&'static str>,
+}
+
+/// The pick of a strip of a variable-radius fillet (`VarFillet`) between two planes: the radius along the strip is
+/// solved from its rail on the first support (a section circle in the plane normal to the edge, tangent to both
+/// planes, touches the first at the rail point: `r = |s_b(p)| / (1 - n_a . n_b)`), placed along the sharp edge, and
+/// fitted by both laws the kernel builds (`linear`, `smooth`: `r0 + (r1 - r0)(3s^2 - 2s^3)`, constant past the edge's
+/// ends); the law that fits is taken. The edge's ends are where the sharp edge meets the strip's end faces. The pick
+/// point lies a quarter of the edge from its first end, which takes the first radius (`radii: [near, far]`). `dims`:
+/// the radii the file lists (mm); a fitted radius within 1e-6 of one is that value (the listed value can be rounded: 0.5079 in for a stored 0.507855 in).
+fn var_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, dims: &[f64]) -> Result<Pick, String> {
+    let m = cx.m;
+    let tangent = |e: EdgeId, g: FaceId| {
+        let p = m.mid(e);
+        let (nf, ng) = (normal_near(m, f, p), normal_near(m, g, p));
+        nf.cross(ng).len() < 3e-3
+    };
+    let sup = supports(cx, f, own, |e, g| if tangent(e, g) { m.b.edge_length(e) } else { 0.0 });
+    if sup.len() < 2 {
+        return Err(format!("variable fillet strip with {} tangent support(s)", sup.len()));
+    }
+    let (a, ea, b) = (sup[0].0, sup[0].1, sup[1].0);
+    let (Kind::Plane { n: na, d: _ }, Kind::Plane { n: nb, d: db }) = (m.kind(a).clone(), m.kind(b).clone()) else {
+        return Err(format!("variable fillet between a {} and a {}: only straight edges between two planes are read", m.kind(a).name(), m.kind(b).name()));
+    };
+    let k = 1.0 - na.dot(nb);
+    if na.cross(nb).len() < 1e-6 || k < 1e-6 {
+        return Err("variable fillet between parallel planes".into());
+    }
+    let dir = na.cross(nb).normalize();
+    let o = plane_plane_corner(m, a, b, m.mid(ea)).ok_or("variable fillet: the supports do not meet")?;
+    let radius = |p: Vec3| (nb.dot(p) - db).abs() / k;
+    // the rail: points of the strip's edge on the first support
+    let ed = m.b.edge(ea);
+    let rail: Vec<Vec3> = (0..=64).map(|i| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 64.0)).collect();
+    // the ends of the sharp edge: the line meets the strip's end faces (planes other than the supports) near the rail's
+    // ends; else the rail's ends projected on the line
+    let along = |p: Vec3| (p - o).dot(dir);
+    let end_at = |q: Vec3| -> f64 {
+        let mut best: Option<(f64, f64)> = None;
+        for e in m.edges(f) {
+            let Some(h) = m.across(e, f) else { continue };
+            if h == a || h == b || own.contains(&h) {
+                continue;
+            }
+            let Kind::Plane { n: nh, d: dh } = m.kind(h).clone() else { continue };
+            let off = (nh.dot(q) - dh).abs();
+            if off > 1e-6 * (1.0 + q.len()) || nh.dot(dir).abs() < 1e-6 {
+                continue;
+            }
+            let t = (dh - nh.dot(o)) / nh.dot(dir);
+            if best.map_or(true, |x| off < x.0) {
+                best = Some((off, t));
+            }
+        }
+        best.map_or(along(q), |x| x.1)
+    };
+    let (mut t0, mut t1) = (end_at(rail[0]), end_at(rail[64]));
+    if t1 < t0 {
+        std::mem::swap(&mut t0, &mut t1);
+    }
+    let len = t1 - t0;
+    if len < 1e-9 {
+        return Err("variable fillet on an edge of no length".into());
+    }
+    let samples: Vec<(f64, f64)> = rail.iter().map(|&p| (((along(p) - t0) / len).clamp(0.0, 1.0), radius(p))).collect();
+    // least squares of r = r0 (1 - h(s)) + r1 h(s) for each law, and the largest residual
+    let fit = |h: &dyn Fn(f64) -> f64| -> (f64, f64, f64) {
+        let (mut s00, mut s01, mut s11, mut b0, mut b1) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(s, r) in &samples {
+            let (u, w) = (1.0 - h(s), h(s));
+            s00 += u * u;
+            s01 += u * w;
+            s11 += w * w;
+            b0 += u * r;
+            b1 += w * r;
+        }
+        let det = s00 * s11 - s01 * s01;
+        if det.abs() < 1e-12 {
+            return (b0 / s00.max(1e-12), b0 / s00.max(1e-12), f64::INFINITY);
+        }
+        let (r0, r1) = ((b0 * s11 - b1 * s01) / det, (s00 * b1 - s01 * b0) / det);
+        let res = samples.iter().map(|&(s, r)| (r0 + (r1 - r0) * h(s) - r).abs()).fold(0.0, f64::max);
+        (r0, r1, res)
+    };
+    let lin = fit(&|s| s);
+    let smo = fit(&|s| s * s * (3.0 - 2.0 * s));
+    let (law, (r0, r1, res)) = if smo.2 <= lin.2 { ("smooth", smo) } else { ("linear", lin) };
+    if std::env::var("SW_VARFILLET_DEBUG").is_ok() {
+        eprintln!("varfillet strip {}: edge {len:.5} (rail {:.5} .. {:.5} on it), smooth {:.6} -> {:.6} off {:.2e}, linear {:.6} -> {:.6} off {:.2e}", m.b.face_id_str(f), along(rail[0]) - t0, along(rail[64]) - t0, smo.0, smo.1, smo.2, lin.0, lin.1, lin.2);
+    }
+    let scale = 1.0 + r0.abs().max(r1.abs());
+    if !(res <= 1e-3 * (r1 - r0).abs() + 1e-5 * scale) {
+        return Err(format!(
+            "the radius along the variable fillet strip follows neither law the kernel builds (off by {:.2e} mm smooth, {:.2e} mm linear; radii at inner points are not read)",
+            smo.2, lin.2
+        ));
+    }
+    let snap = |r: f64| dims.iter().copied().find(|d| (d - r).abs() <= 1e-6 * scale).unwrap_or(r);
+    let (r0, r1) = (snap(r0), snap(r1));
+    if !(r0 > 0.0 && r1 > 0.0) {
+        return Err(format!("variable fillet radii {r0:.4} / {r1:.4}"));
+    }
+    let at = o + dir * (t0 + 0.25 * len);
+    Ok(Pick { a, b, at, param: r0, param2: r1, law: Some(law) })
 }
 
 /// The pick of a spline strip tangent to two plane / cylinder supports that are not strips of this feature (a fillet
@@ -156,12 +272,60 @@ fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
     if point_near(m, a, q).dist(q) > tol || point_near(m, b, q).dist(q) > tol {
         return Ok(None);
     }
-    Ok(Some(Pick { a, b, at: q, param: r, param2: r }))
+    Ok(Some(Pick { a, b, at: q, param: r, param2: r, law: None }))
+}
+
+/// The torus a stored surface of revolution is, when its profile is an arc of a circle in a plane through the axis:
+/// `(centre, axis, major, minor)`. A file keeps a torus whose tube is wider than its ring this way (the round of an
+/// edge where it turns a corner of a radius less than twice the round's).
+fn spun_torus(sf: &ck_geom::surface::Surface) -> Option<(Vec3, Vec3, f64, f64)> {
+    let ck_geom::surface::Surface::Revolution { profile, axis_o, axis } = sf else { return None };
+    let a = axis.normalize();
+    let off = |p: Vec3| {
+        let v = p - *axis_o;
+        v - a * v.dot(a)
+    };
+    let (t0, t1) = profile.range();
+    let pts: Vec<Vec3> = (0..=16).map(|i| profile.eval(t0 + (t1 - t0) * i as f64 / 16.0)).collect();
+    // the profile's half plane: through the axis and the sample farthest from it
+    let far = pts.iter().map(|&p| off(p)).max_by(|x, y| x.len().total_cmp(&y.len()))?;
+    let size = pts.iter().map(|p| (*p - *axis_o).len()).fold(0.0, f64::max);
+    let tol = 1e-7 * (1.0 + size);
+    if far.len() < tol {
+        return None;
+    }
+    let dp = far.normalize();
+    let side = a.cross(dp);
+    if pts.iter().any(|&p| off(p).dot(side).abs() > tol) {
+        return None;
+    }
+    // (s along the axis, rho across it, signed)
+    let q: Vec<(f64, f64)> = pts.iter().map(|&p| ((p - *axis_o).dot(a), off(p).dot(dp))).collect();
+    // (three samples that stay apart on a whole circle too)
+    let ((ax, ay), (bx, by), (cx, cy)) = (q[0], q[5], q[11]);
+    let dd = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if dd.abs() < 1e-12 {
+        return None;
+    }
+    let sq = |x: f64, y: f64| x * x + y * y;
+    let (us, ur) = ((sq(ax, ay) * (by - cy) + sq(bx, by) * (cy - ay) + sq(cx, cy) * (ay - by)) / dd, (sq(ax, ay) * (cx - bx) + sq(bx, by) * (ax - cx) + sq(cx, cy) * (bx - ax)) / dd);
+    let r = (ax - us).hypot(ay - ur);
+    if !(r > tol && ur > tol) || q.iter().any(|&(x, y)| ((x - us).hypot(y - ur) - r).abs() > tol) {
+        return None;
+    }
+    Some((*axis_o + a * us, a, ur, r))
 }
 
 fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>, String> {
     let m = cx.m;
-    let (r, centre): (f64, Box<dyn Fn(Vec3) -> Vec3>) = match m.kind(f).clone() {
+    // (a torus the file keeps as a spun arc reads as the torus it is)
+    let spun = if matches!(m.kind(f), Kind::Other(_)) { spun_torus(&m.b.face(f).surface) } else { None };
+    let kind = match spun {
+        Some((c, a, major, minor)) => Kind::Torus { c, a, major, minor, convex: true },
+        None => m.kind(f).clone(),
+    };
+    let is_torus = matches!(kind, Kind::Torus { .. });
+    let (r, centre): (f64, Box<dyn Fn(Vec3) -> Vec3>) = match kind {
         Kind::Cyl { o, a, r, .. } => (r, Box::new(move |p: Vec3| o + a * (p - o).dot(a))),
         Kind::Torus { c, a, major, minor, .. } => (
             minor,
@@ -191,12 +355,17 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
             0.0
         }
     });
-    if sup.len() >= 2 && matches!(m.kind(f), Kind::Torus { .. }) && sup.iter().take(2).any(|x| !cx.lookup(x.0).is_some()) {
+    // (a spun arc only as the round of a plane / cylinder edge, the case the kernel's fillet builds: between other
+    // supports, a drafted cone, it stays unread as before, since the kernel refuses that fillet after a long search)
+    if spun.is_some() && !(sup.len() >= 2 && sup.iter().take(2).all(|x| matches!(m.kind(x.0), Kind::Plane { .. } | Kind::Cyl { .. }))) {
+        return Err("fillet face is a revolution".into());
+    }
+    if sup.len() >= 2 && is_torus && sup.iter().take(2).any(|x| !cx.lookup(x.0).is_some()) {
         // a torus between a support and a face a later feature made (a corner the later blend rounds) is a corner
         // patch of the strips next to it, which carry the edge picks
         return Ok(None);
     }
-    if sup.len() < 2 && matches!(m.kind(f), Kind::Torus { .. }) && !sup.is_empty() {
+    if sup.len() < 2 && is_torus && !sup.is_empty() {
         // a torus resting on one support, its other tangent neighbours all strips of this same fillet (a round of the
         // rim of a concave edge round: the vertex where a concave round meets the rounds of the faces it ends on) is
         // a corner patch of those strips
@@ -234,7 +403,7 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
     // from the normals
     let on_both = |q: Vec3| point_near(m, a, q).dist(q) < 1e-6 * (1.0 + q.len()) && point_near(m, b, q).dist(q) < 1e-6 * (1.0 + q.len());
     let at = plane_plane_corner(m, a, b, c).or_else(|| plane_cyl_corner(m, a, b, c)).filter(|&q| on_both(q)).unwrap_or(c - (na + nb) * (r / k));
-    Ok(Some(Pick { a, b, at, param: r, param2: r }))
+    Ok(Some(Pick { a, b, at, param: r, param2: r, law: None }))
 }
 
 /// The section of a concave round between a cylinder and a sphere about one axis, as a revolve (added): the arc of
@@ -388,7 +557,7 @@ fn chamfer_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, want: Option<f64>) ->
         .ok_or_else(|| format!("chamfer between a {} and a {} that do not meet near the strip", m.kind(a).name(), m.kind(b).name()))?;
     // equal-distance chamfer: each rail is as far from the other support's surface
     let (da, db) = (point_near(m, b, m.mid(ea)).dist(m.mid(ea)), point_near(m, a, m.mid(eb)).dist(m.mid(eb)));
-    Ok(Some(Pick { a, b, at, param: da, param2: db }))
+    Ok(Some(Pick { a, b, at, param: da, param2: db, law: None }))
 }
 
 /// Read a fillet (`chamfer` false) or chamfer back from its strip faces and emit one feature per distinct size.
@@ -397,8 +566,22 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     let mut picks: Vec<Pick> = vec![];
     let mut strip: Vec<FaceId> = vec![]; // the strip face of every pick
     let mut corners = 0usize;
+    // a variable-radius fillet: its strips that are not round (a spline or cone whose radius runs along the edge) are read
+    // by their radius law; the radii the file lists snap the fitted ones
+    let var = !chamfer && f.kind == "VarFillet";
+    let var_dims: Vec<f64> = if var { f.dims.iter().filter_map(|d| d.value).map(|v| v * cx.unit_mm).collect() } else { vec![] };
     for &g in faces {
-        let p = if chamfer { chamfer_pick(cx, g, &own, crate::dim(cx, f, "D1"))? } else { fillet_pick(cx, g, &own)? };
+        let p = if chamfer {
+            chamfer_pick(cx, g, &own, crate::dim(cx, f, "D1"))?
+        } else if var && !matches!(cx.m.kind(g), Kind::Cyl { .. } | Kind::Torus { .. } | Kind::Sphere { .. }) {
+            let mut p = var_pick(cx, g, &own, &var_dims)?;
+            if (p.param - p.param2).abs() < 1e-9 * (1.0 + p.param.abs()) {
+                p.law = None;
+            }
+            Some(p)
+        } else {
+            fillet_pick(cx, g, &own)?
+        };
         match p {
             Some(p) => {
                 picks.push(p);
@@ -430,11 +613,12 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     }
     // group by size (a chamfer with two distances: the first face of every pick carries `distance`)
     let same = |x: f64, y: f64| (x - y).abs() < 1e-6 * (1.0 + x.abs());
-    let mut groups: Vec<(f64, f64, Vec<usize>)> = vec![];
+    // (the variable picks of one law are one feature, each pick with its own radii)
+    let mut groups: Vec<(f64, f64, Option<&'static str>, Vec<usize>)> = vec![];
     for (i, p) in picks.iter().enumerate() {
-        match groups.iter_mut().find(|(r, r2, _)| same(*r, p.param) && same(*r2, p.param2)) {
-            Some((_, _, v)) => v.push(i),
-            None => groups.push((p.param, p.param2, vec![i])),
+        match groups.iter_mut().find(|(r, r2, law, _)| *law == p.law && (law.is_some() || (same(*r, p.param) && same(*r2, p.param2)))) {
+            Some((_, _, _, v)) => v.push(i),
+            None => groups.push((p.param, p.param2, p.law, vec![i])),
         }
     }
     // the supports as the document rebuilt so far names them: the faces of its edge at the pick point (a support
@@ -465,8 +649,50 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
         }
         None
     };
+    // the other edges a strip replaced (`all_edges`): the rebuilt body's edges between the strip's two supports that lie
+    // under the strip (one strip of the file can run over several edges of the rebuilt body: arcs of one circle that cuts
+    // divide, the stretches of a line a mirror seam breaks)
+    let mut more: Vec<Vec<Json>> = vec![vec![]; picks.len()];
+    if ALL_EDGES.with(|x| x.get()) {
+        if let (Some(pb), Some(pm)) = (prefix.as_ref(), pm.as_ref()) {
+            let mut taken: HashSet<EdgeId> = HashSet::new();
+            for (i, p) in picks.iter().enumerate() {
+                // (a variable round takes its one edge: the radius law runs from end to end of it)
+                if p.law.is_some() {
+                    continue;
+                }
+                let tol = 1e-6 * (1.0 + p.at.len());
+                for e in pb.edge_ids() {
+                    let fs = pb.edge_faces(e);
+                    if fs.len() != 2 || taken.contains(&e) {
+                        continue;
+                    }
+                    let ed = pb.edge(e);
+                    let on = ck_ops::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p.at).1 <= tol;
+                    let (sa, sb) = (same_surface(cx.m.kind(p.a), pm.kind(fs[0])), same_surface(cx.m.kind(p.b), pm.kind(fs[1])));
+                    let (ta, tb) = (same_surface(cx.m.kind(p.a), pm.kind(fs[1])), same_surface(cx.m.kind(p.b), pm.kind(fs[0])));
+                    if !((sa && sb) || (ta && tb)) {
+                        continue;
+                    }
+                    if on {
+                        taken.insert(e);
+                        continue;
+                    }
+                    let mid = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+                    let q = point_near(cx.m, strip[i], mid);
+                    if q.dist(mid) > 1.05 * p.param.max(p.param2) || matches!(ck_ops::boolean::classify::point_in_face(cx.m.b, strip[i], q, 1e-6), ck_ops::boolean::classify::Where::Out) {
+                        continue;
+                    }
+                    taken.insert(e);
+                    let (na, nb) = if sa && sb { (pb.face_id_str(fs[0]), pb.face_id_str(fs[1])) } else { (pb.face_id_str(fs[1]), pb.face_id_str(fs[0])) };
+                    more[i].push(Obj::new().put("faces", arr(vec![s(&na), s(&nb)])).put("at", vec3(mid)).build());
+                }
+            }
+        }
+    }
+    let extra: usize = more.iter().map(|v| v.len()).sum();
     let mut ids = vec![];
-    for (param, param2, idx) in &groups {
+    for (param, param2, law, idx) in &groups {
         let mut edges: Vec<Json> = vec![];
         for &i in idx {
             let p = &picks[i];
@@ -478,11 +704,18 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
                     (name(p.a)?, name(p.b)?)
                 }
             };
-            edges.push(Obj::new().put("faces", arr(vec![s(&na), s(&nb)])).put("at", vec3(p.at)).build());
+            let e = Obj::new().put("faces", arr(vec![s(&na), s(&nb)])).put("at", vec3(p.at));
+            edges.push(if law.is_some() { e.put("radii", arr(vec![n(p.param), n(p.param2)])).build() } else { e.build() });
+        }
+        // (after the picks: the blend names its faces by the order of its edges)
+        for &i in idx {
+            edges.extend(more[i].iter().cloned());
         }
         let id = cx.tree.ids.next();
         let o = Obj::new().put("type", if chamfer { "chamfer" } else { "fillet" }).put("id", id.as_str());
-        let o = if !chamfer {
+        let o = if let Some(law) = law {
+            o.put("filletType", "variable").put("radii", arr(vec![n(*param), n(*param2)])).put("radiusLaw", *law)
+        } else if !chamfer {
             o.put("radius", n(*param))
         } else if same(*param, *param2) {
             o.put("chamferType", "equal").put("distance", n(*param))
@@ -501,11 +734,14 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
         cx.names.entry(g).or_insert_with(|| format!("{}.B0", ids[0]));
     }
     let what = if chamfer { "distance" } else { "radius" };
-    let mut note = dim_note(cx, f, "D1", what, groups[0].0);
+    let mut note = match groups[0].2 {
+        Some(law) => format!("variable radius {:.4} to {:.4}, {law} law (file lists {})", groups[0].0, groups[0].1, { let mut t: Vec<&str> = f.dims.iter().map(|d| d.text.as_str()).collect(); t.dedup(); t.sort(); t.dedup(); t.join(", ") }),
+        None => dim_note(cx, f, "D1", what, groups[0].0),
+    };
     if chamfer && !same(groups[0].0, groups[0].1) {
         note.push_str(&format!(" / {:.4}", groups[0].1));
     }
-    note.push_str(&format!("; {} edge(s)", picks.len()));
+    note.push_str(&format!("; {} edge(s)", picks.len() + extra));
     if groups.len() > 1 {
         note.push_str(&format!(", {} sizes", groups.len()));
     }
@@ -513,4 +749,27 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
         note.push_str(&format!(", {corners} corner patch(es)"));
     }
     Ok(note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ck_geom::curve::Curve;
+    use ck_geom::surface::Surface;
+    use ck_geom::Frame;
+
+    /// A circle of radius 2 about a point 1 off the z axis, in a plane through the axis, spun about it: the torus with
+    /// ring radius 1 and tube radius 2 (a file keeps such a torus as the spun curve).
+    #[test]
+    fn spun_arc_is_its_torus() {
+        let plane = |o: Vec3| Frame { o, x: Vec3::X, y: Vec3::Z, z: Vec3::X.cross(Vec3::Z) };
+        let spun = |profile: Curve| Surface::Revolution { profile: Box::new(profile), axis_o: Vec3::ZERO, axis: Vec3::Z };
+        let (c, a, major, minor) = spun_torus(&spun(Curve::Circle { frame: plane(Vec3::new(1.0, 0.0, 5.0)), r: 2.0 })).expect("a torus");
+        assert!((c - Vec3::new(0.0, 0.0, 5.0)).len() < 1e-9 && (a - Vec3::Z).len() < 1e-9, "{c:?} {a:?}");
+        assert!((major - 1.0).abs() < 1e-9 && (minor - 2.0).abs() < 1e-9, "{major} {minor}");
+        // (an ellipse is no arc; a circle in a plane that does not hold the axis is no profile of a torus)
+        assert!(spun_torus(&spun(Curve::Ellipse { frame: plane(Vec3::new(4.0, 0.0, 5.0)), a: 2.0, b: 1.0 })).is_none());
+        assert!(spun_torus(&spun(Curve::Circle { frame: plane(Vec3::new(4.0, 1.0, 5.0)), r: 2.0 })).is_none());
+        assert!(spun_torus(&Surface::Plane { frame: plane(Vec3::ZERO) }).is_none());
+    }
 }

@@ -596,6 +596,14 @@ fn boolean_at_merge(a: &Body, b: &Body, op: Op, tol: f64, merge: bool) -> Result
     if op == Op::Cut && untouched_a == a_faces && faces.iter().all(|f| whole_a(f)) {
         return Ok(BoolOut { body: a0.clone(), no_effect: true, mismatch: None, disjoint: false });
     }
+    // A union whose tool lies inside the target (every tool fragment In, or on a target face the same way) keeps every
+    // target face whole and adds none: the result is the target. Rebuilding it from the arrangement instead re-welds the
+    // target's faces at the welding tolerance, and where the tool touches the target's boundary only along a line (a hub
+    // lip inside a boss whose rim a tangent pocket touches) the imprint leaves a piece of edge a few tolerances long at
+    // the touch that four faces share (nonManifoldEdge). (The volume check still runs on the result.)
+    if op == Op::Union && untouched_a == a_faces && faces.iter().all(|f| whole_a(f)) {
+        return Ok(BoolOut { body: a0.clone(), no_effect: false, mismatch: None, disjoint: false });
+    }
     let tm = ck_core::budget::mark();
     let mut body = build(&arr, &faces);
     super::bool_dbg!("stage build: {:.0} ms", ck_core::budget::since(tm));

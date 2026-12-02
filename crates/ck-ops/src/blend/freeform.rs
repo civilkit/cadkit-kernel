@@ -45,9 +45,9 @@ use super::model::{Link, Sec, Station, NT, NV};
 
 /// Welding tolerance of the imprint: the trimmed faces' boundary edges are
 /// only accurate to about this much against their surfaces.
-const FF_TOL: f64 = 1e-3;
+pub(super) const FF_TOL: f64 = 1e-3;
 /// Contact-curve fit tolerance between stations.
-const FIT_TOL: f64 = 1.2e-5;
+pub(super) const FIT_TOL: f64 = 1.2e-5;
 
 /// User-facing hint when the rolling ball cannot be placed on a blade-root chain: the dihedral is too
 /// shallow (a sharp trailing edge, a large radius) for the ball to touch both faces.
@@ -674,7 +674,7 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn section(st: &Station, sg: f64, r: f64, k: f64) -> Result<Sec, BlendError> {
+pub(super) fn section(st: &Station, sg: f64, r: f64, k: f64) -> Result<Sec, BlendError> {
     let a = st.a - st.c;
     let bb = st.b - st.c;
     let cth = (a.dot(bb) / (a.len() * bb.len())).clamp(-1.0, 1.0);
@@ -702,18 +702,18 @@ fn section(st: &Station, sg: f64, r: f64, k: f64) -> Result<Sec, BlendError> {
 }
 
 /// Track order of the section polygon: A, B, B2, Q, A2 (column indices).
-const TRACKS: [usize; 5] = [0, NV - 1, NV, NV + 1, NV + 2];
+pub(super) const TRACKS: [usize; 5] = [0, NV - 1, NV, NV + 1, NV + 2];
 
-struct Fit {
-    ku: Vec<f64>,
-    u: Vec<f64>,
-    cols: Vec<BSplineCurve>,
+pub(super) struct Fit {
+    pub(super) ku: Vec<f64>,
+    pub(super) u: Vec<f64>,
+    pub(super) cols: Vec<BSplineCurve>,
     /// Arc end-derivative fields (control points over the same knots).
     t0: BSplineCurve,
     t1: BSplineCurve,
 }
 
-fn fit_cols(secs: &[Sec], ps: &[Vec3]) -> Result<Fit, BlendError> {
+pub(super) fn fit_cols(secs: &[Sec], ps: &[Vec3]) -> Result<Fit, BlendError> {
     let n = secs.len();
     let mut u = vec![0.0; n];
     for i in 1..n {
@@ -735,7 +735,7 @@ fn fit_cols(secs: &[Sec], ps: &[Vec3]) -> Result<Fit, BlendError> {
     Ok(Fit { ku, u, cols, t0, t1 })
 }
 
-fn ruled(fit: &Fit, c0: usize, c1: usize) -> Result<BSplineSurface, BlendError> {
+pub(super) fn ruled(fit: &Fit, c0: usize, c1: usize) -> Result<BSplineSurface, BlendError> {
     let nu = fit.u.len();
     let mut ctrl = Vec::with_capacity(nu * 2);
     for i in 0..nu {
@@ -745,7 +745,7 @@ fn ruled(fit: &Fit, c0: usize, c1: usize) -> Result<BSplineSurface, BlendError> 
     BSplineSurface::new(3, 1, fit.ku.clone(), vec![0.0, 0.0, 1.0, 1.0], nu, 2, ctrl, None).map_err(|e| failed(&format!("ruled: {e}")))
 }
 
-fn blend_patch(fit: &Fit) -> Result<BSplineSurface, BlendError> {
+pub(super) fn blend_patch(fit: &Fit) -> Result<BSplineSurface, BlendError> {
     let nu = fit.u.len();
     let mut ctrl = vec![];
     let mut kv = vec![];
@@ -767,7 +767,7 @@ fn blend_patch(fit: &Fit) -> Result<BSplineSurface, BlendError> {
 /// ordered links. A chain that returns to its start is a closed ring
 /// (`closed = true`); branches are unsupported.
 /// Edges `x` and `y` leave their shared vertex `v` along one line (a smooth continuation, not a sharp corner).
-fn continues_at(b: &Body, x: EdgeId, y: EdgeId, v: ck_topo::body::VertexId) -> bool {
+pub(super) fn continues_at(b: &Body, x: EdgeId, y: EdgeId, v: ck_topo::body::VertexId) -> bool {
     let dir = |e: EdgeId| {
         let ed = b.edge(e);
         ed.curve.tangent(if ed.v0 == v { ed.t0 } else { ed.t1 }).try_normalize()
@@ -901,6 +901,7 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
             ));
         }
     }
+    let started = ck_core::budget::mark();
     let whole = fillet_freeform_chains(b, edges, r, feature, tol, false);
     // A selection that runs round a sharp corner is one chain above, which the solver cannot follow (the ball's two
     // faces change at the corner). Each smooth run on its own is a convex tool that runs on past its end, so the
@@ -912,7 +913,8 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
         let (a0, a1) = (b.edge(x).v0, b.edge(x).v1);
         eids_sel[i + 1..].iter().any(|&y| [b.edge(y).v0, b.edge(y).v1].iter().any(|&v| v == a0 || v == a1))
     });
-    if whole.is_err() && edges.len() > 1 && meets {
+    // (not after a whole build that already used the driver's retry time: the split runs rebuild every chain)
+    if whole.is_err() && edges.len() > 1 && meets && ck_core::budget::since(started) < super::rounds::RETRY_MS {
         if let Ok(done) = fillet_freeform_chains(b, edges, r, feature, tol, true) {
             return Ok(done);
         }
@@ -1147,6 +1149,28 @@ const RIM_LIMIT: &str = "the radius exceeds what the rim allows";
 
 #[allow(clippy::too_many_arguments)]
 fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, tol: f64, closed: bool, end_ext: f64, force_spine: bool) -> Result<Body, BlendError> {
+    // A chain end on the torus of an earlier round is cut by that torus (see `trim_tool_torus`). Where that does not assemble
+    // (a tool that runs into the point the torus meets the wall at, when the round is small), the end is cut flush with the
+    // plane the torus rises from, as it was: it builds, the earlier round stops at the plane.
+    let first = blend_chain_inner_with(b, links.clone(), r, feature, k, tol, closed, end_ext, force_spine, true);
+    match first {
+        Err(_) if TORUS_CLIP_USED.with(|c| c.replace(false)) => {
+            blend_chain_inner_with(b, links, r, feature, k, tol, closed, end_ext, force_spine, false)
+        }
+        other => {
+            TORUS_CLIP_USED.with(|c| c.set(false));
+            other
+        }
+    }
+}
+
+thread_local! {
+    /// The last chain built cut a tool by an earlier round's torus.
+    static TORUS_CLIP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, tol: f64, closed: bool, end_ext: f64, force_spine: bool, torus_clip: bool) -> Result<Body, BlendError> {
     let mut set1: Vec<FaceId> = vec![];
     let mut set2: Vec<FaceId> = vec![];
     for l in &links {
@@ -1383,6 +1407,8 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
     };
     // planes that trim the finished tool (a convex chain that ends in a concave corner), stations put before the chain
     let mut trims: Vec<(Vec3, Vec3)> = vec![];
+    // the surface of an earlier round (a quarter tube on a plane) that cuts the finished tool: (centre on the axis, up, major, minor)
+    let mut torus_clips: Vec<(Vec3, Vec3, f64, f64, FaceName)> = vec![];
     let mut pre = 0usize;
     // ends whose cap lies in the end face's plane
     let mut plane_caps = [false; 2];
@@ -1477,6 +1503,31 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
                         let sec_beyond = secs[if end == 0 { 0 } else { secs.len() - 1 }].pts.iter().all(|p| (*p - o).dot(n) > 1e-6);
                         let inside = nodes.iter().any(|m| (m.st.p - o).dot(n) < -1e-3 * r);
                         if behind && sec_beyond && inside {
+                            // The round does not stop at the plate top: it follows the faces on up and over the earlier
+                            // round (the plane face the torus rises from is the plate top, the torus a quarter of a
+                            // tube standing on it), and is cut off by the surface of that earlier round, so the earlier
+                            // round runs on, continuous, along the filled corner. (When the torus is not a quarter
+                            // tube on the plane, the cut stays flush with the plane.)
+                            if let Surface::Torus { frame, major, minor } = &b.face(tf).surface {
+                                let on_plane = torus_clip && ((o - frame.o).dot(n) + *minor).abs() < 1e-6 && n.dot(frame.z).abs() > 1.0 - 1e-9;
+                                if on_plane {
+                                    let top = b.vertex(ev).p;
+                                    let out = extend_beyond(&ctx, nd, t_out, top, n, 1.0, r, sg, kk)?;
+                                    for (sc, p) in out {
+                                        if end == 0 {
+                                            secs.insert(0, sc);
+                                            ps.insert(0, p);
+                                            pre += 1;
+                                        } else {
+                                            secs.push(sc);
+                                            ps.push(p);
+                                        }
+                                    }
+                                    TORUS_CLIP_USED.with(|c| c.set(true));
+                                    torus_clips.push((frame.o, n, *major, *minor, b.face(tf).name.clone()));
+                                    continue;
+                                }
+                            }
                             trims.push((o, -n));
                             continue;
                         }
@@ -1579,6 +1630,9 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
     for &(o, n) in &trims {
         tool = trim_tool(&tool, o, n, &FaceName::blend(feature, k))?;
     }
+    for (c, up, major, minor, name) in &torus_clips {
+        tool = trim_tool_torus(&tool, *c, *up, *major, *minor, name, &FaceName::blend(feature, k))?;
+    }
     if std::env::var("CK_FF_STOP").as_deref() == Ok("3") {
         return Err(failed("stopped after tool"));
     }
@@ -1631,7 +1685,11 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
     let op = if convex { Op::Cut } else { Op::Union };
     // (a ring of several links: a tool of strips fitted to a different wall each)
     let apply = if closed && ctx.links.len() >= 2 { apply_tool_hooked_ring } else { apply_tool_hooked };
-    let (mut out, _) = apply(b, &tool, op, &blend_name, hint, tol.max(FF_TOL), Some(&hook))?;
+    // (an earlier round's torus the tool was cut by: its fragments on both sides of the tool's end merge into one face)
+    let old_merge = crate::boolean::assemble::MERGE_TORI.with(|c| c.replace(!torus_clips.is_empty()));
+    let applied = apply(b, &tool, op, &blend_name, hint, tol.max(FF_TOL), Some(&hook));
+    crate::boolean::assemble::MERGE_TORI.with(|c| c.set(old_merge));
+    let (mut out, _) = applied?;
     // the imprint welded at FF_TOL: put the vertices back on their faces and
     // re-fit edges to them, so the result validates at the model tolerance
     // (the blend surface a junction arc is cut from, and its parameter on it: a ring has one surface per half)
@@ -1712,6 +1770,42 @@ fn extend_beyond(ctx: &Ctx, nd: &Node, t_out: Vec3, o: Vec3, n: Vec3, beyond: f6
         mult *= 2.0;
     }
     Err(unsupported("chain end: the section does not clear the end plane"))
+}
+
+/// `tool` cut back to the solid under an earlier round that is a quarter of a tube (`minor`) standing on a plane: the ring
+/// of revolution about the axis through `c` along `up`, from the plane (`minor` below `c`) up to the tube's top, with the quarter
+/// of the tube's surface as its roof, out to the wall the round ends on. The tool's faces keep their names; its roof there is
+/// the earlier round's own surface.
+fn trim_tool_torus(tool: &Body, c: Vec3, up: Vec3, major: f64, minor: f64, torus_name: &FaceName, blend: &FaceName) -> Result<Body, BlendError> {
+    use ck_core::linalg::Frame;
+    use ck_geom::Vec2;
+    use ck_topo::make::revolve::revolve;
+    use ck_topo::make::{Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    let x = if up.x.abs() < 0.6 { Vec3::X } else { Vec3::Z };
+    let x = (x - up * x.dot(up)).normalize();
+    let y = up;
+    let z = x.cross(y);
+    let big = 1e3;
+    let (r_in, r_out) = (0.1 * major, major + minor + 10.0);
+    let v = |a: f64, h: f64| Vec2::new(a, h);
+    let segs = vec![
+        ProfileSeg::line("e1", v(r_in, -big), v(r_out, -big)),
+        ProfileSeg::line("e2", v(r_out, -big), v(r_out, 0.0)),
+        ProfileSeg::line("e3", v(r_out, 0.0), v(major + minor, 0.0)),
+        ProfileSeg::arc("e4", v(major, 0.0), v(major, -minor), v(major + minor, 0.0)).reversed(),
+        ProfileSeg::line("e5", v(major, -minor), v(r_in, -minor)),
+        ProfileSeg::line("e6", v(r_in, -minor), v(r_in, -big)),
+    ];
+    let prof = Profile::new(Frame { o: c, x, y, z }, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]);
+    let solid = revolve("Fr", &prof, c, up, 0.0, std::f64::consts::TAU).map_err(|e| failed(&format!("earlier round's solid: {e}")))?;
+    let (mut out, _) = apply_tool_hooked(tool, &solid, Op::Intersect, blend, vec![], FF_TOL, None)?;
+    // (the roof is the earlier round's own surface: it carries that round's name and merges into its face)
+    for f in out.face_ids().collect::<Vec<_>>() {
+        if matches!(out.face(f).surface, Surface::Torus { .. }) {
+            out.faces[f.idx()].name = torus_name.clone();
+        }
+    }
+    Ok(out)
 }
 
 /// `tool` cut back to the side of the plane `(o, n)` that `n` points to (the air side of a face with outward normal

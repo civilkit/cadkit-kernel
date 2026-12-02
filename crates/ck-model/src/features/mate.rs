@@ -233,8 +233,20 @@ fn part_key(p: &Part) -> String {
 }
 
 /// Assembly state carried by [`Brep`].
+/// A `couple` mate: the value of driver `follower` is `ratio` x the value of driver `leader` + `offset` (each in its own unit).
+#[derive(Debug, Clone)]
+pub struct CoupleRec {
+    pub id: String,
+    pub leader: String,
+    pub follower: String,
+    pub ratio: f64,
+    pub offset: f64,
+}
+
 #[derive(Default, Clone)]
 pub struct Assembly {
+    /// `couple` relations, in feature order.
+    pub couples: Vec<CoupleRec>,
     pub components: Vec<Component>,
     /// Face index ranges of every appended assembly body (components and
     /// their pattern copies).
@@ -469,6 +481,8 @@ pub struct MateRec {
     pub target: String,
     pub distance: f64,
     pub flip: bool,
+    /// Range of a driven `distance` mate (`min`, `max`, mm); the extended kinds keep theirs in the extension.
+    pub range: (Option<f64>, Option<f64>),
     /// Extended kinds only ([`super::mate_kinds`]).
     pub ext: Option<Box<super::mate_kinds::Ext>>,
 }
@@ -648,7 +662,7 @@ impl Assembly {
             e2.m2 = e.t2.clone();
             e2.t2 = e.m2.clone();
             e2.tc = m.mover;
-            let rev = MateRec { id: m.id.clone(), kind: m.kind, mover: k, moving: m.target.clone(), target: m.moving.clone(), distance: m.distance, flip: m.flip, ext: Some(Box::new(e2)) };
+            let rev = MateRec { id: m.id.clone(), kind: m.kind, mover: k, moving: m.target.clone(), target: m.moving.clone(), distance: m.distance, flip: m.flip, range: m.range, ext: Some(Box::new(e2)) };
             out.extend(super::mate_kinds::recs_ext(self, b, &rev)?);
         }
         Ok(out)
@@ -797,6 +811,9 @@ pub fn exec_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     if br.body.is_none() || br.asm.components.is_empty() {
         return Err(crate::messages::no_body());
     }
+    if *kind == super::MateKind::Couple {
+        return super::mate_kinds::exec_couple(br, state, f);
+    }
     if kind.is_extended() {
         return super::mate_kinds::exec_ext(br, state, f);
     }
@@ -813,7 +830,21 @@ pub fn exec_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     }
     let distance = state.num(f, "distance", 0.0)?;
     let (mover, moving, target) = if fa { (cb, rb.unwrap(), ra.unwrap()) } else { (ca, ra.unwrap(), rb.unwrap()) };
-    let m = MateRec { id: f.id.clone(), kind: *kind, mover, moving, target, distance, flip: *flip, ext: None };
+    let bound = |key: &str, state: &mut RegenState| -> Result<Option<f64>, FeatureError> {
+        if f.raw.get(key).is_some() && *kind == super::MateKind::Distance {
+            let v = state.num(f, key, 0.0)?;
+            Ok(v.is_finite().then_some(v))
+        } else {
+            Ok(None)
+        }
+    };
+    let range = (bound("min", state)?, bound("max", state)?);
+    if let (Some(lo), Some(hi)) = range {
+        if lo > hi {
+            return Err(FeatureError::new(regen::codes::INVALID_VALUE));
+        }
+    }
+    let m = MateRec { id: f.id.clone(), kind: *kind, mover, moving, target, distance, flip: *flip, range, ext: None };
     // validate the geometry before keeping it
     mate_recs(br.body.as_ref().unwrap(), &m)?;
     br.asm.mates.push(m);

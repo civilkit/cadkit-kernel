@@ -419,6 +419,10 @@ interface RegenRes {
   warnings: unknown[];
 }
 
+/** Options a regen / preview call forwards to the kernel (`msg.opts`). `featureTimeMs` bounds one feature and
+ *  `regenTimeMs` the whole regen, both on the host clock (a feature over its budget fails with `featureBudgetExceeded`). */
+export interface RegenCallOpts { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean; featureTimeMs?: number; regenTimeMs?: number }
+
 export class Session {
   private kernel: import('../../driver/src/verify.js').KernelTransport;
   private worker?: { close(): Promise<void> | void };
@@ -497,7 +501,7 @@ export class Session {
     return this.stack.map((e) => e.record);
   }
 
-  private async regen(doc: PartDoc, tag = this.tag, opts?: { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean }): Promise<RegenRes> {
+  private async regen(doc: PartDoc, tag = this.tag, opts?: RegenCallOpts): Promise<RegenRes> {
     this.lastActive = Date.now();
     const mainPlain = tag === this.tag && !opts;
     const key = mainPlain ? JSON.stringify(doc) : '';
@@ -617,8 +621,9 @@ export class Session {
    *  document, the edit stack and this session's tag are untouched. A newer
    *  preview supersedes an older one — the stale call resolves with `stale:true`
    *  and no body, so it can never overwrite a newer result. `opts.upTo` regens
-   *  only the first N features (the kernel's sketch-mode partial regen). */
-  async preview(ops: EditOp[], opts?: { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean }):Promise<PreviewResult> {
+   *  only the first N features (the kernel's sketch-mode partial regen);
+   *  `opts.featureTimeMs` / `opts.regenTimeMs` bound one feature / the whole regen (see `RegenCallOpts`). */
+  async preview(ops: EditOp[], opts?: RegenCallOpts):Promise<PreviewResult> {
     this.lastActive = Date.now();
     const seq = ++this.previewSeq;
     const problem = checkBatch(this.doc, ops);

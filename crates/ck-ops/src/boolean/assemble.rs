@@ -347,6 +347,17 @@ fn sample_point_whole(arr: &Arrangement, f: &Fragment) -> Option<(Vec3, Vec3)> {
 /// normal there.
 #[inline(never)]
 pub fn sample_point(arr: &Arrangement, f: &Fragment) -> Option<(Vec3, Vec3)> {
+    sample_point_with(arr, f, &[3e-2, 1e-2, 3e-3, 1e-3, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6])
+}
+
+/// A sample point well inside the fragment (offsets of 30 %, 15 % and 7 % of its size from a boundary piece), for a fragment
+/// whose ordinary sample fell within the on-surface band of the other body: a thin cap between near-tangent surfaces (solidcore
+/// #1382: a cap 5e-5 high) has its ordinary sample a few micrometres off the plane, a point towards its middle is clearly beyond it.
+fn sample_point_deep(arr: &Arrangement, f: &Fragment) -> Option<(Vec3, Vec3)> {
+    sample_point_with(arr, f, &[0.3, 0.15, 0.07])
+}
+
+fn sample_point_with(arr: &Arrangement, f: &Fragment, epss: &[f64]) -> Option<(Vec3, Vec3)> {
     let af = &arr.faces[f.af];
     let s = &af.surface;
     let seam_only = |l: &Vec<He>| l.iter().all(|&(e, r)| l.contains(&(e, !r)));
@@ -403,7 +414,7 @@ pub fn sample_point(arr: &Arrangement, f: &Fragment) -> Option<(Vec3, Vec3)> {
             // Offsets run down to a few welding tolerances: a fragment can be a thin band (two coaxial cylinders
             // a few micrometres apart split a shared cap into a disc and a ring that wide), narrower than
             // 1e-4 of the fragment's size.
-            for eps in [3e-2, 1e-2, 3e-3, 1e-3, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6] {
+            for &eps in epss {
                 if eps < 1e-4 && eps * size < 8.0 * arr.tol {
                     break;
                 }
@@ -584,7 +595,18 @@ pub fn select_with(
                 super::bool_dbg!("no sample point for a fragment of face {fi} (side {side}, {}, {} loops)", arr.faces[fi].name.id(), fr.loops.len());
                 "booleanFailed".to_string()
             })?;
-            let (c, k) = decide(side, fi, q, n);
+            let (mut c, mut k) = decide(side, fi, q, n);
+            if matches!(c, Class::OnSame | Class::OnOpp) {
+                // (a fragment on the other body's surface is on it all over: a deeper point that is not, says the fragment is a thin
+                // region the first sample sat at the edge of)
+                if let Some((q2, n2)) = sample_point_deep(arr, &fr) {
+                    let (c2, k2) = decide(side, fi, q2, n2);
+                    if !matches!(c2, Class::OnSame | Class::OnOpp) {
+                        super::bool_dbg!("fragment of face {fi}: deeper sample {q2:?} is {c2:?}, not {c:?}");
+                        (c, k) = (c2, k2);
+                    }
+                }
+            }
             fr.class = Some(c);
             super::bool_dbg!("fragment of face {fi} (side {side}, {}, {} loops): sample {q:?} class {c:?} keep {:?}", arr.faces[fi].name.id(), fr.loops.len(), k);
             if let Some(flip) = k {
@@ -1126,7 +1148,9 @@ pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
                         e
                     }
                 };
-                let pc = edge_pcurve(&of.surface, &ae.curve, ae.t0, ae.t1, tol);
+                // (a time limit that ran out skips the fits, the bulk of a build on free-form faces: the body is then not used, the
+                // caller reports the expiry; nothing is memoised for the skipped edges)
+                let pc = if ck_core::budget::expired() { None } else { edge_pcurve(&of.surface, &ae.curve, ae.t0, ae.t1, tol) };
                 let pc = pc.map(|pc| {
                     let (ta, tb) = if rev { (ae.t1, ae.t0) } else { (ae.t0, ae.t1) };
                     let mut pc = pc;
@@ -1160,6 +1184,7 @@ pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
             // the forced copies already close the loop across the pole line
             if !forced.iter().any(|x| x.is_some()) {
                 fix_pole_jump(&mut b, lp, &of.surface, &ends);
+                sphere_meridian_loop(&mut b, lp, &of.surface, of.sense);
             }
             // a loop made only of seam twins (revolve sphere meridian): the
             // twins' pcurves must lie one period apart, the loop CCW about
@@ -1390,6 +1415,124 @@ fn fix_pole_jump(b: &mut Body, lp: ck_topo::body::LoopId, s: &Surface, ends: &[O
     }
 }
 
+/// A loop of a sphere face that runs along a great circle through both poles (the sphere cut by a plane that holds its
+/// axis: the cap of a cut lying on a ball's equator plane, the ball's poles on that plane). Its exact pcurves are meridian
+/// lines (`sphere_meridian`), and a meridian line runs v past the pole onto the opposite meridian: chained by continuity
+/// such a loop advances a full turn in v and bounds no region in uv. The face integrals and the display mesh then read the
+/// face as the other half of the sphere, turned inside out (a cut that opened a ball cavity added the whole ball's volume;
+/// cut from the other side, the half cavity that stays came out a few percent off with no error).
+///
+/// Rewritten here when some piece runs past a pole: each such piece moves to the meridian it lies on (u + pi, v reflected
+/// about the pole), so every piece stays on the sheet v in [-pi/2, pi/2] and the loop instead jumps in u at the poles. The
+/// loop is then split at the pole junctions (a piece ending on a pole followed by one starting there) into runs, each made
+/// continuous in u. The u of a run after a pole is free by whole turns: the copies kept are the ones whose loop spans at
+/// most one turn and runs the way the face's sense asks (counter-clockwise when `sense`, the face on the left; a loop
+/// through a pole is the outer loop of its face), the smallest such region winning, as the display mesh chooses
+/// (`pole_loop_fix` in ck-tess). A loop with a piece over a pole, or with no acceptable choice, is left as it was.
+fn sphere_meridian_loop(b: &mut Body, lp: ck_topo::body::LoopId, s: &Surface, sense: bool) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if !matches!(s, Surface::Sphere { .. }) {
+        return;
+    }
+    let cs = b.lp(lp).coedges.clone();
+    let n = cs.len();
+    if n < 2 || cs.iter().any(|&c| b.coedge(c).pcurve.is_none()) {
+        return;
+    }
+    let params: Vec<(f64, f64)> = cs.iter().map(|&c| b.coedge_params(c)).collect();
+    let mut pcs: Vec<Curve2> = cs.iter().map(|&c| b.coedge(c).pcurve.clone().unwrap()).collect();
+    let eps = 1e-9;
+    let mut past = false;
+    // 1. every piece onto the sheet v in [-pi/2, pi/2]: whole turns in v, and a meridian piece past a pole reflected
+    for (k, pc) in pcs.iter_mut().enumerate() {
+        let (ta, tb) = params[k];
+        let vm = pc.eval(0.5 * (ta + tb)).y;
+        let turns = ((vm + FRAC_PI_2) / TAU).floor() * TAU;
+        let mut q = shift2(pc, Vec2::new(0.0, -turns));
+        if vm - turns > FRAC_PI_2 {
+            let Curve2::Line { o, d } = q else { return };
+            if d.x.abs() > 1e-12 * d.len() {
+                return;
+            }
+            q = Curve2::Line { o: Vec2::new(o.x + PI, PI - o.y), d: Vec2::new(0.0, -d.y) };
+            past = true;
+        }
+        // (a piece that still leaves the sheet runs over a pole)
+        if (0..=8).any(|i| q.eval(ta + (tb - ta) * i as f64 / 8.0).y.abs() > FRAC_PI_2 + eps) {
+            return;
+        }
+        *pc = q;
+    }
+    if !past {
+        return;
+    }
+    let pole = |q: Vec2| s.is_pole(q.x, q.y);
+    // 2. runs between the pole junctions, each continuous in u from its first piece
+    let junction: Vec<bool> = (0..n).map(|k| pole(pcs[k].eval(params[k].1)) && pole(pcs[(k + 1) % n].eval(params[(k + 1) % n].0))).collect();
+    let Some(first) = (0..n).find(|&k| junction[(k + n - 1) % n]) else { return };
+    let mut runs: Vec<Vec<usize>> = vec![];
+    for i in 0..n {
+        let k = (first + i) % n;
+        if i == 0 || junction[(k + n - 1) % n] {
+            runs.push(vec![]);
+        }
+        runs.last_mut().unwrap().push(k);
+    }
+    if runs.len() > 5 {
+        return;
+    }
+    for run in &runs {
+        for w in run.windows(2) {
+            let (prev, st) = (pcs[w[0]].eval(params[w[0]].1), pcs[w[1]].eval(params[w[1]].0));
+            let du = ((prev.x - st.x) / TAU).round() * TAU;
+            if du != 0.0 {
+                pcs[w[1]] = shift2(&pcs[w[1]], Vec2::new(du, 0.0));
+            }
+        }
+    }
+    // 3. the whole-turn copy of every run after the first: span at most a turn, the face's orientation, smallest region
+    let samples: Vec<Vec<Vec2>> = pcs.iter().zip(&params).map(|(pc, &(ta, tb))| (0..=16).map(|i| pc.eval(ta + (tb - ta) * i as f64 / 16.0)).collect()).collect();
+    // (a run's own reference: the u of its first point, so the candidates are whole turns around the previous run's end)
+    let m = runs.len() - 1;
+    let mut best: Option<(f64, Vec<f64>)> = None;
+    for code in 0..5usize.pow(m as u32) {
+        let mut shift = vec![0.0; runs.len()];
+        for r in 1..runs.len() {
+            let prev_end = {
+                let k = *runs[r - 1].last().unwrap();
+                samples[k].last().unwrap().x + shift[r - 1]
+            };
+            let start = samples[runs[r][0]][0].x;
+            let base = ((prev_end - start) / TAU).round() * TAU;
+            shift[r] = base + ((code / 5usize.pow(r as u32 - 1)) % 5) as f64 * TAU - 2.0 * TAU;
+        }
+        let mut poly: Vec<Vec2> = vec![];
+        for (run, &d) in runs.iter().zip(&shift) {
+            for &k in run {
+                poly.extend(samples[k].iter().map(|q| Vec2::new(q.x + d, q.y)));
+            }
+        }
+        // (the loop closes over a pole line: the runs start and end on poles, where u is free)
+        let (lo, hi) = poly.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.x), hi.max(q.x)));
+        if hi - lo > TAU * (1.0 + 1e-9) {
+            continue;
+        }
+        let area = poly_area(&poly);
+        if (area > 0.0) != sense {
+            continue;
+        }
+        if best.as_ref().map_or(true, |(a, _)| area.abs() < *a) {
+            best = Some((area.abs(), shift));
+        }
+    }
+    let Some((_, shift)) = best else { return };
+    for (run, &d) in runs.iter().zip(&shift) {
+        for &k in run {
+            b.coedges[cs[k].idx()].pcurve = Some(if d != 0.0 { shift2(&pcs[k], Vec2::new(d, 0.0)) } else { pcs[k].clone() });
+        }
+    }
+}
+
 /// Wire-level edge chains (seam-split arcs = one oracle edge; probe
 /// `boss`: the boss's bottom arc outside the box is a single edge
 /// `F2.C0|F4.S.e1` running through the seam point (43,0,-10)). Moved to
@@ -1401,6 +1544,24 @@ pub fn wire_chains(b: &Body) -> Vec<Vec<ck_topo::body::EdgeId>> {
 /// Copy of `b` with faces in `order` (live faces not listed are dropped);
 /// vertices and edges are re-created in face-walk order, pcurves kept.
 pub fn rebuild_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
+    let mut out = copy_in_order(b, order);
+    ck_topo::region::rebuild_lumps(&mut out);
+    out
+}
+
+/// [`rebuild_in_order`] for faces whose lumps in `b` are right and that the copy leaves as they were (the lumps a
+/// combine does not touch, or the whole target or tool lump it lifts out): a void shell goes back to the outer shell
+/// of its own lump without the containment search (see `rebuild_lumps_with_membership`).
+pub fn rebuild_in_order_keeping_lumps(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
+    let mut out = copy_in_order(b, order);
+    let key: Vec<Option<usize>> = order.iter().map(|&f| Some(b.face_lump(f).idx())).collect();
+    ck_topo::region::rebuild_lumps_with_membership(&mut out, &key);
+    out
+}
+
+/// The faces of `b` in `order`, copied with their edges and vertices into a body of one shell (face `k` of the copy
+/// is `order[k]`).
+fn copy_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
     let mut out = Body::new();
     let lump = out.add_lump();
     let shell = out.add_shell(lump);
@@ -1438,6 +1599,5 @@ pub fn rebuild_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
             }
         }
     }
-    ck_topo::region::rebuild_lumps(&mut out);
     out
 }

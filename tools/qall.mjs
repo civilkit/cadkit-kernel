@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 const wasm = new URL('../../kernel.wasm', import.meta.url);
 const mod = await WebAssembly.compile(readFileSync(wasm));
 let inst, panic = null;
-const env = { ck_now: () => 0, ck_unix_ms: () => 0,
+const env = { ck_now: () => 0, ck_unix_ms: () => 0, ck_host: () => 0,
   ck_panic: (p, l) => { panic = new TextDecoder().decode(new Uint8Array(inst.memory.buffer, p, l)); } };
 inst = new WebAssembly.Instance(mod, { env }).exports;
 for (const f of process.argv.slice(2)) {

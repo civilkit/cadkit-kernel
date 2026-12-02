@@ -101,6 +101,9 @@
       {"when":"curved face or edge","cause":"Three fillets meet at a corner with a curved face.","action":"Fillet the top edges and the wall edges in separate features."},
       {"cause":"A fillet or chamfer can't follow this edge or corner.","action":"Select fewer edges at once, or treat the edges one at a time."}
     ]},
+    "blendVolumeMismatch": {"severity": "error", "rows": [
+      {"cause":"The fillet or chamfer came out with the wrong amount of material here, so it was not used.","action":"Use a smaller size, or select fewer edges at once."}
+    ]},
     "bodyNameConflict": {"severity": "error", "rows": [
       {"cause":"Another body already has this name.","action":"Choose a different body name."}
     ]},
@@ -156,6 +159,9 @@
     ]},
     "combineEmpty": {"severity": "error", "rows": [
       {"cause":"The combine leaves nothing.","action":"Pick bodies that overlap, or change the combine type."}
+    ]},
+    "combineLumpDropped": {"severity": "warning", "rows": [
+      {"cause":"Nothing is left of some pieces of the body, so their volume is gone.","action":"Check that the tools overlap every piece, or combine the pieces you want to keep separately."}
     ]},
     "cornerNotTangent": {"severity": "warning", "rows": [
       {"cause":"The faces at this corner don't meet smoothly.","action":"Check the corner."}
@@ -336,7 +342,7 @@
       {"cause":"A full round needs a side face on each side of the middle face.","action":"Pick the two side faces and the middle face."}
     ]},
     "healGap": {"severity": "error", "rows": [
-      {"cause":"The faces around the deleted ones don't meet, so the gap can't be closed.","action":"Select the whole feature together, such as a hole's wall and floor."}
+      {"cause":"The faces around the deleted ones don't meet, so the gap can't be closed.","action":"Select the whole feature, such as a hole's wall and floor or a cap and its sides."}
     ]},
     "healUnsupported": {"severity": "error", "rows": [
       {"cause":"The gap can't be healed on these faces.","action":"Delete the faces without healing, or select a simpler feature."}
@@ -402,6 +408,8 @@
       {"cause":"The part to insert is missing.","action":"Pick the part again."}
     ]},
     "invalidValue": {"severity": "error", "rows": [
+      {"when":"radius law","cause":"A variable fillet's radius can change only in a straight line or smoothly.","action":"Set the radius law to linear or smooth.","fields":["radiusLaw"]},
+      {"when":"radius point","cause":"A radius point of this variable fillet is off the edge, out of order, or not above 0.","action":"Give each point a position between 0 and 1, in order, and a radius above 0.","fields":["points"]},
       {"cause":"The value for {field} is out of range.","action":"Enter a value the field accepts."},
       {"cause":"A value in this feature is out of range.","action":"Check the values in the feature's fields."}
     ]},
@@ -600,6 +608,9 @@
     "offsetUnsupported": {"severity": "error", "rows": [
       {"cause":"This kind of surface can't be offset.","action":"Offset a flat or round face."}
     ]},
+    "outOfRange": {"severity": "error", "rows": [
+      {"cause":"The value is outside the joint range.","action":"Use a value between the mate's min and max, or widen its range."}
+    ]},
     "patternBeyondPath": {"severity": "error", "rows": [
       {"cause":"The last copy lies past the end of the path.","action":"Use fewer copies or a smaller spacing."}
     ]},
@@ -708,6 +719,9 @@
     "resultSuspect": {"severity": "warning", "rows": [
       {"cause":"The result of this feature has surfaces that may not fit together.","action":"Check the result, or change the size or the selected faces."}
     ]},
+    "resultUnchecked": {"severity": "warning", "rows": [
+      {"cause":"The result of this feature could not be checked in time.","action":"Check the result yourself, or try again on a faster machine."}
+    ]},
     "revolveDegenerate": {"severity": "error", "rows": [
       {"cause":"The profile has no area to turn.","action":"Draw a closed outline beside the axis.","fields":["sketch"]}
     ]},
@@ -765,7 +779,7 @@
     ]},
     "shellUnsupported": {"severity": "error", "rows": [
       {"when":"separate pieces","cause":"Opening this face would leave the rest of the body as loose plates.","action":"Leave a flat end face open instead, or open a cap that does not hold the body together."},
-      {"cause":"The open face must be flat, a dome or cap on the outside, or the wall of a through hole.","action":"Pick another face to leave open."}
+      {"cause":"The open face must be flat, a free-form face, a dome or cone cap, or the wall of a through hole.","action":"Pick another face to leave open."}
     ]},
     "sketchCurveShrunk": {"severity": "warning", "rows": [
       {"cause":"A sketch curve shrank to a point.","action":"Check the dimensions."}
@@ -879,7 +893,7 @@
       {"cause":"A twist can't end on a slanted plane or a body.","action":"Drop the twist, or end on a parallel plane."}
     ]},
     "unionDisjoint": {"severity": "warning", "rows": [
-      {"cause":"A body doesn't touch the rest, so it stays a separate body.","action":"Move it onto the body to join them."}
+      {"cause":"A body doesn't touch the rest: it joins as a separate piece of the same body.","action":"Move it onto the body if it should be fused."}
     ]},
     "unknownDriver": {"severity": "error", "rows": [
       {"cause":"The driver isn't in the model.","action":"Pick a mate or a variable."}

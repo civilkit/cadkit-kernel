@@ -234,6 +234,7 @@ fn analytic(s1: &Surface, s2: &Surface, tol: f64) -> Option<SsResult> {
         (Plane { frame: p }, Cone { frame, r, semi_angle }) => plane_cone(p, frame, *r, *semi_angle, tol),
         (Plane { frame: p }, Torus { frame, major, minor }) => plane_torus(p, frame, *major, *minor, tol),
         (Plane { frame: p }, Extrusion { profile, dir }) => plane_extrusion_perp(p, profile, *dir, tol),
+        (Cylinder { frame, r }, Extrusion { profile, dir }) => cylinder_extrusion_parallel(frame, *r, profile, *dir, tol),
         (Cylinder { frame: a, r: ra }, Cylinder { frame: b, r: rb }) => cyl_cyl(a, *ra, b, *rb, tol),
         (Sphere { frame: a, r: ra }, Sphere { frame: b, r: rb }) => Some(sphere_sphere(a.o, *ra, b.o, *rb, tol)),
         _ => coaxial(s1, s2, tol),
@@ -259,6 +260,134 @@ fn plane_extrusion_perp(p: &Frame, profile: &Curve, dir: Vec3, tol: f64) -> Opti
     }
     let shift = d * (-h0);
     Some(curves(vec![profile.transform(|q| q + shift, |v| v)]))
+}
+
+/// A cylinder whose axis runs along the rulings of an extrusion with a planar profile square to them (a round boss or
+/// hole beside a sketch-extruded spline wall): every common point lies on a ruling through a point where the profile
+/// meets the cylinder's circle, so the section is those rulings, exact. The profile points are the roots of the profile's
+/// distance to the axis less the radius, and the touches: where that distance has a minimum or maximum within `tol` of the
+/// radius the wall is tangent to the cylinder along one ruling, placed at the extremum itself. (Marched, such a tangent
+/// line was found only to about sqrt(tol) - 2e-5 at 1e-6 - and the piece of the circle it cut off left an edge a few
+/// tolerances long shared by four faces.) Anything else marches.
+fn cylinder_extrusion_parallel(cf: &Frame, r: f64, profile: &Curve, dir: Vec3, tol: f64) -> Option<SsResult> {
+    let d = dir.normalize();
+    let z = cf.z.normalize();
+    if d.cross(z).len() > 1e-12 {
+        return None;
+    }
+    let (t0, t1) = profile.range();
+    if !(t0.is_finite() && t1.is_finite()) || t1 <= t0 {
+        return None;
+    }
+    // samples: at least 8 per knot span of a spline profile (a narrow dip in a profile of thousands of spans lies between
+    // 512 even samples), at least 512 in all
+    let ts: Vec<f64> = match profile {
+        Curve::BSpline(bs) => {
+            let mut ks: Vec<f64> = ck_geom::nurbs::basis::distinct_knots(&bs.knots).into_iter().filter(|&k| k > t0 && k < t1).collect();
+            ks.insert(0, t0);
+            ks.push(t1);
+            let per = (512 / (ks.len() - 1)).max(8);
+            let mut v: Vec<f64> = ks.windows(2).flat_map(|w| (0..per).map(move |j| w[0] + (w[1] - w[0]) * j as f64 / per as f64)).collect();
+            v.push(t1);
+            v
+        }
+        _ => (0..=512).map(|k| t0 + (t1 - t0) * k as f64 / 512.0).collect(),
+    };
+    let n = ts.len() - 1;
+    // planar and square to the rulings: every sample (a spline's control points bound it exactly)
+    let h0 = profile.eval(t0).dot(d);
+    let off = |q: Vec3| (q.dot(d) - h0).abs() > tol * 0.1;
+    if let Curve::BSpline(bs) = profile {
+        if bs.ctrl.iter().any(|&q| off(q)) {
+            return None;
+        }
+    } else if ts.iter().any(|&t| off(profile.eval(t))) {
+        return None;
+    }
+    let radial = |t: f64| {
+        let q = profile.eval(t) - cf.o;
+        q - z * q.dot(z)
+    };
+    let g = |t: f64| radial(t).len() - r;
+    // d g / d t: the radial unit vector against the profile's tangent
+    let dg = |t: f64| {
+        let w = radial(t);
+        let l = w.len();
+        if l < 1e-300 {
+            return 0.0;
+        }
+        let tg = profile.derivs1_arr(t)[1];
+        (tg - z * tg.dot(z)).dot(w) / l
+    };
+    let bisect = |f: &dyn Fn(f64) -> f64, mut a: f64, mut c: f64| {
+        let fa = f(a);
+        for _ in 0..80 {
+            let m = 0.5 * (a + c);
+            if (f(m) > 0.0) == (fa > 0.0) {
+                a = m;
+            } else {
+                c = m;
+            }
+        }
+        0.5 * (a + c)
+    };
+    let gs: Vec<f64> = ts.iter().map(|&t| g(t)).collect();
+    let ds: Vec<f64> = ts.iter().map(|&t| dg(t)).collect();
+    let mut roots: Vec<f64> = vec![];
+    let mut touches: Vec<f64> = vec![];
+    // "a few tolerances off the circle": an extremum there is neither a clear touch nor clear crossings
+    let near_band = 4.0 * tol;
+    for k in 0..n {
+        // a wall that lies on the cylinder over a whole interval (a fan of rulings, not isolated lines): march
+        if gs[k].abs() < 10.0 * tol && gs[k + 1].abs() < 10.0 * tol && g(0.5 * (ts[k] + ts[k + 1])).abs() < 10.0 * tol {
+            return None;
+        }
+        if gs[k] == 0.0 {
+            roots.push(ts[k]);
+        }
+        // an extremum of the distance inside the interval splits it: a dip through the circle between two samples
+        // crosses it twice, with the samples on the same side
+        let mut ends = vec![(ts[k], gs[k])];
+        if ds[k] * ds[k + 1] < 0.0 {
+            let te = bisect(&dg, ts[k], ts[k + 1]);
+            let ge = g(te);
+            if ge.abs() <= tol {
+                touches.push(te);
+            } else if ge.abs() <= near_band || gs[k].abs().min(gs[k + 1].abs()) <= near_band {
+                // an extremum a few tolerances off the circle: neither a clear touch nor clear crossings
+                return None;
+            }
+            ends.push((te, ge));
+        }
+        ends.push((ts[k + 1], gs[k + 1]));
+        for w in ends.windows(2) {
+            let ((a, ga), (c, gc)) = (w[0], w[1]);
+            if ga != 0.0 && gc != 0.0 && ga * gc < 0.0 {
+                roots.push(bisect(&g, a, c));
+            }
+        }
+    }
+    if gs[n] == 0.0 {
+        roots.push(t1);
+    }
+    // a touch is one ruling: the crossings within a few tol of it (a touch that dips a hair through the circle) are it
+    let mut pts: Vec<Vec3> = touches.iter().map(|&t| profile.eval(t)).collect();
+    let near = |p: Vec3, q: Vec3| (p - q).cross(d).len() <= 10.0 * tol.max(1e-9);
+    let tp = pts.clone();
+    for &t in &roots {
+        let p = profile.eval(t);
+        if !tp.iter().any(|&q| near(p, q) || (p - q).cross(d).len() <= (2.0 * r * tol).sqrt().max(1e-9) * 4.0) && !pts.iter().any(|&q| near(p, q)) {
+            pts.push(p);
+        }
+    }
+    // (a closed profile: its two ends are one point)
+    let mut lines: Vec<Vec3> = vec![];
+    for p in pts {
+        if !lines.iter().any(|&q| near(p, q)) {
+            lines.push(p);
+        }
+    }
+    Some(curves(lines.into_iter().map(|o| Curve::Line { o, d }).collect()))
 }
 
 fn plane_plane(a: &Frame, b: &Frame, tol: f64) -> SsResult {
@@ -295,7 +424,12 @@ fn plane_cylinder(p: &Frame, cf: &Frame, r: f64, tol: f64) -> SsResult {
     let t = (p.o - cf.o).dot(n) / c;
     let ctr = cf.o + z * t;
     if (c.abs() - 1.0).abs() < 1e-12 {
-        return curves(vec![Curve::Circle { frame: frame_from(ctr, z, cf.x), r }]);
+        // A circle in the plane, not square to the axis: the axis may be off the plane's normal by up to 1.4e-6 rad here,
+        // and a circle square to the axis then leaves the plane by r sin of that at its rim (2e-6 for r 10.5 tilted
+        // 1.9e-7, a bore through a rounded imported cap), more than the tolerance: its crossings with lines on the
+        // plane were missed. In the plane it is off the cylinder by r (1/c - 1) < 1e-12 r.
+        let nz = if c > 0.0 { n } else { -n };
+        return curves(vec![Curve::Circle { frame: frame_from(ctr, nz, cf.x), r }]);
     }
     // ellipse: minor axis ⟂ axis (length r), major in the meridian
     let m = z.cross(n).normalize();
@@ -329,7 +463,9 @@ fn plane_cone(p: &Frame, cf: &Frame, r: f64, alpha: f64, tol: f64) -> Option<SsR
         if rho.abs() <= tol {
             return Some(SsResult::Disjoint);
         }
-        return Some(curves(vec![Curve::Circle { frame: frame_from(cf.o + z * v, z, cf.x), r: rho.abs() }]));
+        // (in the plane, as for a cylinder: see `plane_cylinder`)
+        let nz = if c > 0.0 { n } else { -n };
+        return Some(curves(vec![Curve::Circle { frame: frame_from(cf.o + z * v, nz, cf.x), r: rho.abs() }]));
     }
     let e = (n - z * c).normalize(); // meridian radial direction
     let ne = n.dot(e);
@@ -423,6 +559,22 @@ fn plane_torus(p: &Frame, tf: &Frame, big: f64, small: f64, tol: f64) -> Option<
             Curve::Circle { frame: frame_from(tf.o - w * big, n, -w), r: small },
         ];
         return Some(curves(out));
+    }
+    // Villarceau plane: through the torus centre and bitangent to the tube. With the plane
+    // tilted by t from the equatorial plane (sin t = sqrt(1 - c^2)), the section is two circles
+    // of radius `big`, centred at +-small along the line where the plane meets the equator.
+    // Check: a point of such a circle at angle a from that line is
+    // (small + big cos a) u + big sin a m, with m the in-plane perpendicular; the
+    // torus equation (rho - big)^2 + h^2 = small^2 then holds identically for sin t = small/big.
+    if small < big && (tf.o - p.o).dot(n).abs() <= tol {
+        let sin_t = (1.0 - c * c).max(0.0).sqrt();
+        if (sin_t - small / big).abs() < 1e-9 {
+            let u = z.cross(n).normalize();
+            return Some(curves(vec![
+                Curve::Circle { frame: frame_from(tf.o + u * small, n, u), r: big },
+                Curve::Circle { frame: frame_from(tf.o - u * small, n, u), r: big },
+            ]));
+        }
     }
     None
 }
@@ -1651,5 +1803,81 @@ mod tests {
                 assert!(a.distance(p) < 1e-3 && b.distance(p) < 1e-3);
             }
         }
+    }
+
+    /// A cylinder (r 4, along z) against the extrusion along z of a 2000-span cubic profile at y = 5 with a narrow dip to
+    /// y = 3: the dip crosses the circle twice wherever it lies within |x| < 2.6. 512 even samples stepped over the dip
+    /// and found no line (yet returned a result, so nothing marched). Per-span samples find both crossings every time;
+    /// dense sampling of the distance is the oracle.
+    #[test]
+    fn cylinder_against_a_narrow_dip_in_a_long_spline_profile_finds_both_crossings() {
+        use ck_geom::nurbs::bspline::BSplineCurve;
+        let cf = Frame::identity();
+        let r = 4.0;
+        let tol = 1e-6;
+        for k in 0..25 {
+            let x0 = -2.4 + 4.8 * k as f64 / 24.0 + 0.0123;
+            let n = 2000;
+            let ctrl: Vec<Vec3> = (0..n)
+                .map(|i| {
+                    let x = -50.0 + 100.0 * i as f64 / (n - 1) as f64;
+                    let y = if (x - x0).abs() < 0.06 { 3.0 } else { 5.0 };
+                    Vec3::new(x, y, 0.0)
+                })
+                .collect();
+            let profile = Curve::BSpline(BSplineCurve::clamped(3, ctrl).unwrap());
+            // oracle: sign changes of the distance to the axis less r over 400k samples
+            let g = |t: f64| {
+                let q = profile.eval(t);
+                (q.x * q.x + q.y * q.y).sqrt() - r
+            };
+            let m = 400_000;
+            let mut want = vec![];
+            let mut prev = g(0.0);
+            for i in 1..=m {
+                let t = i as f64 / m as f64;
+                let gi = g(t);
+                if prev * gi < 0.0 {
+                    // refined by bisection: the dip is steep, a sample is up to a few 1e-3 off the crossing
+                    let (mut a, mut c) = (t - 1.0 / m as f64, t);
+                    for _ in 0..60 {
+                        let mid = 0.5 * (a + c);
+                        if (g(mid) > 0.0) == (prev > 0.0) {
+                            a = mid;
+                        } else {
+                            c = mid;
+                        }
+                    }
+                    want.push(profile.eval(0.5 * (a + c)));
+                }
+                prev = gi;
+            }
+            assert_eq!(want.len(), 2, "dip at {x0}: the oracle sees {} crossings", want.len());
+            let res = cylinder_extrusion_parallel(&cf, r, &profile, Vec3::Z, tol).expect("handled in closed form");
+            let lines: Vec<Vec3> = res
+                .curves()
+                .iter()
+                .map(|c| match c.curve() {
+                    Curve::Line { o, .. } => *o,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(lines.len(), 2, "dip at {x0}: {lines:?} (want {want:?})");
+            for w in &want {
+                assert!(lines.iter().any(|l| Vec3::new(l.x - w.x, l.y - w.y, 0.0).len() < 1e-6), "dip at {x0}: {lines:?} (want {want:?})");
+            }
+            for l in &lines {
+                assert!(((l.x * l.x + l.y * l.y).sqrt() - r).abs() < 1e-9, "a line off the cylinder: {l:?}");
+            }
+        }
+    }
+
+    /// A profile that runs along the circle over a stretch (a fan of rulings on the cylinder, not isolated lines) is left
+    /// to the marcher.
+    #[test]
+    fn cylinder_against_a_profile_lying_on_it_marches() {
+        let cf = Frame::identity();
+        let arc = Curve::Circle { frame: Frame::identity(), r: 4.0 + 1e-7 };
+        assert!(cylinder_extrusion_parallel(&cf, 4.0, &arc, Vec3::Z, 1e-6).is_none());
     }
 }

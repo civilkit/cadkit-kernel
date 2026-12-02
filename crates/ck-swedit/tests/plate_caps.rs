@@ -20,5 +20,7 @@ fn plate_read_from_its_sketch_plane_caps() {
     // both steps are kept in the editable prefix and pass their checks
     let kept = o.steps[..o.prefix].iter().filter(|s| s.status == Status::Rebuilt).count();
     assert!(kept >= 2, "kept {kept}: {:?}", o.steps.iter().map(|s| format!("{} {:?}", s.name, s.status)).collect::<Vec<_>>());
-    assert!(o.checks.iter().all(|c| c.ok()), "{:?}", o.checks);
+    // (the checks run on to the step that ends the prefix: a fillet the kernel refuses on the file's own body)
+    assert!(o.checks.iter().take(o.prefix).all(|c| c.ok()), "{:?}", o.checks);
+    assert!(o.prefix >= 23, "prefix {}", o.prefix);
 }

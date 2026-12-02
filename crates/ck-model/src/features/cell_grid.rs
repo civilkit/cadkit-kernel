@@ -16,8 +16,12 @@
 //! * Area. `rows` + `columns` (both): exactly that many, centred on the area. Otherwise the grid fills the area. The area is, in
 //!   order: the closed regions of `sketch` (+ `profiles`, as for `wrap`), on a flat face in the plane of the face; or the rectangle
 //!   `area` `{width, height, offset: [dx, dy]}` centred on the middle of the face (its bounding box) moved by `offset`; or the
-//!   whole face. Cells keep `margin` (default `web`) clear of the area's boundary, and a cell is cut only when it fits whole:
-//!   `keepPartial: true` is not built (refused). Several ways of laying the lattice (even and odd counts) are tried and the one
+//!   whole face. Cells keep `margin` (default `web`) clear of the area's boundary, and a cell is cut only when it fits whole,
+//!   unless `keepPartial: true` (flat faces only; round a cylinder it is refused): then the face's own outline and holes do not
+//!   keep a margin, a cell that crosses an edge is cut and trimmed to the face (the boolean does the trimming), a cell that lies
+//!   wholly inside but would leave a wall thinner than `web` to an edge, or whose part on the face is smaller than
+//!   `max(web^2, 0.25 mm^2)`, is left out as a sliver. An explicit `area` / `sketch` still holds whole cells (with `margin`); only
+//!   the face edge trims. The marker adds `partialCells` and `droppedSlivers`. Several ways of laying the lattice (even and odd counts) are tried and the one
 //!   that fits most cells wins.
 //! * `angle` (degrees): turns the grid and the cells about the area's centre.
 //! * `depth`: a number (blind, mm) or `"through"` / absent (through the wall; round a cylinder the wall thickness is measured at
@@ -25,7 +29,7 @@
 //! * Cylinder: area `width` is arc length (mm) at the face radius, `height` the length along the axis; `offset` is `[arc, axial]`
 //!   from `[0, middle of the face]`. With `width` absent the area is the full turn: a RING; the column count is the largest whole
 //!   number of columns that fit (even for a staggered grid, so the pattern closes), the pitch is widened to `circumference /
-//!   columns`, and the seam of the face runs between two columns. A ring cannot be turned (`angle` must be 0).
+//!   columns`, and the seam of the face runs between two columns. A ring can only be turned by a multiple of 180 degrees (the lattice and the cells are point-symmetric, so it comes out the same); any other `angle` is refused.
 //! * Names: the walls of a cell are `<id>.S.c<j>r<i>e<k>` (column `j`, row `i` counted from the middle of the grid, `m` before a
 //!   negative number: `cm2r1e0`; `e<k>` the k-th edge of the outline), so they do not move when cells are added at the edge.
 //!   The floor of a blind flat cell is `<id>.C1~<n>` (n in row-major order, as the tool numbers its lumps). Marker
@@ -128,6 +132,9 @@ struct Spec {
     counts: Option<(usize, usize)>,
     depth: Option<f64>,
     area: AreaSpec,
+    keep_partial: bool,
+    /// The wall the grid leaves between cells (the thinnest wall kept next to an edge when cells are cut partly).
+    web: f64,
 }
 
 fn pair(state: &RegenState, f: &Feature, key: &str) -> Result<Option<Vec<f64>>, FeatureError> {
@@ -200,9 +207,11 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
         Some(Json::Bool(b)) => *b,
         Some(_) => return Err(bad("stagger", "true or false")),
     };
-    if matches!(f.raw.get("keepPartial"), Some(Json::Bool(true))) {
-        return Err(bad("keepPartial", "cells cut by the edge of the area are not built yet; leave keepPartial off"));
-    }
+    let keep_partial = match f.raw.get("keepPartial") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err(bad("keepPartial", "true or false")),
+    };
     let (bw, bh) = shape.bbox();
     let web = match pair(state, f, "web")? {
         Some(v) if v.len() == 1 && v[0] >= 0.0 => Some(v[0]),
@@ -283,7 +292,7 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
     } else {
         AreaSpec::Face
     };
-    Ok(Spec { shape, pitch, stagger, margin, angle: angle.to_radians(), counts, depth, area })
+    Ok(Spec { shape, pitch, stagger, margin, angle: angle.to_radians(), counts, depth, area, keep_partial, web: web_for_margin })
 }
 
 // ------------------------------------------------------------------------------------------------------ 2D helpers
@@ -431,11 +440,26 @@ struct CellAt {
     j: i64,
     i: i64,
     c: P2,
+    /// Cut to the edge of the face (it crosses the outline or a hole).
+    partial: bool,
 }
 
 /// Does a whole cell fit? `pts` are its outline points in the face's 2D frame.
 trait Fit {
-    fn fits(&mut self, pts: &[P2]) -> bool;
+    fn verdict(&mut self, pts: &[P2]) -> V;
+    fn fits(&mut self, pts: &[P2]) -> bool {
+        matches!(self.verdict(pts), V::Whole | V::Partial)
+    }
+}
+
+/// What a candidate cell does against the face: cut whole, cut trimmed to the face, left out as too small a piece (a sliver: it would
+/// leave a wall thinner than the web, or only a speck of cell inside the face), or entirely outside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum V {
+    Whole,
+    Partial,
+    Sliver,
+    Out,
 }
 
 struct PolyArea {
@@ -464,9 +488,40 @@ impl PolyArea {
 }
 
 impl Fit for PolyArea {
-    fn fits(&mut self, pts: &[P2]) -> bool {
-        pts.iter().all(|p| self.fits_pt(*p))
+    fn verdict(&mut self, pts: &[P2]) -> V {
+        if pts.iter().all(|p| self.fits_pt(*p)) {
+            V::Whole
+        } else {
+            V::Out
+        }
     }
+}
+
+/// An area (explicit) that holds whole cells, then the face that may trim them.
+struct Both<'a> {
+    area: &'a mut PolyArea,
+    face: &'a mut dyn Fit,
+}
+
+impl<'a> Fit for Both<'a> {
+    fn verdict(&mut self, pts: &[P2]) -> V {
+        if self.area.verdict(pts) == V::Out {
+            return V::Out;
+        }
+        self.face.verdict(pts)
+    }
+}
+
+/// `keepPartial`: how to judge cells that meet the edge of the face.
+struct PartialCfg {
+    /// Thinnest wall allowed between a whole cell and an edge, and the side of the smallest piece of a cut cell (mm).
+    web: f64,
+    /// The margin of the grid: a cell that keeps it from the edge is cut whole, as without `keepPartial`.
+    margin: f64,
+    /// Smallest area of a cut cell worth keeping (mm^2).
+    min_area: f64,
+    /// The face's boundary in the face's 2D frame.
+    bound2: Vec<(P2, P2)>,
 }
 
 /// The face itself: samples inside it and `margin` clear of its edges.
@@ -477,10 +532,121 @@ struct FaceArea<'a> {
     bound: &'a [(Vec3, Vec3)],
     margin: f64,
     cache: LoopCache,
+    partial: Option<PartialCfg>,
+    /// The face's boundary in its 2D frame, for the whole-cell touch test (empty where not used).
+    bound2: Vec<(P2, P2)>,
+}
+
+impl<'a> FaceArea<'a> {
+    fn is_in(&mut self, p: P2) -> bool {
+        point_in_face_cached(self.body, self.fid, (self.to3)(p), 1e-6, &mut self.cache) == Where::In
+    }
+
+    /// Judge a cell by the face edge it meets (`keepPartial`).
+    fn partial_verdict(&mut self, pts: &[P2]) -> V {
+        let (wall, min_area) = {
+            let pc = self.partial.as_ref().unwrap();
+            (pc.web.min(pc.margin), pc.min_area)
+        };
+        // a cell that only touches the face outline (an exact fit) is inside, not crossing: judge the crossing on a copy shrunk a hair
+        let full = pts;
+        let cen = {
+            let n = full.len() as f64;
+            [full.iter().map(|p| p[0]).sum::<f64>() / n, full.iter().map(|p| p[1]).sum::<f64>() / n]
+        };
+        let shrunk: Vec<P2> = full.iter().map(|p| [cen[0] + (p[0] - cen[0]) * (1.0 - 1e-4), cen[1] + (p[1] - cen[1]) * (1.0 - 1e-4)]).collect();
+        let pts: &[P2] = &shrunk;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for p in pts {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        // does any piece of the face boundary touch the cell?
+        let touches = {
+            let pc = self.partial.as_ref().unwrap();
+            pc.bound2.iter().any(|(a, b)| {
+                if a[0].max(b[0]) < lo[0] || a[0].min(b[0]) > hi[0] || a[1].max(b[1]) < lo[1] || a[1].min(b[1]) > hi[1] {
+                    return false;
+                }
+                in_poly(*a, pts) || in_poly(*b, pts) || (0..pts.len()).any(|i| segs_cross(*a, *b, pts[i], pts[(i + 1) % pts.len()]))
+            })
+        };
+        if !touches {
+            // wholly inside the face (or a hole), or wholly outside it
+            let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+            let inside = self.is_in(pts[0]) && self.is_in(c);
+            if !inside {
+                return V::Out;
+            }
+            let pc = self.partial.as_ref().unwrap();
+            // every cell whole mode cuts stays whole; a cell flush with the outline counts as an exact fit
+            let clear = full.iter().map(|p| pc.bound2.iter().map(|(a, b)| seg_dist(*p, *a, *b)).fold(f64::INFINITY, f64::min)).fold(f64::INFINITY, f64::min);
+            return if clear >= wall - 1e-9 || clear < 1e-3 { V::Whole } else { V::Sliver };
+        }
+        // crossing: the area of the cell that lies on the face, by sampling
+        let nx = (((hi[0] - lo[0]) / 0.25).ceil() as usize).clamp(12, 48);
+        let ny = (((hi[1] - lo[1]) / 0.25).ceil() as usize).clamp(12, 48);
+        let (dx, dy) = ((hi[0] - lo[0]) / nx as f64, (hi[1] - lo[1]) / ny as f64);
+        let mut hit = 0usize;
+        for a in 0..nx {
+            for b in 0..ny {
+                let p = [lo[0] + (a as f64 + 0.5) * dx, lo[1] + (b as f64 + 0.5) * dy];
+                if in_poly(p, pts) && self.is_in(p) {
+                    hit += 1;
+                }
+            }
+        }
+        let area = hit as f64 * dx * dy;
+        if area >= min_area {
+            V::Partial
+        } else if hit == 0 {
+            V::Out
+        } else {
+            V::Sliver
+        }
+    }
 }
 
 impl<'a> Fit for FaceArea<'a> {
-    fn fits(&mut self, pts: &[P2]) -> bool {
+    fn verdict(&mut self, pts: &[P2]) -> V {
+        if self.partial.is_some() {
+            return self.partial_verdict(pts);
+        }
+        if self.fits_whole(pts) {
+            V::Whole
+        } else {
+            V::Out
+        }
+    }
+}
+
+impl<'a> FaceArea<'a> {
+    fn fits_whole(&mut self, pts: &[P2]) -> bool {
+        // the samples can step over a hole or notch smaller than their spacing: a piece of the face boundary that ends inside the
+        // cell or crosses its outline (the test `partial_verdict` uses, on a copy shrunk a hair so an exact fit is not a touch) means it is not whole
+        if !self.bound2.is_empty() && !pts.is_empty() {
+            let n = pts.len() as f64;
+            let cen = [pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n];
+            let sh: Vec<P2> = pts.iter().map(|p| [cen[0] + (p[0] - cen[0]) * (1.0 - 1e-4), cen[1] + (p[1] - cen[1]) * (1.0 - 1e-4)]).collect();
+            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+            for p in &sh {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            let touches = self.bound2.iter().any(|(a, b)| {
+                if a[0].max(b[0]) < lo[0] || a[0].min(b[0]) > hi[0] || a[1].max(b[1]) < lo[1] || a[1].min(b[1]) > hi[1] {
+                    return false;
+                }
+                in_poly(*a, &sh) || in_poly(*b, &sh) || (0..sh.len()).any(|i| segs_cross(*a, *b, sh[i], sh[(i + 1) % sh.len()]))
+            });
+            if touches {
+                return false;
+            }
+        }
         for p in pts {
             let q = (self.to3)(*p);
             if self.margin > 0.0 {
@@ -510,6 +676,9 @@ struct Plan {
     columns: usize,
     rows: usize,
     pitch: P2,
+    /// Cells cut to the face edge, and candidates left out as slivers (both 0 without `keepPartial`).
+    partial: usize,
+    dropped: usize,
 }
 
 /// The pitch check: the walls between a cell and each of its neighbours.
@@ -563,21 +732,28 @@ fn plan(spec: &Spec, grid: Grid, window: f64, ring: Option<usize>, fit: &mut dyn
         let ((j0, cp), (i0, rp)) = (span(cols), span(rows));
         let mut cells = vec![];
         let mut out = 0usize;
+        let mut dropped = 0usize;
         for i in 0..rows as i64 {
             for j in 0..cols as i64 {
                 let (jj, ii) = (j0 + j, i0 + i);
                 let c = grid.at(jj, ii, cp, rp);
-                if fit.fits(&cell_pts(c)) {
-                    cells.push(CellAt { j: jj, i: ii, c });
-                } else {
-                    out += 1;
+                match fit.verdict(&cell_pts(c)) {
+                    V::Whole => cells.push(CellAt { j: jj, i: ii, c, partial: false }),
+                    V::Partial => cells.push(CellAt { j: jj, i: ii, c, partial: true }),
+                    V::Sliver => dropped += 1,
+                    V::Out => out += 1,
                 }
             }
         }
-        if out > 0 {
+        if spec.keep_partial {
+            if cells.is_empty() {
+                return Err(FeatureError::new(CELL_GRID_EMPTY));
+            }
+        } else if out > 0 {
             return Err(FeatureError::new(CELL_GRID_OUTSIDE_FACE).with("cells", n(out as f64)));
         }
-        return Ok(Plan { cells, columns: cols, rows, pitch: grid.pitch });
+        let partial = cells.iter().filter(|c| c.partial).count();
+        return Ok(Plan { cells, columns: cols, rows, pitch: grid.pitch, partial, dropped });
     }
     let reach = window + spec.shape.reach();
     let jm = (reach / grid.pitch[0]).ceil() as i64 + 2;
@@ -586,32 +762,40 @@ fn plan(spec: &Spec, grid: Grid, window: f64, ring: Option<usize>, fit: &mut dyn
         return Err(FeatureError::new(CELL_GRID_TOO_MANY).with("count", n((2 * jm + 1) as f64 * (2 * im + 1) as f64)).with("max", n(MAX_CELLS as f64)));
     }
     let options: Vec<(f64, f64)> = if ring.is_some() { vec![(0.5, 0.0), (0.5, 0.5)] } else { vec![(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)] };
-    let mut best: Option<Vec<CellAt>> = None;
+    let mut best: Option<(Vec<CellAt>, usize)> = None;
     for (cp, rp) in options {
         let mut cells = vec![];
+        let mut dropped = 0usize;
         let jr: Vec<i64> = match ring {
             Some(cols) => (-(cols as i64 / 2)..(cols as i64 - cols as i64 / 2)).collect(),
             None => (-jm..=jm).collect(),
         };
         'cols: for &j in &jr {
             for i in -im..=im {
+                if ck_core::budget::poll() {
+                    return Err(failed("the time limit ran out while the grid was laid"));
+                }
                 let c = grid.at(j, i, cp, rp);
                 if (c[0] - grid.c[0]).hypot(c[1] - grid.c[1]) > reach + grid.pitch[0].max(grid.pitch[1]) && ring.is_none() {
                     continue;
                 }
-                if fit.fits(&cell_pts(c)) {
-                    cells.push(CellAt { j, i, c });
-                    if cells.len() > MAX_CELLS {
-                        break 'cols;
+                match fit.verdict(&cell_pts(c)) {
+                    v @ (V::Whole | V::Partial) => {
+                        cells.push(CellAt { j, i, c, partial: v == V::Partial });
+                        if cells.len() > MAX_CELLS {
+                            break 'cols;
+                        }
                     }
+                    V::Sliver => dropped += 1,
+                    V::Out => {}
                 }
             }
         }
-        if best.as_ref().map_or(true, |b| cells.len() > b.len()) {
-            best = Some(cells);
+        if best.as_ref().map_or(true, |b| cells.len() > b.0.len()) {
+            best = Some((cells, dropped));
         }
     }
-    let mut cells = best.unwrap_or_default();
+    let (mut cells, dropped) = best.unwrap_or_default();
     if cells.is_empty() {
         return Err(FeatureError::new(CELL_GRID_EMPTY));
     }
@@ -621,7 +805,8 @@ fn plan(spec: &Spec, grid: Grid, window: f64, ring: Option<usize>, fit: &mut dyn
     cells.sort_by_key(|c| (c.i, c.j));
     let cols = cells.iter().map(|c| c.j).collect::<std::collections::BTreeSet<_>>().len();
     let rows = cells.iter().map(|c| c.i).collect::<std::collections::BTreeSet<_>>().len();
-    Ok(Plan { cells, columns: cols, rows, pitch: grid.pitch })
+    let partial = cells.iter().filter(|c| c.partial).count();
+    Ok(Plan { cells, columns: cols, rows, pitch: grid.pitch, partial, dropped })
 }
 
 fn region_of(plan: &Plan, spec: &Spec) -> Profile {
@@ -651,17 +836,19 @@ fn face_boundary(body: &Body, fid: FaceId) -> Vec<(Vec3, Vec3)> {
 
 fn marker(state: &mut RegenState, f: &Feature, plan: &Plan, spec: &Spec, surface: &str) {
     state.result.markers.retain(|m| m.as_arr().and_then(|a| a.first()).and_then(|x| x.as_str()) != Some(f.id.as_str()));
-    state.result.markers.push(Json::Arr(vec![
-        s(&f.id),
-        Json::Obj(vec![
-            ("cells".into(), n(plan.cells.len() as f64)),
-            ("columns".into(), n(plan.columns as f64)),
-            ("rows".into(), n(plan.rows as f64)),
-            ("pitch".into(), Json::Arr(vec![n(plan.pitch[0]), n(plan.pitch[1])])),
-            ("shape".into(), s(spec.shape.name())),
-            ("surface".into(), s(surface)),
-        ]),
-    ]));
+    let mut m = vec![
+        ("cells".to_string(), n(plan.cells.len() as f64)),
+        ("columns".into(), n(plan.columns as f64)),
+        ("rows".into(), n(plan.rows as f64)),
+        ("pitch".into(), Json::Arr(vec![n(plan.pitch[0]), n(plan.pitch[1])])),
+        ("shape".into(), s(spec.shape.name())),
+        ("surface".into(), s(surface)),
+    ];
+    if spec.keep_partial {
+        m.push(("partialCells".into(), n(plan.partial as f64)));
+        m.push(("droppedSlivers".into(), n(plan.dropped as f64)));
+    }
+    state.result.markers.push(Json::Arr(vec![s(&f.id), Json::Obj(m)]));
 }
 
 pub fn exec_cell_grid(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
@@ -764,9 +951,11 @@ fn flat(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fid: 
     let grid = Grid { pitch: spec.pitch, stagger: spec.stagger, ang: spec.angle, c: centre };
     let to3b: &dyn Fn(P2) -> Vec3 = &to3;
     let plan_ = {
-        let mut face_fit = FaceArea { body: before, fid, to3: to3b, bound: &bound, margin: if explicit.is_some() { 0.0 } else { spec.margin }, cache: LoopCache::default() };
+        let partial = spec.keep_partial.then(|| PartialCfg { web: spec.web, margin: spec.margin, min_area: (spec.web * spec.web).max(0.25), bound2: bound.iter().map(|(a, b)| (to2(*a), to2(*b))).collect() });
+        let mut face_fit = FaceArea { body: before, fid, to3: to3b, bound: &bound, margin: if explicit.is_some() { 0.0 } else { spec.margin }, cache: LoopCache::default(), partial, bound2: bound.iter().map(|(a, b)| (to2(*a), to2(*b))).collect() };
         match explicit.as_mut() {
             None => plan(spec, grid, window, None, &mut face_fit)?,
+            Some(area) if spec.keep_partial => plan(spec, grid, window, None, &mut Both { area, face: &mut face_fit })?,
             Some(area) => {
                 let p = plan(spec, grid, window, None, area)?;
                 // every cell of the area must be on the face
@@ -812,6 +1001,9 @@ fn flat(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fid: 
 
 #[allow(clippy::too_many_arguments)]
 fn wrapped(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fid: FaceId, face_name: &str, cf: Frame, r: f64, spec: &Spec) -> Result<(), FeatureError> {
+    if spec.keep_partial {
+        return Err(bad("keepPartial", "a grid round a cylinder wall cuts whole cells only; set keepPartial to false or pick a flat face"));
+    }
     if matches!(spec.area, AreaSpec::Sketch { .. }) {
         return Err(bad("sketch", "round a cylinder the area is given by area {width, height, offset}; a sketch outline works on flat faces"));
     }
@@ -855,11 +1047,16 @@ fn wrapped(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fi
     let ring = ring_w && spec.counts.is_none();
     let mut pitch = spec.pitch;
     let mut ring_cols = None;
+    let mut ring_angle = spec.angle;
     let centre;
     if ring {
-        if spec.angle.abs() > 1e-12 {
-            return Err(bad("angle", "a ring that goes all the way round cannot be turned; give the area a width, or leave angle at 0"));
+        // the whole-turn lattice is point-symmetric (and so are all the cells), so a turn of 180 or 360 degrees leaves it as it is;
+        // any other turn would put a cell across the seam
+        let half_turns = spec.angle / PI;
+        if (half_turns - half_turns.round()).abs() > 1e-9 {
+            return Err(bad("angle", "a ring that goes all the way round can only be turned by a multiple of 180 degrees; give the area a width, or use an angle of 0, 180 or 360"));
         }
+        ring_angle = 0.0;
         let mut cols = (circ / pitch[0]).floor() as usize;
         if spec.stagger && cols % 2 == 1 {
             cols -= 1;
@@ -873,21 +1070,25 @@ fn wrapped(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fi
     } else {
         centre = [offset[0], vc];
     }
-    let spec2 = Spec { pitch, ..spec.clone() };
+    let spec2 = Spec { pitch, angle: ring_angle, ..spec.clone() };
     check_gap(&spec2, pitch)?;
-    let grid = Grid { pitch, stagger: spec.stagger, ang: spec.angle, c: centre };
+    let grid = Grid { pitch, stagger: spec.stagger, ang: ring_angle, c: centre };
     let half_w = if ring { 8.0 * circ } else { width.unwrap_or(circ) / 2.0 };
     let mut area = PolyArea { outer: vec![vec![[centre[0] - half_w, vc - h / 2.0], [centre[0] + half_w, vc - h / 2.0], [centre[0] + half_w, vc + h / 2.0], [centre[0] - half_w, vc + h / 2.0]]], holes: vec![], margin: spec.margin };
     let to3b: &dyn Fn(P2) -> Vec3 = &to3;
-    let mut face_fit = FaceArea { body: before, fid, to3: to3b, bound: &bound, margin: 0.0, cache: LoopCache::default() };
+    let mut face_fit = FaceArea { body: before, fid, to3: to3b, bound: &bound, margin: 0.0, cache: LoopCache::default(), partial: None, bound2: vec![] };
     struct Both<'a, 'b> {
         a: &'b mut PolyArea,
         f: &'b mut FaceArea<'a>,
         face_only_margin: bool,
     }
     impl<'a, 'b> Fit for Both<'a, 'b> {
-        fn fits(&mut self, pts: &[P2]) -> bool {
-            self.a.fits(pts) && self.f.fits(pts)
+        fn verdict(&mut self, pts: &[P2]) -> V {
+            if self.a.fits(pts) && self.f.fits(pts) {
+                V::Whole
+            } else {
+                V::Out
+            }
         }
     }
     // the face's own ends count too (the ends of a cylinder are edges the area's margin is measured from)
@@ -913,7 +1114,7 @@ fn wrapped(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fi
     let mut regions = vec![];
     for c in &plan_.cells {
         // build the loop in (u, v) then map its points
-        let lp = cell_loop(&spec.shape, c.c, spec.angle, &format!("c{}r{}", tag_num(c.j), tag_num(c.i)));
+        let lp = cell_loop(&spec.shape, c.c, ring_angle, &format!("c{}r{}", tag_num(c.j), tag_num(c.i)));
         regions.push(ProfileRegion { outer: map_loop(&lp, sdir * sgn, sdir), holes: vec![] });
     }
     let profile = Profile::new(sk_frame, regions);

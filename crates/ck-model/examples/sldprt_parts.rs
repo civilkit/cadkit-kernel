@@ -10,13 +10,20 @@ fn main() {
     let a = std::env::args().nth(1).expect("file");
     let bytes = std::fs::read(a).unwrap();
     let imp = ck_sldprt::import_sldprt(&bytes).unwrap();
-    let sorted = ck_model::features::import_body::sort_sldprt(imp.body, &imp.parts, "import", None);
+    let ids: std::collections::BTreeSet<&str> = imp.face_tags.iter().map(|t| t.face.as_str()).collect();
+    println!("faces {} face ids {} (each its own: {}) parts {} named {}", imp.body.num_faces(), ids.len(), ids.len() == imp.face_tags.len(), imp.parts.len(), imp.part_names.iter().flatten().count());
+    for n in &imp.notes {
+        println!("note: {n}");
+    }
+    let sorted = ck_model::features::import_body::sort_sldprt_named(imp.body, &imp.parts, &imp.part_names, "import", None);
+    let named = ck_topo::mass::body_names(&sorted.solid);
+    println!("solid: {} bodies, {} named, {} faces; {} surface bodies", named.len(), named.iter().flatten().count(), sorted.solid.num_faces(), sorted.surfaces.len());
     let mut outcomes: BTreeMap<&str, usize> = BTreeMap::new();
     let mut hist: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_part: BTreeMap<String, usize> = BTreeMap::new();
     for p in &sorted.parts {
         *outcomes.entry(p.outcome.as_str()).or_default() += 1;
-        println!("part {} {} faces {}/{} reasons {}", p.label.split(' ').next().unwrap_or(""), p.outcome.as_str(), p.faces, p.faces_total, p.reasons.len());
+        println!("part `{}` {} faces {}/{} reasons {}", p.label, p.outcome.as_str(), p.faces, p.faces_total, p.reasons.len());
         let mut seen = std::collections::BTreeSet::new();
         for r in &p.reasons {
             if std::env::var("RAW").is_ok() {

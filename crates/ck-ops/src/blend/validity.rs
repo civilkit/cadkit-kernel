@@ -79,6 +79,10 @@ fn geometric_counts(b: &Body, tol: f64) -> Vec<(&'static str, usize)> {
     out
 }
 
+fn mismatch(detail: String) -> BlendError {
+    BlendError::detail("blendVolumeMismatch", &detail)
+}
+
 fn fail(detail: String) -> BlendError {
     BlendError::detail("blendFailed", &detail)
 }
@@ -197,6 +201,21 @@ fn away_dir(b: &Body, e: EdgeId, v: ck_topo::body::VertexId) -> Vec3 {
 /// all concave. `None`: no bound is known (angle-form chamfers, non-circular fillet sections, edges the bound cannot
 /// read).
 pub fn volume_bound(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> Option<(f64, bool, bool)> {
+    let s = volume_bounds(b, picks, spec)?;
+    Some((s.total, s.all_convex, s.all_concave))
+}
+
+/// The volume bound of [`volume_bound`] split by sense: `add` is the most the concave edges (and the corners) can add, `remove`
+/// the most the convex edges (and the corners) can remove, `total` the bound of `|dV|` as a whole.
+pub struct VolumeBounds {
+    pub total: f64,
+    pub add: f64,
+    pub remove: f64,
+    pub all_convex: bool,
+    pub all_concave: bool,
+}
+
+pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> Option<VolumeBounds> {
     let r = spec.size();
     let (d1, d2) = match spec {
         Spec::Fillet(_, FilletProfile::Circular) => (r, r),
@@ -206,7 +225,7 @@ pub fn volume_bound(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> O
         Spec::Chamfer(a, ChamferLeg::Dist(c)) => (a, c),
         Spec::Chamfer(..) => return None,
     };
-    let mut total = 0.0;
+    let (mut total, mut add, mut remove) = (0.0, 0.0, 0.0);
     let (mut all_convex, mut all_concave) = (true, true);
     let sel = affected(b, picks);
     for e in sel.iter().copied() {
@@ -219,19 +238,28 @@ pub fn volume_bound(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> O
         };
         // the section's centroid lies within half the blend size of the edge
         let k = if info.bend.is_infinite() { 1.0 } else if info.bend.is_finite() { 1.0 + 0.5 * d1.max(d2) * info.far.max(0.0) / info.bend } else { 3.0 };
-        total += info.len * area * k;
+        let part = info.len * area * k;
+        total += part;
         if info.alpha > 1e-3 {
             all_convex &= info.convex;
             all_concave &= !info.convex;
+            if info.convex {
+                remove += part;
+            } else {
+                add += part;
+            }
         } else {
             all_convex = false;
             all_concave = false;
+            add += part;
+            remove += part;
         }
     }
     // corners and chain ends: a vertex of the selection that is not an internal point of a tangent chain
     let m = d1.max(d2).max(super::rounds::corner_setback().unwrap_or(0.0));
-    total += chain_ends(b, &sel) as f64 * m * m * m;
-    Some((total, all_convex, all_concave))
+    let corners = chain_ends(b, &sel) as f64 * m * m * m;
+    total += corners;
+    Some(VolumeBounds { total, add: add + corners, remove: remove + corners, all_convex, all_concave })
 }
 
 /// Structure and sign of the volume, see the module notes. Returns `(input volume, result volume)`.
@@ -289,7 +317,17 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
     if vi > 0.0 {
         let slack = 1e-4 * vi;
         let dv = vo - vi;
-        if let Some((bound, convex, concave)) = volume_bound(input, picks, spec) {
+        if let Some(vb) = volume_bounds(input, picks, spec) {
+            let (bound, convex, concave) = (vb.total, vb.all_convex, vb.all_concave);
+            // the sense of the change against what each kind of edge can do: concave edges only add material and convex ones
+            // only remove it, so a loss beyond what the convex edges (and corners) can remove, or a gain beyond what the
+            // concave ones can add, is a wrong body even when the selection is mixed and the total bound holds
+            if dv < -(vb.remove * 1.02 + slack) {
+                return Err(mismatch(format!("the volume shrank by {:.6} but the convex edges of this blend can remove at most {:.6}", -dv, vb.remove)));
+            }
+            if dv > vb.add * 1.02 + slack {
+                return Err(mismatch(format!("the volume grew by {dv:.6} but the concave edges of this blend can add at most {:.6}", vb.add)));
+            }
             if dv.abs() > bound * 1.02 + slack {
                 return Err(fail(format!("the volume changed by {dv:.6} but the blend can change it by at most {bound:.6}")));
             }

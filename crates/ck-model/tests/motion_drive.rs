@@ -326,3 +326,145 @@ fn a_driven_distance_mate_moves_the_part() {
     // the doc's own value is what the model has
     assert!(near(place_of(&ps[0], "F2").t[1], r.asm.components[1].place.t[1], 1e-6));
 }
+
+// ------------------------------------------------------------------------------ couplings past half a turn
+
+fn gear_doc(extra: &str) -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F4", &cyl, r#","fixed":true,"dx":30"#),
+        ins("F2", &cyl, r#","dx":3,"dy":5,"dz":0"#),
+        ins("F3", &cyl, r#","dx":33,"dy":2,"dz":0"#),
+        mate("F5", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""),
+        mate("F6", "hinge", "F2.S.e1@F3.1", "F2.S.e1@F4.1", ""),
+        mate("F7", "gear", "F2.S.e1@F2.1", "F2.S.e1@F3.1", extra),
+    ]
+}
+fn wrap180(d: f64) -> f64 {
+    let m = d.rem_euclid(360.0);
+    if m > 180.0 {
+        m - 360.0
+    } else {
+        m
+    }
+}
+
+#[test]
+fn gear_with_a_fractional_ratio_stays_continuous_over_three_turns() {
+    for flip in [false, true] {
+        let r = run(&gear_doc(if flip { r#","ratio":1.5,"flip":true"# } else { r#","ratio":1.5"# }));
+        let sign = if flip { 1.0 } else { -1.0 };
+        let degs: Vec<f64> = (0..=36).map(|i| i as f64 * 30.0).collect();
+        let poses: Vec<_> = degs.iter().map(|d| pose(&[("F5", *d)])).collect();
+        let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+        for (d, p) in degs.iter().zip(&ps) {
+            assert!(p.error.is_none(), "{d}: {:?}", p.error);
+            let (a, b) = (ang_y(place_of(p, "F2")), ang_y(place_of(p, "F3")));
+            assert!(near(wrap180(a - d), 0.0, 1e-6), "driver at {d}: {a}");
+            let want = wrap180(sign * d / 1.5);
+            assert!(near(wrap180(b - want), 0.0, 1e-6), "flip {flip}: driver {d} follower {b} want {want}");
+        }
+    }
+}
+
+#[test]
+fn gear_follows_the_same_when_the_poses_come_in_any_order() {
+    let r = run(&gear_doc(r#","ratio":1.5"#));
+    let ps = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F5", 350.0)]), pose(&[("F5", 10.0)]), pose(&[("F5", 190.0)])]).unwrap();
+    for (d, p) in [350.0, 10.0, 190.0].iter().zip(&ps) {
+        let b = ang_y(place_of(p, "F3"));
+        assert!(near(wrap180(b - wrap180(-d / 1.5)), 0.0, 1e-6), "driver {d}: follower {b}");
+    }
+}
+
+fn rack_doc() -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    let b = boxp(40.0, 20.0, 10.0);
+    vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F2", &cyl, r#","dx":0,"dy":0,"dz":0"#),
+        ins("F3", &b, r#","dx":-20,"dy":0,"dz":-30"#),
+        mate("F4", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""),
+        mate("F5", "rackPinion", "F2.S.e1@F2.1", "F2.S.e2@F3.1", r#","radius":5,"dir":[1,0,0]"#),
+    ]
+}
+
+#[test]
+fn rack_moves_on_past_half_a_turn_of_its_pinion() {
+    let r = run(&rack_doc());
+    let degs = [90.0, 170.0, 190.0, 350.0, 450.0, 720.0, -190.0];
+    let poses: Vec<_> = degs.iter().map(|d| pose(&[("F4", *d)])).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    for (d, p) in degs.iter().zip(&ps) {
+        assert!(p.error.is_none(), "{d}: {:?}", p.error);
+        let x = place_of(p, "F3").t[0] + 20.0;
+        let want = 5.0 * d.to_radians();
+        assert!(near(x, want, 1e-6), "pinion at {d}: rack moved {x}, want {want}");
+    }
+}
+
+// ------------------------------------------------------------------------------ `couple`: one driver follows another
+
+fn couple_doc(follower_extra: &str, couples: &[String]) -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    let mut f = vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F4", &cyl, r#","fixed":true,"dx":30"#),
+        ins("F2", &cyl, r#","dx":3,"dy":5,"dz":0"#),
+        ins("F3", &cyl, r#","dx":33,"dy":2,"dz":0"#),
+        mate("F5", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""),
+        mate("F6", "hinge", "F2.S.e1@F3.1", "F2.S.e1@F4.1", follower_extra),
+    ];
+    f.extend(couples.iter().cloned());
+    f
+}
+fn couple(id: &str, leader: &str, follower: &str, extra: &str) -> String {
+    format!(r#"{{"type":"mate","id":"{id}","kind":"couple","leader":"{leader}","follower":"{follower}"{extra}}}"#)
+}
+fn regen_errors(features: &[String]) -> Vec<String> {
+    let text = format!(r#"{{"format":"ck-part","version":1,"features":[{}]}}"#, features.join(","));
+    let part = Part::parse(&text).unwrap();
+    let mut ex = Exec { brep: Brep::new(), labels: Noop };
+    regen::regen(&part, &RegenOpts::default(), &mut ex).errors.iter().map(|e| e.error.describe()).collect()
+}
+
+#[test]
+fn a_couple_moves_the_follower_with_its_leader() {
+    let r = run(&couple_doc("", &[couple("F7", "F5", "F6", r#","ratio":-0.5,"offset":10"#)]));
+    let degs = [0.0, 40.0, 250.0, -90.0];
+    let poses: Vec<_> = degs.iter().map(|d| pose(&[("F5", *d)])).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    for (d, p) in degs.iter().zip(&ps) {
+        assert!(p.error.is_none(), "{d}: {:?}", p.error);
+        assert!(near(wrap180(ang_y(place_of(p, "F2")) - d), 0.0, 1e-6));
+        let want = -0.5 * d + 10.0;
+        assert!(near(wrap180(ang_y(place_of(p, "F3")) - want), 0.0, 1e-6), "leader {d}: follower {} want {want}", ang_y(place_of(p, "F3")));
+    }
+    // driving both is a conflict, named
+    let ps = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F5", 10.0), ("F6", 3.0)])]).unwrap();
+    assert_eq!(ps[0].error.as_ref().map(|e| e.0.as_str()), Some("mateConflict"));
+}
+
+#[test]
+fn a_couple_chains_and_refuses_cycles() {
+    let f = couple_doc("", &[couple("F7", "F5", "F6", ""), couple("F8", "F6", "F5", "")]);
+    let errs = regen_errors(&f);
+    assert!(errs.iter().any(|e| e.contains("cycle")), "{errs:?}");
+    let f = couple_doc("", &[couple("F7", "F5", "F6", ""), couple("F8", "F5", "F6", r#","ratio":2"#)]);
+    assert!(regen_errors(&f).iter().any(|e| e.contains("already follows")));
+    assert!(regen_errors(&couple_doc("", &[couple("F7", "F5", "F5", "")])).iter().any(|e| e.contains("itself")));
+    assert!(!regen_errors(&couple_doc("", &[couple("F7", "F5", "F9", "")])).is_empty());
+}
+
+#[test]
+fn the_followers_range_applies_to_a_couple() {
+    let r = run(&couple_doc(r#","min":-20,"max":20"#, &[couple("F7", "F5", "F6", r#","ratio":0.5"#)]));
+    let ps = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F5", 30.0)]), pose(&[("F5", 60.0)])]).unwrap();
+    assert!(ps[0].error.is_none(), "{:?}", ps[0].error);
+    assert_eq!(ps[1].error.as_ref().map(|e| e.0.as_str()), Some("outOfRange"));
+    assert_eq!(ps[1].error.as_ref().and_then(|e| e.1.as_deref()), Some("F6"));
+    let s = motion::sweep(&r.body, &r.asm, "F5", 0.0, 100.0, &motion::SweepOpts { tol: 0.005, ..motion::SweepOpts::default() }).unwrap();
+    assert!(matches!(&s.stop, motion::StopReason::Limit(h) if h.mate == "F6" && h.bound == "max"), "{:?}", s.stop);
+    assert!(near(s.reached, 40.0, 0.01), "{}", s.reached);
+}

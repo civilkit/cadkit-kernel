@@ -52,6 +52,9 @@ export interface F3dDumpDesign {
   dump: Record<string, unknown> | null;
   reference: { volume: number; min: [number, number, number]; max: [number, number, number]; solids: number } | null;
   referenceError: string | null;
+  /** base64 of each of the document's ASM history blobs (`.smbh`, one per component with bodies). `f3dFeatures` reads the file's
+   * stored bodies from them where an item does not map. */
+  histories?: string[];
 }
 
 export type F3dDumpResult = { designs: F3dDumpDesign[]; errors?: undefined } | { designs?: undefined; errors: F3dImportError[] };
@@ -59,11 +62,13 @@ export type F3dDumpResult = { designs: F3dDumpDesign[]; errors?: undefined } | {
 /** One design of the main kernel's `f3dFeatures` reply. */
 export interface F3dFeatureDesign {
   label: string;
-  /** the ck-part document (`{format:'ck-part', version:1, features, seq}`) */
+  /** the ck-part document (`{format:'ck-part', version:1, features, seq, blobs?}`; `blobs` holds the history blob when a stored body is used) */
   part: Record<string, unknown>;
   mapped: number;
   placeholders: number;
-  items: Array<{ index: number; name: string; type: string; status: 'mapped' | 'placeholder'; features: string[]; note?: string }>;
+  /** the timeline indices of the items replaced by the file's stored bodies (an `importBody` of format `f3d` after their placeholder) */
+  stored: number[];
+  items: Array<{ index: number; name: string; type: string; status: 'mapped' | 'placeholder' | 'stored'; features: string[]; note?: string }>;
   notes: Array<{ item: number | null; text: string }>;
   /**
    * the regenerate-and-compare verdict of the main kernel against the import's `reference` (volume within 2e-3 relative, box sides

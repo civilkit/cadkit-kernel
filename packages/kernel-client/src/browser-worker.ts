@@ -19,7 +19,9 @@ self.onmessage = async (ev: MessageEvent<HostRequest>) => {
     return;
   }
   if (!host) return post({ kind: 'done', id: m.id, reply: { ok: false, trap: 'worker has no instance' } });
-  const reply = host.call(m.body);
+  // progress events of this call go out while it runs, tagged with its id
+  const id = m.id;
+  const reply = host.call(m.body, { onProgress: (progress) => post({ kind: 'progress', id, progress }) });
   // the reply's bulk arrays (display mesh) are handed over, not copied: a regen reply carries several MB of them
-  (self as unknown as Worker).postMessage({ kind: 'done', id: m.id, reply } satisfies HostResponse, transferList(reply));
+  (self as unknown as Worker).postMessage({ kind: 'done', id, reply } satisfies HostResponse, transferList(reply));
 };

@@ -16,6 +16,17 @@ use ck_topo::body::{EdgeId, FaceId};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
+thread_local! {
+    static LISTED_DEPTH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether an extrude's ends may be placed by the depth the file lists where its faces do not show them (returns the
+/// previous setting). The reading from the file's states (`staged.rs`) switches it off for a step whose body the listed
+/// depth does not give: the faces of the feature's own state then bound it.
+pub fn listed_depth(on: bool) -> bool {
+    LISTED_DEPTH.with(|x| x.replace(on))
+}
+
 type P2 = (f64, f64);
 
 #[derive(Debug, Clone)]
@@ -369,6 +380,29 @@ pub fn cap_outline_later(m: &Model, cap: FaceId, sides: &HashSet<FaceId>, later:
         out.push(Loop2 { segs });
     }
     Ok(out)
+}
+
+/// The loops of a cap face whose whole rim borders `sides`, whatever the rest of its rim borders: on a cap piece a
+/// later cut split off the cap (a groove round a pocket), the pocket's own loop is part of the profile even though
+/// the piece's outer rim is the cut's.
+pub fn cap_side_loops(m: &Model, cap: FaceId, sides: &HashSet<FaceId>, fr: &Fr) -> Vec<Loop2> {
+    let b = m.b;
+    let mut out = vec![];
+    'loops: for &l in &b.face(cap).loops {
+        let mut segs = vec![];
+        for &c in &b.lp(l).coedges {
+            let e = b.coedge(c).edge;
+            let Some(other) = m.across(e, cap).filter(|o| sides.contains(o)) else { continue 'loops };
+            let Ok(s) = coedge_seg(m, c, fr) else { continue 'loops };
+            segs.push((s, vec![other]));
+        }
+        if segs.is_empty() {
+            continue;
+        }
+        merge_segs(&mut segs);
+        out.push(Loop2 { segs });
+    }
+    out
 }
 
 /// An arc made by a later round (a fillet the cap's rim runs along) that lies between two arcs of later rounds
@@ -1115,7 +1149,24 @@ pub fn side_chain(cx: &Cx, sides: &[FaceId], fr: &Fr, span: (f64, f64), cut: boo
 /// through material: new straight groups join the two sides, linked at the corners.
 #[allow(clippy::too_many_arguments)]
 fn apply_open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), ends: &[(usize, P2)], dirs: &[Option<P2>], (i, j): (usize, usize), (ei, ej): (P2, P2), groups: &mut Vec<(Trace, Vec<FaceId>)>, length: &mut Vec<f64>, links: &mut Vec<(usize, usize, P2)>, taken: &mut [bool]) {
-    let Some(mut path) = open_closure(cx, fr, span, (ei, dirs[i]), (ej, dirs[j])) else { return };
+    let own = groups[ends[i].0].1.first().or(groups[ends[j].0].1.first()).copied();
+    // the corners of the sides between the two ends, from the first end's side to the second's (straight sides only)
+    let chain: Option<Vec<P2>> = (|| {
+        let (mut cur, last) = (ends[i].0, ends[j].0);
+        let mut used = vec![false; links.len()];
+        let mut pts = vec![];
+        while cur != last {
+            if !matches!(groups[cur].0, Trace::Line { .. }) {
+                return None;
+            }
+            let li = (0..links.len()).find(|&li| !used[li] && (links[li].0 == cur || links[li].1 == cur))?;
+            used[li] = true;
+            pts.push(links[li].2);
+            cur = if links[li].0 == cur { links[li].1 } else { links[li].0 };
+        }
+        matches!(groups[last].0, Trace::Line { .. }).then_some(pts)
+    })();
+    let Some(mut path) = open_closure(cx, fr, span, (ei, dirs[i]), (ej, dirs[j]), own, chain.as_deref()) else { return };
     // (an arc side ends at its end: the closing leaves it along the tangent from there, as a line of its own)
     if matches!(groups[ends[i].0].0, Trace::Circle { .. }) {
         path.insert(0, ei);
@@ -1146,7 +1197,7 @@ fn apply_open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), ends: &[(usize, P2)], 
 /// each side reaches, and the outline's corners between them the short way round, when the straight line between the
 /// ends runs through material of the earlier features. The points run from the first end's side to the second's:
 /// `[reach 1, corners.., reach 2]` without the ends themselves; `None` when the line is safe or a side runs nowhere.
-fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), (e2, d2): (P2, Option<P2>)) -> Option<Vec<P2>> {
+fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), (e2, d2): (P2, Option<P2>), own: Option<FaceId>, chain: Option<&[P2]>) -> Option<Vec<P2>> {
     use ck_ops::contain::{Containment, Loc};
     let (d1, d2) = (d1?, d2?);
     let prior = prior_body(cx)?;
@@ -1157,10 +1208,14 @@ fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), 
     if !through {
         return None;
     }
+    // in a file that keeps several bodies the cut acts on the body its sides are on alone (`body_scope`): that body's
+    // outline and material count, and the closing may go either way round it
+    let scoped: Option<ck_topo::body::Body> = own.filter(|_| cx.m.b.lump_ids().count() > 1).map(|g| ck_ops::interference::extract_lump(cx.m.b, cx.m.b.face_lump(g)));
+    let fb: &ck_topo::body::Body = scoped.as_ref().unwrap_or(cx.m.b);
     // the body's outline in the sketch plane
     let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-    for v in cx.m.b.vertex_ids() {
-        let q = fr.xy(cx.m.b.vertex(v).p);
+    for v in fb.vertex_ids() {
+        let q = fr.xy(fb.vertex(v).p);
         u0 = u0.min(q.0);
         u1 = u1.max(q.0);
         v0 = v0.min(q.1);
@@ -1201,25 +1256,32 @@ fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), 
     let corners = [(0.0, (u0, v0)), (w, (u1, v0)), (w + h, (u1, v1)), (2.0 * w + h, (u0, v1))];
     let (s1, s2) = (s_of(p1), s_of(p2));
     let ccw = (s2 - s1).rem_euclid(big);
-    let mut path = vec![p1];
-    if ccw <= big / 2.0 {
-        let mut cs: Vec<(f64, P2)> = corners.iter().map(|&(s, c)| ((s - s1).rem_euclid(big), c)).filter(|&(r, _)| r > tol && r < ccw - tol).collect();
-        cs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        path.extend(cs.into_iter().map(|c| c.1));
-    } else {
-        let cw = big - ccw;
-        let mut cs: Vec<(f64, P2)> = corners.iter().map(|&(s, c)| ((s1 - s).rem_euclid(big), c)).filter(|&(r, _)| r > tol && r < cw - tol).collect();
-        cs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        path.extend(cs.into_iter().map(|c| c.1));
-    }
-    path.push(p2);
-    // the stretch the open closing adds to the straight one (between the line and the way round) must hold no material of
-    // the final body: a pocket's opening has the body's material on its far side, and there the line is the closing
-    {
+    let fc = Containment::new(fb, TOL);
+    // the short way round first; the long way only for a cut on one body of several
+    let ways: &[bool] = if scoped.is_some() && chain.is_some() { &[true, false] } else { &[true] };
+    for &short in ways {
+        let mut path = vec![p1];
+        if (ccw <= big / 2.0) == short {
+            let mut cs: Vec<(f64, P2)> = corners.iter().map(|&(s, c)| ((s - s1).rem_euclid(big), c)).filter(|&(r, _)| r > tol && r < ccw - tol).collect();
+            cs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            path.extend(cs.into_iter().map(|c| c.1));
+        } else {
+            let cw = big - ccw;
+            let mut cs: Vec<(f64, P2)> = corners.iter().map(|&(s, c)| ((s1 - s).rem_euclid(big), c)).filter(|&(r, _)| r > tol && r < cw - tol).collect();
+            cs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            path.extend(cs.into_iter().map(|c| c.1));
+        }
+        path.push(p2);
+        // the stretch the open closing adds to the straight one (between the line and the way round) must hold no material
+        // of the final body: a pocket's opening has the body's material on its far side, and there the line is the closing
+        // (the long way round leaves the straight line out of the profile: the whole profile, the sides and the way
+        // round, must hold none)
         let mut poly: Vec<P2> = vec![e1];
         poly.extend(path.iter().copied());
         poly.push(e2);
-        let fc = Containment::new(cx.m.b, TOL);
+        if let (false, Some(c)) = (short, chain) {
+            poly.extend(c.iter().rev().copied());
+        }
         let lv: Vec<f64> = [0.02, 0.15, 0.5, 0.85, 0.98].iter().map(|f| span.0 + f * (span.1 - span.0)).collect();
         const N: usize = 24;
         let (mut a0, mut a1, mut b0, mut b1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
@@ -1229,7 +1291,8 @@ fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), 
             b0 = b0.min(q.1);
             b1 = b1.max(q.1);
         }
-        for i in 0..N {
+        let mut clear = true;
+        'grid: for i in 0..N {
             for j in 0..N {
                 let q = (a0 + (a1 - a0) * (i as f64 + 0.5) / N as f64, b0 + (b1 - b0) * (j as f64 + 0.5) / N as f64);
                 let mut inside = false;
@@ -1240,14 +1303,38 @@ fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), 
                     }
                 }
                 // (with faces read at the place they had before a move: the body has material there the move added)
-                if inside && cx.shift.is_empty() && lv.iter().any(|&t| fc.classify_point(at(q, t), TOL) == Loc::In) {
-                    return None;
+                // (one point of the grid taken for material ends the open closing, so a point is material only when rays
+                // of other directions agree: `in_body`)
+                if inside && cx.shift.is_empty() && lv.iter().any(|&t| in_body(&fc, fb, at(q, t))) {
+                    clear = false;
+                    break 'grid;
                 }
             }
         }
+        if clear {
+            // the last point is the second side's reach: the caller's closing runs on to the second end from it
+            return Some(path);
+        }
     }
-    // the last point is the second side's reach: the caller's closing runs on to the second end from it
-    Some(path)
+    None
+}
+
+/// Whether `q` is inside body `b`: by the ray count of `c`, and by the counts along two more rays of other directions
+/// (a ray with a tangent hit has no say). The first count alone takes a point just outside a rim for material now and
+/// then, and one such point decides a closing.
+fn in_body(c: &ck_ops::contain::Containment, b: &ck_topo::body::Body, q: Vec3) -> bool {
+    if c.classify_point(q, TOL) != ck_ops::contain::Loc::In {
+        return false;
+    }
+    let (lo, hi) = b.bbox();
+    let far = 2.0 * (hi - lo).len() + 1.0;
+    for d in [Vec3::new(0.36, 0.48, 0.8), Vec3::new(-0.6, 0.64, -0.48)] {
+        let hits = c.ray_hits(q, d, far, TOL);
+        if !hits.iter().any(|h| h.tangent) && hits.len() % 2 == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The body the features rebuilt so far make (the material before this feature).
@@ -1869,10 +1956,16 @@ fn slab_cuts(cx: &mut Cx, faces: &[FaceId]) -> Option<Result<String, String>> {
     let prior = prior_body(cx)?;
     let fc = Containment::new(m.b, TOL);
     for (nz, level, fs) in &groups {
-        let top = prior.vertex_ids().map(|v| prior.vertex(v).p.dot(*nz)).fold(f64::NEG_INFINITY, f64::max);
+        // how far the earlier body reaches above the floor: by its box, not by its vertices (a round body has vertices on its
+        // seams only: a ring slit by a cut has none beyond the slit, and the far side of the slit was then never looked at)
+        let (lo, hi) = prior.bbox();
+        let top = (0..8).map(|c| Vec3::new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }).dot(*nz)).fold(f64::NEG_INFINITY, f64::max);
         if !(top > level + TOL * (1.0 + level.abs())) {
             return None;
         }
+        // (and up to its highest vertex, as before: the nearer range sampled as finely as it was)
+        let vtop = prior.vertex_ids().map(|v| prior.vertex(v).p.dot(*nz)).fold(f64::NEG_INFINITY, f64::max);
+        let tops: Vec<f64> = if vtop > level + TOL * (1.0 + level.abs()) && vtop < top - TOL { vec![vtop, top] } else { vec![top] };
         let a = [Vec3::X, Vec3::Y, Vec3::Z];
         let k = (0..3).min_by(|&i, &j| comp(*nz, i).abs().total_cmp(&comp(*nz, j).abs())).unwrap();
         let u = (a[k] - *nz * a[k].dot(*nz)).normalize();
@@ -1889,10 +1982,12 @@ fn slab_cuts(cx: &mut Cx, faces: &[FaceId]) -> Option<Result<String, String>> {
             for i in 0..N {
                 for j in 0..N {
                     let (s, t) = (a0 + (a1 - a0) * (i as f64 + 0.5) / N as f64, b0 + (b1 - b0) * (j as f64 + 0.5) / N as f64);
-                    for h in [0.02, 0.25, 0.5, 0.75, 0.98] {
-                        let p = u * s + v * t + *nz * (level + h * (top - level));
-                        if fc.classify_point(p, TOL) == Loc::In {
-                            return None;
+                    for &top in &tops {
+                        for h in [0.02, 0.25, 0.5, 0.75, 0.98] {
+                            let p = u * s + v * t + *nz * (level + h * (top - level));
+                            if fc.classify_point(p, TOL) == Loc::In {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -1908,6 +2003,43 @@ fn slab_cuts(cx: &mut Cx, faces: &[FaceId]) -> Option<Result<String, String>> {
         }
     }
     Some(Ok(format!("{} planes of floors that touch nowhere, one slab each: {}", groups.len(), notes.join("; "))))
+}
+
+/// The direction of a cut whose faces are walls on parallel planes: the one direction, in those planes, that every
+/// plane or cylinder the walls end on is normal to or runs along. `None` when the faces are not such walls or their
+/// neighbours give no direction, or more than one.
+fn wall_dir(m: &Model, faces: &[FaceId]) -> Option<Vec3> {
+    let mut n0: Option<Vec3> = None;
+    for &g in faces {
+        let Kind::Plane { n, .. } = m.kind(g) else { return None };
+        match n0 {
+            None => n0 = Some(*n),
+            Some(k) if k.dot(*n).abs() > 1.0 - 1e-9 => {}
+            Some(_) => return None,
+        }
+    }
+    let n0 = n0?;
+    let mut dirs: Vec<Vec3> = vec![];
+    for &g in faces {
+        for e in m.edges(g) {
+            let Some(h) = m.across(e, g).filter(|h| !faces.contains(h)) else { continue };
+            let d = match m.kind(h) {
+                Kind::Plane { n, .. } => *n,
+                Kind::Cyl { a, .. } => *a,
+                _ => return None,
+            };
+            if d.dot(n0).abs() > 1e-6 {
+                return None;
+            }
+            if !dirs.iter().any(|x| x.dot(d).abs() > 1.0 - 1e-6) {
+                dirs.push(d);
+            }
+        }
+    }
+    match dirs[..] {
+        [d] => Some(d),
+        _ => None,
+    }
 }
 
 /// Read an extrude back from its faces and emit plane, sketch and extrude.
@@ -2119,7 +2251,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     let own_extent = |d: Vec3| -> Option<(f64, f64)> { if own_faces.is_empty() || own_faces.len() == faces.len() { None } else { Some(extent_in(&own_faces, d)) } };
     // the direction: the file's cap tags decide (kind 40 = end cap), then the extent that equals the listed depth,
     // then the most caps
-    let d1 = crate::dim(cx, f, "D1");
+    let d1 = crate::dim(cx, f, "D1").filter(|_| LISTED_DEPTH.with(|x| x.get()));
     if cut {
         if let Some(r) = slab_cuts(cx, faces) {
             return r;
@@ -2136,12 +2268,17 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
                 return r;
             }
         }
-        match if cut { None } else { plate_caps(cx, faces, d1) } {
-            Some((nrm, far)) => {
+        // a cut that left walls only, all on parallel planes (a slit: its two walls face each other): the planes say what
+        // the cut runs across, not along. It runs along the one direction that the faces the walls end on share (the
+        // normal of a plane, the axis of a cylinder) and that lies in the walls
+        let slit = if cut { wall_dir(m, faces) } else { None };
+        match (slit, if cut { None } else { plate_caps(cx, faces, d1) }) {
+            (Some(d), _) => cands.push((d, vec![], faces.to_vec())),
+            (None, Some((nrm, far))) => {
                 cands.push((nrm, faces.to_vec(), vec![]));
                 plate = Some(far);
             }
-            None => return Err("no side faces".into()),
+            (None, None) => return Err("no side faces".into()),
         }
     }
     let score = |c: &(Vec3, Vec<FaceId>, Vec<FaceId>)| {
@@ -2524,7 +2661,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     let sk_origin = sketch.as_ref().ok().and_then(|b| b.origin_mm());
     let mut true_sk: Option<crate::sketch_profile::Built> = None;
     let loops = match (loops, sketch) {
-        (Some((l, src)), Ok(b)) => {
+        (Some((l, src)), Ok(mut b)) => {
             let same = crate::sketch_profile::same_profile(&l, &b.loops);
             crate::sketch_profile::STATS.with(|s| s.borrow_mut()[if same { 0 } else { 1 }] += 1);
             // (one piece for one piece: a side of the faces that is several pieces of the sketch is named after one of them, and the rebuilt body's faces would not be the file's)
@@ -2533,6 +2670,12 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
                 eprintln!("SKETCH_DEBUG used? {}: same outline {same}, one piece for one piece {one_to_one} (faces {} pieces, sketch {})", b.name(), l.iter().map(|x| x.segs.len()).sum::<usize>(), b.loops.iter().map(|x| x.segs.len()).sum::<usize>());
             }
             if same && one_to_one && crate::sketch_profile::preferred() {
+                true_sk = Some(b);
+            } else if !same && crate::sketch_profile::preferred() && crate::sketch_profile::takes_wider() && crate::sketch_profile::explains(&l, &b.loops) {
+                // the file's sketch runs past the stock (or into material already there) and the body clipped it: the history
+                // carries the sketch, the faces keep the names of its pieces
+                b.wider = true;
+                crate::sketch_profile::WIDER_TAKEN.with(|c| c.set(c.get() + 1));
                 true_sk = Some(b);
             }
             Some((l, src))
@@ -2556,7 +2699,18 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
             l
         }
     };
-    let Some((loops, source)) = loops else { return Err(format!("no profile ({})", why.join("; "))) };
+    let Some((mut loops, source)) = loops else { return Err(format!("no profile ({})", why.join("; "))) };
+    // a cut that took what lies outside its profile (SolidWorks' "flip side to cut": a hexagon cut round a turned head):
+    // every wall faces away from the region the loops bound. The kit's cut takes the inside of its profile, so the
+    // profile gets an outer rectangle past the material there is before the cut, and the loops are its holes
+    let mut outside = false;
+    if cut {
+        if let Some(rect) = cut_outside(cx, &loops, &fr, span) {
+            loops.push(rect);
+            true_sk = None;
+            outside = true;
+        }
+    }
     // a cut without caps that reaches the body's extent is a through cut
     let through = cut && caps.is_empty() && {
         let (mut bmin, mut bmax) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -2606,40 +2760,15 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     name_flush(cx, &pieces, &fr, span, &eid);
     let eid2 = cx.tree.ids.next();
     debug_assert_eq!(eid, eid2);
-    // a boss whose cap lies against an earlier feature's face (the same plane, facing the other way, a point of the
-    // cap on it) and stayed a face of the file: the file keeps the two as separate bodies (merge result off)
-    let separate = !cut && {
-        let own: Vec<FaceId> = c0.iter().chain(c1.iter()).copied().collect();
-        own.iter().any(|&cap| {
-            let Kind::Plane { n: nc, d: dc } = m.kind(cap).clone() else { return false };
-            let pc = face_points(m, cap);
-            m.faces.iter().any(|&h| {
-                h != cap
-                    && cx.tags.get(h.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 < f.id))
-                    && matches!(m.kind(h), Kind::Plane { n, d } if (*n + nc).len() < 1e-7 && (d + dc).abs() < 1e-6 * (1.0 + dc.abs()))
-                    && pc.iter().any(|&p| !matches!(ck_ops::boolean::classify::point_in_face(m.b, h, p, 1e-6), ck_ops::boolean::classify::Where::Out))
-            })
-        })
-    };
+    let caps: Vec<FaceId> = c0.iter().chain(c1.iter()).copied().collect();
+    let (separate, target) = body_scope(cx, f, &sides, &caps, cut);
     let mut o = Obj::new().put("type", "extrude").put("id", eid.as_str()).put("op", if cut { "cut" } else if separate { "newBody" } else { "add" }).put("sketch", sid.as_str());
     o = if through { o.put("end", "through") } else { o.put("end", "blind").put("depth", n(depth)) };
     if flip {
         o = o.put("flip", true);
     }
-    // the file keeps several bodies and this feature's faces are all on one of them: the add or cut acts on that body
-    // alone (a boolean with the whole body would sew the bodies that touch each other into one)
-    if !separate && m.b.lump_ids().count() > 1 {
-        let mut lumps: Vec<_> = sides.iter().chain(c0.iter()).chain(c1.iter()).map(|&g| m.b.face_lump(g)).collect();
-        lumps.dedup();
-        if let [l] = lumps[..] {
-            // (the face of the earliest feature of the body: the least likely to be consumed by what comes between)
-            let mut cand: Vec<(i64, FaceId)> = m.faces.iter().copied().filter(|&g| m.b.face_lump(g) == l).filter_map(|g| cx.tags.get(g.idx()).filter(|v| !v.is_empty() && v.iter().all(|t| t.0 < f.id)).map(|v| (v.iter().map(|t| t.0).max().unwrap_or(0), g))).collect();
-            cand.sort_by_key(|c| c.0);
-            let anchor = cand.iter().find_map(|&(_, g)| cx.lookup(g));
-            if let Some(n) = anchor {
-                o = o.put("target", n.as_str());
-            }
-        }
+    if let Some(n) = target {
+        o = o.put("target", n.as_str());
     }
     cx.tree.push(o.build());
     // sides the profile did not touch (a cap outline names only the sides at its rim) still belong to this extrude:
@@ -2656,7 +2785,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     }
     let nseg: usize = loops.iter().map(|l| l.segs.len()).sum();
     let tnote = match &true_sk {
-        Some(b) => format!("; the file's sketch {}{}", b.name(), if b.matched { " (frame matched to the faces' profile)" } else { "" }),
+        Some(b) => format!("; the file's sketch {}{}{}", b.name(), if b.matched { " (frame matched to the faces' profile)" } else { "" }, if b.wider { " (wider than the faces' profile: the body clips it)" } else if b.chosen { " (the contours the faces show; its other curves as construction)" } else { "" }),
         None => String::new(),
     };
     // the end condition the file stores, and where its sketch plane lies on the span the rebuilt feature covers
@@ -2681,5 +2810,109 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
         }
         None => String::new(),
     };
-    Ok(format!("{}; {} loop(s), {} segment(s) from the {}{}{}", dim_note(cx, f, "D1", "depth", depth), loops.len(), nseg, source, if through { "; through" } else { "" }, if extended { "; sides extended by later features" } else { "" }) + if from_d1 { "; far end from the listed depth" } else { "" } + &tnote + &file_end)
+    let onote = if outside { "; the cut takes the outside of the profile (flip side to cut): an outer rectangle past the material was added" } else { "" };
+    Ok(format!("{}; {} loop(s), {} segment(s) from the {}{}{}", dim_note(cx, f, "D1", "depth", depth), loops.len(), nseg, source, if through { "; through" } else { "" }, if extended { "; sides extended by later features" } else { "" }) + if from_d1 { "; far end from the listed depth" } else { "" } + onote + &tnote + &file_end)
+}
+
+/// The outer rectangle of a cut that took the outside of its profile: `Some` when every piece of `loops` is a wall (a
+/// plane or cylinder face of the cut) whose outward normal points out of the region the loops bound, so that the removed
+/// material lies outside them, and the walls start where that material starts: just before the mouth (the sketch plane,
+/// `span` the cut's stretch from it) there is none next to a wall, else a later feature trimmed the walls and the cut's
+/// start is not known from them. The rectangle lies past the body there is before the cut, in the sketch frame `fr`.
+fn cut_outside(cx: &Cx, loops: &[Loop2], fr: &Fr, span: (f64, f64)) -> Option<Loop2> {
+    let m = cx.m;
+    let pts: Vec<P2> = loops.iter().flat_map(|l| l.segs.iter()).flat_map(|(s, _)| match s {
+        Seg2::Line { a, b } | Seg2::Arc { a, b, .. } => vec![*a, *b],
+        Seg2::Circle { c, r } => vec![(c.0 - r, c.1 - r), (c.0 + r, c.1 + r)],
+        _ => vec![],
+    }).collect();
+    let size = pts.iter().map(|q| q.0.abs().max(q.1.abs())).fold(0.0, f64::max);
+    let eps = 1e-4 * (1.0 + size);
+    let prior = prior_body(cx)?;
+    let pc = ck_ops::contain::Containment::new(&prior, TOL);
+    // (a little before the mouth, on the side away from the cut)
+    let before = -(span.0 + span.1).signum() * 1e-3 * (1.0 + (span.1 - span.0));
+    let mut walls = 0usize;
+    for (seg, faces) in loops.iter().flat_map(|l| l.segs.iter()) {
+        // (every piece is a wall of the cut: a loop closed with a piece the faces did not give has no certain inside)
+        let &g = faces.first()?;
+        if !matches!(m.kind(g), Kind::Plane { .. } | Kind::Cyl { .. }) {
+            return None;
+        }
+        let mid = crate::sketch_profile::mid_probe(seg);
+        let (u, v, _) = m.b.face(g).surface.closest_point(fr.o + fr.x * mid.0 + fr.y * mid.1);
+        let n3 = m.b.outward_normal(g, u, v);
+        let n2 = (n3.dot(fr.x), n3.dot(fr.y));
+        let l = n2.0.hypot(n2.1);
+        if l < 0.5 {
+            return None;
+        }
+        let at = |sg: f64| crate::sketch_profile::inside(loops, (mid.0 + sg * eps * n2.0 / l, mid.1 + sg * eps * n2.1 / l));
+        if at(1.0) != Some(false) || at(-1.0) != Some(true) {
+            return None;
+        }
+        let out = (mid.0 + 10.0 * eps * n2.0 / l, mid.1 + 10.0 * eps * n2.1 / l);
+        if pc.classify_point(fr.o + fr.x * out.0 + fr.y * out.1 + fr.z * before, TOL) == ck_ops::contain::Loc::In {
+            return None;
+        }
+        walls += 1;
+    }
+    if walls == 0 {
+        return None;
+    }
+    // past the material before the cut and past the loops
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    let (lo, hi) = prior.bbox();
+    let corners = (0..8).map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }));
+    for q in corners.map(|p| fr.xy(p)).chain(pts.iter().copied()) {
+        x0 = x0.min(q.0);
+        x1 = x1.max(q.0);
+        y0 = y0.min(q.1);
+        y1 = y1.max(q.1);
+    }
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let pad = 0.1 * (x1 - x0).max(y1 - y0) + 1.0;
+    let c = [(x0 - pad, y0 - pad), (x1 + pad, y0 - pad), (x1 + pad, y1 + pad), (x0 - pad, y1 + pad)];
+    Some(Loop2 { segs: (0..4).map(|i| (Seg2::Line { a: c[i], b: c[(i + 1) % 4] }, vec![])).collect() })
+}
+
+/// The body an extrude of `f` (its `sides` and `caps` on the file's solid) acts on: whether a boss stays a body of its
+/// own (merge result off), else, in a file that keeps several bodies, the name of a face of the one body the add or cut
+/// acts on.
+///
+/// A boss is a body of its own when its faces are a whole body of the file's solid, or when a cap of it lies against an
+/// earlier feature's face (the same plane, facing the other way, a point of the cap on it) and stayed a face of the file.
+pub(crate) fn body_scope(cx: &Cx, f: &SwFeature, sides: &[FaceId], caps: &[FaceId], cut: bool) -> (bool, Option<String>) {
+    let m = cx.m;
+    let many = m.b.lump_ids().count() > 1;
+    let mut lumps: Vec<_> = sides.iter().chain(caps.iter()).map(|&g| m.b.face_lump(g)).collect();
+    lumps.dedup();
+    let own_body = many
+        && matches!(lumps[..], [l] if m.faces.iter().copied().filter(|&g| m.b.face_lump(g) == l).all(|g| cx.tags.get(g.idx()).is_some_and(|v| v.iter().any(|t| t.0 == f.id))));
+    let separate = !cut
+        && (own_body
+            || caps.iter().any(|&cap| {
+                let Kind::Plane { n: nc, d: dc } = m.kind(cap).clone() else { return false };
+                let pc = face_points(m, cap);
+                m.faces.iter().any(|&h| {
+                    h != cap
+                        && cx.tags.get(h.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 < f.id))
+                        && matches!(m.kind(h), Kind::Plane { n, d } if (*n + nc).len() < 1e-7 && (d + dc).abs() < 1e-6 * (1.0 + dc.abs()))
+                        && pc.iter().any(|&p| !matches!(ck_ops::boolean::classify::point_in_face(m.b, h, p, 1e-6), ck_ops::boolean::classify::Where::Out))
+                })
+            }));
+    // the file keeps several bodies and this feature's faces are all on one of them: the add or cut acts on that body
+    // alone (a boolean with the whole body would sew the bodies that touch each other into one)
+    let mut target = None;
+    if !separate && many {
+        if let [l] = lumps[..] {
+            // (the face of the earliest feature of the body: the least likely to be consumed by what comes between)
+            let mut cand: Vec<(i64, FaceId)> = m.faces.iter().copied().filter(|&g| m.b.face_lump(g) == l).filter_map(|g| cx.tags.get(g.idx()).filter(|v| !v.is_empty() && v.iter().all(|t| t.0 != f.id)).map(|v| (v.iter().map(|t| t.0).max().unwrap_or(0), g))).collect();
+            cand.sort_by_key(|c| c.0);
+            target = cand.iter().find_map(|&(_, g)| cx.lookup(g));
+        }
+    }
+    (separate, target)
 }

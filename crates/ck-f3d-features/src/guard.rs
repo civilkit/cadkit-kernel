@@ -93,21 +93,63 @@ pub fn measure_import(bytes: &[u8]) -> Result<Measure, String> {
 /// `.f3z` package are each read on their own (a package's designs are separate documents with body blobs of their own), so a
 /// package design is compared with its own body; any other file is one document.
 pub fn measure_documents(bytes: &[u8]) -> Vec<Result<Measure, String>> {
+    match documents(bytes) {
+        Ok(docs) => docs.iter().map(|d| measure_import(d)).collect(),
+        Err(e) => vec![Err(e)],
+    }
+}
+
+/// The documents of a file in the order `ck_f3d_design::decode_bytes` gives the designs: each `.f3d` of an `.f3z` package,
+/// else the file itself.
+pub fn documents(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if bytes.starts_with(b"PK")
         && let Ok(archive) = ck_asm::zip::Archive::new(bytes)
     {
         let docs: Vec<&ck_asm::zip::Entry> = archive.entries().iter().filter(|e| e.name.to_lowercase().ends_with(".f3d")).collect();
         if !docs.is_empty() {
-            return docs
-                .into_iter()
-                .map(|e| match archive.read(e) {
-                    Ok(doc) => measure_import(&doc),
-                    Err(err) => Err(err.to_string()),
-                })
-                .collect();
+            return docs.into_iter().map(|e| archive.read(e).map_err(|err| err.to_string())).collect();
         }
     }
-    vec![measure_import(bytes)]
+    Ok(vec![bytes.to_vec()])
+}
+
+/// The volume and box of the valid solids of a design's history blob (`.smbh` bytes) right after its history state `n`;
+/// `None` when the state has no closed solid or a body that does not build whole.
+pub fn measure_state(smbh: &[u8], n: i64) -> Option<Measure> {
+    std::panic::catch_unwind(|| {
+        let blob = ck_asm::container::Blob { entry: "design.smbh".into(), guid: String::new(), history: true, data: smbh.to_vec() };
+        let imp = ck_asm::import::import_blobs(&[blob], &ck_asm::import::ImportOptions { state: Some(n), ..Default::default() }).ok()?;
+        if imp.bodies.iter().any(|b| b.faces_built < b.faces_total || b.error.is_some()) {
+            return None;
+        }
+        let m = measure(&imp.sort().solid);
+        (m.solids > 0).then_some(m)
+    })
+    .ok()
+    .flatten()
+}
+
+/// How many valid solids a history blob (`.smbh` bytes) has right after its state `n` (as `importBody` of format `f3d`
+/// brings in and names them); `None` when the state cannot be read.
+pub fn state_solids(smbh: &[u8], n: i64) -> Option<usize> {
+    std::panic::catch_unwind(|| {
+        let blob = ck_asm::container::Blob { entry: "design.smbh".into(), guid: String::new(), history: true, data: smbh.to_vec() };
+        let imp = ck_asm::import::import_blobs(&[blob], &ck_asm::import::ImportOptions { state: Some(n), ..Default::default() }).ok()?;
+        Some(imp.sort().solid.lump_ids().count())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Whether a history blob (`.smbh` bytes) has any face built right after its state `n` (solid or surface: what `importBody`
+/// of format `f3d` needs to bring something in).
+pub fn state_has_faces(smbh: &[u8], n: i64) -> bool {
+    std::panic::catch_unwind(|| {
+        let blob = ck_asm::container::Blob { entry: "design.smbh".into(), guid: String::new(), history: true, data: smbh.to_vec() };
+        ck_asm::import::import_blobs(&[blob], &ck_asm::import::ImportOptions { state: Some(n), ..Default::default() })
+            .is_ok_and(|imp| imp.bodies.iter().any(|b| b.faces_built > 0))
+    })
+    .unwrap_or(false)
 }
 
 fn measure(body: &Body) -> Measure {
@@ -128,29 +170,106 @@ impl FeatureExec for Exec {
     fn exec(&mut self, s: &mut regen::RegenState, f: &ck_model::Feature) -> Result<(), regen::FeatureError> {
         self.0.exec(s, f)
     }
+    fn save(&self, prev: Option<&ck_model::features::BrepSnap>) -> Option<ck_model::features::BrepSnap> {
+        Some(self.0.save(prev))
+    }
+    fn load(&mut self, snap: &ck_model::features::BrepSnap) {
+        self.0.load(snap)
+    }
+}
+
+/// Kernel states of the last regeneration, so the next one of the same part with features added at the end (what the mapping
+/// does item after item), or with the same first features (the next round of the checked mapping), runs only the features
+/// after the longest saved prefix: the part without its features, each feature's JSON, and the kernel's state after some of
+/// them (every `n / 16`-th and the last).
+struct Cached {
+    head: String,
+    keys: Vec<String>,
+    /// (feature index, Brep snapshot, regen result, axes) after that feature
+    at: Vec<(usize, ck_model::features::BrepSnap, regen::RegenResult, Vec<(String, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))>)>,
+}
+
+thread_local! {
+    static LAST: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Capture {
+    from: usize,
+    every: usize,
+    last: usize,
+    at: Vec<(usize, ck_model::features::BrepSnap, regen::RegenResult, Vec<(String, (ck_core::linalg::Vec3, ck_core::linalg::Vec3))>)>,
+}
+
+impl regen::Checkpoint for Capture {
+    fn after(&mut self, index: usize, _ran: bool, state: &regen::RegenState, exec: &mut dyn FeatureExec) {
+        if index == self.last || (index >= self.from && (index + 1) % self.every == 0) {
+            if let Some(s) = exec.save(None) {
+                self.at.push((index, s, state.result.clone(), state.axes.clone()));
+            }
+        }
+    }
+}
+
+/// Regenerates a part document (JSON) with the kernel, resuming from the longest saved state of the last regeneration whose
+/// features begin this one's (same part otherwise): the result and the body it ends with.
+fn regen_cached(part: &Value) -> Result<(regen::RegenResult, Brep), String> {
+    let features = part.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+    let keys: Vec<String> = features.iter().map(|f| serde_json::to_string(f).unwrap_or_default()).collect();
+    let mut rest = part.clone();
+    if let Some(o) = rest.as_object_mut() {
+        o.remove("features");
+    }
+    let head = serde_json::to_string(&rest).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string(part).map_err(|e| e.to_string())?;
+    let parsed = Part::parse(&text).map_err(|e| format!("the part does not parse: {e:?}"))?;
+    let mut ex = Exec(Brep::new());
+    let n = keys.len();
+    // the saved states that still hold: those within the common prefix
+    let mut kept = Vec::new();
+    let resume = LAST.with(|c| {
+        let mut c = c.borrow_mut();
+        let c = c.as_mut()?;
+        if c.head != head {
+            return None;
+        }
+        let common = c.keys.iter().zip(&keys).take_while(|(a, b)| a == b).count();
+        c.at.retain(|(i, ..)| *i < common);
+        kept = std::mem::take(&mut c.at);
+        let (i, snap, result, axes) = kept.last()?;
+        ex.0.load(snap);
+        Some(regen::Resume { next: i + 1, result: result.clone(), axes: axes.clone() })
+    });
+    let start = resume.as_ref().map_or(0, |r| r.next);
+    let mut cap = Capture { from: start, every: (n / 16).max(1), last: n.saturating_sub(1), at: Vec::new() };
+    let result = if start == n && n > 0 {
+        resume.map(|r| r.result).unwrap_or_default()
+    } else {
+        regen::regen_from(&parsed, &RegenOpts::default(), &mut ex, resume, Some(&mut cap))
+    };
+    kept.extend(cap.at);
+    if !kept.is_empty() {
+        LAST.with(|c| *c.borrow_mut() = Some(Cached { head, keys, at: kept }));
+    }
+    Ok((result, ex.0))
 }
 
 /// Regenerates a part document and returns the body it ends with (the solid slot), for a mapping step that has to find
 /// an edge of the history built so far.
 pub fn regenerate_body(part: &Value) -> Option<Body> {
-    let text = serde_json::to_string(part).ok()?;
-    std::panic::catch_unwind(|| {
-        let part = Part::parse(&text).ok()?;
-        let mut ex = Exec(Brep::new());
-        let _ = regen::regen(&part, &RegenOpts::default(), &mut ex);
-        ex.0.body.take().filter(|b| b.lump_ids().count() > 0)
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (_, mut brep) = regen_cached(part).ok()?;
+        brep.body.take().filter(|b| b.lump_ids().count() > 0)
+    }))
+    .map_err(|_| LAST.with(|c| *c.borrow_mut() = None))
     .ok()
     .flatten()
 }
 
 /// Regenerates a part document: the volume and box of its body (`None` when it built none), and the errors.
 pub fn regenerate(part: &Value) -> Result<(Option<Measure>, Vec<String>), String> {
-    let text = serde_json::to_string(part).map_err(|e| e.to_string())?;
-    std::panic::catch_unwind(|| {
-        let part = Part::parse(&text).map_err(|e| format!("the part does not parse: {e:?}"))?;
-        let mut ex = Exec(Brep::new());
-        let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (r, brep) = regen_cached(part)?;
+        let ex = Exec(brep);
         let errors = r
             .errors
             .iter()
@@ -163,8 +282,11 @@ pub fn regenerate(part: &Value) -> Result<(Option<Measure>, Vec<String>), String
             })
             .collect();
         Ok::<_, String>((ex.0.body.as_ref().filter(|b| b.lump_ids().count() > 0).map(measure), errors))
-    })
-    .map_err(|_| "regenerating the history panicked".to_string())?
+    }))
+    .map_err(|_| {
+        LAST.with(|c| *c.borrow_mut() = None);
+        "regenerating the history panicked".to_string()
+    })?
 }
 
 /// Whether two measures agree within the tolerances; the deltas are returned either way.

@@ -151,12 +151,26 @@ pub fn finite_points(sk: &SketchResult) -> Result<(), FeatureError> {
         )))
 }
 
+/// `noClosedProfile`, with the nearest open end named when the outline stops a hair short of closing (`detail`: where, and
+/// by how much, so a gap of 1e-6 mm is told apart from a missing line).
+fn no_closed_profile(sk: &SketchResult) -> FeatureError {
+    let e = FeatureError::new(codes::NO_CLOSED_PROFILE);
+    let a = crate::sketch::analyze::analyze(&sk.sketch, crate::sketch::analyze::NEAR_TOL, crate::sketch::analyze::TINY);
+    let best = a.findings.iter().filter(|f| f.kind == "openEnd" && f.gap.is_some() && f.at.is_some()).min_by(|x, y| x.gap.partial_cmp(&y.gap).unwrap());
+    let Some(f) = best else { return e };
+    let (gap, at) = (f.gap.unwrap(), f.at.unwrap());
+    let ents = f.entities.iter().chain(f.nearest.iter()).cloned().collect::<Vec<_>>().join(" and ");
+    e.with("detail", Json::Str(format!("the outline is open: the end of {ents} is {gap:e} mm from the next open end, near ({:.6}, {:.6})", at[0], at[1])))
+        .with("gap", Json::Num(gap))
+        .with("hint", Json::Str("join the two ends (a coincident constraint on their points), or draw the missing piece".into()))
+}
+
 /// The ck-topo profile of a regenerated sketch (`noClosedProfile` when the
 /// sketch has no region).
 pub fn sketch_profile(sk: &SketchResult) -> Result<Profile, FeatureError> {
     finite_points(sk)?;
     if sk.profiles.regions.is_empty() {
-        return Err(FeatureError::new(codes::NO_CLOSED_PROFILE));
+        return Err(no_closed_profile(sk));
     }
     let lp = |l: &Vec<Seg>| -> Result<ProfileLoop, FeatureError> {
         Ok(ProfileLoop::new(l.iter().map(profile_seg).collect::<Result<_, _>>()?))
@@ -1019,10 +1033,25 @@ pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<T
         .and_then(|a| sketch_axis(state, sk, a))
         .ok_or_else(|| FeatureError::new(MISSING_AXIS))?;
     let (profile, _) = super::thin::feature_profile(state, sk, f)?;
-    // pinned: a region on both sides of the axis -> profileCrossesAxis (no params)
-    if super::surface_extrude::crosses_axis(&profile, o, d) {
-        return Err(FeatureError::new(super::surface_extrude::PROFILE_CROSSES_AXIS));
-    }
+    // pinned: a region on both sides of the axis -> profileCrossesAxis. A whole circle or ellipse centred on the axis (and
+    // symmetric about it) revolved a full turn is read as its half (a sphere or spheroid); other crossings say why.
+    let profile = if super::surface_extrude::crosses_axis(&profile, o, d) {
+        let refuse = |detail: String, hint: &str| {
+            FeatureError::new(super::surface_extrude::PROFILE_CROSSES_AXIS).with("detail", Json::Str(detail)).with("hint", Json::Str(hint.into()))
+        };
+        let half = super::surface_extrude::axis_symmetric_half(&profile, o, d).map_err(|why| {
+            refuse(why, "draw only the half of the profile on one side of the axis (close it with a line along the axis), or move it off the axis")
+        })?;
+        if angle.abs() < 360.0 - 1e-9 {
+            return Err(refuse(
+                "the profile is symmetric about the axis but lies on both sides of it: through less than a full turn its two halves sweep two separate wedges".into(),
+                "revolve it a full turn (360 deg), or draw only the half on one side of the axis",
+            ));
+        }
+        half
+    } else {
+        profile
+    };
     // GUESS: threshold for a zero angle (1e-12 deg is rejected).
     if angle.abs() < 1e-9 {
         return Err(FeatureError::new(codes::INVALID_VALUE));

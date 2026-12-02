@@ -24,10 +24,12 @@ pub mod draft;
 pub mod fastverify;
 pub mod hole;
 pub mod imported;
+pub mod late;
 pub mod loft;
 mod reorder;
 mod opening;
 pub mod moveface;
+pub mod oracle;
 pub mod pattern;
 pub mod prefix;
 pub mod profile;
@@ -38,6 +40,8 @@ pub mod shell;
 pub mod sweep;
 mod swap;
 pub mod sketch_profile;
+mod staged;
+pub use staged::{one_step, OneStep};
 mod hoist;
 pub mod later_draft;
 pub mod rib;
@@ -68,7 +72,8 @@ pub struct Tagged<'a> {
     /// Millimetres per display length unit of the file's dimensions (25.4 for an inch document).
     pub unit_mm: f64,
     /// The file's solid as an `importBody` feature `F1` puts it in our document (faces `F1.I<k>F<n>`), for a history
-    /// that starts with imported bodies (`undo.rs`); `None` otherwise.
+    /// that starts with imported bodies (`undo.rs`), or is nothing but imported bodies that are a valid solid only
+    /// with tolerant edges (`imported::start_body`); `None` otherwise.
     pub start: Option<std::rc::Rc<Body>>,
 }
 
@@ -115,8 +120,10 @@ impl<'a> Tagged<'a> {
                 }
             }
         }
-        let start = undo::start_body(imp, &tags);
+        let start = undo::start_body(imp, &tags).or_else(|| imported::start_body(imp, &tags));
         sketch_profile::set(imp.sketches.clone());
+        oracle::set(imp);
+        late::set(imp);
         Tagged { body: b, tags, features: &imp.meta.features, unit_mm: unit_mm(&imp.meta), start }
     }
 }
@@ -202,7 +209,7 @@ impl Outcome {
                 blobs = blobs.put(key.as_str(), text.as_str());
             }
         }
-        Obj::new().put("format", "ck-part").put("version", 1.0).put("blobs", blobs.build()).put("features", Json::Arr(feats)).build()
+        Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("blobs", blobs.build()).put("features", Json::Arr(feats)).build()
     }
 
     pub fn json(&self) -> Json {
@@ -258,6 +265,8 @@ pub enum Class {
     BaseFlange,
     /// An edge flange of a sheet metal part (`sheet.rs`; its `EdgeBend` feature after it is skipped).
     EdgeFlange,
+    /// A swept flange of a sheet metal part (`sheet.rs`: a rolled wall; its `Sweptbend1_` feature after it is skipped).
+    SweptFlange,
     Unsupported(String),
 }
 
@@ -277,8 +286,11 @@ pub fn classify(f: &SwFeature) -> Class {
     if sheet::is_edge_flange(f) {
         return Class::EdgeFlange;
     }
-    if sheet::is_edge_bend(f) {
+    if sheet::is_edge_bend(f) || sheet::is_swept_bend(f) {
         return Class::Skip;
+    }
+    if sheet::is_swept_flange(f) {
+        return Class::SweptFlange;
     }
     match k {
         "Sketch" | "Plane" | "RefPlane" | "Axis" | "RefAxis" | "Coordinate System" | "CoordSys" | "OriginProfileFeature" | "3DSketch" | "3DProfileFeature" | "Point" | "RefPoint" | "Split Line" | "SplitLine" => Class::Skip,
@@ -288,7 +300,7 @@ pub fn classify(f: &SwFeature) -> Class {
         // same solid; the wall thickness is not a parameter of the rebuilt step)
         "Boss-Extrude" | "Extrusion" | "Cut-Extrude" | "ICE" | "Extrude" | "Boss-Extrude-Thin" | "Cut-Extrude-Thin" => Class::Extrude { cut: starts("Cut") },
         _ if later_draft::is_draft(f) && k != "Sketch" => Class::Draft,
-        "Fillet" => Class::Fillet,
+        "Fillet" | "VarFillet" => Class::Fillet,
         "Chamfer" => Class::Chamfer,
         "HoleWizard" | "Hole" => Class::Hole,
         // (a hole wizard feature named for its result: `M5 Clearance Slot`, `Ø15.0 (15) Diameter Slot`, `M5 Clearance Hole`)
@@ -442,17 +454,135 @@ pub fn face_points(m: &Model, f: FaceId) -> Vec<Vec3> {
 }
 
 /// Rebuild the history of a tagged body. When it stops on a chamfer or fillet, the blend is also tried earlier in
-/// the history (see [`hoisted`]).
+/// the history (see [`hoisted`]). A history that does not rebuild in the order of the file's feature list is read again in
+/// the order the file itself rebuilt the features, where its saved states show another one (see [`oracle::regen_order`]).
 pub fn rebuild_history(t: &Tagged) -> Outcome {
+    // (the reads below share their regenerations: `session::pooled`)
+    session::pooled(|| rebuild_history_in(t))
+}
+
+fn rebuild_history_in(t: &Tagged) -> Outcome {
+    // a solid converted to sheet metal, seen as the sheet metal features that make its body (kept when they do)
+    if let Some((feats, tags)) = sheet::convert_view(t.features, &t.tags, t.body, t.unit_mm) {
+        let t2 = Tagged { body: t.body, tags, features: &feats, unit_mm: t.unit_mm, start: None };
+        let mut o = rebuild_history_plain(&t2);
+        if std::env::var("SW_CONVERT_DEBUG").is_ok() {
+            eprintln!("CONVERT view: exact {} close {} prefix {} fallback {:?} errors {:?} verify {:?}", o.exact(), o.close(), o.prefix, o.fallback, o.errors, o.verify.as_ref().map(|v| (v.rel, v.area_rel)));
+            for s in &o.steps {
+                eprintln!("  {:?} {} [{}] {}", s.status, s.kind, s.name, s.note.chars().take(300).collect::<String>());
+            }
+        }
+        if o.exact() || o.close() {
+            for s in o.steps.iter_mut() {
+                if let Some(f) = t.features.iter().find(|f| f.id == s.sw_id && f.kind != s.kind) {
+                    s.note = format!("read as a {}: {}", s.kind, s.note);
+                    s.kind = f.kind.clone();
+                }
+            }
+            o.notes.push("a solid converted to sheet metal: its plate read as a base flange and its sketched bends as edge flanges (the same body; the solid as it was imported is not in the file)".to_string());
+            return o;
+        }
+    }
+    rebuild_history_plain(t)
+}
+
+fn rebuild_history_plain(t: &Tagged) -> Outcome {
+    let out = rebuild_history_listed(t);
+    if out.exact() || out.close() {
+        return out;
+    }
+    let score = |o: &Outcome| if o.exact() { (3, 0) } else if o.close() { (2, 0) } else { (1, o.prefix) };
+    let out = match oracle::regen_order(t.body, t.features) {
+        Some(fs) => {
+            let t2 = Tagged { body: t.body, tags: t.tags.clone(), features: &fs, unit_mm: t.unit_mm, start: t.start.clone() };
+            let mut o2 = rebuild_history_listed(&t2);
+            if score(&o2) >= score(&out) {
+                o2.notes.push("features read in the order the file rebuilt them (its saved states), not the order of its feature list".to_string());
+                o2
+            } else {
+                out
+            }
+        }
+        None => out,
+    };
+    if out.exact() || out.close() || !staged_on() {
+        return out;
+    }
+    // each feature from the file's own solid after it (`staged.rs`): with the file's sketches, then with sketches drawn from
+    // the faces
+    let mut best = out;
+    for sketches in [true, false] {
+        let prev = sketch_profile::prefer(sketches && sketch_profile::preferred());
+        let before = sketch_profile::WRITTEN.with(|w| w.borrow()[0]);
+        let o = staged::read(t);
+        // (a reading that wrote none of the file's sketches is the reading without them)
+        let used = sketch_profile::WRITTEN.with(|w| w.borrow()[0]) > before;
+        sketch_profile::prefer(prev);
+        let Some((o, checked)) = o else {
+            if std::env::var("SW_STAGED_DEBUG").is_ok() {
+                eprintln!("STAGED: not read");
+            }
+            break;
+        };
+        let done = o.exact() || o.close();
+        if std::env::var("SW_STAGED_DEBUG").is_ok() {
+            eprintln!("STAGED (file sketches {sketches}): exact {} close {} prefix {} of {} fallback {:?} errors {:?}", o.exact(), o.close(), o.prefix, o.steps.len(), o.fallback, o.errors);
+            for (i, s) in o.steps.iter().enumerate() {
+                let c = o.checks.get(i);
+                eprintln!("  {i:3} {:?} {} [{}] vol {:?} ok {:?} {}", s.status, s.kind, s.name, c.and_then(|c| c.vol), c.map(|c| c.ok()), s.note.chars().take(220).collect::<String>());
+            }
+        }
+        // (an equal prefix: the reading whose every step has the file's own solid behind it)
+        // (the reading without the file's sketches only when it does better: an equal one would drop their relations)
+        if score(&o) > score(&best) || (score(&o) == score(&best) && checked && sketches) || (sketches && std::env::var("SW_STAGED_FORCE").is_ok()) {
+            best = o;
+        }
+        if done || !prev || !used {
+            break;
+        }
+    }
+    best
+}
+
+thread_local! {
+    static STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Switch the reading from the file's states (`staged.rs`; returns the previous setting): the corpus compares with and without.
+pub fn staged(on: bool) -> bool {
+    STAGED.with(|x| x.replace(on))
+}
+
+fn staged_on() -> bool {
+    STAGED.with(|x| x.get()) && std::env::var("SW_NO_STAGED").is_err()
+}
+
+fn rebuild_history_listed(t: &Tagged) -> Outcome {
     // the history carries the file's own sketches (dimensions, relations) where they give the profile the faces give; a body the
     // rebuild then fails to reproduce is rebuilt once more with sketches drawn from the faces, and the better outcome is kept
     if !sketch_profile::preferred() {
         return rebuild_history_with(t);
     }
-    let before = sketch_profile::WRITTEN.with(|w| w.borrow()[0]);
+    let written = || sketch_profile::WRITTEN.with(|w| w.borrow()[0]);
+    let mut before = written();
     let prev = sketch_profile::prefer(true);
-    let with = rebuild_history_with(t);
-    let used = sketch_profile::WRITTEN.with(|w| w.borrow()[0]) > before;
+    // first with the sketches that are wider than the faces' profile as well (a sketch that runs past the stock); a body that
+    // read does not reproduce is read again with only the sketches that draw the faces' profile
+    let prev_wider = sketch_profile::wider(true);
+    let taken = sketch_profile::WIDER_TAKEN.with(|c| c.get());
+    let wide = rebuild_history_with(t);
+    sketch_profile::wider(false);
+    let none_taken = sketch_profile::WIDER_TAKEN.with(|c| c.get()) == taken;
+    let with = if none_taken || wide.exact() || wide.close() {
+        wide
+    } else {
+        // (the sketches counted are those of the read that is kept: a read that wrote none of the file's sketches is the read
+        // without them, whatever the wider read before it wrote, and is not made a second time)
+        before = written();
+        rebuild_history_with(t)
+    };
+    sketch_profile::wider(prev_wider);
+    let used = written() > before;
     let out = if used && !(with.exact() || with.close()) {
         sketch_profile::prefer(false);
         let without = rebuild_history_with(t);
@@ -473,8 +603,12 @@ pub fn rebuild_history(t: &Tagged) -> Outcome {
     out
 }
 
-fn rebuild_history_with(t: &Tagged) -> Outcome {
+pub(crate) fn rebuild_history_with(t: &Tagged) -> Outcome {
     if let Some(o) = imported::rebuild(t) {
+        return o;
+    }
+    // foreign bodies brought in after the part's own features: those features on their own bodies, then the foreign ones
+    if let Some(o) = late::rebuild(t) {
         return o;
     }
     let o = rebuild_ordered(t);
@@ -604,12 +738,12 @@ pub(crate) fn read_v(t: &Tagged, variant: usize, start: Option<&undo::Start>) ->
             made.insert(f.id, (n, n1));
             continue;
         }
-        // after the starting body only steps whose material can be undone (extrudes, revolves, fillets and chamfers)
-        // are kept, so the read ends at the first other step that made faces (it would only be read on material it did
+        // after the starting body only steps whose material can be undone (extrudes, revolves, fillets, chamfers and
+        // holes) are kept, so the read ends at the first other step that made faces (it would only be read on material it did
         // not make)
         if let Some(st) = start {
             let past = steps.iter().any(|s| st.src.contains(&s.sw_id));
-            if past && !faces.is_empty() && !matches!(class, Class::Extrude { .. } | Class::Revolve { .. } | Class::Cosmetic | Class::Fillet | Class::Chamfer) && f.kind != "Mirror" {
+            if past && !faces.is_empty() && !matches!(class, Class::Extrude { .. } | Class::Revolve { .. } | Class::Cosmetic | Class::Fillet | Class::Chamfer | Class::Hole) && f.kind != "Mirror" {
                 let n = cx.tree.feats.len();
                 ranges.push((n, n));
                 let why = "after the starting body: a step whose material is not undone in it".to_string();
@@ -674,59 +808,16 @@ pub(crate) fn read_v(t: &Tagged, variant: usize, start: Option<&undo::Start>) ->
         }
         if faces.is_empty() {
             step.status = Status::Skipped;
-            step.note = "no faces on the final body".into();
+            // (a Move Face after the starting body leaves the faces it moved with the tags they had: the starting body is
+            // the file's solid, so it holds them where the move left them)
+            step.note = if f.kind == "Move Face" && start.is_some() { "no faces of its own on the final body: the faces it moved are part of the starting body, where the move left them".into() } else { "no faces on the final body".into() };
             let n = cx.tree.feats.len();
             ranges.push((n, n));
             steps.push(step);
             continue;
         }
         let first = cx.tree.feats.len();
-        let r = match &class {
-            Class::Extrude { cut } => match if *cut { sheet::cut(&mut cx, f, &faces) } else { None } {
-                Some(r) => r,
-                None => draft::plain_or_drafted(&mut cx, f, &faces, *cut),
-            },
-            Class::Fillet => match sheet::fold_round(&cx, &faces, t.features) {
-                Some(note) => Ok(note),
-                None => blend::blend(&mut cx, f, &faces, false),
-            },
-            Class::Chamfer => blend::blend(&mut cx, f, &faces, true),
-            Class::Hole => {
-                // (a slot that opens to the rim of the sheet of a sheet metal part is part of the plate's outline; a round hole through
-                // it is a cut of its flat pattern, which later flanges can follow)
-                let sheet_note = sheet::rim_cut(&cx, &faces).or_else(|| match sheet::round_hole_cut(&mut cx, f, &faces) {
-                    Some(Ok(note)) => Some(note),
-                    _ => None,
-                });
-                match sheet_note {
-                    Some(note) => Ok(note),
-                    None => {
-                        let hs = holes.get_or_insert_with(|| ck_recog::holes::find_holes(&m, &mut Default::default()));
-                        // a hole whose mouth is no plain circle (it breaks through an edge) is still a round cut
-                        hole::hole(&mut cx, f, &faces, hs)
-                            .or_else(|e| profile::extrude(&mut cx, f, &faces, true).map(|n| format!("as a cut ({e}): {n}")))
-                            .or_else(|e| hole::hole_own(&mut cx, f, &faces).map_err(|g| format!("{e}; from its own faces: {g}")))
-                    }
-                }
-            }
-            Class::Shell => shell::shell(&mut cx, f, &faces),
-            Class::Rib => rib::rebuild(&mut cx, f, &faces),
-            Class::BaseFlange => sheet::base_flange(&mut cx, f, &faces),
-            Class::EdgeFlange => sheet::edge_flange(&mut cx, f, &faces, t.features),
-            Class::Revolve { cut } => revolve::revolve(&mut cx, f, &faces, *cut),
-            // (a thread that made faces of its own is modelled: swept along a helix, `thread.rs`)
-            Class::Cosmetic => cosmetic(&cx, f, &faces).or_else(|e| thread::rebuild(&mut cx, f, &faces).map_err(|w| format!("{e}; {w}"))),
-            // (after an imported starting body a mirror is undone only as a mirror of the whole body)
-            Class::Unsupported(why) if start.is_some() && f.kind == "Mirror" => body_mirror(&mut cx, f, &start.expect("checked").src).unwrap_or_else(|| Err(format!("{why}; no plane mirrors the body onto the mirror's faces"))),
-            Class::Unsupported(why) => match pattern::rebuild(&mut cx, f, &faces, &pattern::Env { groups: &groups, made: &made, features: t.features })
-                .or_else(|| loft::rebuild(&mut cx, f, &faces))
-                .or_else(|| sweep::rebuild(&mut cx, f, &faces))
-            {
-                Some(r) => r,
-                None => Err(why.clone()),
-            },
-            Class::Skip | Class::Draft | Class::SheetRules => unreachable!(),
-        };
+        let r = read_class(&mut cx, t.features, f, &class, &faces, &groups, &made, &mut holes, start);
         match r {
             Ok(note) => {
                 step.note = note;
@@ -774,7 +865,15 @@ pub(crate) fn read_v(t: &Tagged, variant: usize, start: Option<&undo::Start>) ->
         return out;
     }
     if out.features.is_empty() {
-        out.fallback = Some("no feature rebuilt".into());
+        // (a body none of whose faces was made by a listed feature is not the body these features built: the file kept the
+        // body of another configuration, whose features the list of the saved configuration does not have)
+        let listed: std::collections::HashSet<i64> = t.features.iter().map(|f| f.id).collect();
+        let foreign = t.tags.iter().filter(|v| !v.is_empty() && v.iter().all(|x| !listed.contains(&x.0))).count();
+        out.fallback = Some(if foreign > 0 && foreign == t.body.num_faces() {
+            format!("no feature rebuilt: none of the body's {foreign} faces was made by a feature of the feature list (they carry the ids of features the list does not have), so the body in the file is not the one these features built (the body of another configuration, say)")
+        } else {
+            "no feature rebuilt".into()
+        });
         return out;
     }
     if start.is_some_and(|st| !st.verify) {
@@ -792,6 +891,87 @@ pub(crate) fn read_v(t: &Tagged, variant: usize, start: Option<&undo::Start>) ->
         }
     }
     out
+}
+
+/// One feature read back from its faces `faces` of the body of `cx` (the features it emits go to `cx.tree`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_class(
+    cx: &mut Cx,
+    features: &[SwFeature],
+    f: &SwFeature,
+    class: &Class,
+    faces: &[FaceId],
+    groups: &HashMap<i64, Vec<FaceId>>,
+    made: &HashMap<i64, (usize, usize)>,
+    holes: &mut Option<Vec<ck_recog::holes::Hole>>,
+    start: Option<&undo::Start>,
+) -> Result<String, String> {
+match class {
+        Class::Extrude { cut } => match if *cut { sheet::cut(cx, f, &faces) } else { None } {
+            Some(r) => r,
+            None => draft::plain_or_drafted(cx, f, &faces, *cut),
+        },
+        Class::Fillet => match sheet::rounds_onto_bends(cx, faces, features) {
+            // (a round that runs from a leg onto a bend: the leg's outline has its corner back, the round is a fillet of it;
+            // the feature's other rounds, if any, stay in the outlines they are part of)
+            Some(Ok((rounds, saved))) => {
+                let first = cx.tree.feats.len();
+                // (the feature's other rounds must be corner rounds of a plate or a leg, which are part of their outlines)
+                let rest: Vec<FaceId> = faces.iter().copied().filter(|g| !rounds.iter().any(|r| r.0 == *g)).collect();
+                let r = if rest.is_empty() || sheet::fold_round(cx, &rest, features).is_some() { sheet::fillet_corners(cx, &rounds) } else { Err("its other rounds are not corner rounds of a plate or of a leg".into()) };
+                match r {
+                    Ok(note) => Ok(format!("{} round(s) that run from a leg onto a bend, read as a fillet of the corner the leg's outline had before it; {note}", rounds.len())),
+                    Err(e) => {
+                        cx.tree.feats.truncate(first);
+                        sheet::undo_profiles(cx, saved);
+                        Err(format!("a round that runs from a leg onto a bend: {e}"))
+                    }
+                }
+            }
+            Some(Err(e)) => Err(e),
+            None => match sheet::fold_round(cx, &faces, features) {
+                Some(note) => Ok(note),
+                None => blend::blend(cx, f, &faces, false),
+            },
+        },
+        Class::Chamfer => blend::blend(cx, f, &faces, true),
+        Class::Hole => {
+            // (a slot that opens to the rim of the sheet of a sheet metal part is part of the plate's outline; a round hole through
+            // it is a cut of its flat pattern, which later flanges can follow)
+            let sheet_note = sheet::rim_cut(cx, &faces).or_else(|| match sheet::round_hole_cut(cx, f, &faces) {
+                Some(Ok(note)) => Some(note),
+                _ => None,
+            });
+            match sheet_note {
+                Some(note) => Ok(note),
+                None => {
+                    let hs = holes.get_or_insert_with(|| ck_recog::holes::find_holes(cx.m, &mut Default::default()));
+                    // a hole whose mouth is no plain circle (it breaks through an edge) is still a round cut
+                    hole::hole(cx, f, &faces, hs)
+                        .or_else(|e| profile::extrude(cx, f, &faces, true).map(|n| format!("as a cut ({e}): {n}")))
+                        .or_else(|e| hole::hole_own(cx, f, &faces).map_err(|g| format!("{e}; from its own faces: {g}")))
+                }
+            }
+        }
+        Class::Shell => shell::shell(cx, f, &faces),
+        Class::Rib => rib::rebuild(cx, f, &faces),
+        Class::BaseFlange => sheet::base_flange(cx, f, &faces),
+        Class::EdgeFlange => sheet::edge_flange(cx, f, &faces, features),
+        Class::SweptFlange => sheet::swept_flange(cx, f, &faces, features),
+        Class::Revolve { cut } => revolve::revolve(cx, f, &faces, *cut),
+        // (a thread that made faces of its own is modelled: swept along a helix, `thread.rs`)
+        Class::Cosmetic => cosmetic(cx, f, &faces).or_else(|e| thread::rebuild(cx, f, &faces).map_err(|w| format!("{e}; {w}"))),
+        // (after an imported starting body a mirror is undone only as a mirror of the whole body)
+        Class::Unsupported(why) if start.is_some() && f.kind == "Mirror" => body_mirror(cx, f, &start.expect("checked").src).unwrap_or_else(|| Err(format!("{why}; no plane mirrors the body onto the mirror's faces"))),
+        Class::Unsupported(why) => match pattern::rebuild(cx, f, &faces, &pattern::Env { groups: groups, made: made, features: features })
+            .or_else(|| loft::rebuild(cx, f, &faces))
+            .or_else(|| sweep::rebuild(cx, f, &faces))
+        {
+            Some(r) => r,
+            None => Err(why.clone()),
+        },
+        Class::Skip | Class::Draft | Class::SheetRules => unreachable!(),
+    }
 }
 
 /// A mirror of the whole body after an imported starting body (`unmirror.rs`), as our `mirror` with `body: true`.
@@ -826,7 +1006,7 @@ fn full_regen(t: &Tagged, out: &mut Outcome) {
 }
 
 /// [`full_regen`] continuing the regeneration `sess` already ran (the features so far).
-fn full_regen_in(t: &Tagged, out: &mut Outcome, sess: &std::cell::RefCell<session::Session>) {
+pub(crate) fn full_regen_in(t: &Tagged, out: &mut Outcome, sess: &std::cell::RefCell<session::Session>) {
     match sess.borrow_mut().rebuild(&out.features) {
         Ok((body, errs)) => {
             out.errors = errs;
@@ -835,6 +1015,14 @@ fn full_regen_in(t: &Tagged, out: &mut Outcome, sess: &std::cell::RefCell<sessio
             }
             match body {
                 Some(b) => {
+                    // SW_STEP_DIFF=1: the whole rebuild against the file's body, surface by surface
+                    if std::env::var("SW_STEP_DIFF").is_ok() {
+                        let (mo, mn) = (ck_topo::mass::mass_props(t.body), ck_topo::mass::mass_props(&b));
+                        eprintln!("SW_STEP_DIFF whole: volume {:.6} / {:.6}, area {:.6} / {:.6}", mo.volume, mn.volume, mo.area, mn.area);
+                        for l in fastverify::surface_diff(t.body, &b) {
+                            eprintln!("SW_STEP_DIFF   {l}");
+                        }
+                    }
                     let mut v = fastverify::verify_split(t.body, &b, undo::merges(t, &b).unwrap_or_else(|| split_merges(t)));
                     if !v.close && out.features.iter().any(|f| f.get_str("type") == Some("baseFlange")) {
                         // (a sheet metal rebuild merges the coplanar faces SolidWorks keeps apart per feature)
@@ -890,6 +1078,12 @@ fn split_merges(t: &Tagged) -> usize {
 /// The history does not rebuild to the end (`out.fallback`): keep the leading steps that pass their checks and end
 /// with the imported remainder (`prefix.rs`). With no such step the outcome stays the plain-solid fallback.
 pub(crate) fn keep_prefix(t: &Tagged, out: &mut Outcome, sess: &std::cell::RefCell<session::Session>) {
+    keep_prefix_by(t, out, sess, None)
+}
+
+/// [`keep_prefix`]; with `state_backs` (per step: how many changes back the file's solid after the step's feature lies) a
+/// step passes when the body rebuilt up to it has the volume of that solid, instead of the local checks on the final body.
+pub(crate) fn keep_prefix_by(t: &Tagged, out: &mut Outcome, sess: &std::cell::RefCell<session::Session>, state_backs: Option<&[Option<usize>]>) {
     let ranges = out.ranges.clone();
     let n = out.steps.iter().position(|s| s.status == Status::Unsupported).unwrap_or(out.steps.len());
     if n == 0 || ranges.len() < n {
@@ -902,7 +1096,34 @@ pub(crate) fn keep_prefix(t: &Tagged, out: &mut Outcome, sess: &std::cell::RefCe
             return;
         }
     };
-    let checks = prefix::check_steps(&prefix::Input { body: t.body, tags: &t.tags, features: t.features, steps: &out.steps, snaps: &snaps, errs: &errs });
+    let checks = match state_backs {
+        // each step against the file's own solid after its feature (a step the file keeps no state for passes)
+        Some(backs) => (0..n)
+            .map(|i| {
+                let body = snaps.get(i).and_then(|b| b.as_ref());
+                let vol = body.map(|b| ck_topo::mass::mass_props(b).volume);
+                let regen = errs.get(i).filter(|e| !e.is_empty()).map(|e| e.join(", "));
+                let file = backs.get(i).copied().flatten().and_then(|back| oracle::state(t.body, back)).filter(|s| s.sound);
+                // SW_STEP_DIFF=1: where a step's body misses the file's solid after it, surface by surface
+                if let (Some(b), Some(s), true) = (body, file.as_ref(), std::env::var("SW_STEP_DIFF").is_ok()) {
+                    if !oracle::same_mass(b, s) {
+                        let mp = ck_topo::mass::mass_props(b);
+                        eprintln!("SW_STEP_DIFF step {i} {}: volume {:.6} / {:.6}, centre {:?} / {:?}", out.steps[i].kind, s.volume, mp.volume, s.com, mp.com);
+                        for l in fastverify::surface_diff(&s.body, b) {
+                            eprintln!("SW_STEP_DIFF   {l}");
+                        }
+                    }
+                }
+                let volume = match (body, file) {
+                    (Some(b), Some(s)) if !oracle::same_mass(b, &s) => Some(format!("volume {:.3}, the file's solid after the feature has {:.3} (or the centre of mass differs)", vol.unwrap_or(0.0), s.volume)),
+                    (None, Some(s)) if out.ranges[i].1 > out.ranges[i].0 => Some(format!("no body, the file's solid after the feature has {:.3}", s.volume)),
+                    _ => None,
+                };
+                prefix::Check { regen, settled: None, volume, faces: (0, 0), vol }
+            })
+            .collect(),
+        None => prefix::check_steps(&prefix::Input { body: t.body, tags: &t.tags, features: t.features, steps: &out.steps, snaps: &snaps, errs: &errs }),
+    };
     let mut k = checks.iter().take_while(|c| c.ok()).count();
     // the step that ends the prefix: the first to fail its checks, else the first not read back
     let fail = k;

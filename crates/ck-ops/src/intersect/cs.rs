@@ -30,6 +30,10 @@ pub struct CsResult {
 /// Intersect curve `c` over `r` with the (untrimmed) surface `s`.
 pub fn intersect(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> CsResult {
     let mut out = CsResult::default();
+    // (past a work budget the search finds nothing: the operation that set the budget refuses the result)
+    if ck_core::budget::poll() {
+        return out;
+    }
     // curve entirely on the surface?
     if lies_on(c, r, s, tol) {
         out.on.push(r);

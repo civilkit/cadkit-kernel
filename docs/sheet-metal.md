@@ -64,7 +64,8 @@ Nothing here is matched against a reference tool: the lookup and interpolation a
 `edgeFlange`: `edges` picks the edges of the base outline. A pick is a point on the edge, `[x,y,z]` or `{"at":[x,y,z]}`
 (world coordinates; the nearest outline edge wins), or `{"edge": n}` (index into the outline, CCW from the sketch). A point
 on the face the base ended on (the cap side) bends the flange towards that side (`direction: "up"` in the bend table), a point
-on the face it started from bends it the other way (`"down"`); `flip` reverses. A pick given as an object may carry its own
+on the face it started from bends it the other way (`"down"`); `flip` reverses. A point nearer to an edge of a hole or
+window of the plate than to any outline edge is refused (`sheetMetalUnsupported`): a flange is built only on an outline edge. A pick given as an object may carry its own
 `height`, `angle`, `radius`, `heightFrom`, `position`, `flip`.
 
 * `height` (required), `angle` (default 90, the angle the leg turns through, 0 < angle < 180), `radius` (default the rule's).
@@ -394,7 +395,8 @@ All fields but the type are optional except where stated; every result has a `sh
 between facing planar faces) unless given; `rule` names the rule that supplies the k-factor (default the active rule or the
 defaults), the converted rule is named `Converted` (thickness, bend radius of the first bend) and becomes active. The body must
 be a bent plate: planar panels (pairs of parallel faces `t` apart), cylindrical bends (coaxial pairs `t` apart in radius, straight
-axes) and planar walls. The panels are walked from the largest and unfolded into its plane (front = the face of the largest
+axes) and walls: planes, and cylinders whose axis runs along the thickness (round holes, slot ends, rounded corners; these are
+walls, not bends, and stay true arcs in the rebuilt sheet). The panels are walked from the largest and unfolded into its plane (front = the face of the largest
 panel with the first ring edge; `N` points into the material); the sheet is rebuilt from the tree and its volume must be within
 1 % of the body's, else the body is kept and the feature refused. Refused: sharp corners between panels (no bend radius),
 cones / tori / free-form bends, a body that is not one connected chain of panels, reliefs and embossed features (the volume check

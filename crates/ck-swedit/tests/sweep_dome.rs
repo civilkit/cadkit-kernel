@@ -133,3 +133,22 @@ fn loft_cone_notched_by_a_later_cut() {
     assert_exact(&o);
     assert!(note(&o, "Loft").contains("loft as a revolve"), "{}", note(&o, "Loft"));
 }
+
+/// A round wire bent twice (a line, an arc, a line, an arc the other way, a line: legs at an angle), made by a sweep:
+/// read back as the sweep of its section circle along the path of lines and arcs, taken from the cylinders' axes and the
+/// tori's centres.
+#[test]
+fn bent_wire_sweep() {
+    let src = r#"[{"type":"plane","id":"F1","mode":"frame","origin":[0,0,0],"xDir":[1,0,0],"yDir":[0,1,0]},
+{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"p1","x":0,"y":0},{"id":"p2","x":20,"y":0},{"id":"p3","x":20,"y":5},{"id":"p4","x":25,"y":5},{"id":"p5","x":25,"y":15},{"id":"p6","x":30,"y":15},{"id":"p7","x":30,"y":20},{"id":"p8","x":42,"y":20}],
+ "entities":[{"type":"line","id":"e1","p1":"p1","p2":"p2"},{"type":"arc","id":"e2","c":"p3","p1":"p2","p2":"p4"},{"type":"line","id":"e3","p1":"p4","p2":"p5"},{"type":"arc","id":"e4","c":"p6","p1":"p7","p2":"p5"},{"type":"line","id":"e5","p1":"p7","p2":"p8"}],"constraints":[]},
+{"type":"plane","id":"F3","mode":"frame","origin":[0,0,0],"xDir":[0,1,0],"yDir":[0,0,1]},
+{"type":"sketch","id":"F4","plane":{"kind":"feature","id":"F3"},"points":[{"id":"p1","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"p1","r":1}],"constraints":[]},
+{"type":"sweep","id":"F5","op":"add","sketch":"F4","path":{"kind":"sketch","id":"F2"}}]"#;
+    let o = run(src, &[("F5", 93, "Sweep", "Sweep1", 40)]);
+    assert!(o.fallback.is_none() && (o.exact() || o.close()), "{:?} {:#?}", o.fallback, o.steps.iter().map(|s| format!("{} {:?} {}", s.name, s.status, s.note)).collect::<Vec<_>>());
+    let sweep = o.steps.iter().find(|s| s.name == "Sweep1").unwrap();
+    assert_eq!(sweep.status, Status::Rebuilt);
+    assert!(sweep.note.contains("3 line(s) and 2 arc(s)"), "{}", sweep.note);
+    assert!(o.features.iter().any(|f| f.get_str("type") == Some("sweep")));
+}

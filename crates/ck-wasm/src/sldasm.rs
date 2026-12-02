@@ -63,7 +63,7 @@ fn flatten(cx: &mut Ctx, comps: &[AsmComponent], parent: &[f64; 16], path: &str)
         let given = cx.parts.iter().find(|(k, _)| k.eq_ignore_ascii_case(&file)).map(|p| p.1.clone());
         let resolved = given.is_some();
         // an unsupplied part is an empty `ck-part` document: it regenerates to nothing (no component, no error) and is marked
-        let part = given.unwrap_or_else(|| Obj::new().put("format", "ck-part").put("version", 1).put("name", c.model.as_str()).put("features", Json::Arr(vec![])).build());
+        let part = given.unwrap_or_else(|| Obj::new().put("format", "ck-part").put("version", 1).put("bodyRules", ck_model::BODY_RULES as f64).put("name", c.model.as_str()).put("features", Json::Arr(vec![])).build());
         let col = |k: usize| num_arr(&[w[k], w[4 + k], w[8 + k]]);
         let place = Obj::new().put("o", num_arr(&[w[3], w[7], w[11]])).put("x", col(0)).put("y", col(1)).put("z", col(2)).build();
         if !resolved {
@@ -193,7 +193,7 @@ pub fn sldasm_tree_hook(cx: &mut Cx) -> Result<Json, String> {
         let mut un = c.unresolved.clone();
         un.sort();
         un.dedup();
-        let part = Obj::new().put("format", "ck-part").put("version", 1).put("name", tree.name.as_str()).put("features", Json::Arr(c.features)).build();
+        let part = Obj::new().put("format", "ck-part").put("version", 1).put("bodyRules", ck_model::BODY_RULES as f64).put("name", tree.name.as_str()).put("features", Json::Arr(c.features)).build();
         o = o
             .put("part", part)
             .put("unresolved", Json::Arr(un.into_iter().map(Json::Str).collect()))

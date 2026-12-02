@@ -129,6 +129,18 @@ pub fn sldasm_tree(cx: &mut Cx) -> Result<Json, String> {
     h(cx)
 }
 
+/// `{"type":"sldprtPreview","data":"<base64 of a .SLDPRT file>"}` -> `{ok, code?, reason?, thumbnail?: {mime, width, height, base64},
+/// mesh?: {units: "mm", positions, indices, normals, faces: [{label, first, count, area}], bbox: [min, max], triangles, vertices},
+/// displayListVersion?, notes, stale?}`: the PNG thumbnail and the display mesh the file stores, read from the container alone
+/// (no Parasolid parse; docs/sldprt.md "Preview"). `ok` says whether there is a mesh; a file without a display list answers
+/// `ok:false` with the reason. Read only: no tag, no state.
+pub fn sldprt_preview(cx: &mut Cx) -> Result<Json, String> {
+    if cx.msg.get_str("data").is_none() {
+        return Err("sldprtPreview: data (the .SLDPRT file as base64) is required".to_string());
+    }
+    cx.query("sldprtPreview")
+}
+
 /// `{"type":"f3dFeatures","designs":[{label, dump, reference?, referenceError?}]}` (the `designs` of ck_f3d.wasm's `f3dDump`) ->
 /// `{designs:[{label, part, mapped, placeholders, items, notes, check}]}`: each design's timeline as a ck-part feature list and the
 /// regenerate-and-compare verdict against `reference` (docs/f3d-lazy.md). Read only: no tag, no state.

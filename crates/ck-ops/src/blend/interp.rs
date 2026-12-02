@@ -15,9 +15,26 @@
 //!   and `curvature` (sections `r(t) * unit curve`): 7981.40117, 7973.76509 /
 //!   7971.11111, 7953.84539.
 //!
+//! Radius law ([`SizeLaw`]): `linear` (the above; a pick may add radii at
+//! inner points of the edge, piecewise linear between them) or `smooth`: the
+//! cubic Hermite `r0 + (r1 - r0)(3s^2 - 2s^3)` between consecutive stations,
+//! zero slope at both ends of the edge and constant past them (SolidWorks'
+//! "smooth transition": its stored VarFillet faces of NIST FTC 07 follow this
+//! law to 3e-7 mm, see an internal design note); at inner points the
+//! slope is the monotone (Fritsch-Carlson) one, so the radius never leaves the
+//! range of the two stations next to it.
+//!
 //! Construction: the tool is the loft (ruled, two stations) between the corner
 //! sections at the two ends of the edge, extended by a margin past both ends
-//! when the blend is convex (the radius is extrapolated linearly). It is
+//! when the blend is convex (the radius is extrapolated linearly), except at an
+//! end whose other face leans toward the material (the foot of a boss's edge):
+//! there it stops square to the edge, or, on a plane oblique to the edge, runs
+//! on a little and is cut by that plane. Any other
+//! law is lofted through graded stations (dense next to every station of the
+//! law and the edge ends, where the law's second derivative jumps); the loft's
+//! rails are natural cubic splines through the sections, which are exact circles
+//! tangent to both planes at every parameter, of a radius within about 2e-5 of
+//! the radius change from the law (checked by `law_station_error` below). It is
 //! applied by the boolean like the constant fillets, with the blend face
 //! named `B<k>`; its pair with the two faces carries a `PairHook` (tangent
 //! contact along the end rulings).
@@ -43,6 +60,143 @@ pub struct VarSpec {
     pub rhos: [f64; 2],
 }
 
+/// How a variable blend's size runs between its stations (`radiusLaw` on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RadiusLaw {
+    /// Straight between stations; extrapolated along the end slope past the edge ends.
+    #[default]
+    Linear,
+    /// Cubic Hermite between stations, zero slope at the edge ends, constant past them.
+    Smooth,
+}
+
+/// The size (radius, chord width, chamfer distance) along one picked edge: `stations` are `(s, size)` with `s` the
+/// fraction of the edge from its end nearer the pick, strictly increasing from exactly 0 to exactly 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SizeLaw {
+    pub law: RadiusLaw,
+    pub stations: Vec<(f64, f64)>,
+}
+
+impl SizeLaw {
+    /// `near` at the end nearer the pick, `far` at the other, nothing between.
+    pub fn ends(near: f64, far: f64, law: RadiusLaw) -> SizeLaw {
+        SizeLaw { law, stations: vec![(0.0, near), (1.0, far)] }
+    }
+
+    /// The two-station linear law (the exact cone of the original builder).
+    pub fn is_two_linear(&self) -> bool {
+        self.law == RadiusLaw::Linear && self.stations.len() == 2
+    }
+
+    pub fn near(&self) -> f64 {
+        self.stations[0].1
+    }
+
+    pub fn far(&self) -> f64 {
+        self.stations[self.stations.len() - 1].1
+    }
+
+    /// Largest and smallest size of the law on the edge (the smooth law does not overshoot its stations).
+    pub fn range(&self) -> (f64, f64) {
+        self.stations.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x.1), hi.max(x.1)))
+    }
+
+    /// Slopes (size per unit fraction) at the stations of the smooth law: 0 at both ends, the monotone
+    /// Fritsch-Carlson weighted harmonic mean of the neighbouring secants inside (0 where they change sign).
+    fn smooth_slopes(&self) -> Vec<f64> {
+        let st = &self.stations;
+        let n = st.len();
+        let mut m = vec![0.0; n];
+        for i in 1..n.saturating_sub(1) {
+            let (h0, h1) = (st[i].0 - st[i - 1].0, st[i + 1].0 - st[i].0);
+            let (d0, d1) = ((st[i].1 - st[i - 1].1) / h0, (st[i + 1].1 - st[i].1) / h1);
+            if d0 * d1 > 0.0 {
+                let (w0, w1) = (2.0 * h1 + h0, h1 + 2.0 * h0);
+                m[i] = (w0 + w1) / (w0 / d0 + w1 / d1);
+            }
+        }
+        m
+    }
+
+    /// The size at fraction `s` of the edge (any `s`: see [`RadiusLaw`] for what happens past the ends).
+    pub fn at(&self, s: f64) -> f64 {
+        let st = &self.stations;
+        let n = st.len();
+        match self.law {
+            RadiusLaw::Linear => {
+                let i = (1..n).find(|&i| s <= st[i].0).unwrap_or(n - 1);
+                let (a, b) = (st[i - 1], st[i]);
+                a.1 + (b.1 - a.1) * (s - a.0) / (b.0 - a.0)
+            }
+            RadiusLaw::Smooth => {
+                if s <= 0.0 {
+                    return st[0].1;
+                }
+                if s >= 1.0 {
+                    return st[n - 1].1;
+                }
+                let m = self.smooth_slopes();
+                let i = (1..n).find(|&i| s <= st[i].0).unwrap_or(n - 1);
+                let (a, b) = (st[i - 1], st[i]);
+                let h = b.0 - a.0;
+                let u = (s - a.0) / h;
+                let (u2, u3) = (u * u, u * u * u);
+                a.1 * (2.0 * u3 - 3.0 * u2 + 1.0) + m[i - 1] * h * (u3 - 2.0 * u2 + u) + b.1 * (3.0 * u2 - 2.0 * u3) + m[i] * h * (u3 - u2)
+            }
+        }
+    }
+
+    /// Change of size per unit fraction, outward past the near (`true`) or far end.
+    fn outward_slope(&self, near_end: bool) -> f64 {
+        if self.law == RadiusLaw::Smooth {
+            return 0.0;
+        }
+        let st = &self.stations;
+        let n = st.len();
+        if near_end {
+            -(st[1].1 - st[0].1) / (st[1].0 - st[0].0)
+        } else {
+            (st[n - 1].1 - st[n - 2].1) / (st[n - 1].0 - st[n - 2].0)
+        }
+    }
+
+    /// Fractions where the law's second derivative may jump (its stations).
+    fn breaks(&self) -> Vec<f64> {
+        self.stations.iter().map(|x| x.0).collect()
+    }
+}
+
+/// Loft stations (distances along the edge from the near end) for a law that is not the two-station cone: dense
+/// next to every station of the law (where its second derivative jumps), coarser between, and into the margins
+/// `m0` / `m1` past the ends. The natural cubic rails of the loft then follow the law to about 2e-5 of its change.
+fn graded_stations(law: &SizeLaw, len: f64, m0: f64, m1: f64) -> Vec<f64> {
+    const IN: [f64; 11] = [0.01, 0.03, 0.07, 0.15, 0.3, 0.5, 0.7, 0.85, 0.93, 0.97, 0.99];
+    const OUT: [f64; 5] = [0.01, 0.03, 0.07, 0.15, 0.3];
+    let br = law.breaks();
+    let mut t: Vec<f64> = vec![];
+    for w in br.windows(2) {
+        let (a, b) = (w[0] * len, w[1] * len);
+        t.push(a);
+        t.extend(IN.iter().map(|f| a + (b - a) * f));
+    }
+    t.push(len);
+    // the margins: graded from the end, at the scale of the end segment, then the margin's end
+    let first = (br[1] - br[0]) * len;
+    let last = (br[br.len() - 1] - br[br.len() - 2]) * len;
+    if m0 > 0.0 {
+        t.extend(OUT.iter().map(|f| -f * first).filter(|x| -*x < 0.9 * m0));
+        t.push(-m0);
+    }
+    if m1 > 0.0 {
+        t.extend(OUT.iter().map(|f| len + f * last).filter(|x| *x - len < 0.9 * m1));
+        t.push(len + m1);
+    }
+    t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    t.dedup_by(|a, b| (*a - *b).abs() < 1e-9 * (1.0 + len));
+    t
+}
+
 /// Variable-radius fillets of `edges` (one blend each, `B0, B1, ..` in selection order).
 pub fn variable_fillet(b: &Body, edges: &[(String, String, Vec3)], v: VarSpec, feature: &str, tol: f64) -> Result<Body, BlendError> {
     let radii = vec![v.radii; edges.len()];
@@ -62,7 +216,14 @@ pub fn variable_fillet_picks(
     feature: &str,
     tol: f64,
 ) -> Result<Body, BlendError> {
-    variable_picks_core(b, edges, radii, v, feature, tol)
+    let laws: Vec<SizeLaw> = radii.iter().map(|r| SizeLaw::ends(r[0], r[1], RadiusLaw::Linear)).collect();
+    variable_picks_core(b, edges, &laws, v, feature, tol)
+}
+
+/// As [`variable_fillet_picks`] with a size law per pick (`laws[k]` for `edges[k]`; its stations are fractions of the
+/// edge from the end nearer the pick). Edges that meet at a vertex must agree on the size there.
+pub fn variable_fillet_laws(b: &Body, edges: &[(String, String, Vec3)], laws: &[SizeLaw], v: VarSpec, feature: &str, tol: f64) -> Result<Body, BlendError> {
+    variable_picks_core(b, edges, laws, v, feature, tol)
 }
 
 /// Variable chamfers: the distance on both faces runs linearly from `d[0]` at the end of each picked edge nearer its
@@ -70,18 +231,27 @@ pub fn variable_fillet_picks(
 /// built like a variable fillet's, so the corner, partial-edge (`start_offset`, `end_offset`) and error rules are the same.
 pub fn variable_chamfer_picks(b: &Body, edges: &[(String, String, Vec3)], distances: &[[f64; 2]], feature: &str, tol: f64) -> Result<Body, BlendError> {
     let v = VarSpec { radii: [0.0, 0.0], profile: FilletProfile::Chamfer, rhos: [0.5, 0.5] };
-    variable_picks_core(b, edges, distances, v, feature, tol)
+    let laws: Vec<SizeLaw> = distances.iter().map(|r| SizeLaw::ends(r[0], r[1], RadiusLaw::Linear)).collect();
+    variable_picks_core(b, edges, &laws, v, feature, tol)
 }
 
 fn variable_picks_core(
     b: &Body,
     edges: &[(String, String, Vec3)],
-    radii: &[[f64; 2]],
+    laws: &[SizeLaw],
     v: VarSpec,
     feature: &str,
     tol: f64,
 ) -> Result<Body, BlendError> {
-    if radii.len() != edges.len() || !radii.iter().flatten().all(|r| *r > 0.0 && r.is_finite()) {
+    let law_ok = |l: &SizeLaw| {
+        let st = &l.stations;
+        st.len() >= 2
+            && st[0].0 == 0.0
+            && st[st.len() - 1].0 == 1.0
+            && st.windows(2).all(|w| w[1].0 > w[0].0)
+            && st.iter().all(|x| x.1 > 0.0 && x.1.is_finite())
+    };
+    if laws.len() != edges.len() || !laws.iter().all(law_ok) {
         return Err(BlendError::code("invalidValue"));
     }
     if edges.is_empty() {
@@ -92,7 +262,8 @@ fn variable_picks_core(
     // every (vertex, radius) of every pick
     let mut ends: Vec<(ck_topo::body::VertexId, f64)> = vec![];
     let mut eids: Vec<ck_topo::body::EdgeId> = vec![];
-    for ((fa, fb, at), rr) in edges.iter().zip(radii) {
+    for ((fa, fb, at), law) in edges.iter().zip(laws) {
+        let rr = [law.near(), law.far()];
         let e = find_edge(b, fa, fb, *at).ok_or_else(|| BlendError::code("missingEdge"))?;
         eids.push(e);
         let ed = b.edge(e);
@@ -120,9 +291,9 @@ fn variable_picks_core(
         (b.vertex(other).p - b.vertex(vx).p).normalize()
     };
     let mut cur = b.clone();
-    for (k, ((fa, fb, at), rr)) in edges.iter().zip(radii).enumerate() {
+    for (k, ((fa, fb, at), law)) in edges.iter().zip(laws).enumerate() {
         let mut vk = v;
-        vk.radii = *rr;
+        vk.radii = [law.near(), law.far()];
         let ed = b.edge(eids[k]);
         let mut mitres: Vec<(Vec3, Vec3)> = vec![];
         for vx in [ed.v0, ed.v1] {
@@ -135,7 +306,7 @@ fn variable_picks_core(
                 }
             }
         }
-        cur = blend_one(b, &cur, fa, fb, *at, vk, feature, k as u32, tol, &mitres)?;
+        cur = blend_one(b, &cur, fa, fb, *at, vk, law, feature, k as u32, tol, &mitres)?;
     }
     // three convex edges that meet with one radius at the vertex: the rolling ball's sphere patch `V<k>`
     // replaces the mitre (circular sections only; the cones are not exactly tangent to the ball)
@@ -168,7 +339,8 @@ fn unsupported() -> BlendError {
     BlendError::code("blendUnsupported")
 }
 
-fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, feature: &str, k: u32, tol: f64, mitres: &[(Vec3, Vec3)]) -> Result<Body, BlendError> {
+#[allow(clippy::too_many_arguments)]
+fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law: &SizeLaw, feature: &str, k: u32, tol: f64, mitres: &[(Vec3, Vec3)]) -> Result<Body, BlendError> {
     let e = find_edge(b, fa, fb, at).ok_or_else(|| BlendError::code("missingEdge"))?;
     let ed = b.edge(e).clone();
     if !matches!(ed.curve, Curve::Line { .. }) {
@@ -209,9 +381,8 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
     let s = if convex { -1.0 } else { 1.0 };
     let name = FaceName::blend(feature, k);
     // radius at distance `t` from the near end
-    let slope = (v.radii[1] - v.radii[0]) / len;
     let rho_slope = (v.rhos[1] - v.rhos[0]) / len;
-    let rad_at = |t: f64| v.radii[0] + slope * t;
+    let rad_at = |t: f64| law.at(t / len);
     let rho_at = |t: f64| v.rhos[0] + rho_slope * t;
     // contact points of the section at distance t
     let contacts = |t: f64| -> Result<(Vec3, Vec3, Vec3, f64), BlendError> {
@@ -223,6 +394,7 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
                 Ok((p, p + leg1 * d, p + leg2 * d, r))
             }
             FilletProfile::Chamfer => Ok((p, p + leg1 * r, p + leg2 * r, r)),
+            FilletProfile::Distances(k) => Ok((p, p + leg1 * r, p + leg2 * (r * k), r.max(r * k))),
             _ => {
                 let rr = if v.profile == FilletProfile::Chord { r / (2.0 * (0.5 * phi).sin()) } else { r };
                 let off = (n1 + n2) * (s * rr / (1.0 + c12));
@@ -230,17 +402,25 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
             }
         }
     };
-    // the contact lines must stay on their faces (checked at both ends)
-    for t in [0.0, len] {
-        let (_, ta, tb, _) = contacts(t)?;
+    // the contact lines must stay on their faces (checked at both ends, and at the inner stations of the law, where
+    // a larger radius than at the ends may sit)
+    // An end face that is not normal to the edge (a drafted wall, a slanted cap) puts the end section's contact point a
+    // little past the face's end, off the face, though the round is not too large: at an end, the contact line is
+    // followed into the edge (up to half its length, at most twice the radius) before the point counts as off the face.
+    let checks: Vec<f64> = law.stations.iter().map(|x| x.0 * len).collect();
+    for t in checks {
+        let (_, ta, tb, rr) = contacts(t)?;
+        let toward = if t <= 0.0 { dir } else if t >= len { -dir } else { Vec3::ZERO };
+        let reach = (0.5 * len).min(2.0 * rr);
         for (f, q) in [(faces[0], ta), (faces[1], tb)] {
-            if point_in_face(b, f, q, tol) == Where::Out {
+            let on = |k: usize| point_in_face(b, f, q + toward * (reach * k as f64 / 32.0), tol) != Where::Out;
+            if !on(0) && (toward == Vec3::ZERO || !(1..=32).any(on)) {
                 return Err(BlendError::code("blendTooLarge"));
             }
         }
     }
     // stations: the edge ends, extended past them when the blend cuts
-    let rmax = v.radii[0].max(v.radii[1]);
+    let rmax = law.range().1 * if let FilletProfile::Distances(k) = v.profile { k.max(1.0) } else { 1.0 };
     let base_margin = if convex { rmax.max(len * 0.05) + 1.0 } else { 0.0 };
     let limit = |r_end: f64, grows_outward: f64| -> f64 {
         // radius extrapolated by `grows_outward` per unit: keep it above a fifth of the end value
@@ -250,7 +430,52 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
             base_margin
         }
     };
-    let (mut m0, mut m1) = (limit(v.radii[0], -slope), limit(v.radii[1], slope));
+    let (mut m0, mut m1) = (limit(law.near(), law.outward_slope(true) / len), limit(law.far(), law.outward_slope(false) / len));
+    // the tool runs on past an end only where the body ends there. An end whose one other face is a plane leaning
+    // toward the material (the foot of a boss's corner edge on the plate it stands on, a rim edge into a pocket wall)
+    // or a hole wall over the end bounds the tool flush, as for the constant-radius round: run on, the tool would cut
+    // a notch of about its radius into the material behind that face.
+    // An end plane oblique to the edge (a drafted boss on a flat plate) is not met by a flush end square to the edge: the
+    // tool then runs on a little and is cut down by that plane, so the round ends on the face at every point.
+    let mut end_clips: Vec<(Vec3, Vec3)> = vec![];
+    if convex && v.profile != FilletProfile::Chamfer {
+        // None: not flush; Some(None): flush square to the edge; Some(Some(n)): flush on the plane with outward normal n
+        let flush_end = |vx: ck_topo::body::VertexId, out: Vec3| -> Option<Option<Vec3>> {
+            let mut ends: Vec<FaceId> = vec![];
+            for x in b.edge_ids().filter(|&x| b.edge(x).v0 == vx || b.edge(x).v1 == vx) {
+                for f in b.edge_faces(x) {
+                    if !faces.contains(&f) && !ends.contains(&f) {
+                        ends.push(f);
+                    }
+                }
+            }
+            if ends.len() == 1 && matches!(b.face(ends[0]).surface, Surface::Plane { .. }) {
+                let n = b.planar_normal(ends[0]).normalize();
+                if n.dot(out) < -1e-9 {
+                    return Some((n.cross(out).len() > 1e-9).then_some(n));
+                }
+            }
+            super::ends::hole_wall_reflex_end(b, vx, &faces, out).then_some(None)
+        };
+        let (v_near, v_far) = if near_is_v0 { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) };
+        for (vx, out, near_end) in [(v_near, -dir, true), (v_far, dir, false)] {
+            let Some(plane) = flush_end(vx, out) else { continue };
+            // the section reaches about 3 rmax from the edge; past the plane by its tilt over that reach
+            let m = match plane {
+                Some(n) => {
+                    end_clips.push((b.vertex(vx).p, n));
+                    let tilt = n.cross(out).len() / n.dot(out).abs();
+                    (3.0 * rmax * tilt + 0.05 * rmax).min(base_margin)
+                }
+                None => 0.0,
+            };
+            if near_end {
+                m0 = m;
+            } else {
+                m1 = m;
+            }
+        }
+    }
     if s_near > 0.0 {
         m0 = -s_near;
     }
@@ -260,7 +485,17 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
     // a conic whose rho changes is not a ruled family (the weights would be interpolated, not rho):
     // sample it at nine stations instead of two
     let n_st = if matches!(v.profile, FilletProfile::Conic(_)) && (v.rhos[0] - v.rhos[1]).abs() > 1e-9 { 9 } else { 2 };
-    let stations: Vec<f64> = (0..n_st).map(|i| -m0 + (len + m1 + m0) * i as f64 / (n_st - 1) as f64).collect();
+    let stations: Vec<f64> = if law.is_two_linear() {
+        (0..n_st).map(|i| -m0 + (len + m1 + m0) * i as f64 / (n_st - 1) as f64).collect()
+    } else {
+        // (a varying rho rides on the same graded stations)
+        // (a partial edge, `startOffset` / `endOffset`: a negative margin, the stations start and end there)
+        let eps = 1e-9 * (1.0 + len);
+        let mut t: Vec<f64> = graded_stations(law, len, m0.max(0.0), m1.max(0.0)).into_iter().filter(|t| *t > -m0 + eps && *t < len + m1 - eps).collect();
+        t.insert(0, -m0);
+        t.push(len + m1);
+        t
+    };
     let mut profs: Vec<ProfileIn> = vec![];
     for &t in &stations {
         let (p, ta, tb, rr) = contacts(t.clamp(-m0, len + m1))?;
@@ -274,6 +509,12 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
             FilletProfile::Conic(_) => super::g2::conic_segment(rho_at(t.clamp(0.0, len)), t1, cp, t2).ok_or_else(unsupported)?,
             FilletProfile::Curvature(sh) => super::g2::g2_segment(rad_at(t), sh, phi, t1, cp, t2).ok_or_else(unsupported)?,
             FilletProfile::Chamfer => ProfileSeg::line("arc", t1, t2),
+            // the ellipse through both contacts, tangent to the faces there: the circular round's weight sin(a / 2) at the
+            // corner (a = the angle between the legs), which an affine map keeps
+            FilletProfile::Distances(_) => {
+                let w = (0.5 * leg1.dot(leg2).clamp(-1.0, 1.0).acos()).sin();
+                super::g2::conic_segment(w / (1.0 + w), t1, cp, t2).ok_or_else(unsupported)?
+            }
             _ => {
                 let off = (n1 + n2) * (s * rr / (1.0 + c12));
                 let cc = uv(p + off);
@@ -293,6 +534,9 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
         profs.push(ProfileIn { frame: fr, closed: true, segs });
     }
     let mut tool = loft(feature, &profs, &LoftOpts::default()).map_err(|_| BlendError::code("blendFailed"))?.body;
+    if !law.is_two_linear() {
+        planarize_legs(&mut tool, p_edge_plane(pa, n1), p_edge_plane(pa, n2), dir, len.max(1.0));
+    }
     for f in &mut tool.faces {
         if f.name.role == Role::Side("arc".into()) {
             f.name = name.clone();
@@ -301,7 +545,7 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
     // edges that meet at a vertex: each convex tool keeps its own side of the mitre plane there, so the
     // cuts meet in a crease without an intersection of the two (oblique, tangent-singular) blend surfaces
     if convex {
-        for &(o, n) in mitres {
+        for &(o, n) in mitres.iter().chain(&end_clips) {
             tool = super::build::clip_halfspace(&tool, o, n, tol)?;
         }
     }
@@ -335,6 +579,70 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, fea
             e
         }
     })
+}
+
+fn p_edge_plane(p: Vec3, n: Vec3) -> (Vec3, Vec3) {
+    (p, n.normalize())
+}
+
+/// Through more than two stations whose contact rails are curved (any law but the two-station linear one), the loft
+/// makes the two leg faces of the tool B-spline surfaces, although each lies in the plane of one face of the edge
+/// (the contact rail and the edge line are both in it). The boolean then has a free-form face lying on a planar one,
+/// which it does not merge (open edges). Each such face is made that plane again, its edges' pcurves the exact
+/// projections of their 3D curves (same parameter).
+fn planarize_legs(tool: &mut Body, a: (Vec3, Vec3), b: (Vec3, Vec3), along: Vec3, size: f64) {
+    let faces: Vec<FaceId> = tool.face_ids().collect();
+    for f in faces {
+        if !matches!(tool.face(f).surface, Surface::BSpline(_)) {
+            continue;
+        }
+        // every edge of the face on the plane (its curve's control points for a spline edge, else samples)
+        let on = |o: Vec3, n: Vec3| {
+            tool.face_edges(f).into_iter().all(|e| {
+                let ed = tool.edge(e);
+                let pts: Vec<Vec3> = match &ed.curve {
+                    Curve::BSpline(c) => c.ctrl.clone(),
+                    c => (0..=4).map(|i| c.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 4.0)).collect(),
+                };
+                pts.iter().all(|q| (*q - o).dot(n).abs() <= 1e-9 * size)
+            })
+        };
+        let Some((o, n)) = [a, b].into_iter().find(|&(o, n)| on(o, n)) else { continue };
+        // keep the face's outward side
+        let face = tool.face(f);
+        let ((u0, u1), (v0, v1)) = face.surface.domain();
+        let sn = face.surface.normal(0.5 * (u0 + u1), 0.5 * (v0 + v1)) * if face.sense { 1.0 } else { -1.0 };
+        let z = if sn.dot(n) >= 0.0 { n } else { -n };
+        let x = (along - z * along.dot(z)).normalize();
+        let frame = Frame { o, x, y: z.cross(x), z };
+        let mut pcs: Vec<(usize, ck_geom::curve2::Curve2)> = vec![];
+        let mut ok = true;
+        for &l in &tool.face(f).loops {
+            for &cid in &tool.lp(l).coedges {
+                let ed = tool.edge(tool.coedge(cid).edge);
+                let pc = match &ed.curve {
+                    Curve::BSpline(c) => {
+                        let ctrl: Vec<Vec2> = c.ctrl.iter().map(|q| Vec2::new((*q - o).dot(frame.x), (*q - o).dot(frame.y))).collect();
+                        Some(ck_geom::curve2::Curve2::BSpline(ck_geom::nurbs::bspline::BSplineCurve { degree: c.degree, knots: c.knots.clone(), ctrl, weights: c.weights.clone() }))
+                    }
+                    c => ck_topo::make::plane_pcurve(&frame, c),
+                };
+                match pc {
+                    Some(pc) => pcs.push((cid.idx(), pc)),
+                    None => ok = false,
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let fm = &mut tool.faces[f.idx()];
+        fm.surface = Surface::Plane { frame };
+        fm.sense = true;
+        for (i, pc) in pcs {
+            tool.coedges[i].pcurve = Some(pc);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +690,72 @@ mod tests {
             p.x.abs() < 1e-6 && (p.y - 9.0).abs() < 1e-6 && p.z.abs() < 1e-6
         }));
         assert!(near0, "contact at x=0 is 1 mm from the edge");
+    }
+
+    /// The smooth law on the 40 mm box edge: valid, one blend face, the volume of the integral of the removed section
+    /// `(1 - pi/4) r(t)^2` (Simpson), and the radius of the built surface's sections against the law.
+    #[test]
+    fn smooth_law_box() {
+        let b = bx();
+        let law = SizeLaw::ends(1.0, 3.0, RadiusLaw::Smooth);
+        let out = variable_fillet_laws(&b, &pick(4.0), &[law.clone()], spec(FilletProfile::Circular, [1.0, 3.0]), "F3", 1e-6).expect("smooth");
+        let issues = ck_topo::check::check(&out, 1e-6);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(out.num_faces(), 7);
+        let n = 2000;
+        let rem: f64 = (0..=n)
+            .map(|i| {
+                let r = law.at(i as f64 / n as f64);
+                let w = if i == 0 || i == n { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+                w * (1.0 - std::f64::consts::FRAC_PI_4) * r * r
+            })
+            .sum::<f64>()
+            * 40.0
+            / n as f64
+            / 3.0;
+        let want = 8000.0 - rem;
+        eprintln!("smooth volume {} want {want} rel {:.3e}", vol(&out), (vol(&out) - want).abs() / rem);
+        assert!((vol(&out) - want).abs() < 2e-5 * rem, "{} vs {want}", vol(&out));
+        let e = law_station_error(&out, &law);
+        eprintln!("law error two radii {e:.3e}");
+        assert!(e < 2e-5 * 2.0, "two radii: {e:.3e}");
+        // an inner point where the radius turns back (2 -> 4 -> 2) and a linear law with a kink
+        let law = SizeLaw { law: RadiusLaw::Smooth, stations: vec![(0.0, 2.0), (0.5, 4.0), (1.0, 2.0)] };
+        let out = variable_fillet_laws(&b, &pick(4.0), &[law.clone()], spec(FilletProfile::Circular, [2.0, 2.0]), "F3", 1e-6).expect("smooth point");
+        assert!(ck_topo::check::check(&out, 1e-6).is_empty());
+        let e = law_station_error(&out, &law);
+        eprintln!("law error inner point {e:.3e}");
+        assert!(e < 2e-5 * 2.0, "inner point: {e:.3e}");
+    }
+
+    /// Largest difference between the radius of the built blend face's sections (the circle through a surface point,
+    /// centred at distance r from both planes of the edge, in the plane normal to the edge) and the law, over the edge.
+    fn law_station_error(out: &Body, law: &SizeLaw) -> f64 {
+        let f = out.face_ids().find(|&f| out.face_id_str(f) == "F3.B0").expect("blend face");
+        let (o, d) = (Vec3::new(0.0, 10.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let (n1, n2) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let m = -(n1 + n2) / (1.0 + n1.dot(n2));
+        let sf = &out.face(f).surface;
+        let ((u0, u1), (v0, v1)) = sf.domain();
+        let mut worst = 0.0f64;
+        let mut seen = 0;
+        for i in 0..=60 {
+            for j in 1..12 {
+                let p = sf.eval(u0 + (u1 - u0) * i as f64 / 60.0, v0 + (v1 - v0) * j as f64 / 12.0);
+                let t = (p - o).dot(d);
+                if !(0.0..=40.0).contains(&t) {
+                    continue;
+                }
+                let q = (p - o) - d * t;
+                let (a2, b1, c0) = (m.len2() - 1.0, -2.0 * q.dot(m), q.len2());
+                let disc = (b1 * b1 - 4.0 * a2 * c0).max(0.0).sqrt();
+                let Some(r) = [(-b1 + disc) / (2.0 * a2), (-b1 - disc) / (2.0 * a2)].into_iter().find(|r| *r > 0.0 && (q - m * *r).dot(-m) > 0.0) else { continue };
+                worst = worst.max((r - law.at(t / 40.0)).abs());
+                seen += 1;
+            }
+        }
+        assert!(seen > 100, "{seen} samples");
+        worst
     }
 
     #[test]

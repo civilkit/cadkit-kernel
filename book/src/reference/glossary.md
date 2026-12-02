@@ -2,7 +2,7 @@
 
 Terms used across this book, in alphabetical order. Where a term has a field or code in the kernel, it is given in code font.
 
-**ABI** The binary interface of the WebAssembly module: five exports (`ck_alloc`, `ck_request`, `ck_reply`, `ck_commit`, `ck_commit_len`) and three imports (`ck_now`, `ck_unix_ms`, `ck_panic`). One request in, one reply out.
+**ABI** The binary interface of the WebAssembly module: five exports (`ck_alloc`, `ck_request`, `ck_reply`, `ck_commit`, `ck_commit_len`) and four imports (`ck_now`, `ck_unix_ms`, `ck_panic`, `ck_host`). One request in, one reply out.
 
 **Arena** How `ck-topo` stores a body: one vector per entity kind, with typed ids and an `alive` flag. Entities are never removed from the vector; an edit marks them dead. Export order is creation order.
 

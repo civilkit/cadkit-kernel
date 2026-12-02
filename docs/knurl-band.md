@@ -15,7 +15,8 @@ work is linear in the number of facets.
 |---|---|
 | `axis` | `x`, `y` or `z` (default `z`) |
 | `center` | the two world coordinates of the axis line: `[x, y]` for z, `[x, z]` for y, `[y, z]` for x (default `[0,0]`) |
-| `radius`, `from`, `to` | the cylinder being knurled and the axial range, world coordinates |
+| `radius`, `from`, `to` | the cylinder being knurled and the axial range, world coordinates; `radius` is the radius at `from` |
+| `radius2` | optional: the radius at `to`, for a cone or frustum (see below); absent or equal to `radius` is a cylinder |
 | `pattern` | `diamond` (two crossed sets of V grooves, per-hand `count`, turning `helixAngle` degrees from the axis, default 30) or `pyramid` (axial V grooves crossed by ring V grooves; leaves square pyramids) |
 | `count` or `pitch` | grooves round the circumference (per hand for a diamond), 6 to 2000 |
 | `depth` | default pitch / 4 |
@@ -25,6 +26,22 @@ work is linear in the number of facets.
 Only the V profile is built (`profile: "round"` is `invalidValue`: cut it with the sweep and revolve features). Grooves must leave a land
 between them (2 half-width at most 0.9 of the pitch), else `invalidValue {field:"count", detail}` names the largest count that fits; grooves whose
 widened lattice leaves no land (very wide grooves on few lands) are `knurlBandInvalid`.
+
+## Cones and frustums
+
+`radius2` makes the band conical: the radius runs linearly from `radius` at `from` to `radius2` at `to` (either end may be the small one; the
+axis, centre and axial range are those of the cone, so a client reads the axis, the two radii at the band ends and the half angle `atan(|radius2 - radius| / (to - from))`
+from the conical face). `count` grooves stay round the circumference, so the pitch narrows towards the small end, and the pattern is the
+cylinder's pattern scaled with the local radius: `depth` (along the surface normal), `angle`, `ringPitch` and the default depth (pitch / 4) hold at the
+`from` end, and groove width and depth shrink with the radius, so the V angle is the same everywhere and a diamond keeps its `helixAngle` all along
+(its grooves are constant angle spirals; a pyramid's rings are evenly spaced in the same conformal coordinate, so they close up towards the small end).
+Groove bottoms are placed radially, depth / cos(half angle) below the cone, which is the depth along the normal. The lands stay the host cone face.
+`pitch` is read at the `from` radius.
+
+Refused (`invalidValue` on `radius2`, no body change): `radius2` not positive (the detail gives the axial position of the apex); a small end
+radius below 0.5 mm or a tenth of the large one; a half angle above 45 degrees (the detail gives the `radius2` that is just allowed). A groove too deep
+for the lands is refused as on a cylinder, with `maxSize` on `depth` (judged at the `from` end, which is the same ratio everywhere), and a depth of
+`radius / sec(half angle)` or more is refused.
 
 ## What is built
 

@@ -90,7 +90,7 @@ fn u32le(d: &[u8], p: usize) -> Option<u32> {
     d.get(p..p.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if hay.len() < needle.len() || from > hay.len() - needle.len() {
         return None;
     }
@@ -142,6 +142,86 @@ fn unswap_name(raw: &[u8]) -> String {
 /// A block name as the container writes it: printable ASCII only (anything else means the header is not one).
 fn plausible_name(raw: &[u8]) -> bool {
     !raw.is_empty() && raw.iter().map(|&b| (b << 4) | (b >> 4)).all(|b| (0x20..0x7f).contains(&b))
+}
+
+/// Read only the streams `want` names (the name as [`Stream::name`] gives it). The modern container inflates just those
+/// blocks, so a large file answers in the time its wanted streams take; every other block is passed over by its header
+/// (its data is neither inflated nor checked, so `damaged` and `skipped_hits` say nothing about it). An OLE2 file is
+/// read whole (its streams are not compressed block by block) and keeps every stream.
+pub fn open_only(bytes: &[u8], limits: &Limits, want: &dyn Fn(&str) -> bool) -> R<Container> {
+    if bytes.len() > limits.max_file {
+        return Err(SldprtError::new("limit.file", format!("file is {} bytes, limit {}", bytes.len(), limits.max_file)));
+    }
+    match detect(bytes) {
+        Some(Kind::Ole2) => open_ole2(bytes, limits),
+        Some(Kind::Modern) => {
+            // first pass: trust the size in a well-formed header and jump over the block; if that finds nothing (a
+            // chance header led the jump astray), look at every marker
+            let c = open_modern_only(bytes, limits, want, true)?;
+            if c.streams.is_empty() {
+                return open_modern_only(bytes, limits, want, false);
+            }
+            Ok(c)
+        }
+        None => Err(SldprtError::new("container.format", "neither an OLE2 compound file nor a SolidWorks block container")),
+    }
+}
+
+/// [`open_only`] without the jump over unwanted blocks: every marker in the file is looked at. Slower on a large file;
+/// for a caller that did not find a stream it expected.
+pub fn open_only_every_marker(bytes: &[u8], limits: &Limits, want: &dyn Fn(&str) -> bool) -> R<Container> {
+    match detect(bytes) {
+        Some(Kind::Modern) if bytes.len() <= limits.max_file => open_modern_only(bytes, limits, want, false),
+        _ => open_only(bytes, limits, want),
+    }
+}
+
+fn open_modern_only(buf: &[u8], limits: &Limits, want: &dyn Fn(&str) -> bool, jump: bool) -> R<Container> {
+    let mut streams: Vec<Stream> = vec![];
+    let mut skipped = 0usize;
+    let mut total = 0usize;
+    let mut idx = 0usize;
+    while let Some(at) = find(buf, &MARKER, idx) {
+        idx = at + 1;
+        let (Some(crc), Some(csz), Some(dsz), Some(nl)) = (u32le(buf, at + 10), u32le(buf, at + 14), u32le(buf, at + 18), u32le(buf, at + 22)) else {
+            skipped += 1;
+            continue;
+        };
+        let (csz, dsz, nl) = (csz as usize, dsz as usize, nl as usize);
+        let start = at + 26 + nl;
+        if nl == 0 || nl >= 1024 || csz == 0 || dsz > limits.max_stream || start > buf.len() || start.checked_add(csz).map_or(true, |e| e > buf.len()) {
+            skipped += 1;
+            continue;
+        }
+        let name_raw = &buf[at + 26..start];
+        let cell = dsz == csz.saturating_mul(2) || dsz == csz.saturating_mul(2).saturating_add(1);
+        if !plausible_name(name_raw) {
+            skipped += 1;
+            continue;
+        }
+        let name = unswap_name(name_raw);
+        if !want(&name) {
+            if jump && !cell {
+                idx = start + csz;
+            }
+            continue;
+        }
+        match inflate_raw(&buf[start..start + csz], dsz.max(1)) {
+            Ok((data, _)) if data.len() == dsz && crc32(&data) == crc => {
+                total += data.len();
+                if total > limits.max_total {
+                    return Err(SldprtError::new("limit.total", "total inflated size exceeds the limit"));
+                }
+                if streams.len() >= limits.max_streams {
+                    return Err(SldprtError::new("limit.streams", "too many streams"));
+                }
+                streams.push(Stream { name, data, crc_ok: true });
+                idx = start + csz;
+            }
+            _ => skipped += 1,
+        }
+    }
+    Ok(Container { kind: Kind::Modern, streams, skipped_hits: skipped, warnings: vec![], damaged: vec![] })
 }
 
 fn open_modern(buf: &[u8], limits: &Limits) -> R<Container> {

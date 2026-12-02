@@ -64,15 +64,41 @@ export function toKernelReply(parsed: { ok?: unknown; result?: unknown; error?: 
   return { ok: false, error: typeof parsed.error === 'string' ? parsed.error : 'unknown error' };
 }
 
+/**
+ * A progress event the kernel posts while a long request runs (`env.ck_host` kind 1; docs/regen-progress.md).
+ * `i` features of `n` are done (cache-resumed and suppressed ones count as done), so the first event of a resumed
+ * regen already reads e.g. 2400 / 2828, and the last one has `i === n`. `reused` is how many came from the regen
+ * cache. `id`, `name` and `type` are the feature about to run (the last feature in the final event). `ms` is the
+ * time since the regen started (0 when the kernel has no clock). Additive: unknown fields may appear later.
+ */
+export interface KernelProgress {
+  i: number;
+  n: number;
+  reused: number;
+  id: string;
+  name: string;
+  type: string;
+  ms: number;
+  phase: string;
+}
+
+/** Options of one `request`. */
+export interface RequestOptions {
+  /** Progress events of this call, in order, before its reply arrives. Throttled by the kernel (about 4 per second). */
+  onProgress?: (p: KernelProgress) => void;
+}
+
 /** Messages between the main thread and the wasm worker host. */
 export type HostRequest =
   | { kind: 'init'; wasmPath: string }   // node worker: read from disk
   | { kind: 'init'; wasmUrl: string }    // browser worker: fetched
   | { kind: 'call'; id: number; body: string };
 
+/** A main thread that does not know a `kind` ignores the message (an older client meets `progress` this way). */
 export type HostResponse =
   | { kind: 'ready'; commit: string }
   | { kind: 'fail'; error: string }
+  | { kind: 'progress'; id: number; progress: KernelProgress }
   | { kind: 'done'; id: number; reply: KernelReply };
 
 /** The wire-protocol version this client was built against. A local native kernel service reports its own in `GET /version`;

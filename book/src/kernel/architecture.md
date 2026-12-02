@@ -76,7 +76,7 @@ The kernel is compiled to `wasm32-unknown-unknown` and also runs natively (tests
 - No random numbers and no threads inside the kernel.
 - JSON is handled by `ck-json`, which keeps object keys in insertion order and prints floats in the shortest form that round-trips.
 
-The WebAssembly module exports five functions (`ck_alloc`, `ck_request`, `ck_reply`, `ck_commit`, `ck_commit_len`) and imports three (`ck_panic`, `ck_now`, `ck_unix_ms`); see [calling it from Node](../getting-started/node.md).
+The WebAssembly module exports five functions (`ck_alloc`, `ck_request`, `ck_reply`, `ck_commit`, `ck_commit_len`) and imports four (`ck_panic`, `ck_now`, `ck_unix_ms`, `ck_host`, the last for progress events during a request); see [calling it from Node](../getting-started/node.md).
 
 ## Panics and traps
 

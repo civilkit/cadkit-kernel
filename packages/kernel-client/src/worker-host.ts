@@ -26,6 +26,8 @@ parentPort!.on('message', (m: HostRequest) => {
     return;
   }
   // the reply's bulk arrays (display mesh) are handed over, not copied
-  const reply = host.call(m.body);
+  // progress events of this call go out while it runs, tagged with its id
+  const id = m.id;
+  const reply = host.call(m.body, { onProgress: (progress) => post({ kind: 'progress', id, progress }) });
   post({ kind: 'done', id: m.id, reply }, transferList(reply));
 });

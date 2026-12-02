@@ -40,6 +40,12 @@ pub const LEGACY_PART_FORMAT_FW: &str = "ck-part";
 /// keeps the same number in the kit). A file may carry a higher `version`; it is
 /// still read, and `regen` says so (`partVersionNewer`).
 pub const PART_VERSION: u32 = 1;
+/// The body rules this kernel writes (`bodyRules` at the top of a part; see [`Part::body_rules`]). 2: a body is the set
+/// of lumps that carry its name: a `combine` union of a tool that touches nothing joins it to the result body, and every
+/// piece of a cut keeps the body's name. A part without `bodyRules` (written before these rules) is read with 1: such a
+/// tool keeps its own name (`disjoint: "keep"`) and only the first piece of a cut or an intersect keeps the name, so the
+/// document regenerates as it did when it was written.
+pub const BODY_RULES: u32 = 2;
 
 /// Standard sketch planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,7 +247,7 @@ impl From<f64> for Expr {
 }
 
 /// Part document — the `.ckpart` file format and kernel input.
-/// JSON: `{"format":"ck-part","version":1,"name":...,"features":[...],
+/// JSON: `{"format":"ck-part","version":1,"bodyRules":2,"name":...,"features":[...],
 /// "seq":13,"rollback":null,"material":"steel","counters":{"sketch":4,..},
 /// "variables":[{"name":"D1","expr":"10"}], "kind":"assembly",
 /// "exploded":{..}, "appearance":{..}}`
@@ -253,6 +259,9 @@ pub struct Part {
     /// Not validated: a newer file is still read (`regen` then replies with
     /// `partVersionNewer`).
     pub version: u32,
+    /// The document's `bodyRules` (see [`BODY_RULES`]); 1 when the file has none or it is not a number. New documents
+    /// carry [`BODY_RULES`].
+    pub body_rules: u32,
     pub name: String,
     /// The regen program, in order.
     pub features: Vec<Feature>,
@@ -291,6 +300,12 @@ pub struct Feature {
 }
 
 impl Part {
+    /// The body rules of an older document: a disjoint `combine` union keeps the tool's name, and a cut names its first
+    /// piece only (see [`BODY_RULES`]).
+    pub fn legacy_bodies(&self) -> bool {
+        self.body_rules < BODY_RULES
+    }
+
     /// Parse a part document. Errors only with `"Format"` (see crate doc).
     pub fn from_json(j: &Json) -> Result<Part, String> {
         if !matches!(j, Json::Obj(_)) || !matches!(j.get("format").and_then(|f| f.as_str()), Some(PART_FORMAT | LEGACY_PART_FORMAT | LEGACY_PART_FORMAT_FW)) {
@@ -301,6 +316,7 @@ impl Part {
         Ok(Part {
             format: PART_FORMAT.to_string(),
             version: num("version").unwrap_or(PART_VERSION as f64) as u32,
+            body_rules: num("bodyRules").filter(|v| v.is_finite() && *v >= 1.0).unwrap_or(1.0) as u32,
             name: j.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             features: feats.iter().map(Feature::from_json).collect(),
             seq: num("seq").unwrap_or(0.0).max(0.0) as u32,

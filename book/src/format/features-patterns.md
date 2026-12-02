@@ -222,7 +222,7 @@ Moves, rotates or copies whole bodies.
 | `body` | string | none | With `copy: true`: the name of the copies (`bodyNameConflict` if taken). |
 | `mirror` | plane reference | none | With `copy: true`: the copy is the mirror image about this plane (solid bodies only). |
 
-Body selectors: `{"body": "Block"}` (every body with that name), `{"face": "F2.C1"}` or the bare face name (the body that holds the face), `{"feature": "F4"}` or a bare id without a dot (every body holding a face made by that feature, including copies), `{"surface": "F7"}` (a surface body), `{"lump": 2}` (by index). A selector that finds nothing is `missingReference` (with `name` and `nearest` for `{body}`).
+Body selectors: `{"body": "Block"}` (every body with that name), `{"face": "F2.C1"}` or the bare face name (the body that holds the face), `{"feature": "F4"}` or a bare id without a dot (every body holding a face made by that feature, and the copies that feature made itself; a copy that a later pattern or `moveBody` made of those bodies belongs to the later feature, so select it by that feature's id), `{"surface": "F7"}` (a surface body), `{"lump": 2}` (by index). A selector that finds nothing is `missingReference` (with `name` and `nearest` for `{body}`).
 
 The rotation is applied first, then the translation. Without `copy` the bodies move in place and all names stay; moved bodies are not united with what they touch, so the result may hold overlapping bodies (use `combine` afterwards). No motion at all is a no-op. The older keys `dx`, `dy`, `dz` with `axis` and `angle` still read.
 

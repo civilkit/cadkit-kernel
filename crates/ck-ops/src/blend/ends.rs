@@ -137,7 +137,13 @@ impl OverflowClip {
 /// whose axis is normal to `f`, so that `g` continued past its edge is the same surface. The blend then rolls off `f`
 /// and is trimmed by `g` continued (the material is added only on the material side of `g`'s surface; `g` grows down to
 /// the blend face), which is what a large fillet in a narrow ledge or over a low step does. `None` otherwise.
-pub(super) fn overflow_clip(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb: (Vec3, Vec3), tol: f64) -> Option<OverflowClip> {
+///
+/// The contact may leave a planar `f` over two opposite planes along the blended edge: the round of the arc where a bar's
+/// top meets a boss whose wall runs tangent into the bar's two sides leaves the top across one side near one end of the arc
+/// and across the other side near the other end. The tool is then clipped by both planes (their half-spaces intersect).
+/// A selection in which the edge between `f` and a side is itself blended gets no clip (the two blends share a corner patch).
+/// `sides_only`: the form with one face (the round's own) is not offered (a chamfer's).
+pub(super) fn overflow_clip(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb: (Vec3, Vec3), selected: &[Vec3], sides_only: bool, tol: f64) -> Option<Vec<OverflowClip>> {
     use crate::boolean::classify::{point_in_face, Where};
     let on_f = |q: Vec3| match &b.face(f).surface {
         Surface::Plane { .. } => q,
@@ -145,7 +151,7 @@ pub(super) fn overflow_clip(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb
     };
     let inside = |s: f64| point_in_face(b, f, on_f(a + (t - a) * s), tol) != Where::Out;
     const N: usize = 64;
-    let k = (1..=N).find(|&k| !inside(k as f64 / N as f64))?;
+    let Some(k) = (1..=N).find(|&k| !inside(k as f64 / N as f64)) else { dbg_clip("never leaves"); return None };
     let (mut lo, mut hi) = ((k - 1) as f64 / N as f64, k as f64 / N as f64);
     if !inside(lo) {
         return None;
@@ -173,6 +179,7 @@ pub(super) fn overflow_clip(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb
         })
         .min_by(|x, y| x.1.total_cmp(&y.1))?;
     if d > 1e-6 * (1.0 + size) {
+        dbg_clip(&format!("far edge not at the exit point (d {d:e})"));
         return None;
     }
     let fs = b.edge_faces(e2);
@@ -189,20 +196,21 @@ pub(super) fn overflow_clip(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb
     let leg = (leg - nf * leg.dot(nf)).normalize();
     // convex edge: g faces the side the contact runs off to
     if !(ng.dot(leg) > 1e-6) {
+        dbg_clip("far face does not face the leg");
         return None;
     }
     // wherever along the blended edge the contact leaves `f`, it leaves across `g`: the in-face line from the edge
     // point to the contact meets `g`'s surface inside `g` (else `g` continued would trim the blend where some other
     // face bounds `f`, or where `f` is wide enough)
     let reach = (t - a).len();
-    let near_g = |p: Vec3| {
+    let near_g = |g: FaceId, p: Vec3| {
         point_in_face(b, g, p, tol) != Where::Out
             || b.face_edges(g).into_iter().any(|x| {
                 let ed = b.edge(x);
                 crate::boolean::imprint::near_in_range(&ed.curve, (ed.t0.min(ed.t1), ed.t0.max(ed.t1)), p, 1e-6 * (1.0 + size))
             })
     };
-    let first_hit = |p: Vec3, d: Vec3| -> Option<f64> {
+    let first_hit = |g: FaceId, ng: Vec3, p: Vec3, d: Vec3| -> Option<f64> {
         match &b.face(g).surface {
             Surface::Plane { frame } => {
                 let den = d.dot(ng);
@@ -224,39 +232,108 @@ pub(super) fn overflow_clip(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb
             _ => None,
         }
     };
-    {
-        let ed = b.edge(e);
-        let (t0, t1) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
-        let tm = 0.5 * (t0 + t1);
-        let sgn = if nrm_at(b, f, ed.curve.eval(tm)).cross(ed.curve.tangent(tm)).dot(leg) >= 0.0 { 1.0 } else { -1.0 };
-        for i in 0..9 {
-            let s = t0 + (t1 - t0) * (i as f64 + 0.5) / 9.0;
-            let p = ed.curve.eval(s);
-            let d = nrm_at(b, f, p).cross(ed.curve.tangent(s)).normalize() * sgn;
-            if point_in_face(b, f, on_f(p + d * reach), tol) != Where::Out {
-                continue;
-            }
-            let h = first_hit(p, d)?;
-            if !(h > -1e-9 && h < reach) || !near_g(p + d * h) {
+    // the faces the contact leaves across: `g` alone as ever, or (second attempt) `g` and the plane opposite it that the
+    // contact leaves across on the other side of the face (see the doc)
+    let ed = b.edge(e);
+    let (t0, t1) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
+    // (the side of the edge the contact lies on: read half way along the edge, where the in-face direction across it is
+    // comparable with the leg; where that is perpendicular to the leg (a half circle whose leg is read at its end, as for the arc
+    // where a bar meets a boss) at the section the leg belongs to, `a`)
+    let at = |s: f64| nrm_at(b, f, ed.curve.eval(s)).cross(ed.curve.tangent(s)).dot(leg);
+    let dm = at(0.5 * (t0 + t1));
+    let sgn_old = if dm >= 0.0 { 1.0 } else { -1.0 };
+    let sgn_new = if dm.abs() > 1e-6 { dm.signum() } else { at(crate::boolean::imprint::dist_in_range(&ed.curve, (t0, t1), a).0).signum() };
+    // the leaving samples as (point, direction across the edge)
+    let leaving = |sgn: f64| -> Vec<(Vec3, Vec3)> {
+        (0..9)
+            .filter_map(|i| {
+                let s = t0 + (t1 - t0) * (i as f64 + 0.5) / 9.0;
+                let p = ed.curve.eval(s);
+                let d = nrm_at(b, f, p).cross(ed.curve.tangent(s)).normalize() * sgn;
+                (point_in_face(b, f, on_f(p + d * reach), tol) == Where::Out).then_some((p, d))
+            })
+            .collect()
+    };
+    let across = |gx: FaceId, nx: Vec3, p: Vec3, d: Vec3| first_hit(gx, nx, p, d).is_some_and(|h| h > -1e-9 && h < reach && near_g(gx, p + d * h));
+    let mut gs: Vec<(FaceId, Vec3)> = vec![(g, ng)];
+    // (`sides_only`, for a chamfer: only this second form is taken, the single face of the round's builder is not extended to it)
+    if sides_only || !leaving(sgn_old).iter().all(|&(p, d)| across(g, ng, p, d)) {
+        // not across `g` alone. A planar face whose two sides are planes perpendicular to it (the bar's top, between its sides)
+        // is left across the one near one end of the arc and across the other near the other end
+        let sides = matches!(ed.curve, Curve::Circle { .. }) && matches!(b.face(f).surface, Surface::Plane { .. }) && matches!(b.face(g).surface, Surface::Plane { .. }) && ng.dot(nf).abs() < 1e-9;
+        let other = sides
+            .then(|| {
+                b.face_edges(f).into_iter().filter(|&x| x != e && x != e2).find_map(|x| {
+                    let h = b.edge_faces(x).into_iter().find(|&h| h != f && h != g)?;
+                    if b.edge_faces(x).len() != 2 || !matches!(b.face(h).surface, Surface::Plane { .. }) {
+                        return None;
+                    }
+                    let nx = b.planar_normal(h).normalize();
+                    ((nx + ng).len() < 1e-9).then_some((h, nx))
+                })
+            })
+            .flatten();
+        let Some(o) = other else {
+            dbg_clip("a leaving sample crosses no known plane");
+            return None;
+        };
+        gs.push(o);
+        // the arc runs from one of the two sides to the other: its end vertices lie on them
+        let on_plane = |gx: FaceId, p: Vec3| match &b.face(gx).surface {
+            Surface::Plane { frame } => (p - frame.o).dot(b.planar_normal(gx).normalize()).abs() <= 1e-6 * (1.0 + size),
+            _ => false,
+        };
+        let (pa, pb) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
+        if !((on_plane(gs[0].0, pa) && on_plane(gs[1].0, pb)) || (on_plane(gs[1].0, pa) && on_plane(gs[0].0, pb))) {
+            dbg_clip("the arc does not run from one side to the other");
+            return None;
+        }
+        // (not over a face whose edge with `f` is itself blended in this selection: the two blends share a corner patch, and a clip by
+        // that face's plane would leave a lip standing out of the edge's round)
+        for &(g, _) in &gs {
+            let blended = b.face_edges(f).into_iter().filter(|&x| b.edge_faces(x).contains(&g)).any(|x| {
+                let xe = b.edge(x);
+                selected.iter().any(|&q| crate::boolean::imprint::dist_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), q).1 < 1e-6 * (1.0 + size))
+            });
+            if blended {
+                dbg_clip("the edge to the face it leaves across is blended too");
                 return None;
             }
         }
-    }
-    match &b.face(g).surface {
-        // (the plane's own point: `q` is found only to the face test's tolerance)
-        Surface::Plane { frame } if ng.dot(nf).abs() < 1e-9 => Some(OverflowClip::Half(frame.o, -ng)),
-        Surface::Cylinder { frame, r } if frame.z.normalize().cross(nf).len() < 1e-9 => {
-            let rel = q - frame.o;
-            let rad = rel - frame.z * rel.dot(frame.z) / frame.z.dot(frame.z);
-            let big = 4.0 * size + 4.0 * r + 10.0;
-            let h = rel.dot(frame.z.normalize());
-            let lp = ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::new(0.0, 0.0), *r)]);
-            // seam away from the contact
-            let prof = Profile::new(ck_geom::frame_from(frame.o, frame.z, -rad), vec![ProfileRegion { outer: lp, holes: vec![] }]);
-            let cyl = extrude("clip", &prof, ExtrudeOpts { s0: h - big, s1: h + big, dir: None, draft: 0.0 }).ok()?;
-            Some(if ng.dot(rad) < 0.0 { OverflowClip::Cut(cyl) } else { OverflowClip::Keep(cyl) })
+
+        if !leaving(sgn_new).iter().all(|&(p, d)| gs.iter().any(|&(gx, nx)| across(gx, nx, p, d))) {
+            dbg_clip("a leaving sample crosses neither of the two sides");
+            return None;
         }
-        _ => None,
+    }
+    let mut out = vec![];
+    for (g, ng) in gs {
+        out.push(match &b.face(g).surface {
+            // (the plane's own point: `q` is found only to the face test's tolerance)
+            Surface::Plane { frame } if ng.dot(nf).abs() < 1e-9 => OverflowClip::Half(frame.o, -ng),
+            Surface::Cylinder { frame, r } if frame.z.normalize().cross(nf).len() < 1e-9 => {
+                let rel = q - frame.o;
+                let rad = rel - frame.z * rel.dot(frame.z) / frame.z.dot(frame.z);
+                let big = 4.0 * size + 4.0 * r + 10.0;
+                let h = rel.dot(frame.z.normalize());
+                let lp = ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::new(0.0, 0.0), *r)]);
+                // seam away from the contact
+                let prof = Profile::new(ck_geom::frame_from(frame.o, frame.z, -rad), vec![ProfileRegion { outer: lp, holes: vec![] }]);
+                let cyl = extrude("clip", &prof, ExtrudeOpts { s0: h - big, s1: h + big, dir: None, draft: 0.0 }).ok()?;
+                if ng.dot(rad) < 0.0 { OverflowClip::Cut(cyl) } else { OverflowClip::Keep(cyl) }
+            }
+            _ => {
+                dbg_clip("far face is not a plane or cylinder");
+                return None;
+            }
+        });
+    }
+    Some(out)
+}
+
+fn dbg_clip(why: &str) {
+    if super::diag::on() {
+        eprintln!("overflow clip: {why}");
     }
 }
 
@@ -722,6 +799,9 @@ pub(super) fn junction_vertices(b: &Body, sel: &[EdgeId], tol: f64) -> EndCondit
     if TANGENT_FLUSH.with(|c| c.get()) {
         flush = tangent_flush_vertices(b, sel);
     }
+    if super::rounds::KINK_FLUSH.with(|c| c.get()) {
+        flush.extend(super::rounds::kink_ends(b, sel));
+    }
     for &e in sel {
         let ed = b.edge(e);
         if matches!(ed.curve, Curve::Line { .. }) {
@@ -769,7 +849,7 @@ pub(super) fn junction_vertices(b: &Body, sel: &[EdgeId], tol: f64) -> EndCondit
             out.push((p, behind));
         }
     }
-    EndConditions { ext: out, flush, mitre: vec![], patch: vec![], shared: shared_ends(b, sel) }
+    EndConditions { ext: out, flush, mitre: vec![], patch: vec![], shared: shared_ends(b, sel), sel_pts: selection_points(b, sel) }
 }
 
 /// Both faces border a blend face of `feature` in `b` (their shared edge was
@@ -816,6 +896,15 @@ pub(super) fn blend_runs_anywhere(b: &Body, feature: &str, at: Vec3, reach: f64)
 
 /// The vertices where two or more of the `sel` edges meet.
 pub(super) fn shared_ends(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
+    shared_ends_by(b, sel)
+}
+
+/// A point on every edge of `sel` (its middle).
+pub(super) fn selection_points(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
+    sel.iter().map(|&e| { let ed = b.edge(e); ed.curve.eval(0.5 * (ed.t0 + ed.t1)) }).collect()
+}
+
+fn shared_ends_by(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
     let mut out: Vec<Vec3> = vec![];
     for (i, &e) in sel.iter().enumerate() {
         let ed = b.edge(e);
@@ -913,4 +1002,108 @@ fn same_plane(b: &Body, f: FaceId, g: FaceId) -> bool {
         (Surface::Plane { frame: a }, Surface::Plane { frame: c }) => a.z.normalize().cross(c.z.normalize()).len() < 1e-9 && (c.o - a.o).dot(a.z.normalize()).abs() < 1e-9,
         _ => false,
     }
+}
+
+/// The end of a concave straight blend at vertex `v` (the edge runs on in direction `od` past it) where the face that ends the
+/// edge goes on tangentially into a cylinder over the round's footprint: a plate's top, square to the edge, that rolls up into
+/// a bend (a sheet's leg beside a rolled wall). The two end faces are a plane `P` square to the edge and a cylinder `C` whose
+/// axis runs along their common straight edge through `v`; `section` holds the round's section points as offsets from the
+/// edge (contacts and corner). Where the section reaches over the cylinder's side of that edge, the round's material is bounded
+/// by the cylinder carried on along its axis, not by `P`'s plane: the tool runs on past `v` and the air beyond the chain `P`,
+/// `C` is cut from it. Returns (run-on past `v`, the solid to cut), or `None` when the end is not such a chain or the section
+/// stays over `P` (the flush end is then exact) or reaches past the part of `C` that exists.
+pub(super) fn tangent_chain_end(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], od: Vec3, section: &[Vec3], tol: f64) -> Option<(f64, Body)> {
+    let at: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v).collect();
+    let mut ends: Vec<FaceId> = vec![];
+    for &x in &at {
+        for f in b.edge_faces(x) {
+            if !faces.contains(&f) && !ends.contains(&f) {
+                ends.push(f);
+            }
+        }
+    }
+    if ends.len() != 2 {
+        return None;
+    }
+    let od = od.normalize();
+    let pi = ends.iter().position(|&f| matches!(b.face(f).surface, Surface::Plane { .. }))?;
+    let (p, c) = (ends[pi], ends[1 - pi]);
+    let Surface::Cylinder { frame, r: rho } = b.face(c).surface.clone() else { return None };
+    // P is square to the edge and the body ends at it
+    if b.planar_normal(p).normalize().dot(od) < 1.0 - 1e-9 || !(rho > 0.0) {
+        return None;
+    }
+    // their common edge: a line through v square to the blended edge, along the cylinder's axis, smooth (G1)
+    let pv = b.vertex(v).p;
+    let ax = frame.z.normalize();
+    let joint = at.iter().copied().find(|&x| {
+        let fs = b.edge_faces(x);
+        fs.len() == 2 && fs.contains(&p) && fs.contains(&c) && matches!(b.edge(x).curve, Curve::Line { .. })
+    })?;
+    let je = b.edge(joint);
+    let jd = (b.vertex(je.v1).p - b.vertex(je.v0).p).normalize();
+    if jd.cross(ax).len() > 1e-9 || ax.dot(od).abs() > 1e-9 || nrm_at(b, c, pv).dot(od) < 1.0 - 1e-9 {
+        return None;
+    }
+    // section coordinates: w in P square to the joint, toward the cylinder's side; s along od (the air side of P)
+    let rel = pv - frame.o;
+    let s_c = -(rel - ax * rel.dot(ax)).dot(od);
+    if ((s_c.abs() - rho).abs()) > 1e-7 * (1.0 + rho) {
+        return None;
+    }
+    let w0 = od.cross(ax).normalize();
+    let pts: Vec<Vec3> = b.face_edges(c).into_iter().flat_map(|x| b.sample_edge(x, 0.05)).collect();
+    let side = pts.iter().map(|q| (*q - pv).dot(w0)).fold(0.0f64, |m, d| if d.abs() > m.abs() { d } else { m });
+    if side.abs() < 1e-9 {
+        return None;
+    }
+    let w = if side > 0.0 { w0 } else { -w0 };
+    let maxw = section.iter().map(|q| q.dot(w)).fold(0.0f64, f64::max);
+    if maxw <= 10.0 * tol || maxw >= rho * (1.0 - 1e-6) {
+        return None;
+    }
+    // the chain point under the section's far reach must be on C (a shift along the axis into the face, which lies on one
+    // side of v along it)
+    let along = pts.iter().map(|q| (*q - pv).dot(ax)).fold(0.0f64, |m, d| if d.abs() > m.abs() { d } else { m });
+    let s_far = s_c - s_c.signum() * (rho * rho - maxw * maxw).sqrt();
+    let probe = pv + w * maxw + od * s_far + ax * (along.signum() * 1e-3 * rho.min(along.abs()));
+    if crate::boolean::classify::point_in_face(b, c, probe, tol) == crate::boolean::classify::Where::Out {
+        return None;
+    }
+    // the air beyond the chain, as a section (w, s) extruded along the axis
+    let (lo, hi) = b.bbox();
+    let big = 4.0 * (hi - lo).len() + 4.0 * rho + 10.0;
+    let fr = ck_geom::Frame { o: pv, x: w, y: od, z: w.cross(od) };
+    let (o, cen) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, s_c));
+    let (run_on, segs) = if s_c > 0.0 {
+        // a concave cylinder (the inside of the bend): the air is inside the circle on its side
+        let top = Vec2::new(0.0, 2.0 * rho);
+        (
+            rho,
+            vec![
+                ProfileSeg::arc("c0", cen, o, top),
+                ProfileSeg::line("c1", top, Vec2::new(-big, 2.0 * rho)),
+                ProfileSeg::line("c2", Vec2::new(-big, 2.0 * rho), Vec2::new(-big, 0.0)),
+                ProfileSeg::line("c3", Vec2::new(-big, 0.0), o),
+            ],
+        )
+    } else {
+        // a convex cylinder (the outside of the bend): the air is outside the circle, which falls away into the material
+        let m = 0.5 * rho;
+        let side_pt = Vec2::new(rho, s_c);
+        let s_top = m + rho;
+        (
+            m,
+            vec![
+                ProfileSeg::arc("c0", cen, side_pt, o).reversed(),
+                ProfileSeg::line("c1", side_pt, Vec2::new(rho, s_top)),
+                ProfileSeg::line("c2", Vec2::new(rho, s_top), Vec2::new(-big, s_top)),
+                ProfileSeg::line("c3", Vec2::new(-big, s_top), Vec2::new(-big, 0.0)),
+                ProfileSeg::line("c4", Vec2::new(-big, 0.0), o),
+            ],
+        )
+    };
+    let prof = Profile::new(fr, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
+    let solid = extrude("clip", &prof, ExtrudeOpts { s0: -big, s1: big, dir: None, draft: 0.0 }).ok()?;
+    Some((run_on, solid))
 }

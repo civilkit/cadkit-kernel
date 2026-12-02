@@ -78,7 +78,7 @@ pub(crate) fn participants(b: &Builder, refs: &[Reference]) -> Option<Value> {
 
 /// Every name must be exactly one lump of the history regenerated so far.
 fn check_one_lump_each(b: &Builder, names: &[&str]) -> Result<(), String> {
-    let part = json!({"format": "ck-part", "version": 1, "features": b.features});
+    let part = b.part_so_far();
     let body = crate::guard::regenerate_body(&part).ok_or("the history so far builds no body to select from")?;
     for n in names {
         let c = body.lump_ids().filter(|l| body.lump(*l).name.as_deref() == Some(*n)).count();

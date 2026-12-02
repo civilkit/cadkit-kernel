@@ -679,7 +679,21 @@ impl Surface {
                     }
                 }
                 let dom = self.domain();
-                newton_surface(|u, v| self.derivs2(u, v), q, (best.1, best.2), dom)
+                let foot = newton_surface(|u, v| self.derivs2(u, v), q, (best.1, best.2), dom);
+                // a closed spline profile: its closing point is both ends of the range, and the scan takes it at the
+                // start. The foot of a point just before the closing point (nearer to it than to the last sample
+                // before it) is then reached from the end of the range only: from the start the iteration would have
+                // to step back past the start of the domain and is held there, at the closing point. So when the scan
+                // ends on the closing point the iteration is run from the other end as well, and the nearer foot taken.
+                if let Some(p) = &pts {
+                    if (best.1 == a || best.1 == b) && p[0].dist(p[n]) <= 1e-9 * (1.0 + p[0].len()) {
+                        let other = newton_surface(|u, v| self.derivs2(u, v), q, (if best.1 == a { b } else { a }, best.2), dom);
+                        if self.eval(other.0, other.1).dist(q) < self.eval(foot.0, foot.1).dist(q) {
+                            return other;
+                        }
+                    }
+                }
+                foot
             }
             Surface::Revolution { profile, axis_o, axis } => self.revolution_closest(profile, *axis_o, *axis, q, None),
         }
@@ -1566,6 +1580,25 @@ mod tests {
                 let (p, du, dv) = vl.eval1(u);
                 assert!(p.dist(d.p) < 1e-12 && du.dist(d.du) < 1e-12 && dv.dist(d.dv) < 1e-12, "u {u} v {v}");
             }
+        }
+    }
+
+    #[test]
+    fn the_foot_on_an_extruded_closed_spline_just_before_its_closing_point_is_found() {
+        // A closed cubic spline (clamped, first control point = last) extruded along z. Points of the surface a little
+        // before the closing point, nearer to it than to the last of the 64 scan samples before it, and a little after
+        // it: the foot is the point itself, on either side.
+        let ctrl = vec![Vec3::new(10., 0., 0.), Vec3::new(10., 8., 0.), Vec3::new(0., 12., 0.), Vec3::new(-10., 8., 0.), Vec3::new(-10., -8., 0.), Vec3::new(0., -12., 0.), Vec3::new(10., -8., 0.), Vec3::new(10., 0., 0.)];
+        let prof = crate::nurbs::bspline::BSplineCurve::clamped(3, ctrl).unwrap();
+        let (a, b) = prof.domain();
+        let s = Surface::Extrusion { profile: Box::new(Curve::BSpline(prof)), dir: Vec3::Z };
+        for f in [0.001, 0.004, 0.007, 0.993, 0.996, 0.999] {
+            let (u, v) = (a + (b - a) * f, 3.5);
+            let q = s.eval(u, v);
+            let d = s.distance(q);
+            assert!(d < 1e-9, "at {f} of the range: the point of the surface is {d} from its foot");
+            let (fu, fv) = s.closest_param(q);
+            assert!((fu - u).abs() < 1e-7 * (b - a) && (fv - v).abs() < 1e-7, "at {f}: foot ({fu}, {fv}) vs ({u}, {v})");
         }
     }
 

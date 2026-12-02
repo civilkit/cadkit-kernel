@@ -93,6 +93,171 @@ fn ext_dir(cx: &Cx, g: FaceId) -> Option<Vec3> {
 /// past the faces' angular extent (where the tool leaves the material).
 fn sweep(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Result<String, String> {
     let saved = save(cx);
+    let first = match sweep_line_arc(cx, f, faces, cut) {
+        Ok(n) => return Ok(n),
+        Err(e) => e,
+    };
+    restore(cx, &saved);
+    if cut {
+        return Err(first);
+    }
+    wire(cx, faces).map_err(|e| {
+        restore(cx, &saved);
+        format!("{first}; as a round section along a planar path of lines and arcs: {e}")
+    })
+}
+
+/// A round section swept along a planar path of lines and arcs (a bent wire or tube: several bends, legs at any
+/// angle): its faces are cylinders of one radius along the lines and tori of that tube radius about the arcs' centres,
+/// with a flat cap at an end. The path is read off the surfaces alone: a line runs along its cylinder's axis from one
+/// neighbour to the next (the foot of the neighbouring torus's centre on the axis, or the cap's plane), an arc about its
+/// torus's centre between the feet on its two lines, on the side its faces lie. Emitted as the path sketch (in the
+/// plane of the path), the section circle on a cap's plane and a `sweep` of the one along the other.
+fn wire(cx: &mut Cx, faces: &[FaceId]) -> Result<String, String> {
+    use ck_recog::model::{dist_to_line, par};
+    use std::f64::consts::TAU;
+    let m = cx.m;
+    let tol = |p: Vec3| crate::TOL * (1.0 + p.len());
+    // (lines: a point and the direction of the axis; arcs: centre and radius) with their faces
+    let mut lines: Vec<(Vec3, Vec3, Vec<FaceId>)> = vec![];
+    let mut arcs: Vec<(Vec3, f64, Vec<FaceId>)> = vec![];
+    let mut caps: Vec<FaceId> = vec![];
+    let (mut rad, mut nz): (Option<f64>, Option<Vec3>) = (None, None);
+    let mut same_r = |r: f64| match rad {
+        Some(r0) if (r0 - r).abs() > 1e-6 * (1.0 + r0) => false,
+        _ => {
+            rad = Some(r);
+            true
+        }
+    };
+    for &g in faces {
+        match m.kind(g) {
+            Kind::Plane { .. } => caps.push(g),
+            Kind::Cyl { o, a, r, convex: true } => {
+                if !same_r(*r) {
+                    return Err("cylinders and tori of different tube radii".into());
+                }
+                match lines.iter_mut().find(|l| par(l.1, *a) && dist_to_line(*o, l.0, l.1) < tol(*o)) {
+                    Some(l) => l.2.push(g),
+                    None => lines.push((*o, a.normalize(), vec![g])),
+                }
+            }
+            Kind::Torus { c, a, major, minor, convex: true } => {
+                if !same_r(*minor) {
+                    return Err("cylinders and tori of different tube radii".into());
+                }
+                match nz {
+                    Some(z) if !par(z, *a) => return Err("the tori's axes are not parallel (no planar path)".into()),
+                    _ => nz = Some(a.normalize()),
+                }
+                match arcs.iter_mut().find(|x| x.0.dist(*c) < tol(*c) && (x.1 - major).abs() < 1e-6 * (1.0 + major)) {
+                    Some(x) => x.2.push(g),
+                    None => arcs.push((*c, *major, vec![g])),
+                }
+            }
+            k => return Err(format!("{} face {}", k.name(), m.b.face_id_str(g))),
+        }
+    }
+    let (Some(r), Some(nz)) = (rad, nz) else { return Err("no torus face (no bend)".into()) };
+    let h = arcs[0].0.dot(nz);
+    if arcs.iter().any(|x| (x.0.dot(nz) - h).abs() > tol(x.0)) || lines.iter().any(|l| l.1.dot(nz).abs() > 1e-7 || (l.0.dot(nz) - h).abs() > tol(l.0)) {
+        return Err("the cylinders' axes and the tori's centres do not lie in one plane".into());
+    }
+    // the ends of every line: (point, the arc it runs into or none for a cap)
+    let mut ends: Vec<Vec<(Vec3, Option<usize>)>> = vec![vec![]; lines.len()];
+    for (i, (o, a, fs)) in lines.iter().enumerate() {
+        for &g in fs {
+            for e in m.edges(g) {
+                let Some(hf) = m.across(e, g) else { return Err("an open edge".into()) };
+                if fs.contains(&hf) {
+                    continue;
+                }
+                let end = if let Some(j) = arcs.iter().position(|x| x.2.contains(&hf)) {
+                    let foot = *o + *a * (arcs[j].0 - *o).dot(*a);
+                    if (foot.dist(arcs[j].0) - arcs[j].1).abs() > tol(foot) {
+                        return Err("a cylinder is not tangent to the bend next to it".into());
+                    }
+                    (foot, Some(j))
+                } else if let (true, Kind::Plane { n, d }) = (caps.contains(&hf), m.kind(hf)) {
+                    if !par(*n, *a) {
+                        return Err("an end cap is not square to its cylinder".into());
+                    }
+                    (*o + *a * ((d - n.dot(*o)) / n.dot(*a)), None)
+                } else {
+                    return Err(format!("face {} borders the wire: not a bend or an end cap of it", m.b.face_id_str(hf)));
+                };
+                if !ends[i].iter().any(|x| x.0.dist(end.0) < tol(end.0) && x.1 == end.1) {
+                    ends[i].push(end);
+                }
+            }
+        }
+        if ends[i].len() != 2 {
+            return Err(format!("a cylinder with {} end(s) on the path (two expected)", ends[i].len()));
+        }
+    }
+    let fr = cx.frame(nz, nz * h);
+    let ang = |c: Vec3, p: Vec3| {
+        let ((cx_, cy), (px, py)) = (fr.xy(c), fr.xy(p));
+        (py - cy).atan2(px - cx_)
+    };
+    let sid = cx.tree.ids.next();
+    let mut sk = ck_recog::emit::Sk::new(sid.clone(), fr.plane.clone());
+    let mut pts: Vec<(Vec3, String)> = vec![];
+    let mut point = |sk: &mut ck_recog::emit::Sk, p: Vec3| match pts.iter().find(|x| x.0.dist(p) < tol(p)) {
+        Some(x) => x.1.clone(),
+        None => {
+            let (x, y) = fr.xy(p);
+            let id = sk.point(x, y);
+            pts.push((p, id.clone()));
+            id
+        }
+    };
+    for e in &ends {
+        if e[0].0.dist(e[1].0) < 1e-6 {
+            return Err("a cylinder of no length".into());
+        }
+        let (a, b) = (point(&mut sk, e[0].0), point(&mut sk, e[1].0));
+        sk.line(&a, &b, false);
+    }
+    for (j, (c, _, fs)) in arcs.iter().enumerate() {
+        let feet: Vec<Vec3> = ends.iter().flatten().filter(|x| x.1 == Some(j)).map(|x| x.0).collect();
+        // (every edge of a bend's faces leads to another face of the bend or to one of its two cylinders)
+        let closed = fs.iter().all(|&g| m.edges(g).into_iter().all(|e| m.across(e, g).is_some_and(|hf| fs.contains(&hf) || lines.iter().any(|l| l.2.contains(&hf)))));
+        if feet.len() != 2 || !closed {
+            return Err("a bend that does not join two cylinders".into());
+        }
+        // the arc runs counter-clockwise from one foot to the other, on the side the bend's faces lie
+        let span = (ang(*c, feet[1]) - ang(*c, feet[0])).rem_euclid(TAU);
+        let ts: Vec<f64> = fs.iter().flat_map(|&g| crate::face_points(m, g)).filter(|q| dist_to_line(*q, *c, nz) > 1e-6).map(|q| (ang(*c, q) - ang(*c, feet[0])).rem_euclid(TAU)).collect();
+        let eps = 1e-6;
+        let within = |lo: f64, hi: f64| ts.iter().all(|&t| (t > lo - eps && t < hi + eps) || t < eps || t > TAU - eps);
+        let (p1, p2) = if within(0.0, span) {
+            (feet[0], feet[1])
+        } else if within(span, TAU) {
+            (feet[1], feet[0])
+        } else {
+            return Err("a bend's faces lie on both sides of its cylinders' feet".into());
+        };
+        let (cid, a, b) = (point(&mut sk, *c), point(&mut sk, p1), point(&mut sk, p2));
+        sk.arc(&cid, &a, &b);
+    }
+    // the section: a circle on the plane of an end cap, about the path's end there
+    let Some((i, pe)) = ends.iter().enumerate().find_map(|(i, e)| e.iter().find(|x| x.1.is_none()).map(|x| (i, x.0))) else { return Err("no flat end cap to draw the section on".into()) };
+    cx.tree.push(sk.json());
+    let pf = cx.frame(lines[i].1, pe);
+    let pid = cx.tree.ids.next();
+    let mut ps = ck_recog::emit::Sk::new(pid.clone(), pf.plane.clone());
+    let (x, y) = pf.xy(pe);
+    let c = ps.point(x, y);
+    ps.circle(&c, r);
+    cx.tree.push(ps.json());
+    let wid = cx.tree.ids.next();
+    cx.tree.push(Obj::new().put("type", "sweep").put("id", wid.as_str()).put("op", "add").put("sketch", pid.as_str()).put("path", Obj::new().put("kind", "sketch").put("id", sid.as_str()).build()).build());
+    Ok(format!("sweep of a circle r={r:.4} along a planar path of {} line(s) and {} arc(s)", lines.len(), arcs.len()))
+}
+
+fn sweep_line_arc(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Result<String, String> {
+    let saved = save(cx);
     let straight = match crate::draft::plain_or_drafted(cx, f, faces, cut) {
         Ok(n) => return Ok(format!("sweep along a straight path as an extrude: {n}")),
         Err(e) => e,

@@ -52,9 +52,11 @@ pub fn params<P: Pt>(pts: &[P], kind: Param) -> Vec<f64> {
 
 /// Knot vector by averaging (eq. 9.8) for `n+1` params, degree `p`.
 pub fn averaged_knots(u: &[f64], p: usize) -> Vec<f64> {
-    let n = u.len() - 1;
+    // (fewer than `p + 1` parameters: no interior knot; `n - p` used to wrap around and index past the slice. The
+    // interpolation that follows refuses such a point count)
+    let n = u.len().saturating_sub(1);
     let mut k = vec![0.0; p + 1];
-    for j in 1..=(n - p) {
+    for j in 1..=n.saturating_sub(p) {
         k.push(u[j..j + p].iter().sum::<f64>() / p as f64);
     }
     k.extend(std::iter::repeat(1.0).take(p + 1));
@@ -212,6 +214,9 @@ fn solve_band_many<P: Pt>(mut a: Vec<BandRow>, bs: &mut [Vec<P>]) -> Result<(), 
 
 /// Global interpolation through `pts` (A9.1) with given params/knots.
 pub fn interpolate_with<P: Pt>(pts: &[P], p: usize, u: &[f64], knots: Vec<f64>) -> Result<BSplineCurve<P>, String> {
+    if pts.len() <= p || u.len() != pts.len() || knots.len() != pts.len() + p + 1 {
+        return Err(format!("interpolation of degree {p} through {} points ({} parameters, {} knots)", pts.len(), u.len(), knots.len()));
+    }
     let n = pts.len() - 1;
     let mut rows: Vec<BandRow> = (0..=n).map(|_| BandRow { s: 0, v: Vec::new() }).collect();
     for (k, &uk) in u.iter().enumerate() {

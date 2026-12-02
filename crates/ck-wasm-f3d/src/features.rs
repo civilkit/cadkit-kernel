@@ -45,15 +45,36 @@ fn measure_documents(bytes: &[u8]) -> Vec<Result<Json, String>> {
     vec![measure_import(bytes)]
 }
 
-/// `{designs: [{label, dump, reference, referenceError}]}`; `dump` is the design dump as JSON (null for a design without a
-/// timeline segment), `reference` the measure of its imported body (null with `referenceError` when none could be built).
-/// The caller sends these to the main kernel's `f3dFeatures`.
+/// The base64 text of each document's ASM history blobs (`.smbh`, one per component that has bodies), in the order of the
+/// designs.
+fn history_blobs(bytes: &[u8]) -> Vec<Vec<String>> {
+    let archive = if bytes.starts_with(b"PK") { ck_asm::zip::Archive::new(bytes).ok() } else { None };
+    let docs: Vec<Vec<u8>> = match archive {
+        Some(archive) => {
+            let docs: Vec<Vec<u8>> = archive.entries().iter().filter(|e| e.name.to_lowercase().ends_with(".f3d")).filter_map(|e| archive.read(e).ok()).collect();
+            if docs.is_empty() { vec![bytes.to_vec()] } else { docs }
+        }
+        None => vec![bytes.to_vec()],
+    };
+    docs.iter()
+        .map(|d| {
+            let Ok(blobs) = ck_asm::container::read_blobs(d) else { return Vec::new() };
+            blobs.into_iter().filter(|b| b.history).map(|b| crate::b64::encode(&b.data)).collect()
+        })
+        .collect()
+}
+
+/// `{designs: [{label, dump, reference, referenceError, histories}]}`; `dump` is the design dump as JSON (null for a design
+/// without a timeline segment), `reference` the measure of its imported body (null with `referenceError` when none could be
+/// built), `histories` the base64 of each of the document's ASM history blobs, which lets `f3dFeatures` put the file's stored
+/// bodies where an item does not map. The caller sends these to the main kernel's `f3dFeatures`.
 pub fn request(bytes: &[u8], name: &str) -> Result<Json, String> {
     let designs = match ck_f3d_design::decode_bytes(bytes.to_vec(), name) {
         Ok(d) => d,
         Err(e) => return Ok(crate::error_result("f3d.container", &e)),
     };
     let references = measure_documents(bytes);
+    let histories = history_blobs(bytes);
     let mut out = vec![];
     for (i, d) in designs.into_iter().enumerate() {
         let dump = match d.dump {
@@ -65,7 +86,11 @@ pub fn request(bytes: &[u8], name: &str) -> Result<Json, String> {
             Some(Err(e)) => (Json::Null, Json::Str(e.clone())),
             None => (Json::Null, Json::Str("no imported body to compare with".into())),
         };
-        out.push(Obj::new().put("label", d.label.as_str()).put("dump", dump).put("reference", reference).put("referenceError", error).build());
+        let mut o = Obj::new().put("label", d.label.as_str()).put("dump", dump).put("reference", reference).put("referenceError", error);
+        if let Some(h) = histories.get(i) {
+            o = o.put("histories", Json::Arr(h.iter().map(|t| Json::Str(t.clone())).collect()));
+        }
+        out.push(o.build());
     }
     Ok(Obj::new().put("designs", Json::Arr(out)).build())
 }

@@ -377,10 +377,31 @@ fn resolve_pick(pk: &Pick, model: &Model, t: f64) -> Result<(usize, bool), Featu
                     best = (dist, i);
                 }
             }
+            // nearer to an edge of a hole than to any outline edge: the pick is on a window, which takes no flange
+            let hole = sh.holes.iter().flat_map(|h| (0..h.len()).map(move |i| seg_dist(q, h[i], h[(i + 1) % h.len()]))).fold(f64::MAX, f64::min);
+            if hole < best.0 - 1e-9 {
+                return Err(window_pick(0));
+            }
             Ok((best.1, r.dot(nrm) >= t * 0.5 - 1e-9))
         }
         _ => unreachable!(),
     }
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+fn seg_dist(p: P, a: P, b: P) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let s = if l2 < 1e-24 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
+    (p[0] - a[0] - dx * s).hypot(p[1] - a[1] - dy * s)
+}
+
+/// A flange picked on the edge of a window (an inner loop of a panel): refused, it is not built on the outline instead.
+fn window_pick(panel: usize) -> FeatureError {
+    unsupported(
+        format!("the picked edge is an edge of a window (a hole inside panel P{panel}), not of its outline: an edge flange is built only on an outline edge"),
+        "pick an edge of the outline; to bend a tab that stands inside a window, give the tab an outline edge (cut it free to the outline) or fold it with a fold line across the tab",
+    )
 }
 
 /// The sheet model of the part, or the error for a flange feature that cannot go on it.
@@ -1488,7 +1509,13 @@ fn resolve_tree_pick(pk: &Pick, tree: &Tree, xfs: &[Xform], t: f64) -> Result<(u
         }
         (None, Some(p)) => {
             let w = Vec3::new(p[0], p[1], p[2]);
-            sheet_tree3d::nearest_wall(tree, xfs, t, w).ok_or_else(|| invalid("edges", "the sheet has no wall near that point", "pick a point on the edge of a panel"))
+            let (panel, edge, cap, dist) = sheet_tree3d::nearest_wall(tree, xfs, t, w).ok_or_else(|| invalid("edges", "the sheet has no wall near that point", "pick a point on the edge of a panel"))?;
+            if let Some((hp, hd)) = sheet_tree3d::nearest_hole_edge(tree, xfs, t, w) {
+                if hd < dist - 1e-9 {
+                    return Err(window_pick(hp));
+                }
+            }
+            Ok((panel, edge, cap))
         }
         _ => unreachable!(),
     }

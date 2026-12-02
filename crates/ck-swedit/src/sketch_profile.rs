@@ -37,6 +37,20 @@ thread_local! {
     /// Whether the history carries the file's own sketch where it gives the same profile as the faces (on by default; the
     /// corpus compares the two).
     static PREFER: Cell<bool> = const { Cell::new(true) };
+    /// Whether a sketch that is wider than the profile of the faces (it runs past the stock, or into material that is already
+    /// there) is taken too: see [`explains`]. The rebuilt body is the check, so a read that does not verify with it is repeated without.
+    static WIDER: Cell<bool> = const { Cell::new(false) };
+    /// How many wider sketches the reads so far took (a read that took none need not be repeated without them).
+    pub static WIDER_TAKEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Switch the use of sketches wider than the faces' profile (returns the previous setting).
+pub fn wider(on: bool) -> bool {
+    WIDER.with(|p| p.replace(on))
+}
+
+pub fn takes_wider() -> bool {
+    WIDER.with(|p| p.get())
 }
 
 /// The sketches of the part being rebuilt (set by `Tagged::from_import`).
@@ -187,6 +201,64 @@ pub fn same_profile(a: &[Loop2], b: &[Loop2]) -> bool {
     cover(a, b) && cover(b, a)
 }
 
+/// True when `p` is inside the region the closed loops `loops` bound (even-odd; lines, arcs and circles: `None` with another kind).
+pub(crate) fn inside(loops: &[Loop2], p: P2) -> Option<bool> {
+    let mut n = 0usize;
+    // (a ray along +x from `p`)
+    let ring = |c: P2, r: f64, on: &dyn Fn(P2) -> bool| -> usize {
+        let dy = p.1 - c.1;
+        if dy.abs() >= r {
+            return 0;
+        }
+        let h = (r * r - dy * dy).sqrt();
+        [c.0 - h, c.0 + h].iter().filter(|&&x| x > p.0 && on((x, p.1))).count()
+    };
+    for (s, _) in loops.iter().flat_map(|l| l.segs.iter()) {
+        match s {
+            Seg2::Line { a, b } => {
+                if (a.1 > p.1) != (b.1 > p.1) && a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) > p.0 {
+                    n += 1;
+                }
+            }
+            Seg2::Circle { c, r } => n += ring(*c, *r, &|_| true),
+            Seg2::Arc { a, c, .. } => n += ring(*c, (a.0 - c.0).hypot(a.1 - c.1), &|q| dist_to(s, q).map_or(false, |d| d < 1e-9)),
+            _ => return None,
+        }
+    }
+    Some(n % 2 == 1)
+}
+
+/// True when the sketch profile `sk` explains the profile `face` the faces gave without being it: the faces' outline lies
+/// in the sketch's region or on its rim, and at least half of its pieces (two or more) lie on curves of the sketch. That
+/// is the outline a sketch leaves that runs past the stock or into material already there: the body clips it, and the pieces
+/// of the faces' outline that are not the sketch's are edges of the body. Whether the feature then is the file's is settled
+/// by the rebuilt body, as for every sketch.
+pub fn explains(face: &[Loop2], sk: &[Loop2]) -> bool {
+    let scale = perimeter(face);
+    if !scale.is_finite() || face.is_empty() || sk.is_empty() {
+        return false;
+    }
+    let tol = 1e-5 * (1.0 + scale.abs());
+    let on = |p: P2| sk.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).map_or(false, |d| d < tol));
+    let (mut total, mut mine) = (0usize, 0usize);
+    for (s, _) in face.iter().flat_map(|l| l.segs.iter()) {
+        let pr = probes(s);
+        if pr.is_empty() {
+            return false;
+        }
+        total += 1;
+        let hits = pr.iter().filter(|&&p| on(p)).count();
+        if hits == pr.len() {
+            mine += 1;
+            continue;
+        }
+        if !pr.iter().all(|&p| on(p) || inside(sk, p) == Some(true)) {
+            return false;
+        }
+    }
+    mine >= 2 && 2 * mine >= total
+}
+
 /// Everything read from the sketch of a feature, in the frame of the profile.
 #[derive(Clone)]
 pub struct Built {
@@ -201,6 +273,10 @@ pub struct Built {
     origin: Option<Vec3>,
     /// The placement was found by matching the sketch to the profile of the faces (the stream gave no plane frame), not read.
     pub matched: bool,
+    /// The sketch is wider than the profile of the faces (see [`explains`]), not the same outline.
+    pub wider: bool,
+    /// The profile is the contours of the sketch the faces show; its other curves were made construction geometry (see `place_on`).
+    pub chosen: bool,
 }
 
 impl Built {
@@ -246,7 +322,7 @@ impl Placement {
 pub fn build(cx: &Cx, f_id: i64, fr: &Fr, face: Option<&[Loop2]>) -> Result<Built, String> {
     let key = (
         f_id,
-        [fr.o.x.to_bits(), fr.o.y.to_bits(), fr.o.z.to_bits(), fr.z.x.to_bits(), fr.z.y.to_bits(), fr.z.z.to_bits(), face.map_or(0, |l| perimeter(l).to_bits()), face.map_or(u64::MAX, |l| l.iter().map(|x| x.segs.len() as u64).sum())],
+        [fr.o.x.to_bits(), fr.o.y.to_bits(), fr.o.z.to_bits(), fr.z.x.to_bits(), fr.z.y.to_bits(), fr.z.z.to_bits(), face.map_or(0, |l| perimeter(l).to_bits()), face.map_or(u64::MAX, |l| l.iter().map(|x| x.segs.len() as u64).sum::<u64>() + ((takes_wider() as u64) << 40))],
     );
     if let Some(r) = BUILT.with(|b| b.borrow().get(&key).cloned()) {
         return r;
@@ -279,7 +355,15 @@ fn build_for(sk: Sketch, fr: &Fr, face: Option<&[Loop2]>) -> Result<Built, Strin
         // that starts from an offset runs from there)
         let nrm = Vec3::new(fd.x[1] * fd.y[2] - fd.x[2] * fd.y[1], fd.x[2] * fd.y[0] - fd.x[0] * fd.y[2], fd.x[0] * fd.y[1] - fd.x[1] * fd.y[0]);
         if nrm.dot(fr.z).abs() < 1.0 - 1e-6 {
-            return Err(format!("sketch {}: its plane is not parallel to the profile's", sk.name));
+            // (the plane reference taken for the sketch's own was another one: with the faces' profile, the placement is searched for)
+            let err = format!("sketch {}: its plane is not parallel to the profile's", sk.name);
+            if face.is_some() && std::env::var("SKETCH_DEBUG").is_ok() {
+                eprintln!("SKETCH_FRAME {} {} misses (not parallel)", sk.name, if sk.own_frame.is_some() { "own" } else { "plane" });
+            }
+            return match face {
+                Some(l) => build_matched(sk, fr, l, allow_uncertain).map_err(|_| err),
+                None => Err(err),
+            };
         }
         let lift = fr.z * fr.o.dot(fr.z);
         // (onto the plane of the profile frame: the sketch plane's own offset along the normal is not the frame's concern)
@@ -292,9 +376,28 @@ fn build_for(sk: Sketch, fr: &Fr, face: Option<&[Loop2]>) -> Result<Built, Strin
         // (the unit steps are metres: the placement is in metres of the sketch to mm of the frame)
         let pl = Placement { m: [(ex.0 - o.0) / 1e3, (ey.0 - o.0) / 1e3, (ex.1 - o.1) / 1e3, (ey.1 - o.1) / 1e3], t: o };
         let m0 = sk.to_model(0.0, 0.0).map_or(Vec3::new(0.0, 0.0, 0.0), |m| Vec3::new(m[0] * 1e3, m[1] * 1e3, m[2] * 1e3));
-        return place(sk, fr, pl, Some(m0), false, allow_uncertain);
+        let placed = place(sk.clone(), fr, pl, Some(m0), false, allow_uncertain);
+        // (the frame of a standard plane is taken by the plane's number, and a plane reference is taken for the sketch's own by
+        // elimination: where the sketch so placed does not draw what the faces show, the placement is searched for as with no frame)
+        let draws = |b: &Built| face.map_or(true, |l| same_profile(l, &b.loops) || (takes_wider() && explains(l, &b.loops)));
+        if face.is_some() && std::env::var("SKETCH_DEBUG").is_ok() {
+            // (a note for the research runs: does the frame read from the stream draw what the faces show)
+            eprintln!("SKETCH_FRAME {} {} {}", sk.name, if sk.own_frame.is_some() { "own" } else { "plane" }, if placed.as_ref().map_or(false, draws) { "draws" } else { "misses" });
+        }
+        if face.is_none() || placed.as_ref().map_or(false, draws) {
+            return placed;
+        }
+        return match build_matched(sk, fr, face.unwrap_or(&[]), allow_uncertain) {
+            Ok(b) => Ok(b),
+            Err(_) => placed,
+        };
     }
     let Some(face) = face else { return Err(format!("sketch {}: plane frame unknown ({:?})", sk.name, sk.plane)) };
+    build_matched(sk, fr, face, allow_uncertain)
+}
+
+/// `sk` placed where it draws the profile `face` of the faces (see [`build_for`]).
+fn build_matched(sk: Sketch, fr: &Fr, face: &[Loop2], allow_uncertain: bool) -> Result<Built, String> {
     // no frame in the stream: the sketch's plane is the profile's (the faces say so) and its axes are along those of the frame or
     // the other way round (SolidWorks' sketch axes on a standard plane, an offset plane or a planar face are the plane's or the
     // face's own); the placement is the one of the eight under which the sketch draws the profile of the faces. Of those that do,
@@ -321,24 +424,53 @@ fn build_for(sk: Sketch, fr: &Fr, face: Option<&[Loop2]>) -> Result<Built, Strin
         SkCurve::Ellipse { centre, .. } => Some(*centre),
         _ => None,
     });
+    // the other end of the curve the pivot is on: under a placement that puts the pivot on a vertex of the faces' profile, it
+    // lies on that profile too, or the placement is not tried (the search is otherwise 8 x 80 full placements of a big sketch)
+    let pivot_end = sk.curves.iter().find_map(|c| match c {
+        // (a construction line's other end need not be on the profile)
+        SkCurve::Line { b, construction: false, .. } => Some(Some(*b)),
+        SkCurve::Arc { end, construction: false, .. } => Some(Some(*end)),
+        SkCurve::Line { .. } | SkCurve::Arc { .. } => Some(None),
+        SkCurve::Circle { centre: Some(_), .. } | SkCurve::Ellipse { .. } => Some(None),
+        _ => None,
+    }).flatten().and_then(|k| sk.points.get(k)).filter(|p| p.located).map(|p| (p.x, p.y));
+    let face_tol = 1e-5 * (1.0 + perimeter(face).abs());
     let mut best: Option<(usize, Built)> = None;
-    for pass in 0..2 {
+    // (passes 2 and 3: the same search for a placement under which the sketch is wider than the faces' profile)
+    for pass in 0..if takes_wider() { 4 } else { 2 } {
+        let wide = pass >= 2;
+        let pass = pass % 2;
         for m in &mats {
             let ts: Vec<P2> = if pass == 0 {
                 vec![t0]
             } else {
                 let Some(q) = pivot.and_then(|k| sk.points.get(k)).filter(|p| p.located) else { break };
                 let (qx, qy) = ((m[0] * q.x + m[1] * q.y) * 1e3, (m[2] * q.x + m[3] * q.y) * 1e3);
-                verts.iter().map(|v| (v.0 - qx, v.1 - qy)).collect()
+                // (a wider sketch is tried on the first vertices only: nothing prunes that search)
+                verts.iter().take(if wide { 16 } else { verts.len() }).map(|v| (v.0 - qx, v.1 - qy)).collect()
             };
             for t in ts {
                 let pl = Placement { m: *m, t };
-                let Ok(b) = place(sk.clone(), fr, pl, None, true, allow_uncertain) else { continue };
-                if !same_profile(face, &b.loops) {
+                if let (1, false, Some(e)) = (pass, wide, pivot_end) {
+                    let q = pl.map(e.0, e.1);
+                    if !face.iter().flat_map(|l| l.segs.iter()).any(|(s, _)| dist_to(s, q).map_or(false, |d| d < face_tol)) {
+                        continue;
+                    }
+                }
+                let placed = match place(sk.clone(), fr, pl, None, true, allow_uncertain) {
+                    // (curves that bound several regions: the contours the faces show)
+                    Err(e) if !wide && e.contains("does not close") => place_on(sk.clone(), fr, pl, None, true, allow_uncertain, Some(face)),
+                    r => r,
+                };
+                let Ok(mut b) = placed else { continue };
+                if !(if wide { explains(face, &b.loops) } else { same_profile(face, &b.loops) }) {
                     continue;
                 }
+                b.wider = wide;
                 let w = write(&b, "x", Json::Null);
-                let score = w.rels + w.dims;
+                // (a wider sketch: the placement that puts most of the faces' pieces on the sketch, then the relations)
+                let cover = if wide { face.iter().flat_map(|l| l.segs.iter()).filter(|(s, _)| probes(s).iter().all(|&p| b.loops.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| on_piece(t, p)))).count() } else { 0 };
+                let score = 1000 * cover + w.rels + w.dims;
                 if best.as_ref().map_or(true, |(s, _)| score > *s) {
                     best = Some((score, b));
                 }
@@ -362,6 +494,14 @@ fn build_for(sk: Sketch, fr: &Fr, face: Option<&[Loop2]>) -> Result<Built, Strin
 /// (`allow_uncertain`: an arc or circle whose centre the reader could not settle is placed with the centre it prefers; the profile
 /// of the faces then has to be drawn by it for the placement to count.)
 fn place(sk: Sketch, fr: &Fr, pl: Placement, origin: Option<Vec3>, matched: bool, allow_uncertain: bool) -> Result<Built, String> {
+    place_on(sk, fr, pl, origin, matched, allow_uncertain, None)
+}
+
+/// [`place`], and with `only` (the profile of the faces) the sketch's contours the feature uses: a sketch whose curves bound
+/// several regions (they meet at T-junctions) does not chain into loops, and the feature was made from some of the regions.
+/// The curves that lie on the faces' profile are the profile; the sketch's other curves are kept as construction geometry
+/// (the file's selection of contours is not read: the faces say which were used).
+fn place_on(mut sk: Sketch, fr: &Fr, pl: Placement, origin: Option<Vec3>, matched: bool, allow_uncertain: bool, only: Option<&[Loop2]>) -> Result<Built, String> {
     let _ = fr;
     let flips = pl.flips();
     let to_fr: Vec<Option<P2>> = sk.points.iter().map(|p| if p.located { Some(pl.map(p.x, p.y)) } else { None }).collect();
@@ -388,6 +528,23 @@ fn place(sk: Sketch, fr: &Fr, pl: Placement, origin: Option<Vec3>, matched: bool
             SkCurve::Ellipse { centre, major, minor, .. } => segs.push((Seg2::Ellipse { c: pt(*centre)?, p: pt(*major)?, r: minor * 1e3 }, ci)),
             _ => return Err(format!("sketch {}: a curve is not exact", sk.name)),
         }
+    }
+    let mut chosen = false;
+    if let Some(face) = only {
+        let tol = 1e-5 * (1.0 + perimeter(face).abs());
+        let on_face = |s: &Seg2| {
+            let pr = probes(s);
+            !pr.is_empty() && pr.iter().all(|&p| face.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).map_or(false, |d| d < tol)))
+        };
+        let (keep, drop): (Vec<_>, Vec<_>) = segs.into_iter().partition(|(s, _)| on_face(s));
+        for (_, ci) in &drop {
+            match &mut sk.curves[*ci] {
+                SkCurve::Line { construction, .. } | SkCurve::Arc { construction, .. } | SkCurve::Circle { construction, .. } | SkCurve::Ellipse { construction, .. } => *construction = true,
+                SkCurve::Unresolved { .. } => {}
+            }
+        }
+        chosen = !drop.is_empty();
+        segs = keep;
     }
     if segs.is_empty() {
         return Err("no curves".into());
@@ -430,7 +587,7 @@ fn place(sk: Sketch, fr: &Fr, pl: Placement, origin: Option<Vec3>, matched: bool
         out.push(Loop2 { segs: cur });
         curve_of.push(idxs);
     }
-    Ok(Built { loops: out, curve_of, sk, to_fr, flips, origin, matched })
+    Ok(Built { loops: out, curve_of, sk, to_fr, flips, origin, matched, wider: false, chosen })
 }
 
 /// The end type word and start type word the file stores for feature `f_id` (an extrusion or revolve), and the name of the end
@@ -511,6 +668,10 @@ pub fn write(b: &Built, sid: &str, plane: Json) -> Written {
     for (i, p) in sk.points.iter().enumerate() {
         let Some(q) = b.to_fr[i] else { continue };
         if p.role == PointRole::Rim && !used.contains(&i) {
+            continue;
+        }
+        // (a point with no id is one the file's sketch no longer uses)
+        if p.id == u32::MAX && !used.contains(&i) {
             continue;
         }
         if Some(i) == origin {
@@ -623,6 +784,42 @@ pub fn write(b: &Built, sid: &str, plane: Json) -> Written {
         };
         if let Some(c) = made {
             cons.push(c);
+        }
+    }
+    // points drawn at the same place that no relation read from the file holds together (the centres of the concentric arcs of an
+    // offset outline, a point on the origin: the file ties them with relations this reader does not name): a coincidence each,
+    // so the sketch does not carry loose doubles
+    {
+        let mut group: Vec<usize> = (0..sk.points.len()).collect();
+        fn root(g: &mut Vec<usize>, mut i: usize) -> usize {
+            while g[i] != i {
+                g[i] = g[g[i]];
+                i = g[i];
+            }
+            i
+        }
+        for r in &sk.relations {
+            if let (RelationKind::Coincident, [RelTarget::Point(a), RelTarget::Point(c)]) = (r.kind, r.targets.as_slice()) {
+                if *a < group.len() && *c < group.len() {
+                    let (ra, rc) = (root(&mut group, *a), root(&mut group, *c));
+                    group[ra] = rc;
+                }
+            }
+        }
+        let mut drawn: Vec<usize> = pid.keys().copied().collect();
+        drawn.sort_unstable();
+        for (n, &j) in drawn.iter().enumerate() {
+            let Some(q) = b.to_fr[j] else { continue };
+            for &i in &drawn[..n] {
+                let Some(p) = b.to_fr[i] else { continue };
+                if (p.0 - q.0).abs() < 1e-9 && (p.1 - q.1).abs() < 1e-9 && pid[&i] != pid[&j] {
+                    let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                    if ri != rj {
+                        group[ri] = rj;
+                        cons.push(mk("coincident", &[&pid[&i], &pid[&j]]));
+                    }
+                }
+            }
         }
     }
     let n_rel = cons.len();
@@ -765,6 +962,9 @@ mod tests {
             plane_refs: vec![],
             plane_frames: vec![],
             stored_frame: None,
+            own_frame: None,
+            own_ref: None,
+            principal: PlaneRef::Plane(2).standard_frame(),
             points: pts.clone(),
             curves,
             params: vec![],
@@ -786,7 +986,7 @@ mod tests {
             notes: vec![],
         };
         let to_fr = pts.iter().map(|p| Some((p.x * 1e3, p.y * 1e3))).collect();
-        Built { loops: vec![], curve_of: vec![], sk, to_fr, flips: false, origin: None, matched: false }
+        Built { loops: vec![], curve_of: vec![], sk, to_fr, flips: false, origin: None, matched: false, wider: false, chosen: false }
     }
 
     #[test]
@@ -820,6 +1020,19 @@ mod tests {
     fn rect_loop(x: f64, y: f64) -> Loop2 {
         let p = [(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)];
         Loop2 { segs: (0..4).map(|i| (Seg2::Line { a: p[i], b: p[(i + 1) % 4] }, vec![])).collect() }
+    }
+
+    #[test]
+    fn a_sketch_that_runs_past_the_stock_explains_the_outline_the_body_clipped() {
+        // the sketch: a 30 x 10 rectangle; the faces show its first 20 mm (the stock ends there): three pieces on the sketch, one not
+        let sketch = vec![rect_loop(30.0, 10.0)];
+        let clipped = vec![rect_loop(20.0, 10.0)];
+        assert!(!same_profile(&clipped, &sketch));
+        assert!(explains(&clipped, &sketch));
+        // an outline that leaves the sketch's region, and one that shares no side with it, are not explained
+        assert!(!explains(&[rect_loop(40.0, 10.0)], &sketch));
+        let inner = Loop2 { segs: rect_loop(4.0, 4.0).segs.into_iter().map(|(s, f)| (if let Seg2::Line { a, b } = s { Seg2::Line { a: (a.0 + 3.0, a.1 + 3.0), b: (b.0 + 3.0, b.1 + 3.0) } } else { s }, f)).collect() };
+        assert!(!explains(&[inner], &sketch));
     }
 
     #[test]

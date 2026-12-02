@@ -1,3 +1,7 @@
+ "notes":["a preview: the triangles SolidWorks stored when the file was saved ...",
+          "bodies and colours are not told apart: every face of every body is in the one mesh",
+          "the display list carries the model's update stamp (106)",
+          "the file stores no mass properties for the saved configuration: the mesh could not be checked against them"]}
 # SolidWorks
 
 The `importSldprt` request reads a SolidWorks part file (`.SLDPRT`) and builds a body directly from the geometry stored in it. There is no STEP file in between. The reader is the crate `crates/ck-sldprt`, which uses no SolidWorks or Parasolid library; it decodes the file's container and the Parasolid transmit data inside it.
@@ -99,15 +103,16 @@ Every face of the Parasolid body carries attributes SolidWorks wrote: its colour
 
 | Field | Meaning |
 |---|---|
-| `face` | The face id (`sldprt.F<n>`) |
-| `xtFace` | The Parasolid face node id `n` |
+| `face` | The face id (`sldprt.F<n>`), unique in the part |
+| `xtFace` | The Parasolid face node id. It is `n`, except in a part made of several imported bodies: each of those numbers its faces from the same start, so the later bodies' faces are renumbered to keep `face` unique |
+| `part` | Index into `import.parts` of the body the face belongs to |
 | `colour` | RGB in 0..1 (attribute `SDL/TYSA_COLOUR`), `null` if the face has none |
 | `featureId`, `feature` | The feature that built the face (attribute `FACE_ID_2001`) and its name from `features` |
 | `kind`, `local` | Two more fields of `FACE_ID_2001`. Their meaning is inferred from sample files, not documented: `kind` 40 is an end cap, 74 a side face of an extrusion or revolution, 72 a fillet face; `local` numbers the faces a feature made |
 
 In the 41 sample parts every face carries both attributes, and every feature id is in the feature list. The 10 mm cube with a 5 mm hole tags its six box faces with `Boss-Extrude1` and the hole's cylinder with `Cut-Extrude1`.
 
-`bodyAttributes` lists each solid body read: `{xtBody, density, lastFeatureId}`. `lastFeatureId` is the last feature that changed the body. `density` is the value stored on the body (attribute `SDL/TYSA_DENSITY`); its unit is not established (the 2011 samples store 1000 and the later ones 1.0, whatever the material), so use `material.densityKgM3` for mass.
+`bodyAttributes` lists each solid body read: `{xtBody, density, lastFeatureId, name}`. `lastFeatureId` is the last feature that changed the body. `name` is the body's name where the file gives one: an imported body's own name, else, in a part of several bodies, the name of that last feature (the name the body shows under in SolidWorks); `null` otherwise. The same name is the body's `label` in `import.parts` and its entry in `body.bodyNames`. `density` is the value stored on the body (attribute `SDL/TYSA_DENSITY`); its unit is not established (the 2011 samples store 1000 and the later ones 1.0, whatever the material), so use `material.densityKgM3` for mass.
 
 ### Privacy
 
@@ -187,6 +192,56 @@ The reader does not panic on malformed input. A test feeds truncated, bit-flippe
 ```
 
 Rebuilds the feature history of the part (sketches, extrudes, fillets, chamfers, holes, shells ...; the crate `crates/ck-swedit`, see `docs/sldprt-editable.md`) as a part document. Read only: no tag, no state. The reply is `{ok, complete, part, outcome}` when the history is editable: `part` is a `ck-part` document that regenerates to the body `importSldprt` reads, `complete` is true when every feature is ours (false: the document ends in an `importBody` feature that stands for the rest of the file and holds the file in `blobs`), `outcome` lists every step and its check. A file that does not rebuild is not an error: the reply is `{ok:false, reason, detail, outcome}` with `reason` `import` (the file cannot be read), `noHistory` (nothing could be read back) or `notEditable`, and the caller keeps `importSldprt`. A missing `data` is an error reply.
+
+Every reply for a file that could be read also has `read`: `{bodies, solids, sheets, faces, bodyNames, features, sketches, stream, notes}`, what the file gave whatever became of its history. A part that is nothing but imported bodies (an assembly saved as a part) has no feature to rebuild: where its bodies make one valid solid body set, the history is one `importBody` feature; where they do not all make valid solids, the reply is `noHistory` and `detail` says so in full (how many imported bodies, the first names, how many faces), instead of naming the type of the first feature.
+
+## Preview: `sldprtPreview`
+
+A part file stores the picture SolidWorks last drew of it: a 640 x 480 PNG thumbnail and a triangle mesh of every face (the display list). `sldprtPreview` returns both without reading the geometry, so it answers in milliseconds where `importSldprt` takes seconds or minutes on a large part. It is a preview to show while the import runs. It is not the model: nothing can be measured or picked exactly on it.
+
+```json
+{"type":"sldprtPreview","data":"<base64 of the .SLDPRT file>"}
+```
+
+Read only: no tag, no state. The reply:
+
+```json
+{"ok":true,
+ "thumbnail":{"mime":"image/png","width":640,"height":480,"base64":"iVBORw0KGgo..."},
+ "displayListVersion":15000,
+ "mesh":{"units":"mm",
+         "positions":{"$buf":0,"type":"f32","len":72,"offset":0},
+         "indices":{"$buf":1,"type":"u32","len":36,"offset":288},
+         "normals":{"$buf":2,"type":"f32","len":72,"offset":432},
+         "faces":[{"label":{"kind":"surfId","featureId":32,"local":4,"rep":"FromSktEnt",
+                            "text":"moFromSktEntSurfIdRep_c,32,4","tag":90},
+                   "first":0,"count":2,"area":100}],
+         "bbox":[[0,0,0],[10,10,10]],"triangles":12,"vertices":24},
+ "notes":["a preview: the triangles SolidWorks stored when the file was saved ...",
+          "volume: mesh 1000 mm^3; the stored volume (1000 mm^3) is rounded too coarsely to compare"]}
+```
+
+| Field | Meaning |
+|---|---|
+| `ok` | `true` when the reply has a `mesh`. |
+| `code`, `reason` | With `ok:false`: why there is no mesh. `display.missing` (the file has no display list stream), `display.none` (the list holds no face mesh), `container.format` (not a SolidWorks file), `limit.*`. |
+| `thumbnail` | The file's PNG preview, the same object as `import.thumbnail` of `importSldprt`. Present whenever the file has one, also with `ok:false`. |
+| `displayListVersion` | The file's display-list version (4700 = SolidWorks 2011, 9000 = 2016, 11000 = 2018, 15000 = 2022). |
+| `mesh.units` | Always `"mm"`: positions are in millimetres, in the part's own frame (the frame of the imported body). |
+| `mesh.positions`, `mesh.normals` | Typed buffers of `f32`, three per vertex. Normals are the stored unit normals. |
+| `mesh.indices` | Typed buffer of `u32`, three per triangle, counter-clockwise seen from outside. |
+| `mesh.faces` | One entry per face, in file order: its triangles are `first .. first + count` (triangle numbers, not index offsets). |
+| `faces[].area` | Area of the face's triangles in mm^2: what SolidWorks drew for the face. Compare it with the area of the imported face of the same label; a ratio (imported / stored) outside 0.9 to 1.1 is worth a warning (a face built on the wrong part of its surface leaves the body valid and shows only here), never an error. |
+| `faces[].label` | `{"kind":"tag","tag":n}`: the Parasolid face tag, so the face is `sldprt.F<n>` of the imported body. `{"kind":"surfId","featureId","local","rep","text","tag"?}`: the persistent reference SolidWorks 2022 files write (`featureId` and `local` are the `featureId` and `local` of `faceAttributes`), with the tag where the record has it. `null` when the record has no label this reader finds (every face of a SolidWorks 2011 file, and the faces of a 2016 file that carry their own appearance). |
+| `mesh.bbox` | `[min, max]` of the vertices, millimetres. |
+| `notes` | Plain sentences: what the mesh is, what was compared (the update stamps; the mesh's volume, area and centre of mass against the mass properties the file stores), what is missing (faces without a label, labels shared by several faces, cosmetic threads left out). |
+| `stale` | Present only when the file itself says the display list is older than the model: the list is written with the model's update stamp, and the two differ. The reason is the value. Show the preview with that warning. |
+
+Only a missing `data`, or data that is not base64, is an error reply. Every other case answers `ok` with a reason.
+
+The stored mass properties are compared in `notes` only. SolidWorks writes them when someone asks for them, so they are often older than the model: on the public sample parts they disagree with meshes that match the imported body face for face. A mesh with matching stamps can still differ from the imported body; the per-face `area` is the check for that once the import is there.
+
+What the preview does not give: the mesh is the configuration the file was saved in; bodies are not told apart (all faces of all bodies are in the one mesh) and colours are not read; there are no edges; a label can repeat on files with patterns and copied bodies (`notes` says how many), so match those faces by their order as well. SolidWorks can save a part without its display list; the reply is then `ok:false`.
 
 ## Assemblies: `sldasmTree`
 

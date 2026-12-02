@@ -97,6 +97,8 @@ const PER_REV: f64 = 48.0;
 /// A spline path accepts a profile plane within 15 degrees of its normal.
 const SPLINE_NORMAL_COS: f64 = 0.9659258262890683;
 const TOL: f64 = 1e-9;
+/// Sideways drift (mm) of a straight piece's far end below which the piece is swept along the section normal exactly.
+const SNAP_DRIFT: f64 = 1e-7;
 /// Degree of the rotation-direction interpolation.
 const DEG_U: usize = 5;
 
@@ -356,6 +358,14 @@ pub fn sweep_motion(feature: &str, profile: &Profile, motion: Motion) -> Result<
                 return Err(PATH_INVALID.into());
             }
             let d = v * (1.0 / len);
+            // a path along the section's normal up to round-off (a carried frame, a solver-tangent joint): sweep along the normal
+            // itself, so a circle gives a cylinder and an arc a cylinder piece rather than a surface of extrusion; the far end
+            // moves sideways by less than SNAP_DRIFT, well inside the join tolerance of the next piece
+            if len * d.cross(fr.z).len() < SNAP_DRIFT {
+                let s = v.dot(fr.z);
+                let (s0, s1) = if s >= 0.0 { (0.0, s) } else { (s, 0.0) };
+                return extrude(feature, profile, ExtrudeOpts { s0, s1, dir: None, draft: 0.0 });
+            }
             let (s0, s1) = if d.dot(fr.z) >= 0.0 { (0.0, len) } else { (-len, 0.0) };
             extrude(feature, profile, ExtrudeOpts { s0, s1, dir: Some(d), draft: 0.0 })
         }
@@ -366,11 +376,45 @@ pub fn sweep_motion(feature: &str, profile: &Profile, motion: Motion) -> Result<
             let (a, angle, rise) = if angle < 0.0 { (-a, -angle, -rise) } else { (a, angle, rise) };
             let in_plane = fr.z.dot(a).abs() < TOL && fr.z.dot(o - fr.o).abs() < 1e-6;
             if rise.abs() < TOL && in_plane {
+                if let Some(msg) = section_crosses_axis(profile, o, a) {
+                    return Err(msg);
+                }
                 return revolve(feature, profile, o, a, 0.0, angle);
             }
             screw(feature, profile, o, a, angle, rise)
         }
     }
+}
+
+/// A section swept round a bend: the bend's axis (`o`, `a`, in the section's plane) must not cut through the section. When
+/// the section reaches past the axis (a profile wider than the bend radius of the path, measured to the centre side) the swept
+/// solid folds through itself, and no closed-form check of the result sees it, so the sweep is refused here.
+fn section_crosses_axis(profile: &Profile, o: Vec3, a: Vec3) -> Option<String> {
+    let fr = profile.frame;
+    let e = fr.z.cross(a).try_normalize()?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for r in &profile.regions {
+        for l in r.outer.segs.iter() {
+            for p in l.curve.sample(l.t0.min(l.t1), l.t0.max(l.t1), 48) {
+                let s = (fr.o + fr.x * p.x + fr.y * p.y - o).dot(e);
+                lo = lo.min(s);
+                hi = hi.max(s);
+            }
+        }
+    }
+    let tol = 1e-7 * (hi - lo).abs().max(1.0);
+    if lo < -tol && hi > tol {
+        let past = lo.abs().min(hi.abs());
+        return Some(path_problem(
+            PATH_INVALID,
+            &format!("the profile reaches {past:.4} mm past the centre of a bend of the path, so the swept body would fold through itself; the bend is tighter than the profile is wide"),
+            "use a smaller profile, a larger bend radius (at least the profile half-width on its inner side), or a corner without a radius",
+            None,
+            Some(o),
+            &[],
+        ));
+    }
+    None
 }
 
 // ------------------------------------------------------------- screw sweep
@@ -954,6 +998,57 @@ mod tests {
         let fr = Frame::identity();
         let p = HelixParams { pitch: 2.0, revolutions: revs, reverse: rev, ..Default::default() };
         vec![PathSeg::Helix { h: helix(&fr, Vec3::ZERO, 4.0, &p).unwrap(), rev: false }]
+    }
+
+    /// A circle swept along a straight piece that runs along the section normal only up to round-off (a solver-drawn path, a
+    /// frame carried round an arc) is a cylinder, not a surface of extrusion; a line in the section gives a plane.
+    #[test]
+    fn a_circle_along_a_nearly_normal_line_is_a_cylinder() {
+        let circ = |tag: &str, c: Vec2, r: f64| ProfileLoop::new(vec![ProfileSeg::circle(tag, c, r)]);
+        let p = Profile::new(top(), vec![ProfileRegion { outer: circ("e1", Vec2::new(0.0, 0.0), 4.0), holes: vec![] }]);
+        for (dx, back) in [(0.0, false), (3e-11, false), (-4e-10, true)] {
+            let b = Vec3::new(dx, if back { -50.0 } else { 50.0 }, 0.0);
+            let body = sweep("F1", &p, &[PathSeg::Line { a: Vec3::ZERO, b }], 0.0).unwrap();
+            assert!(check(&body, 1e-6).is_empty(), "{:?}", check(&body, 1e-6));
+            let mut kinds: Vec<_> = body.face_ids().map(|f| body.face(f).surface.kind()).collect();
+            kinds.sort();
+            assert_eq!(kinds, ["cylinder", "plane", "plane"], "dx {dx} back {back}");
+            let want = std::f64::consts::PI * 16.0 * 50.0;
+            assert!((vol(&body) - want).abs() < 1e-6 * want, "{} vs {want}", vol(&body));
+        }
+        // clearly oblique (beyond round-off) the profile is not normal to the path and the sweep refuses, as before
+        assert!(sweep("F1", &p, &[PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(5.0, 50.0, 0.0) }], 0.0).is_err());
+        // a rectangle along the same nearly normal line: four planes and the caps
+        let sq = ProfileLoop::new(
+            [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)].iter().enumerate().map(|(i, &(x, y))| {
+                let (x2, y2) = [(4.0, 0.0), (4.0, 3.0), (0.0, 3.0), (0.0, 0.0)][i];
+                ProfileSeg::line(&format!("e{}", i + 1), Vec2::new(x, y), Vec2::new(x2, y2))
+            }).collect(),
+        );
+        let p = Profile::new(top(), vec![ProfileRegion { outer: sq, holes: vec![] }]);
+        let body = sweep("F1", &p, &[PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(2e-10, 20.0, 0.0) }], 0.0).unwrap();
+        assert!(body.face_ids().all(|f| body.face(f).surface.kind() == "plane"));
+    }
+
+    /// A tube along a line, a tangent arc and a line whose joints are tangent only up to the solver's round-off: every straight
+    /// piece is a cylinder and the bend a torus.
+    #[test]
+    fn a_tube_round_a_bend_keeps_its_straight_pieces_cylinders() {
+        let circ = ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::new(0.0, 0.0), 2.0)]);
+        let p = Profile::new(top(), vec![ProfileRegion { outer: circ, holes: vec![] }]);
+        // up the y axis to (0, 30, 0), a quarter turn of radius 10 about (10, 30, 0) round z, then along +x
+        let fr = Frame { o: Vec3::new(10.0, 30.0, 0.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let pi = std::f64::consts::PI;
+        let path = [
+            PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(-1e-11, 30.0, 0.0) },
+            PathSeg::Arc { frame: fr, r: 10.0, a0: pi, a1: pi / 2.0 },
+            PathSeg::Line { a: Vec3::new(10.0, 40.0, 0.0), b: Vec3::new(40.0, 40.0 + 2e-11, 0.0) },
+        ];
+        let body = sweep("F1", &p, &path, 0.0).unwrap();
+        assert!(check(&body, 1e-6).is_empty(), "{:?}", check(&body, 1e-6));
+        let kinds: Vec<_> = body.face_ids().map(|f| body.face(f).surface.kind()).collect();
+        assert!(!kinds.iter().any(|k| *k != "cylinder" && *k != "torus" && *k != "plane"), "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| **k == "cylinder").count(), 2, "{kinds:?}");
     }
 
     #[test]

@@ -247,6 +247,80 @@ fn closed_spline_faces_and_blend_boundary_rings() {
     assert!((vol - file).abs() < 1e-3 * file, "volume {vol} vs file {file}");
 }
 
+/// The part is the body of the configuration the file was saved in. The fixtures always run (one configuration, number 0);
+/// the local corpus (not committed: `SW_CORPUS`, walked with its sub-folders) is read where present, and of its files only
+/// those with partitions of several configurations are imported: the body's stream is the saved configuration's, or the
+/// import says in a `WARNING` note that it is not, and the stored mass properties are that configuration's (how many agree with
+/// the body's volume is printed).
+#[test]
+fn the_body_is_the_saved_configurations() {
+    let lim = ck_sldprt::Limits::default();
+    for name in ["sw2022_cube_10mm", "sw2022_cube_hole_5mm", "sw2022_cone"] {
+        let bytes = fixture(name);
+        let c = ck_sldprt::container::open(&bytes, &lim).unwrap();
+        assert_eq!(ck_sldprt::meta::active_config(&c, &lim), Some(0), "{name}");
+        let imp = import_sldprt(&bytes).unwrap();
+        assert_eq!((ck_sldprt::meta::config_of(&imp.stream), imp.meta.active_config), (Some(0), Some(0)), "{name}");
+    }
+    // an old file: whether or not it names a configuration, its one partition is the part
+    let old = import_sldprt(&fixture("sw2011_cube_10mm_ole2")).unwrap();
+    assert_eq!(ck_sldprt::meta::config_of(&old.stream), Some(0));
+    assert!(old.meta.active_config.map_or(true, |a| a == 0));
+
+    fn walk(d: &std::path::Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for p in rd.flatten().map(|e| e.path()) {
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+                out.push(p);
+            }
+        }
+    }
+    let Ok(dir) = std::env::var("SW_CORPUS") else { return };
+    let mut files = vec![];
+    walk(std::path::Path::new(&dir), &mut files);
+    files.sort();
+    let (mut several, mut own, mut weighed, mut agree) = (0, 0, 0, 0);
+    for (k, f) in files.iter().enumerate() {
+        let Ok(bytes) = std::fs::read(f) else { continue };
+        // (files over 20 MB are left out: the test is about the choice, not the size)
+        if bytes.len() > 20 << 20 {
+            continue;
+        }
+        let Ok(c) = ck_sldprt::container::open(&bytes, &lim) else { continue };
+        let Some(active) = ck_sldprt::meta::active_config(&c, &lim) else { continue };
+        let Ok(ts) = c.transmits(&lim) else { continue };
+        let mut configs: Vec<u32> = ts.iter().filter(|t| t.kind == ck_sldprt::container::TransmitKind::Partition && !t.stream.contains("Ghost") && !t.stream.contains("StockBodies")).filter_map(|t| ck_sldprt::meta::config_of(&t.stream)).collect();
+        configs.sort_unstable();
+        configs.dedup();
+        if configs.len() < 2 {
+            continue;
+        }
+        several += 1;
+        let Ok(imp) = import_sldprt(&bytes) else { continue };
+        assert_eq!(imp.meta.active_config, Some(active));
+        let said = imp.notes.iter().any(|n| n.starts_with("WARNING") && n.contains("another configuration"));
+        // (the files are named by their place in the sorted list: their names are not ours to print)
+        assert!(ck_sldprt::meta::config_of(&imp.stream) == Some(active) || said, "file #{k}: body from `{}`, saved configuration {active}", imp.stream);
+        if said {
+            continue;
+        }
+        own += 1;
+        assert!(!imp.stream.contains("StockBodies") && !imp.stream.contains("VirtualComp"));
+        if let Some(m) = &imp.sw_mass {
+            let (vol, file) = (ck_topo::mass::mass_props(&imp.body).volume, m.volume_m3 * 1e9);
+            // (SolidWorks rounds the stored numbers to as few as two decimals of a cubic metre)
+            if imp.solids == 1 && file > 1e3 && ck_check::validate(&imp.body, 1e-6).is_empty() {
+                // (counted, not required: the file keeps the numbers of the last time the configuration was weighed)
+                weighed += 1;
+                agree += usize::from((vol - file).abs() <= 2e-3 * file + 600.0);
+            }
+        }
+    }
+    eprintln!("{several} files with several configurations, {own} read from the saved one, {weighed} with a stored volume for it, {agree} of them the body's");
+}
+
 #[test]
 fn a_complete_part_has_no_refused_faces() {
     let imp = import_sldprt(&fixture("sw2022_cube_10mm")).unwrap();
@@ -264,7 +338,7 @@ fn face_colour_and_feature_tags() {
         assert_eq!(imp.face_tags.len(), imp.body.num_faces(), "{name}");
         let mut got: Vec<(String, usize)> = vec![];
         for t in &imp.face_tags {
-            assert_eq!(t.face, format!("sldprt.F{}", t.xt_face), "{name}");
+            assert_eq!(t.face, format!("sldprt.F{}", t.number), "{name}");
             assert!(imp.body.faces.iter().any(|f| f.name.id() == t.face), "{name}: {} is not a face of the body", t.face);
             let c = t.colour.unwrap_or_else(|| panic!("{name}: face {} has no colour", t.face));
             assert!(c.iter().all(|v| (0.0..=1.0).contains(v)), "{name}: {c:?}");

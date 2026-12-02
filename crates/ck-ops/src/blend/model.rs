@@ -42,6 +42,10 @@ pub enum FilletProfile {
     /// Straight section (a chamfer): the radii of a [`interp::VarSpec`] are the distances along both faces; only the
     /// variable-section builder produces it.
     Chamfer,
+    /// Two-distance fillet: the size is the distance from the edge to the contact on the first face, this factor times it the
+    /// distance on the second; the section is the ellipse arc tangent to both faces there (the affine image of the circular
+    /// round with equal distances). Only the variable-section builder produces it (a straight edge between two planes).
+    Distances(f64),
 }
 
 /// Optional partial-edge offsets and corner setback distance (mm).
@@ -91,6 +95,8 @@ pub(super) struct EndConditions {
     pub(super) patch: Vec<Vec3>,
     /// vertices where two or more selected edges meet (the ends of a chain stay flush there)
     pub(super) shared: Vec<Vec3>,
+    /// a point on every selected edge (an edge of the body is in the selection when one of these lies on it)
+    pub(super) sel_pts: Vec<Vec3>,
 }
 
 /// An edge pick of a blend feature: the two faces named by the feature and a point on the edge.

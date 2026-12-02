@@ -103,20 +103,29 @@ fn half_space(body: &Body, pl: &Pl, fid: &str) -> Result<Body, FeatureError> {
     extrude(fid, &profile, ExtrudeOpts::blind(big)).map_err(|e| FeatureError::new(&e))
 }
 
-/// Which side of the plane a lump lies on: the mean signed distance of its vertices (negative: below).
+/// Which side of the plane a lump lies on (negative: below): the signed distance of its centre of volume. (The mean of its
+/// vertices was used: a half of a lofted or revolved body whose only vertices lie on the cut face, every section's seam
+/// point in the plane, averaged to 0 and counted as above, so `keep` found no lower half and failed `missingReference`.)
 fn side(b: &Body, l: LumpId, pl: &Pl) -> f64 {
-    let (mut sum, mut n) = (0.0, 0.0);
-    for f in ck_topo::mass::lump_faces(b, l) {
+    let faces = ck_topo::mass::lump_faces(b, l);
+    let m = ck_topo::mass::faces_moments(b, &faces, pl.o);
+    if m.volume.abs() > 0.0 && m.volume.is_finite() {
+        return pl.dist(m.com());
+    }
+    // (no volume to weigh: the vertex that lies farthest from the plane)
+    let mut best: f64 = 0.0;
+    for f in faces {
         for e in b.face_edges(f) {
-            sum += pl.dist(b.vertex(b.edge(e).v0).p);
-            n += 1.0;
+            let ed = b.edge(e);
+            for k in 0..=4 {
+                let d = pl.dist(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 4.0));
+                if d.abs() > best.abs() {
+                    best = d;
+                }
+            }
         }
     }
-    if n > 0.0 {
-        sum / n
-    } else {
-        0.0
-    }
+    best
 }
 
 /// `(below, above)` lump of a body made of two lumps.
@@ -155,7 +164,7 @@ fn split_body(br: &Brep, body: &Body, pl: &Pl, f: &Feature) -> Result<Split, Fea
     // lump, which a cut by lump components (`combine`) would leave out.
     let lump = match target_name(&f.raw) {
         Some(n) => {
-            let ls = super::bodies::lumps_named(Some(body), &n)?;
+            let ls = super::bodies::lumps_named_or_absorbed(Some(body), &br.absorbed, &n)?;
             match ls.as_slice() {
                 [l] => *l,
                 _ => {

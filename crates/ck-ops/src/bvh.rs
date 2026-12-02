@@ -617,7 +617,15 @@ pub fn face_box(b: &Body, f: FaceId) -> Aabb {
                     vhi = vlo + per;
                 }
             }
-            bb = bb.union(&surface_grid_box(&face.surface, (ulo, uhi), (vlo, vhi), 12, false));
+            let mut grid = surface_grid_box(&face.surface, (ulo, uhi), (vlo, vhi), 12, false);
+            // a sphere bulges between its grid points (the 12 x 12 grid of a sphere whose frame was turned, as by a relocated seam,
+            // misses its extreme on a cap by r (1 - cos(half a step)): a plane 5e-5 below a pole then missed the face, solidcore
+            // #1382): grow the sampled box by the largest such sagitta
+            if let ck_geom::surface::Surface::Sphere { r, .. } = &face.surface {
+                let half_step = 0.5 * ((uhi - ulo).max(vhi - vlo) / 12.0).min(std::f64::consts::FRAC_PI_2);
+                grid = grid.padded(r.abs() * (1.0 - half_step.cos()));
+            }
+            bb = bb.union(&grid);
         }
     }
     bb

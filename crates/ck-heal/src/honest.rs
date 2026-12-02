@@ -172,6 +172,11 @@ pub fn extract_lump(body: &Body, keep: LumpId) -> Body {
 /// vertex tolerance cap `cap`, as the heal pass judges); a part with no finding and no face left out is a solid, any
 /// other part with faces a surface body, a part with no face refused.
 pub fn sort(body: &Body, parts: &[PartIn], cap: f64) -> Sorted {
+    sort_caps(body, parts, &vec![cap; parts.len()])
+}
+
+/// [`sort`] with a cap of its own for each part (`caps[k]` for `parts[k]`).
+pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
     let mut out = Sorted { solid: Body::new(), surfaces: vec![], parts: vec![] };
     let mut solids: Vec<Body> = vec![];
     for (k, p) in parts.iter().enumerate() {
@@ -185,7 +190,7 @@ pub fn sort(body: &Body, parts: &[PartIn], cap: f64) -> Sorted {
             continue;
         }
         let sub = extract_faces(body, &alive);
-        let issues = ck_check::validate_cap(&sub, 1e-6, cap);
+        let issues = ck_check::validate_cap(&sub, 1e-6, caps[k]);
         // `surfaceModel` (the file gives the part as surfaces) only explains: a closed, valid surface model is a solid
         let blocking = reasons.iter().any(|r| r.code != SURFACE_MODEL);
         let outcome = if issues.is_empty() && !blocking { Outcome::Solid } else { Outcome::Surface };

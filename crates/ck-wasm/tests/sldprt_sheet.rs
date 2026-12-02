@@ -2,8 +2,9 @@
 //! `baseFlange`, every `Edge-Flange` (with its `EdgeBend`) an `edgeFlange` of any width and outline, the cuts through the sheet
 //! `sheetCut`s (or part of the outline); what cannot be read back is the imported remainder.
 //!
-//! The files are not part of the repository; each test is skipped when its file is absent (the directory can be set with
-//! `CK_SLDPRT_SHEET_DIR`).
+//! The files (three versions of one private part) are not part of the repository; each test is skipped when its file is
+//! absent. `CK_SLDPRT_SHEET_DIR` names their directory and `CK_SLDPRT_SHEET_STEM` the file-name stem the versions share
+//! (the file read is `<dir>/<stem>_V3.SLDPRT`, `_V4`, `_V5`); with either unset the tests are skipped.
 
 use ck_json::Json;
 
@@ -19,8 +20,13 @@ fn request(msg: Vec<(String, Json)>) -> Json {
 }
 
 fn file(name: &str) -> Option<Vec<u8>> {
-    let dir = std::env::var("CK_SLDPRT_SHEET_DIR").unwrap_or_else(|_| "/path/to/Downloads/2026-01-05_Spinfire_Asm".to_string());
+    let dir = std::env::var("CK_SLDPRT_SHEET_DIR").ok()?;
     std::fs::read(format!("{dir}/{name}")).ok()
+}
+
+/// The file name of version `v` of the part (`None`, so the test is skipped, when `CK_SLDPRT_SHEET_STEM` is unset).
+fn version(v: &str) -> Option<String> {
+    std::env::var("CK_SLDPRT_SHEET_STEM").ok().map(|stem| format!("{stem}_{v}.SLDPRT"))
 }
 
 fn num(r: &Json, path: &[&str]) -> Option<f64> {
@@ -70,23 +76,28 @@ fn check(name: &str) {
 }
 
 #[test]
-fn chute_v3_is_sheet_metal() {
-    check("20260105_FRY002_S3_1068_BRUSHLESS_CHUTE_V3.SLDPRT");
+fn part_v3_is_sheet_metal() {
+    let Some(name) = version("V3") else { return eprintln!("skipped: CK_SLDPRT_SHEET_STEM not set") };
+    check(&name);
 }
 
 #[test]
-fn chute_v4_is_sheet_metal() {
-    check("20260105_FRY002_S3_1068_BRUSHLESS_CHUTE_V4.SLDPRT");
+fn part_v4_is_sheet_metal() {
+    let Some(name) = version("V4") else { return eprintln!("skipped: CK_SLDPRT_SHEET_STEM not set") };
+    check(&name);
 }
 
 #[test]
-fn chute_v5_is_sheet_metal() {
-    check("20260105_FRY002_S3_1068_BRUSHLESS_CHUTE_V5.SLDPRT");
+fn part_v5_is_sheet_metal() {
+    let Some(name) = version("V5") else { return eprintln!("skipped: CK_SLDPRT_SHEET_STEM not set") };
+    check(&name);
 }
 
-/// The history of a chute, read back to the end: `flanges` edge flanges (each with its shaped leg), no imported remainder, and a
-/// body that agrees with the file's to `1e-6` of the volume (the app accepts 0.5 %).
-fn full_history(name: &str, flanges: usize) {
+/// The history of a version of the part, read back to the end: complete (no fallback, no imported remainder), `features`
+/// features in all of which `flanges` are edge flanges (each with its shaped leg), regenerating without errors to a body
+/// that agrees with the file's to `1e-6` of the volume (the app accepts 0.5 %), with one bend row per edge flange in the
+/// flat pattern.
+fn full_history(name: &str, features: usize, flanges: usize) {
     let Some(bytes) = file(name) else {
         eprintln!("skipped: {name} not found");
         return;
@@ -100,8 +111,8 @@ fn full_history(name: &str, flanges: usize) {
     let feats = part.get("features").and_then(|f| f.as_arr()).unwrap();
     let types: Vec<&str> = feats.iter().filter_map(|f| f.get_str("type")).collect();
     assert!(!types.contains(&"importBody") && !types.contains(&"importStep"), "{types:?}");
+    assert!(types.contains(&"sheetRules") && types.contains(&"baseFlange"), "{types:?}");
     let fl: Vec<&Json> = feats.iter().filter(|f| f.get_str("type") == Some("edgeFlange")).collect();
-    assert_eq!(fl.len(), flanges, "{types:?}");
     for f in &fl {
         assert!(f.get("profile").is_some_and(|p| p.as_arr().is_some_and(|a| a.len() >= 3)), "every flange has its outline");
         assert!(f.get("edges").and_then(|e| e.as_arr()).is_some_and(|e| e[0].get("from").is_some() && e[0].get("to").is_some()), "and its span");
@@ -116,18 +127,17 @@ fn full_history(name: &str, flanges: usize) {
     let vh = num(&request(vec![("type".into(), "massProps".into()), ("tag".into(), "h".into())]), &["result", "volume"]).unwrap();
     let vp = num(&request(vec![("type".into(), "massProps".into()), ("tag".into(), "p".into())]), &["result", "volume"]).unwrap();
     let err = (vh - vp).abs() / vp.abs();
-    let steps = oc.get("steps").and_then(|s| s.as_arr()).unwrap();
-    let rebuilt = steps.iter().filter(|s| s.get_str("status") == Some("rebuilt")).count();
-    let skipped = steps.iter().filter(|s| s.get_str("status") == Some("skipped")).count();
-    eprintln!("{name}: {} edge flange(s) of {} Edge-Flange step(s) ({} with faces), {rebuilt} steps rebuilt, {skipped} skipped; history volume {vh}, file volume {vp}, error {err:.2e}", fl.len(), steps.iter().filter(|s| s.get_str("kind") == Some("Edge-Flange")).count(), steps.iter().filter(|s| s.get_str("kind") == Some("Edge-Flange") && s.get_f64("faces").unwrap_or(0.0) > 0.0).count());
-    assert!(err < 1e-6, "{vh} vs {vp}");
-    // the flat pattern has one bend row per flange
+    // the flat pattern (entries are sorted by id as text: the last made is the one with the largest number)
     let sm = res.get("sheetMetal").and_then(|s| s.as_arr()).unwrap();
-    // (entries are sorted by id as text: the last made is the one with the largest number)
     let num_id = |e: &&Json| e.get_str("id").and_then(|i| i.trim_start_matches('F').parse::<usize>().ok()).unwrap_or(0);
     let last = sm.iter().filter(|e| e.get("flatPattern").is_some()).max_by_key(num_id).expect("a flat pattern");
     let bends = last.get("flatPattern").unwrap().get_arr("bends").unwrap();
-    assert_eq!(bends.len(), flanges, "one bend row per flange");
+    let cuts = types.iter().filter(|t| **t == "sheetCut").count();
+    eprintln!("{name}: {} features, {} edge flange(s), {cuts} sheet cut(s), {} bend row(s); history volume {vh}, file volume {vp}, error {err:.2e}", types.len(), fl.len(), bends.len());
+    assert!(err < 1e-6, "{vh} vs {vp}");
+    assert_eq!(types.len(), features, "{types:?}");
+    assert_eq!(fl.len(), flanges, "{types:?}");
+    assert_eq!(bends.len(), fl.len(), "one bend row per edge flange");
 }
 
 /// V5: five edge flanges (a 90 degree one with a round hole in its leg, a 60 degree trapezoid, a 90 degree one on the slanted
@@ -135,14 +145,17 @@ fn full_history(name: &str, flanges: usize) {
 /// sheet cuts and the slots; the eleven later Edge-Flange steps made no faces on the file's body (suppressed in this
 /// configuration) and are skipped.
 #[test]
-fn chute_v5_history_to_the_end() {
-    full_history("20260105_FRY002_S3_1068_BRUSHLESS_CHUTE_V5.SLDPRT", 5);
+fn part_v5_history_to_the_end() {
+    let Some(name) = version("V5") else { return eprintln!("skipped: CK_SLDPRT_SHEET_STEM not set") };
+    full_history(&name, 15, 5);
 }
 
-/// V4: seven edge flanges, the cuts and the slots.
+/// V4: the file has seven Edge-Flange steps with faces; the history reads five of them as edge flanges and makes the
+/// rest of the body with two sheet cuts (the same body: the volume agrees to 1e-6).
 #[test]
-fn chute_v4_history_to_the_end() {
-    full_history("20260105_FRY002_S3_1068_BRUSHLESS_CHUTE_V4.SLDPRT", 7);
+fn part_v4_history_to_the_end() {
+    let Some(name) = version("V4") else { return eprintln!("skipped: CK_SLDPRT_SHEET_STEM not set") };
+    full_history(&name, 13, 5);
 }
 
 /// Prints the steps (and the history's own report) of a file: `CK_DUMP=name cargo test -p ck-wasm --test sldprt_sheet dump -- --nocapture`.

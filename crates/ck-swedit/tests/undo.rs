@@ -299,3 +299,29 @@ fn imported_block_then_slab_cut_of_listed_depth() {
     assert_eq!(cut.get_f64("depth"), Some(3.0), "{}", ck_json::to_string(cut));
     assert!(o.steps.iter().any(|s| s.name == "Cut-Extrude5" && s.note.contains("the listed depth")), "{:#?}", steps(&o));
 }
+
+/// An imported body of two plates joined by a wall (a cavity between the plates), then a hole wizard hole through the
+/// upper plate that ends where it leaves the plate: the hole is undone (its wall healed over, or where that does not
+/// regenerate, by its own plug: `undo::hole_plug_solid`) and rebuilds on that starting body to the file's solid exactly.
+#[test]
+fn imported_plates_then_hole_into_the_cavity() {
+    let (p4, p10, p14) = (r#"{"kind":"feature","id":"F3"}"#, r#"{"kind":"feature","id":"F6"}"#, r#"{"kind":"feature","id":"F9"}"#);
+    let src = format!(
+        r#"[{},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":4}},
+{{"type":"plane","id":"F3","mode":"offset","base":{TOP},"offset":4}},
+{},{{"type":"extrude","id":"F5","op":"add","sketch":"F4","end":"blind","depth":6}},
+{{"type":"plane","id":"F6","mode":"offset","base":{TOP},"offset":10}},
+{},{{"type":"extrude","id":"F8","op":"add","sketch":"F7","end":"blind","depth":4}},
+{{"type":"plane","id":"F9","mode":"offset","base":{TOP},"offset":14}},
+{{"type":"sketch","id":"F10","plane":{p14},"points":[{{"id":"p1","x":10,"y":0}}],"entities":[{{"type":"point","id":"e1","p":"p1"}}],"constraints":[]}},
+{{"type":"hole","id":"F11","sketch":"F10","kind":"simple","diameter":8,"end":"blind","depth":4}}]"#,
+        rect("F1", TOP, -30.0, -20.0, 30.0, 20.0),
+        rect("F4", p4, -30.0, -20.0, -20.0, 20.0),
+        rect("F7", p10, -30.0, -20.0, 30.0, 20.0),
+    );
+    let o = run(&src, &[(2, "Imported", "Imported1"), (5, "Imported", "Imported2"), (8, "Imported", "Imported3"), (11, "HoleWizard", "Hole1")]);
+    assert!(o.exact(), "{:?}\n{:#?}", o.fallback, steps(&o));
+    let names: Vec<&str> = o.steps.iter().filter(|s| s.status == Status::Rebuilt).map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Imported1", "Hole1"], "{:#?}", steps(&o));
+    assert_eq!(o.features.iter().filter(|f| f.get_str("name") == Some("Undo Hole1")).count(), 1);
+}

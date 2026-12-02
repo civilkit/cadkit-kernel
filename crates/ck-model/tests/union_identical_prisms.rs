@@ -43,8 +43,15 @@ fn check(bodies: &[(Option<String>, f64)], want: &[(&str, f64)]) {
     }
 }
 
+/// The same document written under the current body rules (`"bodyRules": 2`, what every new document carries).
+fn with_body_rules(json: &str) -> String {
+    let at = json.find("\"version\":1,").expect("fixture header");
+    format!("{}\"bodyRules\":2,{}", &json[..at], &json[at..])
+}
+
 /// Features: three sketch + newBody extrudes (b8 disc, b9, b10), a union of b10 into b9, then b9 and b10 each
-/// intersected with the disc, which stays as a tool.
+/// intersected with the disc, which stays as a tool. The fixture has no `bodyRules`: it was written under the older
+/// rules, so the union leaves b10 a body of its own and every step regenerates as it did then.
 #[test]
 fn keep_tools_intersect_keeps_the_tool_name() {
     let json = include_str!("fixtures/union_identical_prisms.json");
@@ -58,6 +65,31 @@ fn keep_tools_intersect_keeps_the_tool_name() {
     let (e, bodies) = run(json, 8);
     assert!(e.is_empty(), "{e:?}");
     check(&bodies, &[("b8", 1038.69), ("b9", 21.63), ("b10", 43.87)]);
+    let (e, bodies) = run(json, 9);
+    assert!(e.is_empty(), "{e:?}");
+    check(&bodies, &[("b8", 1038.69), ("b9", 21.63), ("b10", 21.63)]);
+}
+
+/// The same features in a document written under the current rules (`bodyRules: 2`): the union of b10, which touches
+/// nothing, joins it to b9 (one body of two lumps).
+#[test]
+fn keep_tools_intersect_under_current_body_rules() {
+    let json = with_body_rules(include_str!("fixtures/union_identical_prisms.json"));
+    let json = json.as_str();
+    let (e, bodies) = run(json, 6);
+    assert!(e.is_empty(), "{e:?}");
+    check(&bodies, &[("b8", 1038.69), ("b9", 43.87), ("b10", 43.87)]);
+    let (e, bodies) = run(json, 7);
+    assert!(e.is_empty(), "{e:?}");
+    check(&bodies, &[("b8", 1038.69), ("b9", 43.87), ("b9", 43.87)]);
+    assert!(bodies.iter().all(|b| b.0.as_deref() != Some("b10")), "{bodies:?}");
+    // the intersect on b9 acts on both lumps
+    let (e, bodies) = run(json, 8);
+    assert!(e.is_empty(), "{e:?}");
+    check(&bodies, &[("b8", 1038.69), ("b9", 21.63), ("b9", 21.63)]);
+    assert!(bodies.iter().filter(|b| b.0.as_deref() == Some("b9")).all(|b| (b.1 - 21.63).abs() < 0.2), "{bodies:?}");
+    // the document then intersects `b10`, the consumed tool, by its own name: it still selects the lump b10 became, and
+    // the result takes the name b10 the feature gives it
     let (e, bodies) = run(json, 9);
     assert!(e.is_empty(), "{e:?}");
     check(&bodies, &[("b8", 1038.69), ("b9", 21.63), ("b10", 21.63)]);

@@ -8,7 +8,7 @@
  "cone-pocket-rim-all-r0.5": {"expect":"expected_fail","observed":"refused: blendFailed (centre did not converge)"},
  "cone-pocket-rim-all-r1": {"expect":"hard","reason":"fails in the reference engine and in a second independent kernel (default and all-fixes modes)","alsoFails":["occt","solidcore"],"observed":"refused: blendFailed (centre did not converge)"},
  "cone-pocket-rim-all-r2": {"expect":"hard","reason":"fails in the reference engine and in a second independent kernel (default and all-fixes modes)","alsoFails":["occt","solidcore"],"observed":"refused: blendFailed (centre did not converge)"},
- "cone-pocket-rim-oneside-r0.5": {"expect":"expected_fail","observed":"refused: blendFailed"},
+ "cone-pocket-rim-oneside-r0.5": {"expect":"pass","observed":"passes"},
  "cone-pocket-rim-oneside-r1": {"expect":"hard","reason":"fails in the reference engine and in a second independent kernel (default and all-fixes modes)","alsoFails":["occt","solidcore"],"observed":"refused: blendFailed"},
  "cone-pocket-rim-oneside-r2": {"expect":"hard","reason":"fails in the reference engine and in a second independent kernel (default and all-fixes modes)","alsoFails":["occt","solidcore"],"observed":"refused: blendFailed"},
  "daisy-hub-n5-T-r0.3": {"expect":"pass","observed":"passes: the rim fillets run on past the reflex corner and meet along their intersection curve"},

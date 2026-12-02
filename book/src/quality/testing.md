@@ -57,7 +57,7 @@ The same few properties recur across the suites. A result is accepted only if:
 
 ## Native and WebAssembly
 
-The shipped kernel is the crate `ck-wasm` compiled to `wasm32-unknown-unknown`. Its exports are `ck_alloc`, `ck_request`, `ck_reply`, `ck_commit` and `ck_commit_len`; the host provides `ck_now`, `ck_unix_ms` and `ck_panic`. The same engine can run natively: tests call `ck_wasm::engine::install()` and then `ck_server::handle(bytes)`, the same entry point the exports use. So the Rust suites exercise the production request path without a browser.
+The shipped kernel is the crate `ck-wasm` compiled to `wasm32-unknown-unknown`. Its exports are `ck_alloc`, `ck_request`, `ck_reply`, `ck_commit` and `ck_commit_len`; the host provides `ck_now`, `ck_unix_ms`, `ck_panic` and `ck_host`. The same engine can run natively: tests call `ck_wasm::engine::install()` and then `ck_server::handle(bytes)`, the same entry point the exports use. So the Rust suites exercise the production request path without a browser.
 
 Differences to keep in mind:
 

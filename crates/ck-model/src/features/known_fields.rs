@@ -32,7 +32,7 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ("revolve", &["sketch", "op", "axis", "angle", "end", "flip", "regions", "regionAt", "thin", "body", "target"]),
     (
         "fillet",
-        &["radius", "edges", "profile", "propagate", "filletType", "radii", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback", "cornerStyle"],
+        &["radius", "edges", "profile", "propagate", "filletType", "radii", "radiusLaw", "points", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback", "cornerStyle", "distance", "distance2"],
     ),
     ("cellGrid", &["face", "shape", "size", "web", "pitch", "stagger", "margin", "angle", "rows", "columns", "area", "sketch", "profiles", "depth", "keepPartial", "target", "body"]),
     ("torus", &["op", "body", "target", "center", "axis", "majorRadius", "minorRadius", "radius", "tubeRadius"]),
@@ -43,7 +43,7 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ("dome", &["face", "faces", "height", "elliptical"]),
     ("importStep", &["blob", "step", "body", "heal"]),
     ("repairPart", &["target", "gap", "patchHoles"]),
-    ("importBody", &["format", "blob", "replace", "body", "from", "reason", "steps"]),
+    ("importBody", &["format", "blob", "replace", "regions", "body", "from", "reason", "steps", "state"]),
     ("meshToSolid", &["blob", "opts", "replace", "preview", "body", "source"]),
     ("frame", &["sketch", "segments", "lines", "profile", "rotate", "corner", "members", "joints", "hardware", "library"]),
     ("sheetRules", &["name", "thickness", "kFactor", "bendRadius", "reliefWidth", "reliefDepth", "cornerRelief", "cornerReliefShape", "hemGap", "gap", "active", "bendTable"]),

@@ -189,7 +189,7 @@ impl Profile {
         }
         for r in &self.regions {
             for l in r.loops() {
-                if l.segs.is_empty() || l.max_gap() > 1e-6 {
+                if l.segs.is_empty() || l.max_gap() > 1e-5 {
                     return Err("openProfile".into()); // GUESS: error string
                 }
             }

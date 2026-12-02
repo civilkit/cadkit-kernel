@@ -142,9 +142,10 @@ pub fn stamp_origin(b: &mut Body, feature: &str, name: &str) {
 }
 
 /// Put the names of `prior` back on the lumps of `b` that have the same origin and no name; a name is given
-/// to one lump only. Lumps that share an origin (the halves of a `split`) take the name of the prior lump whose
-/// faces they have most in common; a lump that shares no face with any of them stays unnamed.
-pub fn restore(b: &mut Body, prior: &[Prior]) {
+/// to the lumps of one origin only (all the pieces of that body). Lumps that share an origin (the halves of a `split`) take the name of the prior lump whose
+/// faces they have most in common; a lump that shares no face with any of them stays unnamed. `pieces_keep_name` false
+/// (a part written before [`crate::BODY_RULES`]): a name goes to one lump only, the other pieces of a cut stay unnamed.
+pub fn restore(b: &mut Body, prior: &[Prior], pieces_keep_name: bool) {
     if prior.is_empty() {
         return;
     }
@@ -162,7 +163,14 @@ pub fn restore(b: &mut Body, prior: &[Prior]) {
         match cands.as_slice() {
             [] => {}
             &[i] => {
-                if !taken.contains(&prior[i].name) {
+                // a name already given goes to this lump too when every lump that has it grew from an origin that had
+                // the name before: the pieces a cut or a hole cut the body into, and the lumps of a several-lump body,
+                // are still that body (a body is the set of lumps with its name, and a later feature by the name must
+                // reach every piece); a name the feature gave another body stays that body's alone
+                let name = prior[i].name.as_str();
+                let had = |x: LumpId| origin(b, x).is_some_and(|ox| prior.iter().any(|p| p.name == name && p.origin == ox));
+                let same_body = || b.lump_ids().filter(|&x| x != l && b.lump(x).name.as_deref() == Some(name)).all(had);
+                if !taken.contains(&prior[i].name) || (pieces_keep_name && same_body()) {
                     taken.insert(prior[i].name.clone());
                     b.lumps[l.idx()].name = Some(prior[i].name.clone());
                 }
@@ -246,6 +254,30 @@ pub fn lumps_named(b: Option<&Body>, name: &str) -> Result<Vec<LumpId>, FeatureE
             .with("nearest", Json::Arr(nearest(b, name).into_iter().map(Json::Str).collect())));
     }
     Ok(hit)
+}
+
+/// [`lumps_named`], and for a name no lump carries, the lumps that a body of that name became when a union consumed it
+/// (`absorbed`: (name, origin feature) pairs, latest last; see `combine.rs`; the lumps holding a face that feature made):
+/// a document written while such a tool kept its own name still selects it. The error is the one of [`lumps_named`] when that finds nothing either.
+pub fn lumps_named_or_absorbed(b: Option<&Body>, absorbed: &[(String, String)], name: &str) -> Result<Vec<LumpId>, FeatureError> {
+    let e = match lumps_named(b, name) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    if let Some(b) = b {
+        for (n, o) in absorbed.iter().rev() {
+            if n != name {
+                continue;
+            }
+            // a lump that still holds a face the tool's feature made (its origin may have moved to an earlier feature
+            // whose faces it took on since, e.g. intersected with an older body)
+            let hit: Vec<LumpId> = b.lump_ids().filter(|&l| ck_topo::mass::lump_faces(b, l).into_iter().any(|f| face_owner(&b.face(f).name) == o.as_str())).collect();
+            if !hit.is_empty() {
+                return Ok(hit);
+            }
+        }
+    }
+    Err(e)
 }
 
 /// `ambiguousBody {name, candidates}` for a name that must select one lump but selects several. Each candidate is

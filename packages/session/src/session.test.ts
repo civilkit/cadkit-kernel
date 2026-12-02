@@ -167,6 +167,20 @@ describe('session ops (pure)', () => {
     assert.equal(r.sketches?.[0].id, 'F1');
   });
 
+  it('preview forwards opts.featureTimeMs and opts.regenTimeMs', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const kernel: KernelTransport = {
+      async request(msg: Record<string, unknown>) {
+        seen.push(msg);
+        if (msg.type === 'regen') return { ok: true, result: { errors: [], body: cleanBody, sketches: [] } };
+        throw new Error('unexpected ' + String(msg.type));
+      },
+    };
+    const s = new Session(plateDoc(), kernel, 't');
+    await s.preview([], { featureTimeMs: 4000, regenTimeMs: 9000 });
+    assert.deepEqual(seen.find((m) => m.type === 'regen')?.opts, { featureTimeMs: 4000, regenTimeMs: 9000 });
+  });
+
   it('preview forwards opts.sketchStatus and returns the per-sketch status', async () => {
     const seen: Array<Record<string, unknown>> = [];
     const status = { dof: 0, fullyDefined: true, conflicts: [], redundant: [], solved: true, state: 'full', residual: 0 };

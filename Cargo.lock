@@ -67,10 +67,13 @@ dependencies = [
  "ck-core",
  "ck-f3d-design",
  "ck-f3d-dump",
+ "ck-f3d-file",
  "ck-geom",
+ "ck-heal",
  "ck-json",
  "ck-model",
  "ck-ops",
+ "ck-text",
  "ck-topo",
  "serde_json",
 ]
@@ -148,6 +151,7 @@ dependencies = [
 name = "ck-model"
 version = "0.1.0"
 dependencies = [
+ "ck-asm",
  "ck-check",
  "ck-core",
  "ck-geom",

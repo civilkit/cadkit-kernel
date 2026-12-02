@@ -560,8 +560,9 @@ fn move_body_selects_the_lumps_of_a_feature() {
     assert!(e2.errors()[0].starts_with("M1:missingReference"), "{:?}", e2.errors());
 }
 
-/// Task 6b (patterned copies): the feature id also selects the lumps of the
-/// `lpattern` copies (`F4.*@F5.k`), so a row of disjoint bodies moves together.
+/// Task 6b (patterned copies): the pattern's id selects the lumps of its
+/// copies (`F4.*@F5.k`), so a row of disjoint bodies moves together; the seed's
+/// id selects the seed's own lump only.
 #[test]
 fn move_body_selects_patterned_copies_by_feature() {
     let two = format!(
@@ -597,4 +598,42 @@ fn move_body_selects_patterned_copies_by_feature() {
     assert!((f4 - lump_of(r0b, "F4.")).len() < 1e-9, "seed moved: {f4:?}");
     assert!((c1 - lump_of(r0b, "@F5.1") - Vec3::new(0.0, 0.0, 25.0)).len() < 1e-9, "copy1: {c1:?}");
     assert!((c2 - lump_of(r0b, "@F5.2") - Vec3::new(0.0, 0.0, 25.0)).len() < 1e-9, "copy2: {c2:?}");
+    // by the SEED feature: only the seed's own lump; the copies belong to the pattern
+    let seed = |bd: &ck_topo::body::Body| {
+        let f = bd.face_ids().find(|&g| { let n = bd.face_id_str(g); n.starts_with("F4.") && !n.contains('@') }).unwrap();
+        ck_topo::mass::lump_moments(bd).into_iter().nth(bd.lump_index(bd.face_lump(f))).unwrap().com()
+    };
+    let r = with(&two, r#"{"type":"moveBody","id":"M1","bodies":[{"feature":"F4"}],"translate":[0,0,25]}"#);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    let b = r.body.as_ref().unwrap();
+    assert!((seed(b) - seed(r0b) - Vec3::new(0.0, 0.0, 25.0)).len() < 1e-9, "seed did not move");
+    assert!((lump_of(b, "@F5.1") - lump_of(r0b, "@F5.1")).len() < 1e-9, "copy1 moved with the seed");
+    assert!((lump_of(b, "@F5.2") - lump_of(r0b, "@F5.2")).len() < 1e-9, "copy2 moved with the seed");
+}
+
+/// `{feature: F}` selects the bodies that feature made, not the copies a later feature made of them. Copying the seed
+/// again and again with `{feature: <seed>}` must add one body per step: picking up the earlier copies (`F2.*@M1.1`)
+/// doubled the count each step (ten steps gave 512 bodies).
+#[test]
+fn move_body_feature_selector_skips_copies_made_by_later_features() {
+    let step = |id: &str, y: f64| format!(r#"{{"type":"moveBody","id":"{id}","bodies":[{{"feature":"F2"}}],"copy":true,"translate":[0,{y},0]}}"#);
+    let r = run(&format!("{BLOCK},{},{},{}", step("M1", 30.0), step("M2", 60.0), step("M3", 90.0)));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert!(r.valid());
+    assert_eq!(r.body.as_ref().unwrap().num_lumps(), 4, "the seed and one copy per step");
+    assert!(close(r.volume, 4.0 * 8000.0, 1e-9), "{}", r.volume);
+    // every copy is a copy of the seed only (no copy of a copy)
+    assert!(r.faces().iter().all(|n| n.matches('@').count() <= 1), "{:?}", r.faces());
+    // the id of the copying feature selects its copy, and only that one
+    let base = format!("{BLOCK},{},{}", step("M1", 30.0), step("M2", 60.0));
+    let r1 = run(&base);
+    let r2 = with(&base, r#"{"type":"moveBody","id":"M9","bodies":[{"feature":"M1"}],"translate":[0,0,50]}"#);
+    assert!(r2.errors().is_empty(), "{:?}", r2.errors());
+    let z = |r: &Run, suffix: &str| {
+        let b = r.body.as_ref().unwrap();
+        let f = b.face_ids().find(|&g| { let n = b.face_id_str(g); if suffix.is_empty() { !n.contains('@') } else { n.ends_with(suffix) } }).unwrap();
+        ck_topo::mass::lump_moments(b).into_iter().nth(b.lump_index(b.face_lump(f))).unwrap().com().z
+    };
+    assert!(close(z(&r2, "@M1.1") - z(&r1, "@M1.1"), 50.0, 1e-9), "M1's copy moved up 50");
+    assert!(close(z(&r2, "@M2.1"), z(&r1, "@M2.1"), 1e-9) && close(z(&r2, ""), z(&r1, ""), 1e-9), "the seed and M2's copy stay");
 }

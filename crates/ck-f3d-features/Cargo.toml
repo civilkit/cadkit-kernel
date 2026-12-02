@@ -18,7 +18,11 @@ ck-geom = { path = "../ck-geom" }
 ck-ops = { path = "../ck-ops" }
 # The imported body the regenerated history is compared with.
 ck-asm = { path = "../ck-asm" }
+# base64 of the history blob a stored-body fallback carries
+ck-text = { path = "../ck-text" }
 serde_json.workspace = true
 
 [dev-dependencies]
 ck-f3d-design = { path = "../ck-f3d-design" }
+ck-f3d-file = { path = "../ck-f3d-file" }
+ck-heal = { path = "../ck-heal" }

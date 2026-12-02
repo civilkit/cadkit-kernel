@@ -190,3 +190,85 @@ fn the_warning_names_the_first_fault() {
         assert!(p("count").and_then(|v| v.as_f64()).is_some_and(|n| n >= 1.0));
     }
 }
+
+thread_local! {
+    static NOW: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    static LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// A fake host clock: still until armed, then 1000 ms per reading, so any limit has run out by the second reading.
+fn fake_clock() -> f64 {
+    NOW.with(|t| {
+        if LATE.with(|l| l.get()) {
+            t.set(t.get() + 1000.0);
+        }
+        t.get()
+    })
+}
+fn inside_out_on_a_slow_clock(b: &mut Body) {
+    turn_inside_out(b);
+    LATE.with(|l| l.set(true));
+}
+
+/// when the clock ran out before tier 1 finished, the verdict is "not judged" (one `resultUnchecked`
+/// warning), not "0 faults", and the next feature is not blamed for what the unchecked one left.
+#[test]
+fn a_tier1_stage_skipped_on_the_clock_is_not_judged() {
+    ck_core::budget::set_clock(fake_clock);
+    let r = run(&prism(4), ValidateMode::Warn, Some(inside_out_on_a_slow_clock));
+    assert_eq!(r.warnings(), vec!["F1:resultUnchecked"], "{:?}", r.warnings());
+    // error mode does not refuse what it could not judge
+    LATE.with(|l| l.set(false));
+    let r = run(&prism(4), ValidateMode::Error, Some(inside_out_on_a_slow_clock));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert_eq!(r.warnings(), vec!["F1:resultUnchecked"], "{:?}", r.warnings());
+    // the same body on a clock that keeps time is judged
+    LATE.with(|l| l.set(false));
+    let r = run(&prism(4), ValidateMode::Warn, Some(turn_inside_out));
+    assert_eq!(r.warnings(), vec!["F1:resultInvalid"], "{:?}", r.warnings());
+}
+
+/// A blend is held to a valid result in the default (`warn`) mode: a fillet whose body comes out damaged (open, or a vertex
+/// 0.05 off its edge, past the blend's weld accuracy) is refused with `blendResultInvalid` naming the check, and the body
+/// stays the valid input; a vertex 2e-3 off keeps the `resultSuspect` warning.
+/// It was reported as a success (`resultInvalid` / `resultSuspect` only as warnings) with the invalid body kept.
+#[test]
+fn a_blend_with_an_invalid_result_is_refused_in_warn_mode() {
+    let fillet = format!(r#"{},{{"type":"fillet","id":"FI","radius":2,"edges":[{{"faces":["F1.S.e0","F1.S.e1"]}}]}}"#, prism(4));
+    // (the hooks damage only the filleted body: the plate has 6 faces, the fillet adds one)
+    fn open_after_fillet(b: &mut Body) {
+        if b.num_faces() == 7 {
+            drop_a_face(b)
+        }
+    }
+    fn vertex_off_after_fillet(b: &mut Body) {
+        if b.num_faces() == 7 {
+            let v = b.edges.iter().find(|e| e.t1 > e.t0).map(|e| e.v0).unwrap();
+            b.vertices[v.idx()].p.z += 0.05;
+        }
+    }
+    // (a vertex 2e-3 off: within the blend's weld accuracy, kept with the warning)
+    fn vertex_slightly_off_after_fillet(b: &mut Body) {
+        if b.num_faces() == 7 {
+            let v = b.edges.iter().find(|e| e.t1 > e.t0).map(|e| e.v0).unwrap();
+            b.vertices[v.idx()].p.z += 0.002;
+        }
+    }
+    let slight = run(&fillet, ValidateMode::Warn, Some(vertex_slightly_off_after_fillet));
+    assert!(slight.errors().is_empty(), "{:?}", slight.errors());
+    assert_eq!(slight.warnings(), vec!["FI:resultSuspect"]);
+    let clean = run(&fillet, ValidateMode::Warn, None);
+    assert!(clean.errors().is_empty() && clean.warnings().is_empty(), "{:?} {:?}", clean.errors(), clean.warnings());
+    for hook in [open_after_fillet as fn(&mut Body), vertex_off_after_fillet] {
+        let r = run(&fillet, ValidateMode::Warn, Some(hook));
+        assert_eq!(r.errors(), vec!["FI:blendResultInvalid"], "warnings {:?}", r.warnings());
+        assert!(r.warnings().iter().all(|w| !w.starts_with("FI:")), "{:?}", r.warnings());
+        let b = r.body.as_ref().expect("the input body is kept");
+        assert_eq!(b.num_faces(), 6);
+        assert!(ck_check::validate(b, 1e-6).is_empty());
+        let check = r.res.errors[0].error.params.iter().find(|(n, _)| n == "check").and_then(|(_, v)| v.as_str().map(String::from));
+        assert!(check.is_some(), "the refusal names the failing check");
+    }
+    // `off` stays off
+    let r = run(&fillet, ValidateMode::Off, Some(open_after_fillet));
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+}

@@ -376,19 +376,160 @@ fn setback_patch_surface(
     BSplineSurface::new(3, 3, knots_u, knots_local, nu, nv, ctrl, None).map_err(|_| BlendError::code("blendFailed"))
 }
 
-/// Build the corner tool for a 3-edge blend corner with explicit setback distance `setback` (clamped safely to
-/// `[min_setback, 0.45 * min_edge_len]`) and per-edge radii `radii`. When the clamped setback equals `min_setback`
-/// and the three radii are equal, delegates to [`sphere_corner_tool`]; otherwise constructs the 6-sided setback
-/// corner tool and returns its 6 patch vertices (`SetbackHex`) for [`fix_setback_pcurves`].
+/// The patch faces of a setback corner tool, for the boolean hook and [`fix_setback_pcurves`].
+#[derive(Debug, Clone)]
+pub enum SetbackPatch {
+    /// One harmonic (G0) patch over the hexagon, named as the corner.
+    Hex(SetbackHex),
+    /// The three G1 pieces of [`super::corner_patch`]: (face id, corners at uv (0,0), (1,0), (1,1), (0,1)).
+    Pieces(Vec<(String, [Vec3; 4])>),
+}
+
+impl SetbackPatch {
+    /// The face ids of the patch.
+    pub fn names(&self, name: &FaceName) -> Vec<String> {
+        match self {
+            SetbackPatch::Hex(_) => vec![name.id()],
+            SetbackPatch::Pieces(p) => p.iter().map(|(n, _)| n.clone()).collect(),
+        }
+    }
+}
+
+/// The face name of piece `k` of the G1 corner patch named `name` (`V0`, `V0b`, `V0c`).
+fn piece_name(name: &FaceName, k: usize) -> FaceName {
+    if k == 0 {
+        return name.clone();
+    }
+    let mut n = name.clone();
+    let tag = ["", "b", "c"][k];
+    n.role = match &name.role {
+        ck_topo::body::Role::Other(o) => ck_topo::body::Role::Other(format!("{o}{tag}")),
+        r => r.clone(),
+    };
+    n
+}
+
+/// Where the rounds of a corner with different radii end when the corner gets the automatic setback patch
+/// ([`setback_corner_tool`] with no setback): the edge directions away from the vertex and, per edge, a point on the
+/// plane square to it at the setback. `None` where that tool refuses the corner.
+pub fn auto_setback_ends(b: &Body, corner: &Corner, radii: [f64; 3], tol: f64) -> Option<([Vec3; 3], [Vec3; 3])> {
+    setback_ends(b, corner, radii, None, tol)
+}
+
+/// [`auto_setback_ends`] for a setback that was asked for (`Some`, clamped as [`setback_corner_tool`] clamps it) or the
+/// automatic one (`None`). `None` where the corner takes the sphere patch, or where the G1 patch cannot be built at that
+/// setback (the tool then falls back to the harmonic patch on rounds that run on to the vertex, as before).
+pub fn setback_ends(b: &Body, corner: &Corner, radii: [f64; 3], setback: Option<f64>, tol: f64) -> Option<([Vec3; 3], [Vec3; 3])> {
+    if corner.curved {
+        return None;
+    }
+    let vp = b.vertex(corner.vertex).p;
+    let n: Vec<Vec3> = corner.faces.iter().map(|&f| b.planar_normal(f).normalize()).collect();
+    let sg = if corner.concave { 1.0 } else { -1.0 };
+    let mut u = [Vec3::ZERO; 3];
+    let mut elen = [0.0f64; 3];
+    for (i, &e) in corner.edges.iter().enumerate() {
+        let ed = b.edge(e);
+        let other = if ed.v0 == corner.vertex { b.vertex(ed.v1).p } else { b.vertex(ed.v0).p };
+        elen[i] = (other - vp).len();
+        if !(elen[i] > 1e-9) {
+            return None;
+        }
+        u[i] = (other - vp) / elen[i];
+    }
+    let r_max = radii[0].max(radii[1]).max(radii[2]);
+    let c_max = crate::intersect::solve3([n[0], n[1], n[2]], [sg * r_max, sg * r_max, sg * r_max]).map(|d| vp + d)?;
+    if (0..3).any(|i| (c_max - vp).dot(u[i]) <= 0.0) {
+        return None;
+    }
+    let min_setback = (0..3).map(|i| (c_max - vp).dot(u[i])).fold(0.0f64, f64::max);
+    let max_setback = elen.iter().map(|&l| 0.45 * l).fold(f64::INFINITY, f64::min);
+    if !(max_setback >= min_setback) {
+        return None;
+    }
+    let s = match setback {
+        None => auto_setback(vp, [n[0], n[1], n[2]], u, radii, corner.concave, min_setback, max_setback, tol)?,
+        Some(sb) => {
+            let r_min = radii[0].min(radii[1]).min(radii[2]);
+            let mut s = sb.clamp(min_setback, max_setback);
+            let equal_radii = (r_max - r_min) <= 1e-9 * (1.0 + r_max);
+            let equal_nat = (0..3).all(|i| ((c_max - vp).dot(u[i]) - min_setback).abs() <= 1e-4 * (1.0 + r_max));
+            if equal_radii && equal_nat && (s - min_setback).abs() <= 1e-3 * (1.0 + r_max) {
+                return None;
+            }
+            if s <= min_setback + 1e-3 * r_max {
+                s = (min_setback + AUTO_SETBACK_MARGIN * r_max).min(max_setback);
+            }
+            g1_patch_at(vp, [n[0], n[1], n[2]], u, radii, corner.concave, s, tol).ok()?;
+            s
+        }
+    };
+    Some((u, std::array::from_fn(|i| vp + u[i] * s)))
+}
+
+/// The automatic setback is the smallest the patch takes plus the first of these fractions of the largest radius at
+/// which the G1 patch can be built (every end chord keeps a length; where the radii differ a lot a small hexagon gives
+/// pieces of very different size whose patch would bulge out past a face, a larger one does not).
+const AUTO_SETBACK_MARGINS: [f64; 4] = [0.05, 0.25, 0.5, 1.0];
+const AUTO_SETBACK_MARGIN: f64 = 0.05;
+
+/// The hexagon of the setback corner at setback `s` (see [`setback_corner_tool`]).
+fn setback_hexagon(vp: Vec3, n: [Vec3; 3], u: [Vec3; 3], radii: [f64; 3], concave: bool, s: f64) -> Option<super::corner_patch::Hexagon> {
+    let sg = if concave { 1.0 } else { -1.0 };
+    let mut c = [Vec3::ZERO; 3];
+    let (mut a_ij, mut a_ik) = ([Vec3::ZERO; 3], [Vec3::ZERO; 3]);
+    for i in 0..3 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        c[i] = crate::intersect::solve3([n[j], n[k], u[i]], [n[j].dot(vp) + sg * radii[i], n[k].dot(vp) + sg * radii[i], u[i].dot(vp + u[i] * s)])?;
+        a_ij[i] = c[i] - n[j] * (sg * radii[i]);
+        a_ik[i] = c[i] - n[k] * (sg * radii[i]);
+    }
+    Some(super::corner_patch::Hexagon { n, u, c, r: radii, a_ij, a_ik, vp, concave })
+}
+
+/// The G1 patch of the hexagon at setback `s`, when it is within the tool's tolerances.
+fn g1_patch_at(vp: Vec3, n: [Vec3; 3], u: [Vec3; 3], radii: [f64; 3], concave: bool, s: f64, tol: f64) -> Result<super::corner_patch::G1Corner, String> {
+    let hx = setback_hexagon(vp, n, u, radii, concave, s).ok_or("the setback planes do not meet the rounds' axes")?;
+    let p = super::corner_patch::g1_corner(&hx, (0.05 * tol).max(1e-9), G1_ANGLE_TOL)?;
+    if p.boundary_dev <= tol && p.g1_angle <= 10.0 * G1_ANGLE_TOL {
+        Ok(p)
+    } else {
+        Err(format!("not within tolerance: boundary {:.2e}, normals {:.2e} rad", p.boundary_dev, p.g1_angle))
+    }
+}
+
+/// The automatic setback: the smallest of [`AUTO_SETBACK_MARGINS`] past `min_setback` (and within `max_setback`) where the
+/// G1 patch can be built.
+fn auto_setback(vp: Vec3, n: [Vec3; 3], u: [Vec3; 3], radii: [f64; 3], concave: bool, min_setback: f64, max_setback: f64, tol: f64) -> Option<f64> {
+    let r_max = radii[0].max(radii[1]).max(radii[2]);
+    for m in AUTO_SETBACK_MARGINS {
+        let s = min_setback + m * r_max;
+        if s > max_setback {
+            break;
+        }
+        match g1_patch_at(vp, n, u, radii, concave, s, tol) {
+            Ok(_) => return Some(s),
+            Err(e) => super::diag::dbg(&format!("g1 corner at {vp:?}, setback {s:.4}: {e}")),
+        }
+    }
+    None
+}
+
+/// Build the corner tool for a 3-edge blend corner with setback distance `setback` (clamped safely to
+/// `[min_setback, 0.45 * min_edge_len]`; `None`: the smallest that leaves every end chord a length, with no
+/// report) and per-edge radii `radii`. When the clamped setback equals `min_setback` and the three radii are equal,
+/// delegates to [`sphere_corner_tool`]; otherwise builds the setback corner tool whose patch is the G1 corner of
+/// [`super::corner_patch`] (three pieces), or, when that cannot be built and the setback was asked for, the single
+/// harmonic patch; the patch is returned for [`fix_setback_pcurves`].
 pub fn setback_corner_tool(
     b: &Body,
     corner: &Corner,
     radii: [f64; 3],
-    setback: f64,
+    setback: Option<f64>,
     feature: &str,
     name: &FaceName,
     tol: f64,
-) -> Result<(Body, Option<SetbackHex>), BlendError> {
+) -> Result<(Body, Option<SetbackPatch>), BlendError> {
     if corner.curved {
         return cyl_corner_tool(b, corner, radii[0], feature, name).map(|t| (t, None));
     }
@@ -424,18 +565,27 @@ pub fn setback_corner_tool(
             &format!("the rounds are too large for a setback corner here: the setback patch needs at least {min_setback:.6} mm along each edge but the shortest edge allows {max_setback:.6} mm (0.45 of its length)"),
         ));
     }
-    let mut s = setback.clamp(min_setback, max_setback);
-    if (s - setback).abs() > 1e-9 {
-        super::rounds::SETBACK_REPORT.with(|r| r.borrow_mut().adjusted.push([setback, s, min_setback, max_setback]));
+    let auto = match setback {
+        Some(_) => None,
+        None => Some(
+            auto_setback(vp, [n[0], n[1], n[2]], u, radii, corner.concave, min_setback, max_setback, tol)
+                .ok_or_else(|| BlendError::detail("blendUnsupported", "the corner patch of the different radii could not be built"))?,
+        ),
+    };
+    let mut s = setback.or(auto).unwrap_or(min_setback).clamp(min_setback, max_setback);
+    if let Some(setback) = setback {
+        if (s - setback).abs() > 1e-9 {
+            super::rounds::SETBACK_REPORT.with(|r| r.borrow_mut().adjusted.push([setback, s, min_setback, max_setback]));
+        }
+        super::rounds::SETBACK_REPORT.with(|r| r.borrow_mut().used += 1);
     }
-    super::rounds::SETBACK_REPORT.with(|r| r.borrow_mut().used += 1);
     let equal_radii = (r_max - r_min) <= 1e-9 * (1.0 + r_max);
     let equal_nat = (0..3).all(|i| ((c_max - vp).dot(u[i]) - min_setback).abs() <= 1e-4 * (1.0 + r_max));
     if equal_radii && equal_nat && (s - min_setback).abs() <= 1e-3 * (1.0 + r_max) {
         return sphere_corner_tool(b, corner, radii[0], feature, name, tol).map(|t| (t, None));
     }
-    if s <= min_setback + 1e-3 * r_max {
-        s = (min_setback + 0.05 * r_max).min(max_setback);
+    if auto.is_none() && s <= min_setback + 1e-3 * r_max {
+        s = (min_setback + AUTO_SETBACK_MARGIN * r_max).min(max_setback);
     }
 
     let inn_pl: [(Vec3, Vec3); 3] = std::array::from_fn(|i| (u[i], vp + u[i] * s));
@@ -452,6 +602,20 @@ pub fn setback_corner_tool(
         .ok_or_else(|| BlendError::code("blendUnsupported"))?;
         a_ij[i] = c_pt[i] - n[j] * (sg * ri);
         a_ik[i] = c_pt[i] - n[k] * (sg * ri);
+    }
+
+    match g1_patch_at(vp, [n[0], n[1], n[2]], u, radii, corner.concave, s, tol) {
+        Ok(p) => {
+            if super::diag::on() {
+                eprintln!("g1 corner at {vp:?}: boundary {:.2e}, normals {:.2e} rad", p.boundary_dev, p.g1_angle);
+            }
+            let m = if corner.concave { 0.5 * r_min } else { r_max + 1.0 };
+            return g1_tool(&p, vp, [n[0], n[1], n[2]], u, s, corner.concave, m, c_pt, radii, a_ij, a_ik, feature, name, tol);
+        }
+        Err(e) => super::diag::dbg(&format!("g1 corner at {vp:?}: {e}")),
+    }
+    if setback.is_none() {
+        return Err(BlendError::detail("blendUnsupported", "the corner patch of the different radii could not be built"));
     }
 
     let mut leg_pl = [(Vec3::ZERO, Vec3::ZERO); 3];
@@ -517,6 +681,7 @@ pub fn setback_corner_tool(
         tb.plane_face(leg_pl[j].0, segs, FaceName::side(feature, &format!("k{}2", j)));
     }
 
+    let outward = (u[0] + u[1] + u[2]).normalize();
     let hex: SetbackHex = [a_ij[0], a_ik[0], a_ij[1], a_ik[1], a_ij[2], a_ik[2]];
     let surf = setback_patch_surface(&hex, c_pt, radii)?;
     let patch_segs = vec![
@@ -527,15 +692,180 @@ pub fn setback_corner_tool(
         Seg { a: id_aij[2], b: id_aik[2], arc: Some((c_pt[2], radii[2])) },
         Seg { a: id_aik[2], b: id_aij[0], arc: None },
     ];
-    let outward = (u[0] + u[1] + u[2]).normalize();
     tb.bspline_face(surf, patch_segs, outward, name.clone());
     let mut tool = tb.finish();
-    fix_setback_pcurves(&mut tool, &name.id(), &hex);
-    Ok((tool, Some(hex)))
+    let patch = SetbackPatch::Hex(hex);
+    fix_setback_pcurves_named(&mut tool, &name.id(), &patch);
+    Ok((tool, Some(patch)))
+}
+
+/// The setback corner tool around the G1 patch `p`: outer planes (the faces pushed out by `m`), the planes square to the
+/// edges at setback `s` (through the end arcs), on each face the extrusion of the patch's end curve along the face
+/// normal (it meets the face along that curve), and the three patch pieces.
+#[allow(clippy::too_many_arguments)]
+fn g1_tool(
+    p: &super::corner_patch::G1Corner,
+    vp: Vec3,
+    n: [Vec3; 3],
+    u: [Vec3; 3],
+    s: f64,
+    concave: bool,
+    m: f64,
+    c_pt: [Vec3; 3],
+    radii: [f64; 3],
+    a_ij: [Vec3; 3],
+    a_ik: [Vec3; 3],
+    feature: &str,
+    name: &FaceName,
+    tol: f64,
+) -> Result<(Body, Option<SetbackPatch>), BlendError> {
+    let sg = if concave { 1.0 } else { -1.0 };
+    let unsupported = || BlendError::code("blendUnsupported");
+    let inn_pl: [(Vec3, Vec3); 3] = std::array::from_fn(|i| (u[i], vp + u[i] * s));
+    let outer: [(Vec3, Vec3); 3] = std::array::from_fn(|j| (n[j] * -sg, vp - n[j] * (sg * m)));
+    let intersect3 = |p0: (Vec3, Vec3), p1: (Vec3, Vec3), p2: (Vec3, Vec3)| -> Result<Vec3, BlendError> {
+        crate::intersect::solve3([p0.0, p1.0, p2.0], [p0.0.dot(p0.1), p1.0.dot(p1.1), p2.0.dot(p2.1)]).ok_or_else(unsupported)
+    };
+    let lift = |j: usize, q: Vec3| q - n[j] * (sg * m);
+    let o_pt = intersect3(outer[0], outer[1], outer[2])?;
+    let mut tb = ToolBuilder::new();
+    let id_o = tb.vertex(o_pt);
+    let e_pt: [Vec3; 3] = [intersect3(inn_pl[0], outer[1], outer[2])?, intersect3(inn_pl[1], outer[2], outer[0])?, intersect3(inn_pl[2], outer[0], outer[1])?];
+    let id_e: [usize; 3] = std::array::from_fn(|i| tb.vertex(e_pt[i]));
+    let id_aij: [usize; 3] = std::array::from_fn(|i| tb.vertex(a_ij[i]));
+    let id_aik: [usize; 3] = std::array::from_fn(|i| tb.vertex(a_ik[i]));
+    // above each end of an arc, on the outer plane of its face
+    let id_bij: [usize; 3] = std::array::from_fn(|i| tb.vertex(lift((i + 1) % 3, a_ij[i])));
+    let id_bik: [usize; 3] = std::array::from_fn(|i| tb.vertex(lift((i + 2) % 3, a_ik[i])));
+    let hex: Vec<(Vec3, usize, usize)> = (0..3).flat_map(|i| [(a_ij[i], id_aij[i], id_bij[i]), (a_ik[i], id_aik[i], id_bik[i])]).collect();
+    let near = |q: Vec3| *hex.iter().min_by(|x, y| x.0.dist(q).total_cmp(&y.0.dist(q))).unwrap();
+    // the end curves on the faces and their copies on the outer planes
+    let id_c = tb.vertex(p.centre);
+    let mut legs = vec![];
+    for i in 0..3 {
+        let fc = &p.face_curves[i];
+        let nj = p.face_normals[i];
+        let j = (0..3).max_by(|&x, &y| n[x].dot(nj).abs().total_cmp(&n[y].dot(nj).abs())).unwrap();
+        let (sa, sb) = (near(fc.start()), near(fc.end()));
+        tb.bspline_edge(sa.1, sb.1, fc.clone());
+        let off = -(n[j] * (sg * m));
+        let top = fc.map(|q| q + off);
+        tb.bspline_edge(sa.2, sb.2, top);
+        legs.push((j, fc.clone(), off, sa, sb));
+    }
+    for (s_i, sc) in p.seams.iter().enumerate() {
+        tb.bspline_edge(near(p.seam_start[s_i]).1, id_c, sc.clone());
+    }
+    // outer faces: o, e_k, (curve on the outer plane), e_i
+    for j in 0..3 {
+        let (k, i) = ((j + 1) % 3, (j + 2) % 3);
+        let pts = [id_o, id_e[k], id_bik[k], id_bij[i], id_e[i]];
+        let segs: Vec<Seg> = (0..5).map(|t| Seg { a: pts[t], b: pts[(t + 1) % 5], arc: None }).collect();
+        tb.plane_face(outer[j].0, segs, FaceName::side(feature, &format!("k{}0", j)));
+    }
+    // the planes square to the edges, through the arcs
+    for i in 0..3 {
+        let pts = [id_aij[i], id_bij[i], id_e[i], id_bik[i], id_aik[i]];
+        let mut segs: Vec<Seg> = (0..4).map(|t| Seg { a: pts[t], b: pts[t + 1], arc: None }).collect();
+        segs.push(Seg { a: id_aik[i], b: id_aij[i], arc: Some((c_pt[i], radii[i])) });
+        tb.plane_face(u[i], segs, FaceName::side(feature, &format!("k{}1", i)));
+    }
+    // the extrusions of the end curves: their outward normal points away from the corner of the face
+    for (j, fc, off, sa, sb) in &legs {
+        let segs = vec![
+            Seg { a: sa.1, b: sb.1, arc: None },
+            Seg { a: sb.1, b: sb.2, arc: None },
+            Seg { a: sb.2, b: sa.2, arc: None },
+            Seg { a: sa.2, b: sa.1, arc: None },
+        ];
+        let q = fc.ctrl[1];
+        let away = fc.eval(0.5) - q;
+        tb.extrusion_face(fc.clone(), *off, segs, away, FaceName::side(feature, &format!("k{}2", j)));
+    }
+    let outward = (u[0] + u[1] + u[2]).normalize();
+    let mut pieces = vec![];
+    for i in 0..3 {
+        let cr = p.corners[i];
+        let (i0, i1, i2) = (near(cr[0]).1, near(cr[1]).1, near(cr[2]).1);
+        let segs = vec![
+            Seg { a: i0, b: i1, arc: None },
+            Seg { a: i1, b: i2, arc: Some(p.arcs[i]) },
+            Seg { a: i2, b: id_c, arc: None },
+            Seg { a: id_c, b: i0, arc: None },
+        ];
+        let pn = piece_name(name, i);
+        pieces.push((pn.id(), cr));
+        tb.bspline_face(p.pieces[i].clone(), segs, outward, pn);
+    }
+    let patch = SetbackPatch::Pieces(pieces);
+    let mut tool = tb.finish();
+    fix_setback_pcurves(&mut tool, &patch);
+    if super::diag::on() {
+        eprintln!(
+            "g1 corner tool: check {:?} validate {:?} volume {:.6}",
+            ck_topo::check::check(&tool, tol),
+            ck_check::validate(&tool, tol).iter().map(|i| i.code).collect::<Vec<_>>(),
+            ck_topo::mass::mass_props(&tool).volume
+        );
+    }
+    Ok((tool, Some(patch)))
+}
+
+/// Largest normal angle (radians) asked of the G1 corner patch's fit along its sides.
+const G1_ANGLE_TOL: f64 = 2e-4;
+
+/// Exact linear `(u, v)` pcurves on the coedges of the setback corner patch faces of `patch` (the harmonic patch
+/// face is found by the name in [`SetbackPatch::Hex`] callers pass to [`fix_setback_pcurves_named`]).
+pub fn fix_setback_pcurves(body: &mut Body, patch: &SetbackPatch) {
+    if let SetbackPatch::Pieces(p) = patch {
+        for (nm, corners) in p {
+            fix_piece_pcurves(body, nm, corners);
+        }
+    }
+}
+
+/// [`fix_setback_pcurves`] for either kind of patch, the harmonic one named `name`.
+pub fn fix_setback_pcurves_named(body: &mut Body, name: &str, patch: &SetbackPatch) {
+    match patch {
+        SetbackPatch::Hex(hex) => fix_hex_pcurves(body, name, hex),
+        SetbackPatch::Pieces(_) => fix_setback_pcurves(body, patch),
+    }
+}
+
+/// Linear pcurves on a piece of the G1 corner whose sides are iso-lines with corners `corners` at uv (0,0), (1,0),
+/// (1,1), (0,1); every side is parametrised in proportion to its edge's parameter (line length, arc angle, the seam's
+/// own B-spline parameter).
+fn fix_piece_pcurves(body: &mut Body, name: &str, corners: &[Vec3; 4]) {
+    let Some(f) = body.find_face(name) else { return };
+    if !matches!(body.face(f).surface, Surface::BSpline(_)) {
+        return;
+    }
+    let uvs = [ck_geom::Vec2::new(0.0, 0.0), ck_geom::Vec2::new(1.0, 0.0), ck_geom::Vec2::new(1.0, 1.0), ck_geom::Vec2::new(0.0, 1.0)];
+    let uv_of = |p: Vec3| -> Option<ck_geom::Vec2> {
+        let (idx, d) = corners.iter().enumerate().map(|(i, &q)| (i, q.dist(p))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (d <= 1e-6 * (1.0 + p.len())).then_some(uvs[idx])
+    };
+    let mut fixes: Vec<(usize, ck_geom::curve2::Curve2)> = vec![];
+    for &l in &body.face(f).loops {
+        for &cid in &body.lp(l).coedges {
+            let ed = body.edge(body.coedge(cid).edge);
+            let (pa, pb) = (ed.curve.eval(ed.t0), ed.curve.eval(ed.t1));
+            let (Some(ua), Some(ub)) = (uv_of(pa), uv_of(pb)) else { return };
+            let span = ed.t1 - ed.t0;
+            if span.abs() <= 1e-14 || (ua - ub).len() < 0.5 {
+                return;
+            }
+            let d = (ub - ua) * (1.0 / span);
+            fixes.push((cid.idx(), ck_geom::curve2::Curve2::Line { o: ua - d * ed.t0, d }));
+        }
+    }
+    for (i, pc) in fixes {
+        body.coedges[i].pcurve = Some(pc);
+    }
 }
 
 /// Assign exact linear `(u, v)` boundary pcurves to the 6 coedges of a setback corner patch `name`.
-pub fn fix_setback_pcurves(body: &mut Body, name: &str, hex: &SetbackHex) {
+fn fix_hex_pcurves(body: &mut Body, name: &str, hex: &SetbackHex) {
     let Some(f) = body.find_face(name) else { return };
     if !matches!(body.face(f).surface, Surface::BSpline(_)) {
         return;
@@ -663,6 +993,39 @@ impl ToolBuilder {
         let e = self.body.add_edge(curve, 0.0, t1, self.verts[lo].1, self.verts[hi].1);
         self.edges.push((key, e));
         (e, rev)
+    }
+    /// A free-form edge between the vertices `a` and `b` along `c` (from `a` at the start of its domain to `b`), used by
+    /// every face that lists the plain segment `a -> b` or `b -> a` after this call.
+    pub(super) fn bspline_edge(&mut self, a: usize, b: usize, c: ck_geom::nurbs::bspline::BSplineCurve) {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let c = if a <= b { c } else { c.reversed() };
+        let (t0, t1) = c.domain();
+        let e = self.body.add_edge(Curve::BSpline(c), t0, t1, self.verts[lo].1, self.verts[hi].1);
+        self.edges.retain(|(k, _)| *k != (lo, hi, false));
+        self.edges.push(((lo, hi, false), e));
+    }
+    /// A face on the extrusion of `profile` by `dir` bounded by `segs`; its outward normal is on the side of `away` at the
+    /// middle of the profile.
+    pub(super) fn extrusion_face(&mut self, profile: ck_geom::nurbs::bspline::BSplineCurve, dir: Vec3, segs: Vec<Seg>, away: Vec3, name: FaceName) {
+        let (t0, t1) = profile.domain();
+        let tm = 0.5 * (t0 + t1);
+        let nrm = profile.derivs(tm, 1)[1].cross(dir);
+        let sense = nrm.dot(away) >= 0.0;
+        let surf = Surface::Extrusion { profile: Box::new(Curve::BSpline(profile)), dir };
+        // loop counter-clockwise about the outward normal: the polygon of the corners against it
+        let pts: Vec<Vec3> = segs.iter().map(|s| self.verts[s.a].0).collect();
+        let mut area = Vec3::ZERO;
+        for i in 0..pts.len() {
+            area = area + pts[i].cross(pts[(i + 1) % pts.len()]);
+        }
+        let out = if sense { nrm } else { -nrm };
+        let segs = if area.dot(out) < 0.0 { ToolBuilder::reversed(segs) } else { segs };
+        let f = self.body.add_face(self.shell, surf, sense, name);
+        let lp = self.body.add_loop(f);
+        for s in &segs {
+            let (e, rev) = self.edge(s);
+            self.body.add_coedge(lp, e, rev, None);
+        }
     }
     pub(super) fn plane_face(&mut self, normal: Vec3, mut segs: Vec<Seg>, name: FaceName) {
         // counter-clockwise about `normal`
@@ -813,8 +1176,10 @@ mod tests {
             let out = fillet_with_opts(&b, &sel, 2.0, opts, "F3", 1e-6).unwrap();
             assert!(ck_topo::check::check(&out, 1e-6).is_empty(), "check failed for setback={sb}");
             assert!(ck_check::validate(&out, 1e-6).is_empty(), "validate failed for setback={sb}: {:?}", ck_check::validate(&out, 1e-6));
-            let v0 = out.find_face("F3.V0").expect("corner patch F3.V0");
-            let patch_area = ck_topo::mass::faces_moments(&out, &[v0], Vec3::ZERO).area.abs();
+            // the sphere patch F3.V0, or the three pieces of the G1 patch (F3.V0, F3.V0b, F3.V0c)
+            let patch: Vec<FaceId> = ["F3.V0", "F3.V0b", "F3.V0c"].iter().filter_map(|n| out.find_face(n)).collect();
+            assert!(!patch.is_empty(), "corner patch F3.V0");
+            let patch_area = ck_topo::mass::faces_moments(&out, &patch, Vec3::ZERO).area.abs();
             let vol = mass_props(&out).volume;
             areas.push(patch_area);
             vols.push(vol);
@@ -839,9 +1204,15 @@ fn find_cyl_corner(b: &Body, v: VertexId, inc: &[EdgeId]) -> Option<Corner> {
     if arcs.len() != 1 || inc.iter().any(|&e| b.edge(e).v0 == b.edge(e).v1) {
         return None;
     }
-    if inc.iter().any(|&e| edge_concave(b, e) != Some(false)) {
+    // all three convex (a stepped disc's rim) or all three concave (a rib standing on a plate running into a boss on it)
+    let conc: Vec<Option<bool>> = inc.iter().map(|&e| edge_concave(b, e)).collect();
+    let concave = if conc.iter().all(|&c| c == Some(false)) {
+        false
+    } else if conc.iter().all(|&c| c == Some(true)) {
+        true
+    } else {
         return None;
-    }
+    };
     let e_arc = arcs[0];
     let lines: Vec<EdgeId> = inc.iter().copied().filter(|&e| e != e_arc).collect();
     if lines.iter().any(|&e| !matches!(b.edge(e).curve, Curve::Line { .. })) {
@@ -897,7 +1268,7 @@ fn find_cyl_corner(b: &Body, v: VertexId, inc: &[EdgeId]) -> Option<Corner> {
     if b.outward_normal(fc, u, w).dot(rad) <= 0.0 {
         return None;
     }
-    Some(Corner { vertex: v, edges: [e_arc, e_top, e_vert], faces: [f_w, f_c, f_t], concave: false, curved: true })
+    Some(Corner { vertex: v, edges: [e_arc, e_top, e_vert], faces: [f_w, f_c, f_t], concave, curved: true })
 }
 
 /// Direction of the edge `e` leaving the vertex `v` (the tangent of an arc at `v`).
@@ -934,12 +1305,15 @@ pub(super) fn cyl_corner_geom(b: &Body, corner: &Corner, r: f64) -> Result<CylGe
     let ax = frame.z.normalize();
     let (nw, nt) = (b.planar_normal(f_w).normalize(), b.planar_normal(f_t).normalize());
     let d = nw.cross(nt).normalize();
-    let p0 = vp + crate::intersect::solve3([nw, nt, d], [-r, -r, 0.0]).ok_or_else(unsupported)?;
+    // the ball's centre is `r` from the three faces: inside the material at a convex corner, in the open at a concave one
+    let sg = if corner.concave { 1.0 } else { -1.0 };
+    let p0 = vp + crate::intersect::solve3([nw, nt, d], [sg * r, sg * r, 0.0]).ok_or_else(unsupported)?;
     let q = (p0 - frame.o) - ax * (p0 - frame.o).dot(ax);
-    let (qd, qq) = (q.dot(d), q.dot(q) - (rc - r) * (rc - r));
+    let ro = rc + sg * r;
+    let (qd, qq) = (q.dot(d), q.dot(q) - ro * ro);
     let disc = qd * qd - qq;
     let too_big = || refuse(format!("the radius {r} is too large for the cylinder (radius {rc:.3}) at this corner: the rolling ball cannot touch the wall, the top and the cylinder at once"));
-    if !(disc >= 0.0) || rc - r <= 0.0 {
+    if !(disc >= 0.0) || ro <= 0.0 {
         return Err(too_big());
     }
     let away = |e: EdgeId| leaving(b, e, corner.vertex);
@@ -977,8 +1351,22 @@ pub(super) fn cyl_corner_geom(b: &Body, corner: &Corner, r: f64) -> Result<CylGe
             return Err(refuse(format!("the {name} at this corner is {len:.3} mm long, too short for a round of radius {r}: the corner patch needs the edge to run on {:.3} mm past the ball's contact line", used + MIN_REST)));
         }
     }
-    let m = r + 1.0;
-    let outer: [(Vec3, Vec3); 3] = [(nw, vp + nw * m), (radv, vp + radv * m), (nt, vp + nt * m)];
+    // the block: its outer planes pushed out of the material (convex), or into it by half the radius (concave: the block
+    // minus the ball is added). At a concave corner the cylinder bends away from its tangent plane into the material, so the
+    // block's plane on the cylinder side goes in further by that sag over the block's reach
+    let m = if corner.concave { -0.5 * r } else { r + 1.0 };
+    let sgo = if corner.concave { -1.0 } else { 1.0 };
+    let mc = if corner.concave {
+        let reach = (c - vp).len() + r;
+        let sag = reach * reach / (2.0 * rc);
+        if sag >= r {
+            return Err(refuse(format!("the cylinder (radius {rc:.3}) bends too much across the corner patch of a radius {r} round")));
+        }
+        m - sag
+    } else {
+        m
+    };
+    let outer: [(Vec3, Vec3); 3] = [(nw * sgo, vp + nw * m), (radv * sgo, vp + radv * mc), (nt * sgo, vp + nt * m)];
     Ok(CylGeom { c, u, outer, along })
 }
 

@@ -158,7 +158,7 @@ pub fn regen_part(part_json: &Json) -> Result<(Option<Body>, Vec<String>), Strin
 /// One regeneration of `features` with a body snapshot after each step (`ranges[j]` = the step's features). A step
 /// with no features of its own (skipped, cosmetic) carries the previous snapshot. Also the regen errors per step.
 pub fn snapshots(features: &[Json], ranges: &[(usize, usize)]) -> Result<(Vec<Option<Body>>, Vec<Vec<String>>), String> {
-    let part_json = Obj::new().put("format", "ck-part").put("version", 1.0).put("features", Json::Arr(features.to_vec())).build();
+    let part_json = Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("features", Json::Arr(features.to_vec())).build();
     let part = Part::from_json(&part_json)?;
     let mut step_of = HashMap::new();
     for (j, &(a, b)) in ranges.iter().enumerate() {

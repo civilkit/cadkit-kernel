@@ -329,3 +329,140 @@ fn a_tiny_tolerance_ends_the_bisection() {
         assert!(solved <= 200 + 64 + 2, "tol {tol}: {solved} solves");
     }
 }
+
+// ------------------------------------------------------------------------------ joint ranges (`min` / `max` on the driver)
+
+fn hinge_ranged() -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F2", &cyl, r#","dx":100,"dy":7,"dz":3"#),
+        mate("F3", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", r#","a2":"F2.C0@F2.1","b2":"F2.C1@F1.1","min":-30,"max":30"#),
+    ]
+}
+
+#[test]
+fn a_hinge_range_stops_the_sweep_and_refuses_a_pose() {
+    let r = run(&hinge_ranged());
+    for (to, bound, edge) in [(100.0, "max", 30.0), (-100.0, "min", -30.0)] {
+        let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, to, &opts()).unwrap();
+        match &s.stop {
+            StopReason::Limit(h) => {
+                assert_eq!((h.mate.as_str(), h.bound), ("F3", bound));
+                assert!(near(h.value, edge, 1e-9));
+            }
+            other => panic!("expected the hinge range, got {other:?}"),
+        }
+        assert!(near(s.reached, edge, 0.01), "reached {}", s.reached);
+    }
+    let ok = motion::sweep(&r.body, &r.asm, "F3", 0.0, 25.0, &opts()).unwrap();
+    assert!(matches!(ok.stop, StopReason::Range), "{:?}", ok.stop);
+    let ps = motion::solve_poses(&r.body, &r.asm, &[vec![("F3".to_string(), 20.0)], vec![("F3".to_string(), 100.0)]]).unwrap();
+    assert!(ps[0].error.is_none());
+    assert_eq!(ps[1].error.as_ref().map(|e| e.0.as_str()), Some("outOfRange"), "{:?}", ps[1].error);
+}
+
+#[test]
+fn a_driven_distance_range_stops_the_sweep() {
+    let cyl = cylp(5.0, 20.0);
+    let f = vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F2", &cyl, r#","dx":100,"dy":7,"dz":3"#),
+        mate("F3", "distance", "F2.C0@F2.1", "F2.C1@F1.1", r#","distance":5,"min":0,"max":12"#),
+        mate("F4", "concentric", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""),
+    ];
+    let r = run(&f);
+    let s = motion::sweep(&r.body, &r.asm, "F3", 5.0, 40.0, &opts()).unwrap();
+    assert!(matches!(&s.stop, StopReason::Limit(h) if h.mate == "F3" && h.bound == "max" && near(h.value, 12.0, 1e-9)), "{:?}", s.stop);
+    assert!(near(s.reached, 12.0, 0.01), "reached {}", s.reached);
+}
+
+#[test]
+fn a_slot_range_narrower_than_the_slot_stops_the_sweep() {
+    let mut f = slot_slider();
+    f[2] = mate("F3", "slot", "F2.S.e1@F2.1", "F4.S.e4@F1.1", r#","b2":"F4.S.e2@F1.1","min":-5,"max":5"#);
+    let r = run(&f);
+    let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, 8.0, &opts()).unwrap();
+    assert!(matches!(&s.stop, StopReason::Limit(h) if h.mate == "F3" && h.bound == "max"), "{:?}", s.stop);
+    assert!(near(s.reached, 5.0, 0.01), "reached {}", s.reached);
+}
+
+// ------------------------------------------------------------------------------ rack and pinion driven from the slide
+
+/// The slot slider (the pin is the rack, travelling along z), a pinion of radius 5 hinged to a fixed post, and a rackPinion between them.
+fn slide_rack() -> Vec<String> {
+    let mut f = slot_slider();
+    let post = cylp(5.0, 20.0);
+    f.push(ins("F5", &post, r#","fixed":true,"dx":0,"dy":0,"dz":0"#));
+    f.push(ins("F6", &post, r#","dx":0,"dy":0,"dz":0"#));
+    f.push(mate("F7", "hinge", "F2.S.e1@F6.1", "F2.S.e1@F5.1", ""));
+    f.push(mate("F8", "rackPinion", "F2.S.e1@F6.1", "F2.C0@F2.1", r#","radius":5,"dir":[0,0,1]"#));
+    f
+}
+
+fn ang_y_of(p: &Xf) -> f64 {
+    p.r[2].atan2(p.r[0]).to_degrees()
+}
+fn place(p: &motion::Pose, id: &str) -> Xf {
+    p.places.iter().find(|(c, _)| c == id).unwrap().1
+}
+
+#[test]
+fn a_rack_driven_from_its_slide_turns_the_pinion() {
+    let r = run(&slide_rack());
+    let vs = [0.0, 4.0, 8.0, -4.0, 1.0];
+    let poses: Vec<_> = vs.iter().map(|v| vec![("F3".to_string(), *v)]).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    let z0 = place(&ps[0], "F2").t[2];
+    let a0 = ang_y_of(&place(&ps[0], "F6"));
+    let mut sign = 0.0;
+    for (v, p) in vs.iter().zip(&ps) {
+        assert!(p.error.is_none(), "slide {v}: {:?}", p.error);
+        let dz = place(p, "F2").t[2] - z0;
+        assert!(near(dz.abs(), v.abs(), 1e-5), "slide {v}: pin moved {dz}");
+        let turn = ang_y_of(&place(p, "F6")) - a0;
+        let want = (dz / 5.0).to_degrees();
+        // the pinion turns with the rack by radius x angle, the same way at every pose
+        if sign == 0.0 && dz.abs() > 1.0 {
+            sign = (turn / want).signum();
+        }
+        if sign != 0.0 {
+            assert!(near(turn, sign * want, 1e-4), "slide {v}: pinion turned {turn}, rack moved {dz}");
+        }
+    }
+    assert!(sign != 0.0);
+}
+
+#[test]
+fn a_rack_driven_through_a_distance_mate_turns_the_pinion() {
+    let cyl = cylp(5.0, 20.0);
+    let rack = boxp(40.0, 20.0, 10.0);
+    let wall = boxp(10.0, 20.0, 10.0);
+    let f = vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F2", &cyl, r#","dx":0,"dy":0,"dz":0"#),
+        ins("F3", &rack, r#","dx":-20,"dy":0,"dz":-30"#),
+        ins("F4", &wall, r#","fixed":true,"dx":60,"dy":0,"dz":-30"#),
+        mate("F5", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""),
+        mate("F6", "distance", "F2.S.e2@F3.1", "F2.S.e4@F4.1", r#","distance":40"#),
+        mate("F7", "rackPinion", "F2.S.e1@F2.1", "F2.S.e2@F3.1", r#","radius":5,"dir":[1,0,0]"#),
+    ];
+    let r = run(&f);
+    let vs = [40.0, 30.0, 20.0, 45.0, 10.0];
+    let poses: Vec<_> = vs.iter().map(|v| vec![("F6".to_string(), *v)]).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    let a0 = ang_y_of(&place(&ps[0], "F2"));
+    let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
+    let mut sign = 0.0;
+    for (v, p) in vs.iter().zip(&ps) {
+        assert!(p.error.is_none(), "distance {v}: {:?}", p.error);
+        let dx = place(p, "F3").t[0] - place(&ps[0], "F3").t[0];
+        assert!(near(dx, 40.0 - v, 1e-5), "distance {v}: rack moved {dx}");
+        let turn = ang_y_of(&place(p, "F2")) - a0;
+        let want = (dx / 5.0).to_degrees();
+        if sign == 0.0 && dx.abs() > 1.0 {
+            sign = if near(wrap(turn - want), 0.0, 1e-3) { 1.0 } else { -1.0 };
+        }
+        assert!(near(wrap(turn - sign * want), 0.0, 1e-3), "distance {v}: pinion turned {turn}, rack moved {dx}");
+    }
+}

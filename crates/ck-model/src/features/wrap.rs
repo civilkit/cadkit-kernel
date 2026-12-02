@@ -497,6 +497,9 @@ pub(super) fn wrap_core(br: &mut Brep, state: &mut RegenState, f: &Feature, p: &
     // loops in canonical order
     let mut regs: Vec<PRegion> = vec![];
     for reg in &profile.regions {
+        if ck_core::budget::poll() {
+            return Err(FeatureError::new(wrap_tool::WRAP_TOOL_INVALID).with("detail", s("the time limit ran out")));
+        }
         let outer = loop_paths(&reg.outer, &dev, true, 0.4 * TAU * r)?;
         let holes = reg.holes.iter().map(|h| loop_paths(h, &dev, false, 0.4 * TAU * r)).collect::<Result<Vec<_>, _>>()?;
         let tag = outer[0].seg.tag.clone();
@@ -553,6 +556,9 @@ pub(super) fn wrap_core(br: &mut Brep, state: &mut RegenState, f: &Feature, p: &
         let pi = poly_of(&regs[i].outer, 8);
         let hi_: Vec<Vec<[f64; 2]>> = regs[i].holes.iter().map(|h| poly_of(h, 8)).collect();
         for j in i + 1..regs.len() {
+            if ck_core::budget::poll() {
+                return Err(FeatureError::new(wrap_tool::WRAP_TOOL_INVALID).with("detail", s("the time limit ran out")));
+            }
             let pj = poly_of(&regs[j].outer, 8);
             let hj: Vec<Vec<[f64; 2]>> = regs[j].holes.iter().map(|h| poly_of(h, 8)).collect();
             let solid_in = |q: [f64; 2], poly: &[[f64; 2]], holes: &[Vec<[f64; 2]>]| point_in_poly(q, poly) && !holes.iter().any(|h| point_in_poly(q, h));
@@ -566,6 +572,9 @@ pub(super) fn wrap_core(br: &mut Brep, state: &mut RegenState, f: &Feature, p: &
     // off the face: outline samples outside the trimmed face, and boundary points of the face inside a profile
     let mut cache = ck_ops::boolean::classify::LoopCache::default();
     for rg in &regs {
+        if ck_core::budget::poll() {
+            return Err(FeatureError::new(wrap_tool::WRAP_TOOL_INVALID).with("detail", s("the time limit ran out")));
+        }
         for q in poly_of(&rg.outer, 8) {
             let p3 = geo.pt(r, q);
             if ck_ops::boolean::classify::point_in_face_cached(&before, fid, p3, 1e-6, &mut cache) == ck_ops::boolean::classify::Where::Out {
@@ -586,6 +595,9 @@ pub(super) fn wrap_core(br: &mut Brep, state: &mut RegenState, f: &Feature, p: &
     };
     let rims: Vec<[f64; 2]> = before.face_edges(fid).into_iter().flat_map(|e| before.sample_edge(e, 0.05)).map(to_dev).collect();
     for rg in &regs {
+        if ck_core::budget::poll() {
+            return Err(FeatureError::new(wrap_tool::WRAP_TOOL_INVALID).with("detail", s("the time limit ran out")));
+        }
         let outer = poly_of(&rg.outer, 8);
         let holes: Vec<Vec<[f64; 2]>> = rg.holes.iter().map(|h| poly_of(h, 8)).collect();
         for q in &rims {

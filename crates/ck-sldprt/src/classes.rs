@@ -168,7 +168,11 @@ fn records(d: &[u8]) -> Vec<Rec> {
 /// its family found from the native classes, and fixes the Boolean operation of extrusions. A file without the
 /// resolved-features stream is left alone.
 pub fn canonicalize(c: &Container, limits: &Limits, feats: &mut [SwFeature]) {
-    let base = c.streams.iter().map(|s| s.name.as_str()).filter(|n| n.contains("Config-") && n.contains("ResolvedFeatures")).min_by_key(|n| (!n.contains("Config-0-"), n.len()));
+    // (the feature stream of the configuration the file was saved in: a configuration can state another Boolean operation or
+    // class for a feature than the first one; else the lowest-numbered)
+    let names = || c.streams.iter().map(|s| s.name.as_str()).filter(|n| n.contains("Config-") && n.contains("ResolvedFeatures"));
+    let saved = crate::meta::active_config(c, limits).and_then(|a| names().find(|n| crate::meta::config_of(n) == Some(a)));
+    let base = saved.or_else(|| names().min_by_key(|n| (!n.contains("Config-0-"), n.len())));
     let d = base.and_then(|b| c.data(b.strip_suffix("__ZLB").unwrap_or(b), limits)).unwrap_or_default();
     canonicalize_stream(&d, feats);
 }

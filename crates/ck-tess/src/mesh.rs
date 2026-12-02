@@ -781,4 +781,30 @@ mod tests {
     fn empty_mesh_bbox() {
         assert!(Mesh::default().bbox().is_none());
     }
+
+    /// Once a caller's time limit has run out, the refinement of a face stops (a blend's joint guard meshes the large faces
+    /// beside a round, and one such face kept a refused fillet's size-search trial running for seconds past its limit);
+    /// without a limit the mesh is the same as ever.
+    #[test]
+    fn refinement_stops_at_a_spent_time_limit() {
+        use ck_core::budget::{self, Scope, Which};
+        use ck_topo::make::{Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+        let fr = ck_geom::Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let half = ProfileLoop::new(vec![
+            ProfileSeg::arc("e1", ck_geom::Vec2::ZERO, ck_geom::Vec2::new(0.0, -50.0), ck_geom::Vec2::new(0.0, 50.0)),
+            ProfileSeg::line("e2", ck_geom::Vec2::new(0.0, 50.0), ck_geom::Vec2::new(0.0, -50.0)),
+        ]);
+        let ball = ck_topo::make::revolve::revolve("F1", &Profile::new(fr, vec![ProfileRegion { outer: half, holes: vec![] }]), Vec3::ZERO, Vec3::Y, 0.0, std::f64::consts::TAU).unwrap();
+        let tol = Tol::new(0.002, 0.5);
+        let tris = |t: &Tess| t.mesh.tri_face.len();
+        let free = tris(&tessellate_with(&ball, &tol));
+        // (a clock that moves 1 ms per reading, on this test's thread only, and a limit already passed)
+        thread_local! { static T: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
+        budget::set_clock(|| T.with(|t| { t.set(t.get() + 1.0); t.get() }));
+        assert_eq!(tris(&tessellate_with(&ball, &tol)), free, "a clock alone changes nothing");
+        let _limit = Scope::start(Which::Feature, Some(0.5));
+        assert!(budget::expired());
+        let cut = tris(&tessellate_with(&ball, &tol));
+        assert!(cut * 4 < free, "{cut} triangles under a spent limit, {free} without");
+    }
 }

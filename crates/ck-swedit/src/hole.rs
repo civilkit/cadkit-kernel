@@ -26,13 +26,29 @@ pub fn hole_own(cx: &mut Cx, f: &SwFeature, faces: &[FaceId]) -> Result<String, 
 
 fn hole_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], holes: &[Hole], tolerant: bool) -> Result<String, String> {
     let own: HashSet<FaceId> = faces.iter().copied().collect();
-    let mut mine: Vec<&Hole> = holes.iter().filter(|h| h.faces.iter().all(|g| own.contains(g))).collect();
+    // (pieces a later split line cut out of the hole's faces carry the split line's tag only: a counterbore's shoulder
+    // split in two is still the hole's)
+    let split_only = |g: FaceId| cx.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.1 == crate::KIND_SPLIT));
+    let mut ext = own.clone();
+    for &g in faces {
+        for e in cx.m.edges(g) {
+            if let Some(h) = cx.m.across(e, g).filter(|&h| split_only(h)) {
+                ext.insert(h);
+            }
+        }
+    }
+    let mut mine: Vec<&Hole> = holes.iter().filter(|h| h.faces.iter().all(|g| ext.contains(g))).collect();
+    // (with split pieces the body's own hole groups may not follow the feature: read it off its faces and the pieces)
+    if !tolerant && ext.len() > own.len() && !own.iter().all(|g| mine.iter().any(|h| h.faces.contains(g))) {
+        return hole_with(cx, f, faces, holes, true);
+    }
     // later features cut into the walls or the far end of the holes (cross holes, a counterbore from the other side):
     // read the holes off the feature's own faces alone
     let own_holes: Vec<Hole>;
     if tolerant {
-        own_holes = ck_recog::holes::find_holes_in(cx.m, &mut HashSet::new(), Some(&own));
-        if own_holes.iter().flat_map(|h| h.faces.iter()).collect::<HashSet<_>>().len() == own.len() {
+        own_holes = ck_recog::holes::find_holes_in(cx.m, &mut HashSet::new(), Some(&ext));
+        let got: HashSet<FaceId> = own_holes.iter().flat_map(|h| h.faces.iter().copied()).collect();
+        if own.iter().all(|g| got.contains(g)) {
             mine = own_holes.iter().collect();
         }
     }
@@ -40,8 +56,9 @@ fn hole_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], holes: &[Hole], toler
     if mine.is_empty() {
         return Err("no hole group on the feature's faces".into());
     }
-    if covered.len() != own.len() {
-        return Err(format!("{} of {} faces are not part of a hole group", own.len() - covered.len(), own.len()));
+    let missed = own.iter().filter(|g| !covered.contains(g)).count();
+    if missed > 0 {
+        return Err(format!("{missed} of {} faces are not part of a hole group", own.len()));
     }
     // a hole open at both ends is a through-all hole only when the body has no material further along its axis, in
     // its bore: else it ended at its exit (the file's `up to next`, or a blind depth to the far face), and a

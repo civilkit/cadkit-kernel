@@ -121,6 +121,11 @@ export type Material = 'steel' | 'aluminium' | string;
 export interface PartDoc {
   format: 'ck-part';
   version: 1;
+  /** Body naming rules the document was written under (kernel `BODY_RULES`). 2: a body is the set of lumps carrying its
+   *  name (a combine union of a tool that touches nothing joins it; every piece of a cut keeps the name). Absent: the
+   *  older rules, so a file written before them regenerates unchanged. New documents carry `BODY_RULES`; never add it to
+   *  an existing document (that changes how it regenerates). */
+  bodyRules?: number;
   name: string;
   features: Feature[];
   /** next feature id counter — ids are F1, F2, … */
@@ -139,6 +144,9 @@ export function isSketchFeature(f: Feature): f is SketchFeature {
   return f.type === 'sketch';
 }
 
+/** The kernel's current body rules (`ck_model::BODY_RULES`); see `PartDoc.bodyRules`. */
+export const BODY_RULES = 2;
+
 export function emptyPart(name = 'Part1', material: Material = 'steel'): PartDoc {
-  return { format: 'ck-part', version: 1, name, features: [], seq: 1, rollback: null, material, counters: {} };
+  return { format: 'ck-part', version: 1, bodyRules: BODY_RULES, name, features: [], seq: 1, rollback: null, material, counters: {} };
 }

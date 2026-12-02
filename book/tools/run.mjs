@@ -14,6 +14,7 @@ let inst;
 const env = {
   ck_now: () => 0,
   ck_unix_ms: () => Date.now(),
+  ck_host: () => 0,   // events from a running request (kind 1: progress); 0 = carry on
   ck_panic: (p, l) => console.error('kernel panic:', new TextDecoder().decode(new Uint8Array(inst.memory.buffer, p, l))),
 };
 inst = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(wasmPath)), { env }).exports;

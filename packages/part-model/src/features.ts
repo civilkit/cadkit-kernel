@@ -187,7 +187,19 @@ export interface FilletFeature {
   endOffset?: Expr;
   /** corner setback in mm: distance along each edge from a vertex of three selected edges to the corner patch; 0 or absent = automatic (rolling-ball sphere; the natural setback is the radius). Warnings `blendSetbackAdjusted` / `blendSetbackUnused`. */
   setback?: Expr;
+  /** `filletType: "variable"` only: how the radius runs between `radii[0]` (the end of each picked edge nearer its pick point), the `points` and `radii[1]`. `"linear"` (default): straight between them, the round of a two-radius edge is an exact cone. `"smooth"`: cubic, with no slope at the two ends of the edge (SolidWorks' smooth transition) and a monotone slope at inner points; never outside the two radii next to it. Other values: `invalidValue {field: "radiusLaw", detail, hint}`. */
+  radiusLaw?: 'linear' | 'smooth';
+  /** `filletType: "variable"` only: radii at inner points of every picked edge (a pick may carry its own `points`). `at` is the fraction of the edge from its end nearer the pick, strictly between 0 and 1 and increasing; `radius` > 0. Bad entries: `invalidValue {field: "points", detail, hint}`; a radius that does not fit the faces: `blendTooLarge`. */
+  points?: VariableRadiusPoint[];
   [key: string]: unknown;
+}
+
+/** A radius at an inner point of a variable fillet's edge (`FilletFeature.points`, or `points` on one edge pick). */
+export interface VariableRadiusPoint {
+  /** Fraction of the edge length from the end nearer the pick, 0 < at < 1. */
+  at: Expr;
+  /** Radius there, mm, > 0. */
+  radius: Expr;
 }
 
 export interface ChamferFeature {
@@ -1068,7 +1080,7 @@ export interface CellGridFeature {
 
 /**
  * A diamond or pyramid knurl built directly as faces and cut from the body in one boolean (docs/knurl-band.md).
- * The cylinder is given by axis, centre, radius and axial range, not by a face.
+ * The cylinder (or cone, with `radius2`) is given by axis, centre, radii and axial range, not by a face.
  */
 export interface KnurlBandFeature {
   type: 'knurlBand';
@@ -1077,7 +1089,10 @@ export interface KnurlBandFeature {
   axis?: 'x' | 'y' | 'z';
   /** [x, y] for z, [x, z] for y, [y, z] for x */
   center?: [Expr, Expr];
+  /** Radius at `from`. */
   radius: Expr;
+  /** Radius at `to`: a cone or frustum (straight taper); absent or equal to `radius` is a cylinder. */
+  radius2?: Expr;
   from: Expr;
   to: Expr;
   pattern: 'diamond' | 'pyramid';

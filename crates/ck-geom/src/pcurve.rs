@@ -134,7 +134,22 @@ pub fn project_points(surf: &Surface, pts: &[Vec3]) -> Vec<Vec2> {
     let key = if fp.is_some() { fp } else { surf.foot_key() };
     for &p in pts {
         let warm = match (surf, out.last()) {
-            (Surface::BSpline(_) | Surface::Screw { .. }, Some(prev)) => warm_project(surf, prev.x, prev.y, p),
+            (Surface::BSpline(_) | Surface::Screw { .. }, Some(prev)) => {
+                // the previous sample is unwrapped and may lie a period outside a closed surface's domain, where the
+                // evaluation is held at the domain's end: a point on the closing isoline then "converged" at once to
+                // the out-of-domain parameter (a whole-turn edge ended a span short of its start). Start inside.
+                let (mut wu, mut wv) = (prev.x, prev.y);
+                if cu.is_some() || cv.is_some() {
+                    let ((u0, _), (v0, _)) = surf.domain();
+                    if let Some(per) = cu {
+                        wu = u0 + (wu - u0).rem_euclid(per);
+                    }
+                    if let Some(per) = cv {
+                        wv = v0 + (wv - v0).rem_euclid(per);
+                    }
+                }
+                warm_project(surf, wu, wv, p)
+            }
             _ => None,
         };
         let (mut u, mut v) = warm.unwrap_or_else(|| surf.closest_param_keyed(p, key));
@@ -590,7 +605,23 @@ fn pcurve_of_n(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64, n_min: Opt
             all.push(hi);
             all.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
             let extra: Vec<f64> = all.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
-            let extra_uv = project_points(surf, &extra.iter().map(|&t| c.eval(t)).collect::<Vec<_>>());
+            let mut extra_uv = project_points(surf, &extra.iter().map(|&t| c.eval(t)).collect::<Vec<_>>());
+            // on a closed (not periodic) B-spline surface the extra samples are a path of their own: one next to the
+            // closing isoline can land on its other side. Each takes the side of the uniform sample nearest to it
+            // (the uniform path is unwrapped), else the fit swings across the whole period near the seam.
+            let (cu, cv) = closed_periods(surf);
+            if cu.is_some() || cv.is_some() {
+                for (q, &t) in extra_uv.iter_mut().zip(&extra) {
+                    let k = (((t - t0) / (t1 - t0)) * n as f64).round().clamp(0.0, n as f64) as usize;
+                    let near = uv[k];
+                    if let Some(per) = cu {
+                        q.x = unwrap_near(q.x, near.x, per);
+                    }
+                    if let Some(per) = cv {
+                        q.y = unwrap_near(q.y, near.y, per);
+                    }
+                }
+            }
             let mut both: Vec<(f64, Vec2)> = ts.iter().copied().zip(uv.iter().copied()).chain(extra.into_iter().zip(extra_uv)).collect();
             both.sort_by(|a, b| if t1 >= t0 { a.0.total_cmp(&b.0) } else { b.0.total_cmp(&a.0) });
             both.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 * (1.0 + t1.abs()));
@@ -655,6 +686,52 @@ mod tests {
         let c = Curve::line(Vec3::new(2., 0., 0.), Vec3::new(0., 1., 1.));
         for t1 in [1e300, f64::MAX] {
             let _ = pcurve_of(&cyl, &c, 0.0, t1, 1e-6);
+        }
+    }
+
+    /// A whole-turn edge on a B-spline surface that is closed in u but not periodic (a cylinder as the rational circle
+    /// swept up, the form a Fusion file gives), starting on the closing isoline and running round the -u way: the
+    /// unwrapped samples leave the domain, and the warm start from them (where the surface is evaluated at its domain's
+    /// end) took the last sample, back on the seam, for converged at the previous sample's parameter. The parameter curve
+    /// then stopped a span short of the turn (0.59 mm off its end vertex in the file).
+    #[test]
+    fn whole_turn_edge_on_a_closed_b_spline_surface_starting_on_its_seam() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0), (-1.0, 1.0, w), (-1.0, 0.0, 1.0), (-1.0, -1.0, w), (0.0, -1.0, 1.0), (1.0, -1.0, w), (1.0, 0.0, 1.0)];
+        let (r, h) = (5.0, 4.0);
+        let (mut ctrl, mut ws) = (Vec::new(), Vec::new());
+        for &(x, y, wt) in &circle {
+            for z in [0.0, h] {
+                ctrl.push(Vec3::new(r * x, r * y, z));
+                ws.push(wt);
+            }
+        }
+        let ku = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+        let s = Surface::BSpline(Box::new(BSplineSurface::new(2, 1, ku, vec![0.0, 0.0, 1.0, 1.0], 9, 2, ctrl, Some(ws)).unwrap()));
+        assert!(s.periods() == (None, None) && closed_periods(&s).0.is_some());
+        // the ring at mid height (the rational circle, exactly on the surface), both ways round, from the seam point
+        let ring = crate::nurbs::bspline::BSplineCurve::new_rational(
+            2,
+            vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+            circle.iter().map(|&(x, y, _)| Vec3::new(r * x, r * y, 0.5 * h)).collect(),
+            circle.iter().map(|&(_, _, wt)| wt).collect(),
+        )
+        .unwrap();
+        for dir in [-1.0, 1.0] {
+            let c = Curve::BSpline(if dir < 0.0 { ring.reversed() } else { ring.clone() });
+            let (t0, t1) = c.range();
+            let p = pcurve_of(&s, &c, t0, t1, 1e-6).unwrap();
+            let ((u0, u1), _) = s.domain();
+            let mut worst = 0.0f64;
+            for k in 0..=400 {
+                let t = t0 + (t1 - t0) * f64::from(k) / 400.0;
+                let q = p.eval(t);
+                assert!(q.x >= u0 - 1e-9 && q.x <= u1 + 1e-9, "dir {dir}: u {} out of the domain at t {t}", q.x);
+                worst = worst.max(s.eval(q.x, q.y).dist(c.eval(t)));
+            }
+            assert!(worst < 1e-4, "dir {dir}: the parameter curve is {worst:.3e} off the edge");
+            // a whole turn: the ends are a period apart
+            assert!(((p.eval(t1).x - p.eval(t0).x).abs() - (u1 - u0)).abs() < 1e-9, "dir {dir}: {} .. {}", p.eval(t0).x, p.eval(t1).x);
         }
     }
 

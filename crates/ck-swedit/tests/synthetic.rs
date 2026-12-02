@@ -254,3 +254,32 @@ fn notch_with_arc_flanks_open_at_a_round_rim() {
         assert_exact(&run(&notch_src(r)));
     }
 }
+
+/// A slit through a washer: the cut leaves its two walls only, on parallel planes facing each other, so no face of it
+/// is a cap and the walls' planes give no direction. It runs along the washer's axis: the one direction the faces the
+/// walls end on (the two flats, the bore and the rim) share.
+#[test]
+fn slit_through_a_washer() {
+    let src = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":0,"y":0}],"entities":[{"id":"e1","type":"circle","c":"c","r":10},{"id":"e2","type":"circle","c":"c","r":6}],"constraints":[]},
+        {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":2},
+        {"type":"sketch","id":"F3","plane":{"kind":"face","id":"F2.C1"},"points":[{"id":"p1","x":4,"y":-0.5},{"id":"p2","x":12,"y":-0.5},{"id":"p3","x":12,"y":0.5},{"id":"p4","x":4,"y":0.5}],"entities":[{"id":"e1","type":"line","p1":"p1","p2":"p2"},{"id":"e2","type":"line","p1":"p2","p2":"p3"},{"id":"e3","type":"line","p1":"p3","p2":"p4"},{"id":"e4","type":"line","p1":"p4","p2":"p1"}],"constraints":[]},
+        {"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"through"}]"#;
+    let r = run(src);
+    assert_exact(&r);
+    assert_eq!(r.out.steps.len(), 2);
+}
+
+/// A cut that takes what lies outside its profile (SolidWorks' "flip side to cut"): a hexagon cut round the upper part
+/// of a turned bar. The walls face away from the hexagon; the rebuilt cut gets an outer rectangle past the bar.
+#[test]
+fn cut_outside_a_hexagon() {
+    let src = format!(
+        r#"[{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"c","x":0,"y":0}}],"entities":[{{"id":"e1","type":"circle","c":"c","r":10}}],"constraints":[]}},
+        {{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}},
+        {{"type":"sketch","id":"F3","plane":{{"kind":"face","id":"F2.C1"}},"points":[{{"id":"c","x":0,"y":0}},{{"id":"h1","x":8.000000000000,"y":4.618802153517}},{{"id":"h2","x":0.000000000000,"y":9.237604307034}},{{"id":"h3","x":-8.000000000000,"y":4.618802153517}},{{"id":"h4","x":-8.000000000000,"y":-4.618802153517}},{{"id":"h5","x":-0.000000000000,"y":-9.237604307034}},{{"id":"h6","x":8.000000000000,"y":-4.618802153517}}],"entities":[{{"id":"e1","type":"line","p1":"h1","p2":"h2"}},{{"id":"e2","type":"line","p1":"h2","p2":"h3"}},{{"id":"e3","type":"line","p1":"h3","p2":"h4"}},{{"id":"e4","type":"line","p1":"h4","p2":"h5"}},{{"id":"e5","type":"line","p1":"h5","p2":"h6"}},{{"id":"e6","type":"line","p1":"h6","p2":"h1"}},{{"id":"e7","type":"circle","c":"c","r":12}}],"constraints":[]}},
+        {{"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"blind","depth":6}}]"#
+    );
+    let r = run(&src);
+    assert_exact(&r);
+    assert!(r.out.steps[1].note.contains("outside of the profile"), "{}", r.out.steps[1].note);
+}

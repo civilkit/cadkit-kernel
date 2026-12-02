@@ -150,6 +150,10 @@ pub struct Param {
     pub offset: usize,
     /// Byte offset just after the value.
     pub end: usize,
+    /// For a dimension, the measure code of the record's trailer (the numbers of SolidWorks' public constraint list: 1 a
+    /// distance, 2 an angle, 3 a radius, 15 a diameter, 41 a distance shown doubled, as a diameter across a centre line);
+    /// `None` where the trailer has another shape (a feature's own parameter).
+    pub measure: Option<u32>,
 }
 
 /// What a dimension measures. The kind is settled by the operands and the value: the value must equal the measure on the
@@ -166,10 +170,14 @@ pub enum DimKind {
     Diameter,
     /// Angle between two lines (radians).
     Angle,
+    /// A distance shown doubled (measure code 41: the diameter of a turned profile, dimensioned across its centre line): the
+    /// value is twice the distance of the two operands (two points, or a point and a line).
+    DoubleDistance,
 }
 
 /// A driving dimension of a sketch: the operands are the handles written after the parameter record, and the dimension is kept
-/// only when the measure it names on the sketch's geometry equals the parameter's value (to 1e-6 relative).
+/// only when the measure it names on the sketch's geometry equals the parameter's value (to 1e-6 relative). The distance of two
+/// parallel lines is given with the start point of the first line in place of that line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dimension {
     /// The parameter's own name (`D1`).
@@ -213,17 +221,42 @@ pub struct PlaneFrame {
 }
 
 impl PlaneRef {
-    /// The frame of the three standard planes (feature ids 2, 3 and 4 in every sample part: Front, Top, Right). Front (x to +X,
-    /// y to +Y) and Right (x to -Z, y to +Y) are confirmed on sample bodies. Top (x to +X, y to -Z, normal +Y) is the
+    /// The frame of the three standard planes where they are the features 2, 3 and 4 (Front, Top, Right), as in most parts:
+    /// [`PlaneRef::principal_frame`] with those ids. A part numbers them otherwise when another feature took an id before them
+    /// (see [`principal_planes`]); [`Sketch::frame`] is right for every part.
+    pub fn standard_frame(self) -> Option<PlaneFrame> {
+        self.principal_frame([2, 3, 4])
+    }
+
+    /// The frame of the three standard planes, `ids` being the feature ids of Front, Top and Right in this part. Front (x to
+    /// +X, y to +Y) and Right (x to -Z, y to +Y) are confirmed on sample bodies. Top (x to +X, y to -Z, normal +Y) is the
     /// right-handed choice with SolidWorks' +Y normal and was not told apart from its mirror by any sample (the Top sketches
     /// of the samples are symmetric about the origin). Offset planes and faces: `None`.
-    pub fn standard_frame(self) -> Option<PlaneFrame> {
-        match self {
-            PlaneRef::Plane(2) => Some(PlaneFrame { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], o: [0.0; 3], verified: true }),
-            PlaneRef::Plane(3) => Some(PlaneFrame { x: [1.0, 0.0, 0.0], y: [0.0, 0.0, -1.0], o: [0.0; 3], verified: true }),
-            PlaneRef::Plane(4) => Some(PlaneFrame { x: [0.0, 0.0, -1.0], y: [0.0, 1.0, 0.0], o: [0.0; 3], verified: true }),
-            _ => None,
+    pub fn principal_frame(self, ids: [u32; 3]) -> Option<PlaneFrame> {
+        let PlaneRef::Plane(i) = self else { return None };
+        match ids.iter().position(|k| *k == i)? {
+            0 => Some(PlaneFrame { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], o: [0.0; 3], verified: true }),
+            1 => Some(PlaneFrame { x: [1.0, 0.0, 0.0], y: [0.0, 0.0, -1.0], o: [0.0; 3], verified: true }),
+            _ => Some(PlaneFrame { x: [0.0, 0.0, -1.0], y: [0.0, 1.0, 0.0], o: [0.0; 3], verified: true }),
         }
+    }
+}
+
+/// The feature ids of the Front, Top and Right planes of a part, from the ids of its plane features (`planes`, any order).
+/// Every part starts with these three planes, made one after the other before any other plane: they are the three lowest
+/// plane ids and follow each other. Most parts number them 2, 3 and 4; a part whose template made another feature first
+/// numbers them 3, 4 and 5 (a lights folder took 2), an old one 1, 2 and 3. Their names do not tell them (a part in another
+/// language, or renamed planes: `Plane1`, `Plane2`, `Plane3`). `None` when the three lowest plane ids do not follow each
+/// other and are not 2, 3 and 4 either (not the standard planes: no frame is assumed).
+pub fn principal_planes(planes: &[u32]) -> Option<[u32; 3]> {
+    let mut p = planes.to_vec();
+    p.sort_unstable();
+    p.dedup();
+    match p[..] {
+        [a, b, c, ..] if b == a + 1 && c == a + 2 => Some([a, b, c]),
+        // (the usual numbers, with a plane of a lower id in front of them)
+        _ if [2, 3, 4].iter().all(|k| p.contains(k)) => Some([2, 3, 4]),
+        _ => None,
     }
 }
 
@@ -241,6 +274,15 @@ pub struct Sketch {
     pub plane_frames: Vec<(u32, [f64; 12])>,
     /// The frame the stream gives the sketch's plane when it is not one of the three standard ones (see [`Sketch::frame`]).
     pub stored_frame: Option<PlaneFrame>,
+    /// The sketch's own transform, written at the end of its object (see [`own_frame`]): where the sketch's axes and origin lie
+    /// in the model. `None` when the record is not found, and for a 3D sketch (its points are model points).
+    pub own_frame: Option<PlaneFrame>,
+    /// The source feature id and the plane selector of that record (selector 3 Front, 2 Top, 1 Right, 0 any other plane or a
+    /// face; the id is 0 where the record names none).
+    pub own_ref: Option<(u32, u32)>,
+    /// The frame of the sketch's plane when it is the part's Front, Top or Right plane (settled by
+    /// [`Sketch::resolve_plane`] from the plane ids of the part, see [`principal_planes`]).
+    pub principal: Option<PlaneFrame>,
     pub points: Vec<SkPoint>,
     pub curves: Vec<SkCurve>,
     /// Dimension parameters found in the sketch's range of the stream.
@@ -290,8 +332,11 @@ impl Sketch {
         };
         // a plane that is not a standard one: the transform stored with the reference to it (the sketch point `s` is at
         // `R (s - t)` in the model: the axes are the columns of `R`, the origin `-R t`)
+        // (the three standard planes by their ids in this part; a part with no plane feature listed is read as numbered 2, 3, 4)
+        let principal = if planes.is_empty() { Some([2, 3, 4]) } else { principal_planes(planes) };
+        self.principal = principal.and_then(|ids| self.plane.principal_frame(ids));
         let id = match self.plane {
-            PlaneRef::Plane(i) | PlaneRef::OnFeature(i) if self.plane.standard_frame().is_none() => Some(i),
+            PlaneRef::Plane(i) | PlaneRef::OnFeature(i) if self.principal.is_none() => Some(i),
             _ => None,
         };
         self.stored_frame = id.and_then(|i| {
@@ -304,10 +349,16 @@ impl Sketch {
         });
     }
 
-    /// The frame of the sketch's plane: one of the three standard planes', else the transform stored with the sketch's plane
-    /// reference ([`Sketch::stored_frame`]).
+    /// The frame of the sketch's plane: the sketch's own transform ([`Sketch::own_frame`]); else one of the three standard
+    /// planes' (by the plane feature's id), else the transform stored with the sketch's plane reference
+    /// ([`Sketch::stored_frame`]).
     pub fn frame(&self) -> Option<PlaneFrame> {
-        self.plane.standard_frame().or(self.stored_frame)
+        if !before_own_frame() {
+            if let Some(f) = self.own_frame {
+                return Some(f);
+            }
+        }
+        self.principal.or(self.stored_frame)
     }
 
     /// The model-space position (metres) of sketch point `(x, y)`, when the plane's frame is known.
@@ -379,6 +430,12 @@ impl SketchSet {
         let at = self.features.get(index)?.offset;
         self.sketches.iter().filter(|s| s.offset < at).max_by_key(|s| s.offset)
     }
+}
+
+/// `SKETCH_NO_OWN_FRAME=1` gives the reading from before the sketch's own transform, the selector word and the measure code
+/// were read (for before / after counts).
+fn before_own_frame() -> bool {
+    std::env::var_os("SKETCH_NO_OWN_FRAME").is_some()
 }
 
 fn u16_at(d: &[u8], i: usize) -> Option<u16> {
@@ -538,6 +595,10 @@ struct RawPoint {
     counters: (u16, u16),
     handles: Vec<(Tag, u16)>,
     at: usize,
+    /// The record's coordinate mask is `1F 00` (the point of the origin feature).
+    origin: bool,
+    /// The record holds three coordinates (a point of a 3D sketch, in model space).
+    space: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -557,6 +618,8 @@ struct RawSeg {
     c: u16,
     flag: u16,
     at: usize,
+    /// The selector word of the record's head (`None` in a record that carries a reference object, whose head is longer).
+    sel: Option<u16>,
 }
 
 enum RawEnt {
@@ -609,7 +672,9 @@ fn entities(d: &[u8], modern: bool, limit: usize) -> R<Vec<RawEnt>> {
     let mut heads = vec![];
     let mut i = 4usize;
     while i + 13 <= d.len() {
-        if d[i] == 0xff && d[i + 1] == 0xff && d[i + 2] <= 0x40 && d[i + 3] == 0 && (1..=8).contains(&d[i + 4]) && d[i + 5..i + 13] == [0xff; 8] {
+        // (the two u16 after the i32 -1 are `FF FF` in most records and a small number in some: such a record is told by the
+        // f32 -1 that follows them)
+        if d[i] == 0xff && d[i + 1] == 0xff && d[i + 2] <= 0x40 && d[i + 3] == 0 && (1..=8).contains(&d[i + 4]) && d[i + 5..i + 9] == [0xff; 4] && (d[i + 9..i + 13] == [0xff; 4] || d.get(i + 13..i + 17) == Some(&[0, 0, 0x80, 0xbf])) {
             heads.push(i);
             if heads.len() > limit {
                 return Err(SldprtError::new("limit.sketch_entities", format!("more than {limit} sketch entity records")));
@@ -625,9 +690,9 @@ fn entities(d: &[u8], modern: bool, limit: usize) -> R<Vec<RawEnt>> {
         let end = (h + 4096).min(d.len());
         if let Some(rel) = d.get(h + 13..end).and_then(|s| s.windows(2).position(|w| w == [0xf0, 0x3f])) {
             let k = h + 13 + rel + 2;
-            if d.get(k..k + 2) == Some(&[0x1e, 0x00]) {
+            if point_mask(d, k).is_some() {
                 without += 1;
-            } else if d.get(k..k + 8) == Some(&[0; 8]) && d.get(k + 8..k + 10) == Some(&[0x1e, 0x00]) {
+            } else if d.get(k..k + 8) == Some(&[0; 8]) && point_mask(d, k + 8).is_some() {
                 with += 1;
             }
         }
@@ -652,19 +717,27 @@ fn entities(d: &[u8], modern: bool, limit: usize) -> R<Vec<RawEnt>> {
                         }
                         k += 8;
                     }
-                    if d.get(k..k + 2) != Some(&[0x1e, 0x00]) {
-                        return None;
+                    // (a curve converted from an edge of the model carries its reference the same way: told by its double -1.0)
+                    if f64_at(d, k + 8) == Some(-1.0) {
+                        return Some((k, f64::NAN, f64::NAN));
                     }
+                    let third = point_mask(d, k)?;
                     let (x, y) = (f64_at(d, k + 2)?, f64_at(d, k + 10)?);
-                    (x.is_finite() && y.is_finite()).then_some((k, x, y))
+                    (x.is_finite() && y.is_finite()).then_some((k + third, x, y))
                 })
             });
+            if let Some((k, _, _)) = found.filter(|f| f.1.is_nan()) {
+                if let (Some(a), Some(c), Some(fl)) = (u16_at(d, k), u16_at(d, k + 2), u16_at(d, k + 4)) {
+                    out.push(RawEnt::S(RawSeg { tail: std::array::from_fn(|i| u16_at(d, k + 20 + 2 * i).unwrap_or(0xffff)), sense: i32_at(d, k + 16), a, c, flag: fl, at: h, sel: None }));
+                }
+                continue;
+            }
             let name = d.get(h + 35..found.map_or(end, |f| f.0)).and_then(|s| (0..s.len()).find_map(|o| text_at(s, o).map(|t| t.0)).filter(|t| t.contains('@')));
             let (x, y, located, c, hs) = match found {
                 Some((k, x, y)) => (x, y, true, (u16_at(d, k + 18).unwrap_or(0), u16_at(d, k + 20).unwrap_or(0)), parse_handles(d, k + 22, end, modern)),
                 None => (0.0, 0.0, false, (0, 0), vec![]),
             };
-            out.push(RawEnt::P(RawPoint { id, x, y, located, name, counters: c, handles: hs, at: h }));
+            out.push(RawEnt::P(RawPoint { id, x, y, located, name, counters: c, handles: hs, at: h, origin: false, space: false }));
             continue;
         }
         // the first `F0 3F` after the fixed fields
@@ -677,11 +750,16 @@ fn entities(d: &[u8], modern: bool, limit: usize) -> R<Vec<RawEnt>> {
             }
             k += 8;
         }
-        if d.get(k..k + 2) == Some(&[0x1e, 0x00]) {
+        // a curve record has the double -1.0 eight bytes on (its first end's index can be 30, 31 or 14, the numbers a point's
+        // coordinate mask takes, so the mask alone does not tell a point); a point record has its coordinate mask here
+        let curve = f64_at(d, k + 8) == Some(-1.0);
+        if let Some(third) = point_mask(d, k).filter(|_| !curve) {
             let (Some(x), Some(y)) = (f64_at(d, k + 2), f64_at(d, k + 10)) else { continue };
             if !(x.is_finite() && y.is_finite()) {
                 continue;
             }
+            let origin = u16_at(d, k) == Some(0x1f);
+            let k = k + third;
             let c1 = u16_at(d, k + 18).unwrap_or(0);
             let c2 = u16_at(d, k + 20).unwrap_or(0);
             // an external reference carries the name of what it refers to between the header and the coordinates
@@ -689,12 +767,23 @@ fn entities(d: &[u8], modern: bool, limit: usize) -> R<Vec<RawEnt>> {
                 (0..s.len()).find_map(|o| text_at(s, o).map(|t| t.0)).filter(|t| t.contains('@'))
             });
             let handles = parse_handles(d, k + 22, end, modern);
-            out.push(RawEnt::P(RawPoint { id, x, y, located: true, name, counters: (c1, c2), handles, at: h }));
-        } else if let (Some(a), Some(c), Some(fl)) = (u16_at(d, k), u16_at(d, k + 2), u16_at(d, k + 4)) {
-            out.push(RawEnt::S(RawSeg { tail: std::array::from_fn(|i| u16_at(d, k + 20 + 2 * i).unwrap_or(0xffff)), sense: i32_at(d, k + 16), a, c, flag: fl, at: h }));
+            out.push(RawEnt::P(RawPoint { id, x, y, located: true, name, counters: (c1, c2), handles, at: h, origin, space: third == 8 }));
+        } else if let (true, Some(a), Some(c), Some(fl)) = (curve, u16_at(d, k), u16_at(d, k + 2), u16_at(d, k + 4)) {
+            out.push(RawEnt::S(RawSeg { tail: std::array::from_fn(|i| u16_at(d, k + 20 + 2 * i).unwrap_or(0xffff)), sense: i32_at(d, k + 16), a, c, flag: fl, at: h, sel: u16_at(d, h + 37) }));
         }
     }
     Ok(out)
+}
+
+/// The coordinate mask of a point record at `k` (a u16: `1E 00` in most records; `1F 00`, `1A 00` and `12 00` also occur: two
+/// coordinates; with bit 4 clear, `0E 00`, a third follows): the length of the third coordinate (0 or 8), `None` when the
+/// word is no mask.
+fn point_mask(d: &[u8], k: usize) -> Option<usize> {
+    match u16_at(d, k)? {
+        0x10..=0x1f => Some(0),
+        0x08..=0x0f => Some(8),
+        _ => None,
+    }
 }
 
 /// Feature records and parameter records: a text field preceded by a class tag (high bit set), followed by `Named`.
@@ -715,7 +804,7 @@ fn named_records(d: &[u8], modern: bool, limit: usize) -> R<(Vec<(usize, String,
                             }
                         }
                         Some(Named::Param { value, end }) => {
-                            params.push(Param { name, value, offset: i, end });
+                            params.push(Param { name, value, offset: i, end, measure: measure_code(d, end) });
                             if params.len() > limit {
                                 return Err(SldprtError::new("limit.sketch_entities", "too many parameter records"));
                             }
@@ -732,14 +821,45 @@ fn named_records(d: &[u8], modern: bool, limit: usize) -> R<(Vec<(usize, String,
     Ok((feats, params))
 }
 
+/// The measure code in the trailer of a dimension's parameter record that ends at `e`: three zero bytes, the u32 object id,
+/// fourteen zero bytes, a u16 0 or 1, the code (u32), the operand count (u16, 1 to 4).
+fn measure_code(d: &[u8], e: usize) -> Option<u32> {
+    if d.get(e..e + 3)? != [0; 3] || d.get(e + 7..e + 21)?.iter().any(|&b| b != 0) || u16_at(d, e + 21)? > 1 {
+        return None;
+    }
+    let (code, count) = (u32_at(d, e + 23)?, u16_at(d, e + 27)?);
+    (code > 0 && code < 256 && (1..=4).contains(&count)).then_some(code)
+}
+
 /// The plane feature a sketch refers to: the u32 before the file's save stamp in the last plane-reference record of its
 /// range. A plane reference is the sub-record tag found after the first `moCompRefPlane_c` declaration, `02 00`, 41 zero
 /// bytes, 16 bytes of `FF`, zeros, then the feature id and the stamp.
 fn plane_refs(d: &[u8]) -> (Vec<u8>, Vec<(usize, u32, Option<[f64; 12]>)>) {
     let key = b"moCompRefPlane_c";
-    let Some(p) = d.windows(key.len()).position(|w| w == key) else { return (vec![], vec![]) };
-    let Some(sub) = d.get(p + key.len()..p + key.len() + 4).filter(|s| s[2..] == [2, 0]) else { return (vec![], vec![]) };
-    let sub = sub.to_vec();
+    let declared = d.windows(key.len()).position(|w| w == key).and_then(|p| d.get(p + key.len()..p + key.len() + 4)).filter(|s| s[2..] == [2, 0]).map(|s| s.to_vec());
+    // a stream that does not declare the class (it is declared in the configuration's other stream, with which this one shares
+    // its class numbers) still writes the sub-record: its tag is the one most often found in front of the sub-record's fixed
+    // start, `02 00`, 41 zero bytes and 16 bytes of `FF`
+    let Some(sub) = declared.or_else(|| {
+        let mut count: HashMap<[u8; 2], usize> = HashMap::new();
+        let mut i = 2;
+        while i + 59 <= d.len() {
+            if d[i] == 2 && d[i + 1] == 0 && d[i - 1] & 0x80 != 0 && d[i - 2..i] != [0xff, 0xff] && d[i + 2..i + 43].iter().all(|&b| b == 0) && d[i + 43..i + 59].iter().all(|&b| b == 0xff) {
+                *count.entry([d[i - 2], d[i - 1]]).or_default() += 1;
+                i += 59;
+            } else {
+                i += 1;
+            }
+        }
+        let mut v: Vec<([u8; 2], usize)> = count.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        match v.as_slice() {
+            [(t, c), rest @ ..] if *c >= 2 && rest.first().map_or(true, |r| *c >= 3 * r.1) => Some(vec![t[0], t[1], 2, 0]),
+            _ => None,
+        }
+    }) else {
+        return (vec![], vec![]);
+    };
     let mut out = vec![];
     let mut i = 0;
     while i + 4 < d.len() {
@@ -771,6 +891,68 @@ fn plane_refs(d: &[u8]) -> (Vec<u8>, Vec<(usize, u32, Option<[f64; 12]>)>) {
         }
     }
     (sub, out)
+}
+
+/// The sketch's own transform, from the record at the end of a sketch object in `d[a..b]`: `u32` source feature id (0 when the
+/// sketch is on a face), `u32` save stamp, `00 00`, `u32` plane selector (3 Front, 2 Top, 1 Right, 0 other), a flag byte, with
+/// flag 1 nine f64 (the rotation row by row, its columns the sketch's x axis, y axis and normal in the model), then three f64
+/// (a translation `t`) and the f64 1.0. A sketch point `s` is at `R (s - t)` in the model, so the origin is `-R t`; flag 0
+/// stores no rotation (the identity: the Front plane, or a face parallel to it). The record is found from the object's end:
+/// after its 1.0 come `00 00 00`, or `00`, `u32` 1, 23 zero bytes, the f64 1.0 and `00`; then a small `u32`, a `u32` between
+/// -5 and -1 and four zero bytes. Returns the source id, the selector and the frame; the last such record of the range.
+fn own_frame(d: &[u8], a: usize, b: usize) -> Option<(u32, u32, PlaneFrame)> {
+    let one = 1.0f64.to_le_bytes();
+    let is_one = |i: usize| d.get(i..i + 8) == Some(&one[..]);
+    let zeros = |i: usize, n: usize| d.get(i..i + n).map_or(false, |s| s.iter().all(|&x| x == 0));
+    let b = b.min(d.len());
+    let mut e = b.saturating_sub(12);
+    while e >= a + 64 && e + 12 <= b {
+        let mark = (1..=8).contains(&d[e]) && d[e + 1..e + 4] == [0, 0, 0] && (0xfb..=0xff).contains(&d[e + 4]) && d[e + 5..e + 8] == [0xff; 3] && d[e + 8..e + 12] == [0; 4];
+        // the position of the record's closing 1.0
+        let p = if !mark {
+            None
+        } else if zeros(e - 3, 3) && is_one(e - 11) {
+            Some(e - 11)
+        } else if e >= a + 64 && d[e - 1] == 0 && is_one(e - 9) && zeros(e - 32, 23) && d.get(e - 37..e - 32) == Some(&[0, 1, 0, 0, 0]) && is_one(e - 45) {
+            Some(e - 45)
+        } else {
+            None
+        };
+        if let Some(p) = p.filter(|p| *p >= a + 24 + 73 + 14) {
+            let v = |i: usize| f64_at(d, i).filter(|x| x.is_finite() && x.abs() < 1e4);
+            if let (Some(t0), Some(t1), Some(t2)) = (v(p - 24), v(p - 16), v(p - 8)) {
+                let t = [t0, t1, t2];
+                // with a rotation: the flag byte 1 and nine f64 in front of the translation, an orthonormal matrix
+                let rot = (d[p - 97] == 1).then(|| (0..9).map(|k| v(p - 96 + 8 * k)).collect::<Option<Vec<f64>>>()).flatten().filter(|m| {
+                    let col = |c: usize| [m[c], m[3 + c], m[6 + c]];
+                    let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+                    let (u, w, n) = (col(0), col(1), col(2));
+                    (dot(u, u) - 1.0).abs() < 1e-6 && (dot(w, w) - 1.0).abs() < 1e-6 && (dot(n, n) - 1.0).abs() < 1e-6 && dot(u, w).abs() < 1e-6 && dot(u, n).abs() < 1e-6 && dot(w, n).abs() < 1e-6
+                });
+                let has = rot.is_some();
+                let (m, head) = match rot {
+                    Some(m) => (m, p - 97),
+                    None => (vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], p - 25),
+                };
+                if rot_ok(d, head) && (has || d[head] == 0) {
+                    let o = |r: usize| -(m[3 * r] * t[0] + m[3 * r + 1] * t[1] + m[3 * r + 2] * t[2]);
+                    let (src, sel) = (u32_at(d, head - 14)?, u32_at(d, head - 4)?);
+                    return Some((src, sel, PlaneFrame { x: [m[0], m[3], m[6]], y: [m[1], m[4], m[7]], o: [o(0), o(1), o(2)], verified: false }));
+                }
+            }
+        }
+        if e == 0 {
+            break;
+        }
+        e -= 1;
+    }
+    None
+}
+
+/// The head of an own-transform record in front of its flag byte at `head`: the flag is 0 or 1, the selector at most 3 and
+/// the two bytes before the selector zero.
+fn rot_ok(d: &[u8], head: usize) -> bool {
+    head >= 14 && d[head] <= 1 && u32_at(d, head - 4).map_or(false, |s| s <= 3) && d[head - 6..head - 4] == [0, 0]
 }
 
 /// Maps the tags seen in point handle lists to curve classes. The classes brought in inline by the lists are curve classes in
@@ -835,7 +1017,7 @@ pub fn parse(d: &[u8], limits: &Limits) -> R<SketchSet> {
             }
         }
     }
-    let tag_class = resolve_tags(&mut observed, &declared);
+    let mut tag_class = resolve_tags(&mut observed, &declared);
     let (_, planes) = plane_refs(d);
 
     // feature ranges
@@ -902,6 +1084,11 @@ pub fn parse(d: &[u8], limits: &Limits) -> R<SketchSet> {
         f.end_type = object_word(d, f, &declared_end, if f.classes.iter().any(|c| c == "moRevEndSpec_c") { "moRevEndSpec_c" } else { "moEndSpec_c" }, 16, &[0, 0, 1, 0]).or_else(|| object_word(d, f, &declared, "moRevEndSpec_c", 0, &[]));
         f.from_type = object_word(d, f, &declared, "moFromEndSpec_c", 0, &[]);
     }
+    // the curve records say which class a handle tag is (the estimate above drifts with the class numbers in a big stream)
+    for (t, c) in tags_by_records(&features, &ents) {
+        tag_class.insert(t, c);
+    }
+    let point_tag = point_tag_by_relations(d, &features, &ents, modern, &tag_class);
     let mut sketches = vec![];
     for f in &features {
         let in_range: Vec<&RawEnt> = ents.iter().filter(|e| {
@@ -916,8 +1103,18 @@ pub fn parse(d: &[u8], limits: &Limits) -> R<SketchSet> {
             continue;
         }
         let segs: Vec<&RawSeg> = in_range.iter().filter_map(|e| if let RawEnt::S(s) = e { Some(s) } else { None }).collect();
+        // (the origin feature holds one point and no curve: not a sketch)
+        if segs.is_empty() && pts.iter().all(|p| p.origin) {
+            continue;
+        }
         let mut sk = build_sketch(f, &pts, &segs, &tag_class, &planes);
-        let (rels, raw_dims) = relations(d, f, modern, &tag_class, &declared);
+        if !pts.iter().any(|p| p.space) {
+            if let Some((src, sel, fr)) = own_frame(d, f.offset, f.end.min(d.len())) {
+                sk.own_frame = Some(fr);
+                sk.own_ref = Some((src, sel));
+            }
+        }
+        let (rels, raw_dims) = relations(d, f, modern, &tag_class, &declared, point_tag);
         sk.relations = rels;
         resolve_centres(&mut sk);
         sk.dims = classify_dims(&sk, &f.params, &raw_dims, &|_| true);
@@ -952,6 +1149,110 @@ fn object_word(d: &[u8], f: &FeatureRec, declared: &[(String, u16)], name: &str,
     None
 }
 
+/// The class of each handle tag as the curve records show it: a line or arc record is the `k`-th of its class in its sketch,
+/// and its two end points list the handle `<tag> k` of that class. A tag is placed when the records that name it this way
+/// agree (nine in ten of them).
+fn tags_by_records(features: &[FeatureRec], ents: &[RawEnt]) -> HashMap<u16, HandleClass> {
+    // tag -> (as a line's, as an arc's)
+    let mut votes: HashMap<u16, [usize; 2]> = HashMap::new();
+    let at = |e: &RawEnt| match e {
+        RawEnt::P(p) => p.at,
+        RawEnt::S(s) => s.at,
+    };
+    let mut i = 0;
+    for f in features {
+        while i < ents.len() && at(&ents[i]) < f.offset {
+            i += 1;
+        }
+        let from = i;
+        while i < ents.len() && at(&ents[i]) < f.end {
+            i += 1;
+        }
+        let pts: Vec<&RawPoint> = ents[from..i].iter().filter_map(|e| if let RawEnt::P(p) = e { Some(p) } else { None }).collect();
+        let mut n = [0u16; 2];
+        for e in &ents[from..i] {
+            let RawEnt::S(s) = e else { continue };
+            let k = match own_class(s) {
+                Some(HandleClass::Line) => 0,
+                Some(HandleClass::Arc) => 1,
+                _ => continue,
+            };
+            if s.flag > 1 {
+                continue;
+            }
+            let slot = n[k];
+            n[k] += 1;
+            let (Some(a), Some(c)) = (pts.get(s.a as usize), pts.get(s.c as usize)) else { continue };
+            if s.a == s.c {
+                // (a circle: the point it is stored by lists its handle)
+                for h in &a.handles {
+                    if let (Tag::Tag(t), true, 1) = (h.0, h.1 == slot, k) {
+                        votes.entry(t).or_default()[1] += 1;
+                    }
+                }
+                continue;
+            }
+            for h in &a.handles {
+                if let (Tag::Tag(t), true, true) = (h.0, h.1 == slot, c.handles.contains(h)) {
+                    votes.entry(t).or_default()[k] += 1;
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (t, v) in votes {
+        let (k, best, other) = if v[0] >= v[1] { (HandleClass::Line, v[0], v[1]) } else { (HandleClass::Arc, v[1], v[0]) };
+        if best >= 1 && best >= 9 * other {
+            out.insert(t, k);
+        }
+    }
+    out
+}
+
+/// The tag of the point handles, as the relations of the whole stream show it: the relations between points (coincident,
+/// midpoint, same x, same y, symmetric) name points by a handle of a class no point's curve list uses, so the tag is the one
+/// those relations use most among the tags that are not a line's or an arc's. `None` unless one tag clearly leads (the
+/// estimate from the class numbering then stands).
+fn point_tag_by_relations(d: &[u8], features: &[FeatureRec], ents: &[RawEnt], modern: bool, tc: &HashMap<u16, HandleClass>) -> Option<u16> {
+    let mut seen: HashMap<u16, usize> = HashMap::new();
+    let at = |e: &RawEnt| match e {
+        RawEnt::P(p) => p.at,
+        RawEnt::S(s) => s.at,
+    };
+    let mut i = 0;
+    for f in features {
+        while i < ents.len() && at(&ents[i]) < f.offset {
+            i += 1;
+        }
+        let from = i;
+        while i < ents.len() && at(&ents[i]) < f.end {
+            i += 1;
+        }
+        let n = ents[from..i].iter().filter(|e| matches!(e, RawEnt::P(_))).count();
+        if n == 0 {
+            continue;
+        }
+        for (t, hs) in raw_relations(d, f, modern) {
+            if !matches!(t, 9 | 11 | 12 | 25 | 26) {
+                continue;
+            }
+            for (tag, id) in hs {
+                if let Tag::Tag(tag) = tag {
+                    if !tc.contains_key(&tag) && (id as usize) < n {
+                        *seen.entry(tag).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut v: Vec<(u16, usize)> = seen.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    match v.as_slice() {
+        [(t, c), rest @ ..] if *c >= 2 && rest.first().map_or(true, |r| *c >= 3 * r.1) => Some(*t),
+        _ => None,
+    }
+}
+
 fn class_of(t: Tag, m: &HashMap<u16, HandleClass>) -> HandleClass {
     match t {
         Tag::Inline(c) => c,
@@ -979,17 +1280,33 @@ fn build_sketch(f: &FeatureRec, pts: &[&RawPoint], segs: &[&RawSeg], tc: &HashMa
     // handles already given to a curve: two curves over the same end points (a line and the arc of a half circle) each take one
     let mut used: Vec<CurveHandle> = vec![];
     let mut skipped = 0usize;
+    // a curve's handle id is its position among the records of its class (lines; arcs and circles) in the sketch, counted over
+    // every record of the lists, also those whose end points this reader cannot place
+    let (mut n_line, mut n_arc) = (0u16, 0u16);
     for s in segs {
         let (a, c) = (s.a as usize, s.c as usize);
-        // the sketch's own header record (not a curve)
-        if s.a == 31 && s.c == 0 && s.flag == 0 {
-            continue;
-        }
+        // the record's own type word (the low half of `sense`): 0 a line, 1 or 0xffff an arc or circle, which also stores its centre
+        let own = own_class(s);
+        let slot = match own {
+            Some(HandleClass::Line) if s.flag <= 1 => {
+                n_line += 1;
+                Some(CurveHandle { class: HandleClass::Line, id: n_line - 1 })
+            }
+            Some(HandleClass::Arc) if s.flag <= 1 => {
+                n_arc += 1;
+                Some(CurveHandle { class: HandleClass::Arc, id: n_arc - 1 })
+            }
+            _ => None,
+        };
         let construction = s.flag == 0;
         // a curve record's flag is 0 (construction) or 1; other values and indices outside the point list belong to records
         // of the same shape that are not sketch curves (counted, not read)
         if s.flag > 1 || a >= n || c >= n {
-            skipped += 1;
+            // (a record whose selector has bit 0 set and which is in no contour is not a curve of the sketch: every record of the
+            // local corpora with an index past the point list is one of these, so it is no gap in the reading)
+            if before_own_frame() || !(s.flag == 0 && s.sel.map_or(false, |x| x & 1 != 0)) {
+                skipped += 1;
+            }
             continue;
         }
         // (an arc or circle record has `FFFE FFFF` after its centre's index; an ellipse the indices of four distinct points)
@@ -1018,17 +1335,25 @@ fn build_sketch(f: &FeatureRec, pts: &[&RawPoint], segs: &[&RawSeg], tc: &HashMa
             }
             continue;
         }
+        // an arc or circle whose stored centre is a point with no id (`FFFFFFFF`) is a record the sketch no longer uses (a
+        // fillet that was replaced: a line then spans its ends): it keeps its place in the count and is not a curve
+        if a != c && own == Some(HandleClass::Arc) && stored_centre(s).and_then(|k| points.get(k)).map_or(false, |p| p.id == u32::MAX) {
+            continue;
+        }
+        // the handle: the record's position in its class (a point's own list of handles holds only some of its curves, so it
+        // cannot contradict the position); a record with no type this reader knows takes a handle both ends list
+        let by_slot = |_pts: &[SkPoint], used: &[CurveHandle]| -> Option<CurveHandle> { slot.filter(|h| !used.contains(h)) };
         if a == c {
             points[a].role = PointRole::Rim;
-            let handle = points[a].on.iter().find(|h| h.class == HandleClass::Arc && !used.contains(h)).copied();
+            let handle = by_slot(&points, &used).filter(|h| h.class == HandleClass::Arc).or_else(|| points[a].on.iter().find(|h| h.class == HandleClass::Arc && !used.contains(h)).copied());
             used.extend(handle);
             curves.push(SkCurve::Circle { rim: a, centre: None, centre_certain: false, construction, handle: handle.map(|h| h.id), sense: s.sense, stored: stored_centre(s) });
             continue;
         }
         // the class: a handle both end points list and no earlier curve took
-        let shared = points[a].on.iter().find(|h| points[c].on.contains(h) && !used.contains(h)).copied();
+        let shared = by_slot(&points, &used).or_else(|| points[a].on.iter().find(|h| points[c].on.contains(h) && !used.contains(h)).copied());
         used.extend(shared);
-        match shared.map(|h| h.class) {
+        match own.or(shared.map(|h| h.class)) {
             Some(HandleClass::Arc) => {
                 curves.push(SkCurve::Arc { start: a, end: c, centre: None, centre_certain: false, construction, handle: shared.map(|h| h.id), sense: s.sense, stored: stored_centre(s) });
             }
@@ -1044,7 +1369,17 @@ fn build_sketch(f: &FeatureRec, pts: &[&RawPoint], segs: &[&RawSeg], tc: &HashMa
     }
     let plane_refs: Vec<u32> = planes.iter().filter(|(o, id, _)| *o >= f.offset && *o < f.end && *id <= 0xffff).map(|(_, id, _)| *id).collect();
     let plane_frames: Vec<(u32, [f64; 12])> = planes.iter().filter(|(o, id, _)| *o >= f.offset && *o < f.end && *id <= 0xffff).filter_map(|(_, id, fr)| fr.map(|m| (*id, m))).collect();
-    Sketch { name: f.name.clone(), feature_id: f.id, plane: PlaneRef::Unknown, plane_refs, plane_frames, stored_frame: None, points, curves, params: f.params.clone(), relations: vec![], dims: vec![], raw_dims: vec![], offset: f.offset, notes }
+    Sketch { name: f.name.clone(), feature_id: f.id, plane: PlaneRef::Unknown, plane_refs, plane_frames, stored_frame: None, own_frame: None, own_ref: None, principal: None, points, curves, params: f.params.clone(), relations: vec![], dims: vec![], raw_dims: vec![], offset: f.offset, notes }
+}
+
+/// The class a curve record states itself: its type word (the u16 after the double -1.0, the low half of `sense`) is 0 for a
+/// line and 1 or `FFFF` for an arc or circle, whose record also stores its centre.
+fn own_class(s: &RawSeg) -> Option<HandleClass> {
+    match s.sense? as u32 & 0xffff {
+        0 => Some(HandleClass::Line),
+        1 | 0xffff if stored_centre(s).is_some() => Some(HandleClass::Arc),
+        _ => None,
+    }
 }
 
 /// The centre index an arc or circle record stores (its first tail word, followed by `FFFE FFFF`), when the record has that shape.
@@ -1093,13 +1428,39 @@ fn ellipse_of(points: &[SkPoint], rim: usize, tail: &[u16; 6]) -> Option<(usize,
 /// The relations of a sketch: `u32 type`, `02 00 00 00 00 00 FE FF 00 00`, then the handles of what is related. The point
 /// handle tag is estimated from the numbering (its distance below the line tag in the CArchive count is stable) because points
 /// are named only by this handle class.
-fn relations(d: &[u8], f: &FeatureRec, modern: bool, tc: &HashMap<u16, HandleClass>, declared: &[(String, u16)]) -> (Vec<Relation>, Vec<(usize, Vec<RelTarget>)>) {
+fn relations(d: &[u8], f: &FeatureRec, modern: bool, tc: &HashMap<u16, HandleClass>, declared: &[(String, u16)], point_tag: Option<u16>) -> (Vec<Relation>, Vec<(usize, Vec<RelTarget>)>) {
+    let raw = raw_relations(d, f, modern);
+    let end = f.end.min(d.len());
+    // the handles written after each parameter record (the operands of a dimension): the first handle found after the value
+    let mut raw_dims: Vec<(usize, Vec<(Tag, u16)>)> = vec![];
+    for (pi, p) in f.params.iter().enumerate() {
+        let stop = f.params.get(pi + 1).map_or(end, |q| q.offset).min(p.end + 240).min(end);
+        let mut k = p.end;
+        let mut found = vec![];
+        while k + 8 <= stop {
+            let hs = parse_handles(d, k, stop, modern);
+            if !hs.is_empty() {
+                found = hs;
+                break;
+            }
+            k += 1;
+        }
+        raw_dims.push((pi, found));
+    }
+    relations_of(raw, raw_dims, tc, declared, point_tag)
+}
+
+/// The relation records of a feature's range: the type and the handles as written.
+fn raw_relations(d: &[u8], f: &FeatureRec, modern: bool) -> Vec<(u32, Vec<(Tag, u16)>)> {
     let mut raw: Vec<(u32, Vec<(Tag, u16)>)> = vec![];
     let end = f.end.min(d.len());
     let mut i = f.offset;
+    let weak = std::env::var_os("SKETCH_ROW_FLAG1").is_some();
     while i + 16 <= end {
         // `<u32 type> 02 00 00 00`, two (2015 to 2022 streams) or four (2016 streams) zero bytes, `FE FF 00 00`
-        if d[i + 4..i + 8] == [2, 0, 0, 0] {
+        // (a row whose flag word is 1 is not read: `SKETCH_ROW_FLAG1=1` reads those rows too, for the research counts of how many
+        // of them hold on the geometry)
+        if d[i + 4..i + 8] == [2, 0, 0, 0] || (weak && d[i + 4..i + 8] == [2, 0, 1, 0]) {
             let zc = if d[i + 8..i + 14] == [0, 0, 0xfe, 0xff, 0, 0] {
                 Some(2)
             } else if d.get(i + 8..i + 16) == Some(&[0, 0, 0, 0, 0xfe, 0xff, 0, 0]) {
@@ -1118,22 +1479,10 @@ fn relations(d: &[u8], f: &FeatureRec, modern: bool, tc: &HashMap<u16, HandleCla
         }
         i += 1;
     }
-    // the handles written after each parameter record (the operands of a dimension): the first handle found after the value
-    let mut raw_dims: Vec<(usize, Vec<(Tag, u16)>)> = vec![];
-    for (pi, p) in f.params.iter().enumerate() {
-        let stop = f.params.get(pi + 1).map_or(end, |q| q.offset).min(p.end + 240).min(end);
-        let mut k = p.end;
-        let mut found = vec![];
-        while k + 8 <= stop {
-            let hs = parse_handles(d, k, stop, modern);
-            if !hs.is_empty() {
-                found = hs;
-                break;
-            }
-            k += 1;
-        }
-        raw_dims.push((pi, found));
-    }
+    raw
+}
+
+fn relations_of(raw: Vec<(u32, Vec<(Tag, u16)>)>, raw_dims: Vec<(usize, Vec<(Tag, u16)>)>, tc: &HashMap<u16, HandleClass>, declared: &[(String, u16)], point_tag: Option<u16>) -> (Vec<Relation>, Vec<(usize, Vec<RelTarget>)>) {
     let est = |n: &str| declared.iter().find(|(c, _)| c == n).map(|(_, t)| *t as i64);
     let obs = |c: HandleClass| tc.iter().filter(|(_, k)| **k == c).map(|(t, _)| *t as i64).min();
     let anchor = [("sgLineHandle", HandleClass::Line), ("sgArcHandle", HandleClass::Arc)].iter().find_map(|(n, c)| Some((est(n)?, obs(*c)?)));
@@ -1146,7 +1495,8 @@ fn relations(d: &[u8], f: &FeatureRec, modern: bool, tc: &HashMap<u16, HandleCla
     let dim_unknown: Vec<u16> = raw_dims.iter().flat_map(|(_, h)| h.iter()).filter_map(tag_of).filter(|t| !tc.contains_key(t)).collect();
     let pick = |unknown: &[u16]| want.and_then(|w| unknown.iter().copied().filter(|t| (*t as i64 - w).abs() <= 6).min_by_key(|t| (*t as i64 - w).abs()));
     // (the point handle tag comes from the relations; the dimensions' handles are used only where the relations give none)
-    let pt_tag = pick(&rel_unknown).or_else(|| pick(&dim_unknown));
+    // (the tag the stream's own point relations settle comes first: see `point_tag_by_relations`)
+    let pt_tag = point_tag.or_else(|| pick(&rel_unknown)).or_else(|| pick(&dim_unknown));
     let target = |(tag, id): (Tag, u16)| match tag {
         Tag::Inline(HandleClass::Point) => RelTarget::Point(id as usize),
         Tag::Inline(HandleClass::Line) => RelTarget::Line(id),
@@ -1200,6 +1550,10 @@ fn classify_dims(sk: &Sketch, params: &[Param], raw: &[(usize, Vec<RelTarget>)],
         _ => None,
     });
     let arc = |h: u16| sk.curves.iter().find(|c| matches!(c, SkCurve::Arc { handle: Some(x), .. } | SkCurve::Circle { handle: Some(x), .. } if *x == h));
+    let line_start = |h: u16| sk.curves.iter().find_map(|c| match c {
+        SkCurve::Line { a, handle: Some(x), .. } if *x == h => Some(*a),
+        _ => None,
+    });
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 + 1e-7 * b.abs();
     for (pi, targets) in raw {
         let Some(p) = params.get(*pi) else { continue };
@@ -1210,12 +1564,16 @@ fn classify_dims(sk: &Sketch, params: &[Param], raw: &[(usize, Vec<RelTarget>)],
         if !v.is_finite() || targets.is_empty() || targets.iter().any(|t| matches!(t, RelTarget::Other(_))) {
             continue;
         }
+        // (measure code 41: the value is twice the distance of the operands)
+        let doubled = p.measure == Some(41) && !before_own_frame();
         let kind = match targets.as_slice() {
             [RelTarget::Arc(h)] => arc(*h).and_then(|c| sk.radius(c)).and_then(|r| if close(v, r) { Some(DimKind::Radius) } else if close(v, 2.0 * r) { Some(DimKind::Diameter) } else { None }),
             [RelTarget::Point(a), RelTarget::Point(b)] => match (pt(*a), pt(*b)) {
                 (Some(p), Some(q)) => {
                     let (dx, dy) = ((q.0 - p.0).abs(), (q.1 - p.1).abs());
-                    if close(v, dx.hypot(dy)) {
+                    if doubled {
+                        close(v, 2.0 * dx.hypot(dy)).then_some(DimKind::DoubleDistance)
+                    } else if close(v, dx.hypot(dy)) {
                         Some(DimKind::Distance)
                     } else if close(v, dx) {
                         Some(DimKind::HDist)
@@ -1231,7 +1589,12 @@ fn classify_dims(sk: &Sketch, params: &[Param], raw: &[(usize, Vec<RelTarget>)],
                 (Some(p), Some((l0, l1))) => {
                     let (ux, uy) = (l1.0 - l0.0, l1.1 - l0.1);
                     let l = ux.hypot(uy);
-                    (l > 0.0 && close(v, ((p.0 - l0.0) * uy - (p.1 - l0.1) * ux).abs() / l)).then_some(DimKind::Distance)
+                    let dist = if l > 0.0 { ((p.0 - l0.0) * uy - (p.1 - l0.1) * ux).abs() / l } else { f64::NAN };
+                    if doubled {
+                        close(v, 2.0 * dist).then_some(DimKind::DoubleDistance)
+                    } else {
+                        close(v, dist).then_some(DimKind::Distance)
+                    }
                 }
                 _ => None,
             },
@@ -1243,7 +1606,10 @@ fn classify_dims(sk: &Sketch, params: &[Param], raw: &[(usize, Vec<RelTarget>)],
                     if lu > 0.0 && lw > 0.0 {
                         let th = ((ux * wx + uy * wy) / (lu * lw)).clamp(-1.0, 1.0).acos();
                         let parallel = (ux * wy - uy * wx).abs() < 1e-9 * lu * lw;
-                        if parallel && close(v, ((b0.0 - a0.0) * uy - (b0.1 - a0.1) * ux).abs() / lu) {
+                        let gap = ((b0.0 - a0.0) * uy - (b0.1 - a0.1) * ux).abs() / lu;
+                        if doubled {
+                            (parallel && close(v, 2.0 * gap)).then_some(DimKind::DoubleDistance)
+                        } else if parallel && close(v, gap) {
                             Some(DimKind::Distance)
                         } else if (close(v, th) || close(v, std::f64::consts::PI - th) || close(v, std::f64::consts::TAU - th)) && v < 7.0 {
                             Some(DimKind::Angle)
@@ -1259,8 +1625,17 @@ fn classify_dims(sk: &Sketch, params: &[Param], raw: &[(usize, Vec<RelTarget>)],
             _ => None,
         };
         if let Some(kind) = kind {
-            if !out.iter().any(|d| d.kind == kind && d.targets == *targets) {
-                out.push(Dimension { name: p.name.clone(), kind, value: v, targets: targets.clone(), offset: p.offset });
+            // the distance of two parallel lines is given as the distance from the first line's start point to the second line
+            // (the same measure, in the operands of a point-to-line distance)
+            let targets = match (kind, targets.as_slice()) {
+                (DimKind::Distance | DimKind::DoubleDistance, [RelTarget::Line(h1), l2 @ RelTarget::Line(_)]) if !before_own_frame() => match line_start(*h1) {
+                    Some(a) => vec![RelTarget::Point(a), *l2],
+                    None => targets.clone(),
+                },
+                _ => targets.clone(),
+            };
+            if !out.iter().any(|d| d.kind == kind && d.targets == targets) {
+                out.push(Dimension { name: p.name.clone(), kind, value: v, targets, offset: p.offset });
             }
         }
     }
@@ -1509,7 +1884,27 @@ pub fn tree_scale(unit: Option<&str>) -> Option<f64> {
 
 /// The `Contents/Config-<n>-ResolvedFeatures` stream of an opened container (the lowest-numbered configuration).
 pub fn read(c: &Container, limits: &Limits) -> R<SketchSet> {
-    let base = c.streams.iter().map(|s| s.name.as_str()).filter(|n| n.contains("Config-") && n.contains("ResolvedFeatures")).min_by_key(|n| (!n.contains("Config-0-"), n.len()));
+    read_config(c, limits, "")
+}
+
+/// `Config-<n>-` of a stream name (`Contents/Config-6-Partition` gives `Config-6-`).
+fn config_prefix(name: &str) -> Option<&str> {
+    let at = name.find("Config-")?;
+    let rest = &name[at + 7..];
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (digits > 0 && rest[digits..].starts_with('-')).then(|| &name[at..at + 7 + digits + 1])
+}
+
+/// The sketches of the configuration a body was read from: `body_stream` is the name of the body's stream
+/// (`Contents/Config-6-Partition`), and the feature stream of the same configuration is read when the file has one (a part with
+/// several configurations stores one feature stream each, with that configuration's dimensions and sketch geometry); else the
+/// lowest-numbered one, as [`read`].
+pub fn read_config(c: &Container, limits: &Limits, body_stream: &str) -> R<SketchSet> {
+    let names = || c.streams.iter().map(|s| s.name.as_str()).filter(|n| n.contains("Config-") && n.contains("ResolvedFeatures"));
+    let own = config_prefix(body_stream).and_then(|p| names().find(|n| config_prefix(n) == Some(p)));
+    // (no body stream named: the configuration the file was saved in, see `meta::active_config`)
+    let saved = || crate::meta::active_config(c, limits).and_then(|a| names().find(|n| crate::meta::config_of(n) == Some(a)));
+    let base = own.or_else(saved).or_else(|| names().min_by_key(|n| (!n.contains("Config-0-"), n.len())));
     let Some(b) = base else { return Err(SldprtError::new("sketch.no_stream", "the file has no ResolvedFeatures stream")) };
     let d = c.data(b.strip_suffix("__ZLB").unwrap_or(b), limits).ok_or_else(|| SldprtError::new("sketch.no_stream", "the ResolvedFeatures stream cannot be unpacked"))?;
     let mut set = parse(&d, limits)?;
@@ -1601,6 +1996,9 @@ mod tests {
         o.extend(a.to_le_bytes());
         o.extend(c.to_le_bytes());
         o.extend(flag.to_le_bytes());
+        // (two padding bytes and the double -1.0 every curve record has; the type word after it is 0, a line's)
+        o.extend([0, 0]);
+        o.extend(f(-1.0));
         o.extend([0u8; 30]);
         o
     }
@@ -1675,6 +2073,42 @@ mod tests {
     }
 
     #[test]
+    fn the_standard_planes_are_the_three_lowest_plane_features_whatever_their_ids() {
+        // most parts: 2, 3, 4; a part whose template made another folder first: 3, 4, 5; an old part: 1, 2, 3
+        assert_eq!(principal_planes(&[4, 2, 3, 57]), Some([2, 3, 4]));
+        assert_eq!(principal_planes(&[3, 4, 5, 40, 41]), Some([3, 4, 5]));
+        assert_eq!(principal_planes(&[1, 2, 3]), Some([1, 2, 3]));
+        assert_eq!(principal_planes(&[5, 9, 12]), None);
+        assert_eq!(principal_planes(&[]), None);
+        let front = PlaneFrame { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], o: [0.0; 3], verified: true };
+        let top = PlaneFrame { x: [1.0, 0.0, 0.0], y: [0.0, 0.0, -1.0], o: [0.0; 3], verified: true };
+        let right = PlaneFrame { x: [0.0, 0.0, -1.0], y: [0.0, 1.0, 0.0], o: [0.0; 3], verified: true };
+        assert_eq!(PlaneRef::Plane(3).standard_frame(), Some(top));
+        assert_eq!(PlaneRef::Plane(3).principal_frame([3, 4, 5]), Some(front));
+        assert_eq!(PlaneRef::Plane(5).principal_frame([3, 4, 5]), Some(right));
+        assert_eq!(PlaneRef::Plane(2).principal_frame([3, 4, 5]), None);
+        assert_eq!(PlaneRef::OnFeature(3).principal_frame([3, 4, 5]), None);
+        // a sketch on feature `id`, in a part whose plane features are `planes`
+        let on = |id: u32, planes: &[u32]| {
+            let mut s = Sketch { name: "Sketch1".into(), feature_id: 30, plane: PlaneRef::Unknown, plane_refs: vec![id], plane_frames: vec![], stored_frame: None, own_frame: None, own_ref: None, principal: None, points: vec![], curves: vec![], params: vec![], relations: vec![], dims: vec![], raw_dims: vec![], offset: 0, notes: vec![] };
+            let all: Vec<u32> = (1..=60).collect();
+            s.resolve_plane(planes, &all, &[]);
+            (s.plane, s.frame())
+        };
+        // numbered 3, 4, 5: a sketch on Front (3) is not on Top, one on Top (4) not on Right, one on Right (5) has a frame
+        assert_eq!(on(3, &[3, 4, 5]), (PlaneRef::Plane(3), Some(front)));
+        assert_eq!(on(4, &[3, 4, 5]), (PlaneRef::Plane(4), Some(top)));
+        assert_eq!(on(5, &[3, 4, 5]), (PlaneRef::Plane(5), Some(right)));
+        // numbered 2, 3, 4, with a later plane 5 of the user's: unchanged
+        assert_eq!(on(3, &[2, 3, 4, 5]), (PlaneRef::Plane(3), Some(top)));
+        assert_eq!(on(4, &[2, 3, 4, 5]), (PlaneRef::Plane(4), Some(right)));
+        assert_eq!(on(5, &[2, 3, 4, 5]), (PlaneRef::Plane(5), None));
+        // numbered 1, 2, 3
+        assert_eq!(on(1, &[1, 2, 3]), (PlaneRef::Plane(1), Some(front)));
+        assert_eq!(on(3, &[1, 2, 3]), (PlaneRef::Plane(3), Some(right)));
+    }
+
+    #[test]
     fn never_panics_on_truncation_or_noise() {
         let d = stream();
         for n in 0..d.len() {
@@ -1697,6 +2131,38 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_is_classed_by_its_own_record_and_numbered_by_its_place() {
+        // a triangle whose lines are the second to fourth of the list (the first is a construction line, whose ends list no
+        // handle), with a handle tag (0x8999) the class numbering cannot place, and a point whose coordinate mask is `1A 00`
+        let mut d = le32(109).to_vec();
+        d.extend([0x13, 0]);
+        d.extend(decl("moProfileFeature_c"));
+        d.extend(feature(0x8004, "Sketch1", 26));
+        let mut masked = point(1, 0.0, 0.0, (0, 2), &[(0x8999, 1), (0x8999, 3)]);
+        let at = masked.windows(2).position(|w| w == [0x1e, 0]).unwrap();
+        masked[at] = 0x1a;
+        d.extend(masked);
+        d.extend(point(2, 0.010, 0.0, (0, 2), &[(0x8999, 1), (0x8999, 2)]));
+        d.extend(point(3, 0.0, 0.010, (0, 2), &[(0x8999, 2), (0x8999, 3)]));
+        d.extend(point(4, 0.005, 0.005, (0, 0), &[]));
+        d.extend(point(5, 0.007, 0.007, (0, 0), &[]));
+        d.extend(seg(1, 3, 4, 0));
+        d.extend(seg(2, 0, 1, 1));
+        d.extend(seg(3, 1, 2, 1));
+        d.extend(seg(4, 2, 0, 1));
+        let set = parse(&d, &Limits::default()).unwrap();
+        let s = &set.sketches[0];
+        assert_eq!(s.points.len(), 5, "the point with the other mask keeps its place");
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+        let lines: Vec<(usize, usize, bool, Option<u16>)> = s.curves.iter().map(|c| match c {
+            SkCurve::Line { a, b, construction, handle, .. } => (*a, *b, *construction, *handle),
+            c => panic!("{c:?}"),
+        }).collect();
+        assert_eq!(lines, vec![(3, 4, true, Some(0)), (0, 1, false, Some(1)), (1, 2, false, Some(2)), (2, 0, false, Some(3))]);
+        assert!(s.points[0].on.iter().all(|h| h.class == HandleClass::Line), "{:?}", s.points[0].on);
+    }
+
+    #[test]
     fn an_arc_gets_its_centre_from_the_record_before_its_last_end() {
         // points: centre (0,0), start (0.01,0), end (0,0.01); arc handles on both ends
         let mut d = le32(109).to_vec();
@@ -1709,7 +2175,8 @@ mod tests {
         d.extend(point(2, 0.0, 0.0, (0, 1), &[]));
         d.extend(point(1, 0.010, 0.0, (0, 1), &[(0x8074, 0)]));
         d.extend(point(3, 0.0, 0.010, (0, 1), &[(0x8074, 0)]));
-        d.extend(seg(1, 1, 2, 1));
+        // (an arc record: type 1, its centre's index, `FFFE FFFF` ...)
+        d.extend(seg_full(1, 1, 2, 1, 1, [0, 0xfffe, 0xffff, 0xfffe, 0xffff, 0xfffe]));
         let set = parse(&d, &Limits::default()).unwrap();
         let s = &set.sketches[0];
         match &s.curves[0] {
@@ -1859,6 +2326,91 @@ mod tests {
         assert!(!s.dims.iter().any(|d| d.name == "D3"), "{names:?}");
         let d1 = s.dims.iter().find(|d| d.name == "D1").unwrap();
         assert_eq!(d1.targets, vec![RelTarget::Arc(0)]);
+    }
+
+    /// The record at the end of a sketch object: source id, stamp, selector, flag, rotation (with flag 1), translation, 1.0 and
+    /// the end of the object (`long`: the form with a second, empty transform before the end mark).
+    fn own_record(src: u32, sel: u32, rot: Option<[f64; 9]>, t: [f64; 3], long: bool) -> Vec<u8> {
+        let mut o = vec![0u8; 40];
+        o.extend(le32(src));
+        o.extend(le32(0x5174_b66a));
+        o.extend([0, 0]);
+        o.extend(le32(sel));
+        o.push(rot.is_some() as u8);
+        for v in rot.iter().flatten() {
+            o.extend(f(*v));
+        }
+        for v in t {
+            o.extend(f(v));
+        }
+        o.extend(f(1.0));
+        if long {
+            o.push(0);
+            o.extend(le32(1));
+            o.extend([0u8; 23]);
+            o.extend(f(1.0));
+            o.push(0);
+        } else {
+            o.extend([0, 0, 0]);
+        }
+        o.extend(le32(4));
+        o.extend([0xff; 4]);
+        o.extend([0; 4]);
+        o.extend(le32(0x6a));
+        o
+    }
+
+    fn sketch_with(tail: Vec<u8>, space: bool) -> Vec<u8> {
+        let mut d = le32(109).to_vec();
+        d.extend([0x13, 0]);
+        d.extend(decl("moProfileFeature_c"));
+        d.extend(feature(0x8004, "Sketch1", 26));
+        let mut p = point(1, 0.0, 0.0, (0, 1), &[(0x8072, 0)]);
+        if space {
+            // (a point of a 3D sketch: mask `0E 00` and a third coordinate)
+            let at = p.windows(2).position(|w| w == [0x1e, 0]).unwrap();
+            p[at] = 0x0e;
+            p.splice(at + 18..at + 18, f(0.0));
+        }
+        d.extend(p);
+        d.extend(point(2, 0.010, 0.0, (0, 1), &[(0x8072, 0)]));
+        d.extend(seg(1, 0, 1, 1));
+        d.extend(tail);
+        d.extend(decl("moExtrusion_c"));
+        d.extend(feature(0x80c2, "Boss-Extrude1", 32));
+        d
+    }
+
+    #[test]
+    fn the_transform_at_the_end_of_a_sketch_is_its_frame() {
+        // a sketch on a face parallel to the Right plane: x along -Z, y along +Y, normal +X; the translation is in sketch axes
+        let rot = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0];
+        let set = parse(&sketch_with(own_record(0, 0, Some(rot), [-0.025, 0.125, 0.03], false), false), &Limits::default()).unwrap();
+        let s = &set.sketches[0];
+        assert_eq!(s.own_ref, Some((0, 0)));
+        let fr = s.frame().expect("a frame");
+        assert_eq!((fr.x, fr.y), ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]));
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-12);
+        assert!(near(fr.o, [-0.03, -0.125, -0.025]), "{:?}", fr.o);
+        // the sketch point (10, 0) mm lies 10 mm along -Z from the origin
+        assert!(near(s.to_model(0.010, 0.0).unwrap(), [-0.03, -0.125, -0.035]));
+        // no rotation stored (the Front plane, selector 3, its feature id 2): the identity; both forms of the object's end
+        for long in [false, true] {
+            let set = parse(&sketch_with(own_record(2, 3, None, [0.0; 3], long), false), &Limits::default()).unwrap();
+            let s = &set.sketches[0];
+            assert_eq!(s.own_ref, Some((2, 3)), "long {long}");
+            let fr = s.frame().unwrap();
+            assert_eq!((fr.x, fr.y, fr.o), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3]));
+        }
+        // a matrix that is no rotation is not a frame; nor is the record of a 3D sketch (its points are model points)
+        let skew = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 1.0];
+        assert!(parse(&sketch_with(own_record(0, 0, Some(skew), [0.0; 3], false), false), &Limits::default()).unwrap().sketches[0].own_frame.is_none());
+        assert!(parse(&sketch_with(own_record(0, 0, Some(rot), [0.0; 3], false), true), &Limits::default()).unwrap().sketches[0].own_frame.is_none());
+        // truncations and noise never panic
+        let d = sketch_with(own_record(0, 0, Some(rot), [-0.025, 0.125, 0.03], true), false);
+        for n in 0..d.len() {
+            let _ = parse(&d[..n], &Limits::default());
+        }
     }
 
     #[test]

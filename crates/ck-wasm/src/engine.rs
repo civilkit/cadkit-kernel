@@ -169,16 +169,20 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
             let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal };
             let keys = regen_cache::chain_keys(part_json, &ko, run_n);
             final_key = keys.last().copied();
-            let hit = regen_cache::with(|c| c.lookup(&keys));
+            // a stored state is served only to a request whose time limits its build would have met (docs/kernel-interface.md)
+            let (feature_ms, regen_ms) = opts.effective_limits();
+            let hit = regen_cache::with(|c| c.lookup_within(&keys, regen_cache::Limits { feature_ms, regen_ms }));
+            let mut times = (0.0, 0.0);
             let mut chained = None;
             if let Some(mut h) = hit {
+                times = (h.cum_ms, h.max_ms);
                 regen_cache::refresh_cosmetic(&mut h.result, &part.features);
                 ex.brep.load(&h.snap);
                 stats.0 = h.next;
                 chained = Some((h.result.clone(), h.snap));
                 resume = Some(regen::Resume { next: h.next, result: h.result, axes: h.axes });
             }
-            rec = Some(regen_cache::Recorder::new(keys, chained));
+            rec = Some(regen_cache::Recorder::new(keys, chained).resumed_times(times.0, times.1));
         }
         let ck = rec.as_mut().map(|r| r as &mut dyn regen::Checkpoint);
         let mut r = regen::regen_from(&part, &opts, &mut ex, resume, ck);
@@ -192,7 +196,9 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
     let (body, renorm, asm, surfs) = body;
     let mut out = result.to_json();
     // the snapshot depends on the document only (see view_cache.rs), so the final chain key finds it again
-    let view_key = if use_cache && run_n > 0 { final_key } else { None };
+    // a run a time limit cut short has a partial body that is not the document's: it neither reads nor fills the snapshot cache
+    let cut_short = result.errors.iter().any(|e| e.error.code.ends_with("BudgetExceeded"));
+    let view_key = if use_cache && run_n > 0 && !cut_short { final_key } else { None };
     let tess_before = ck_tess::mesh::face_cache_stats();
     let mut view_hit = false;
     // `noView`: the caller already holds the view of this very document (a preview it is now committing) and only wants the
@@ -480,7 +486,7 @@ fn import_sldprt_hook(cx: &mut Cx) -> Result<(Json, Option<State>), String> {
         }
         Ok(imp) => {
             let parasolid = imp.parasolid_version();
-            let (body, surfaces, parts) = sort_sldprt(imp.body, &imp.parts);
+            let (body, surfaces, parts) = sort_sldprt(imp.body, &imp.parts, &imp.part_names);
             let approx = imp.approx.iter().map(|a| Obj::new().put("what", a.what.as_str()).put("maxErrorMm", a.max_err_mm).build()).collect();
             let info = Obj::new()
                 .put("swMassProps", sw_mass_json(&imp.sw_mass))
@@ -500,7 +506,7 @@ fn import_sldprt_hook(cx: &mut Cx) -> Result<(Json, Option<State>), String> {
                 .put("faceAttributes", Json::Arr(imp.face_tags.iter().map(face_tag_json).collect()))
                 .put(
                     "bodyAttributes",
-                    Json::Arr(imp.body_tags.iter().map(|b| Obj::new().put("xtBody", b.xt_body).put("density", b.density.map_or(Json::Null, Json::Num)).put("lastFeatureId", b.last_feature.map_or(Json::Null, |v| Json::Num(v as f64))).build()).collect()),
+                    Json::Arr(imp.body_tags.iter().map(|b| Obj::new().put("xtBody", b.xt_body).put("density", b.density.map_or(Json::Null, Json::Num)).put("lastFeatureId", b.last_feature.map_or(Json::Null, |v| Json::Num(v as f64))).put("name", b.name.as_ref().map_or(Json::Null, |n| Json::Str(n.clone()))).build()).collect()),
                 )
                 .build();
             Ok(import_reply(cx, out, body, surfaces, info))
@@ -531,9 +537,11 @@ fn built_export_hook(cx: &mut Cx) -> Result<Json, String> {
 
 /// `sldprtHistory`: base64 of a SolidWorks part file -> `{ok, part, complete, outcome}` when the feature history rebuilds
 /// (`part`: a `ck-part` document; `complete`: every feature is ours, else the document ends in an `importBody` feature
-/// that stands for the rest of the file and holds the file in `blobs`), else `{ok:false, reason, outcome?}` (`reason`:
+/// that stands for the rest of the file and holds the file in `blobs`), else `{ok:false, reason, detail, outcome?}` (`reason`:
 /// `import` the file cannot be read, `noHistory` nothing could be read back, `notEditable`). Never an error reply for a
-/// file that does not rebuild: the caller keeps `importSldprt`. Read only.
+/// file that does not rebuild: the caller keeps `importSldprt`. Read only. Every answer for a file that could be read
+/// also holds `read`: `{bodies, solids, sheets, faces, bodyNames, features, sketches, stream, notes}`, what the file gave
+/// (so a file with no history to rebuild still says what it holds).
 fn sldprt_history_hook(cx: &mut Cx) -> Result<Json, String> {
     let data = cx.msg.get_str("data").unwrap_or("").to_string();
     let bytes = base64_decode(&data, "sldprtHistory")?;
@@ -546,12 +554,32 @@ fn sldprt_history_hook(cx: &mut Cx) -> Result<Json, String> {
     };
     let out = ck_swedit::rebuild_history(&ck_swedit::Tagged::from_import(&imp));
     let summary = out.json();
+    // what the file gave, whatever became of its history: a reader that gets no feature can say what it did read
+    let named: Vec<Json> = imp.part_names.iter().flatten().take(200).map(|n| Json::Str(n.clone())).collect();
+    let read = Obj::new()
+        .put("bodies", imp.parts.len() as f64)
+        .put("solids", imp.solids as f64)
+        .put("sheets", imp.sheets as f64)
+        .put("faces", imp.body.num_faces() as f64)
+        .put("bodyNames", Json::Arr(named))
+        .put("features", imp.meta.features.len() as f64)
+        .put("sketches", imp.sketches.as_ref().map_or(0, |s| s.sketches.len()) as f64)
+        .put("stream", imp.stream.as_str())
+        .put("notes", Json::Arr(imp.notes.iter().map(|n| Json::Str(n.clone())).collect()))
+        .build();
+    let with_read = |j: Json| match j {
+        Json::Obj(mut kv) => {
+            kv.push(("read".into(), read.clone()));
+            Json::Obj(kv)
+        }
+        j => j,
+    };
     if !out.editable() {
         let why = out.fallback.clone().unwrap_or_else(|| "no feature could be read back".to_string());
-        return Ok(no(if out.features.is_empty() { "noHistory" } else { "notEditable" }, why, Some(summary)));
+        return Ok(with_read(no(if out.features.is_empty() { "noHistory" } else { "notEditable" }, why, Some(summary))));
     }
     let complete = out.prefix == 0;
-    Ok(Obj::new().put("ok", true).put("complete", complete).put("part", out.part_json(Some(&bytes))).put("outcome", summary).build())
+    Ok(with_read(Obj::new().put("ok", true).put("complete", complete).put("part", out.part_json(Some(&bytes))).put("outcome", summary).build()))
 }
 
 /// The mass properties SolidWorks stored in the file (mm^3, mm^2, kg, mm), an independent check of the body.
@@ -572,6 +600,7 @@ fn face_tag_json(t: &ck_sldprt::FaceTag) -> Json {
     Obj::new()
         .put("face", t.face.as_str())
         .put("xtFace", t.xt_face)
+        .put("part", t.part as f64)
         .put("colour", t.colour.map_or(Json::Null, |c| Json::Arr(c.iter().map(|v| Json::Num(*v)).collect())))
         .put("featureId", num(t.sw_id.as_ref().map(|s| s.feature)))
         .put("feature", t.feature.as_deref().map_or(Json::Null, |n| Json::Str(n.to_string())))
@@ -915,9 +944,9 @@ fn import_parts_warning(info: &Json) -> Option<Json> {
 }
 
 /// The parts of a SolidWorks import sorted like a STEP import's (`ck_heal::honest`): (solid body, surface bodies, `parts`).
-fn sort_sldprt(body: Body, parts: &[ck_sldprt::build::PartRead]) -> (Body, Vec<(String, Body)>, Json) {
+fn sort_sldprt(body: Body, parts: &[ck_sldprt::build::PartRead], names: &[Option<String>]) -> (Body, Vec<(String, Body)>, Json) {
     // the same sorting as the `importBody` feature's, so an editable import's remainder is this body
-    let s = ck_model::features::import_body::sort_sldprt(body, parts, "import", None);
+    let s = ck_model::features::import_body::sort_sldprt_named(body, parts, names, "import", None);
     let parts = ck_model::features::import_step::parts_json("import", &s.parts);
     (s.solid, s.surfaces, parts)
 }
@@ -1301,6 +1330,8 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "textOutline" => ck_model::sketch::text::outline_reply(cx.msg),
         "equationCurve" => ck_model::sketch::equation::reply(cx.msg),
         "meshDecimate" => crate::mesh_decimate::reply(cx),
+        // Extension: thumbnail + stored display mesh of a SolidWorks part, without reading its geometry.
+        "sldprtPreview" => crate::sldprt_preview::reply(cx),
         "meshToFeatures" => crate::mesh_features::reply(cx),
         "loadFont" => ck_model::sketch::text::load_font_reply(cx.msg),
         "unloadFont" => ck_model::sketch::text::unload_font_reply(cx.msg),
@@ -1429,7 +1460,8 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             if body.num_faces() == 0 {
                 return Err(ck_server::geometry::STEP_NOTHING_TO_EXPORT.to_string());
             }
-            ck_topo::region::rebuild_lumps(&mut body);
+            // (a void shell stays in its own body: with several bodies, a damaged or overlapping one could take it)
+            ck_topo::region::rebuild_lumps_keeping_voids(&mut body);
             for l in body.lump_ids().collect::<Vec<_>>() {
                 if let Some(ln) = ck_topo::mass::lump_faces(&body, l).into_iter().find_map(|f| face_lump_name.get(&f).cloned()) {
                     body.lumps[l.idx()].name = Some(ln);

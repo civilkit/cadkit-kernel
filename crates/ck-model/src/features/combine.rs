@@ -9,21 +9,28 @@
 //! * `op`: `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`) or `split`.
 //! * `target` (also `a`): which lump is operated on: a face name (the bare string or `{face}`; the lump holding
 //!   that face), `{lump: n}` (index in `components` order, as `massProps {bodies:true}` lists them) or `{body: name}`
-//!   (the lump with that body name; several lumps with the name: `ambiguousBody {name, candidates}`). `tools`
-//!   (also `b`, a single selection or an array): the lumps that act on it (`{body: name}` selects every lump
-//!   with the name).
-//! * `body` (optional): the name of the result lump (the first result lump of a `split`); default: the target's
-//!   name, if it has one. A name that another lump that stays already has is `bodyNameConflict`.
+//!   (every lump with that body name: a body is the set of lumps that carry its name; a `split` needs one lump, and
+//!   several lumps with the name are `ambiguousBody {name, candidates}` there). `tools` (also `b`, a single selection
+//!   or an array): the lumps that act on it (`{body: name}` selects every lump with the name). A body name that no
+//!   lump carries but that a disjoint union consumed (see below) selects the lumps that tool became.
+//! * `body` (optional): the name of the result (every result lump; only the first result lump of a `split`); default:
+//!   the target's name, if it has one. A name that another lump that stays already has is `bodyNameConflict`.
 //! * `union`: target united with every tool, one after the other (the machinery is binary, so the n-ary union is
 //!   sequential, in the listed order; tools that only overlap each other still end up in one lump).
-//!   `cut`: target minus every tool. `intersect`: target inside every tool. `split`: the target cut into the part
-//!   outside all tools and the part inside them, two lumps.
+//!   `cut`: target minus every tool. `intersect`: target inside every tool (a lump of a several-lump target that no
+//!   tool overlaps is gone; `combineEmpty` only when nothing is left). `split`: the target cut into the part outside
+//!   all tools and the part inside them, two lumps. A several-lump target is cut and intersected lump by lump.
 //! * `keepTools` (default false): the tool lumps stay as they were next to the result; otherwise they are consumed.
-//! * `union` of tools that do not touch the target (or each other): a boolean union cannot fuse them, so they stay
-//!   separate lumps under their own names (as documents written before this rule expect: later features select them by
-//!   name) and the warning `unionDisjoint {tools, kept}` lists them. `disjoint: "join"` makes the union one body of
-//!   several lumps instead: the tools are consumed, every lump of the result takes the result name (`body`, else the
-//!   target's). With `keepTools` a tool that touches nothing is not merged (merging would duplicate it): it stays as the
+//! * `union` of tools that do not touch the target (or each other): a boolean union cannot fuse them, so the result is
+//!   one body of several lumps: the tools are consumed and every lump of the result takes the result name (`body`, else
+//!   the target's), so a later cut, intersect, union, `deleteBody`, `moveBody` or `scale` by that name reaches all of
+//!   them. The warning `unionDisjoint {tools, kept}` lists those tools. A later selection by a consumed tool's own name
+//!   (documents written while such a tool kept its name) still selects the lumps it became, as long as no lump carries
+//!   that name. `disjoint: "keep"` keeps the older rule: such tools stay separate lumps under their own names. A part
+//!   written before this rule (no `bodyRules` at its top, see [`crate::BODY_RULES`]) defaults to `"keep"`, and there a
+//!   one-lump cut or intersect names its first result piece only, so such a document regenerates as it was written.
+//! * A `cut` or `intersect` that leaves nothing of a lump of its target warns `combineLumpDropped {op, lumps}`.
+//!   With `keepTools` a tool that touches nothing is not merged (merging would duplicate it): it stays as the
 //!   kept tool, listed in the warning with `kept: true`.
 //! * `cut` whose tools remove nothing from the target (a tool that misses it, is tangent, touches only along an edge
 //!   or a point, or lies wholly inside a cavity): not an error. The result is the target unchanged (same faces, names
@@ -99,11 +106,26 @@ pub struct Spec {
     pub keep_tools: bool,
     /// Name of the result lump.
     pub body: Option<String>,
-    /// `disjoint: "join"` (union only): tools that touch nothing are consumed into the one result body.
+    /// Union only (default; `disjoint: "keep"` turns it off): tools that touch nothing are consumed into the one
+    /// result body.
     pub join_disjoint: bool,
+    /// Body names that a joining union consumed, with the origin feature of the lump each became (see
+    /// [`super::bodies::lumps_named_or_absorbed`]); set by the caller, empty after [`parse`].
+    pub absorbed: Vec<(String, String)>,
+    /// The part was written before [`crate::BODY_RULES`]: `disjoint` defaults to `"keep"`, and a cut or an intersect of
+    /// one lump names its first result piece only.
+    pub legacy: bool,
+    /// The feature says `disjoint` itself (`"keep"` or `"join"`).
+    pub disjoint_given: bool,
 }
 
+/// [`parse_with`] under the current body rules.
 pub fn parse(raw: &Json) -> Result<Spec, FeatureError> {
+    parse_with(raw, false)
+}
+
+/// Parse a combine; `legacy`: the part has no `bodyRules` (see [`crate::BODY_RULES`]).
+pub fn parse_with(raw: &Json, legacy: bool) -> Result<Spec, FeatureError> {
     let op = match raw.get_str("op").unwrap_or("") {
         "union" | "add" | "join" | "unite" | "fuse" => CombineOp::Union,
         "cut" | "subtract" | "minus" => CombineOp::Cut,
@@ -119,7 +141,15 @@ pub fn parse(raw: &Json) -> Result<Spec, FeatureError> {
     if tools.is_empty() {
         return Err(invalid("tools lists at least one lump"));
     }
-    Ok(Spec { op, target, tools, keep_tools: crate::sketch::jtruthy(raw.get("keepTools")), body: super::bodies::body_name(raw)?, join_disjoint: raw.get_str("disjoint") == Some("join") })
+    Ok(Spec { op, target, tools, keep_tools: crate::sketch::jtruthy(raw.get("keepTools")), body: super::bodies::body_name(raw)?, join_disjoint: match raw.get_str("disjoint") {
+            Some("keep") => false,
+            Some("join") => true,
+            _ => !legacy,
+        },
+        absorbed: vec![],
+        legacy,
+        disjoint_given: matches!(raw.get_str("disjoint"), Some("keep" | "join")),
+    })
 }
 
 /// Result of [`combine_bodies`].
@@ -134,7 +164,17 @@ pub struct Out {
     pub disjoint: Vec<String>,
     /// `cut` tools that removed nothing from the target, listed only when none of them did (see [`CUT_NO_EFFECT`]).
     pub no_effect: Vec<String>,
+    /// (name, origin feature) of the named tools a joining union consumed that touched nothing: their lumps now carry
+    /// the result name.
+    pub absorbed: Vec<(String, String)>,
+    /// Lumps of the target (name, or `lump n`) that a `cut` or an `intersect` left nothing of (see [`LUMP_DROPPED`]).
+    pub dropped: Vec<String>,
 }
+
+/// Warning of a `cut` or an `intersect` that leaves nothing of one or more lumps of its target (a lump no tool
+/// overlaps in an intersect, a lump wholly inside the tools of a cut): the volume of those lumps is gone.
+/// `{op: "cut" | "intersect", lumps: [name or "lump n", ..]}`.
+pub const LUMP_DROPPED: &str = "combineLumpDropped";
 
 /// Warning of a `union` whose tool does not touch the target (or the earlier tools): the result holds it as a lump of
 /// its own. `{tools: [name or "lump n", ..], kept: bool}`.
@@ -144,7 +184,7 @@ pub const UNION_DISJOINT: &str = "unionDisjoint";
 /// `{tools: [name or "lump n", ..], kept: bool}` (`kept`: `keepTools`, the tools stay next to the target).
 pub const CUT_NO_EFFECT_WARNING: &str = CUT_NO_EFFECT;
 
-fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel) -> Result<usize, FeatureError> {
+fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, String)]) -> Result<usize, FeatureError> {
     match s {
         Sel::Lump(n) => (*n < comps.len()).then_some(*n).ok_or_else(missing),
         Sel::Face(name) => {
@@ -152,7 +192,7 @@ fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel) -> Result<usize, FeatureErr
             comps.iter().position(|c| c.contains(&fid)).ok_or_else(missing)
         }
         Sel::Body(name) => {
-            let ix = comps_of(b, comps, s)?;
+            let ix = comps_of(b, comps, s, absorbed)?;
             if ix.len() > 1 {
                 let lumps: Vec<_> = ix.iter().map(|&i| b.face_lump(comps[i][0])).collect();
                 return Err(super::bodies::ambiguous(b, name, &lumps));
@@ -163,17 +203,17 @@ fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel) -> Result<usize, FeatureErr
 }
 
 /// Every component a selector selects (a `{body}` name may select several lumps).
-fn comps_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel) -> Result<Vec<usize>, FeatureError> {
+fn comps_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, String)]) -> Result<Vec<usize>, FeatureError> {
     match s {
         Sel::Body(name) => {
-            let lumps = super::bodies::lumps_named(Some(b), name)?;
+            let lumps = super::bodies::lumps_named_or_absorbed(Some(b), absorbed, name)?;
             let ix: Vec<usize> = (0..comps.len()).filter(|&i| comps[i].first().is_some_and(|&f| lumps.contains(&b.face_lump(f)))).collect();
             if ix.is_empty() {
                 return Err(missing());
             }
             Ok(ix)
         }
-        _ => Ok(vec![comp_of(b, comps, s)?]),
+        _ => Ok(vec![comp_of(b, comps, s, absorbed)?]),
     }
 }
 
@@ -200,8 +240,8 @@ fn lump_components(b: &Body) -> Vec<Vec<FaceId>> {
 }
 
 fn extract(b: &Body, faces: &[FaceId]) -> Body {
-    // `rebuild_in_order` already rebuilds the shells and lumps of what it built
-    ck_ops::boolean::assemble::rebuild_in_order(b, faces)
+    // whole lumps of `body`, copied unchanged: each void keeps its own lump's outer shell as its host
+    ck_ops::boolean::assemble::rebuild_in_order_keeping_lumps(b, faces)
 }
 
 /// Run the operation on the lumps of `body`.
@@ -253,11 +293,14 @@ fn unsliver(a: &Body, b: &Body, op: BOp, first: &ck_ops::boolean::BoolOut) -> Op
 
 pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool, retry_perturb: bool) -> Result<Out, FeatureError> {
     let comps = lump_components(body);
-    let t_ix = comp_of(body, &comps, &spec.target[0])?;
+    let ab = spec.absorbed.as_slice();
+    // a body name selects every lump that carries it; a split promises two lumps of one, so it takes one lump only
+    let t_ixs: Vec<usize> = if spec.op == CombineOp::Split { vec![comp_of(body, &comps, &spec.target[0], ab)?] } else { comps_of(body, &comps, &spec.target[0], ab)? };
+    let t_ix = t_ixs[0];
     let mut tool_ix: Vec<usize> = vec![];
     for s in &spec.tools {
-        for i in comps_of(body, &comps, s)? {
-            if i == t_ix {
+        for i in comps_of(body, &comps, s, ab)? {
+            if t_ixs.contains(&i) {
                 return Err(invalid("a tool is the target lump"));
             }
             if !tool_ix.contains(&i) {
@@ -269,14 +312,28 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     let target_name = body.lump(body.face_lump(comps[t_ix][0])).name.clone();
     let result_name = spec.body.clone().or(target_name);
     if let Some(n) = &spec.body {
-        let mut gone: Vec<ck_topo::body::LumpId> = comps[t_ix].iter().map(|&f| body.face_lump(f)).collect();
+        let mut gone: Vec<ck_topo::body::LumpId> = t_ixs.iter().flat_map(|&i| comps[i].iter().map(|&f| body.face_lump(f))).collect();
         if !spec.keep_tools {
             gone.extend(tool_ix.iter().flat_map(|&i| comps[i].iter().map(|&f| body.face_lump(f))));
         }
         super::bodies::check_free(Some(body), n, fid, &gone)?;
     }
-    let target = extract(body, &comps[t_ix]);
+    // the target as one body (a union fuses all of it) and lump by lump (a cut or an intersect acts on each lump)
+    let target = if t_ixs.len() == 1 {
+        extract(body, &comps[t_ix])
+    } else {
+        let mut fs: Vec<FaceId> = t_ixs.iter().flat_map(|&i| comps[i].iter().copied()).collect();
+        fs.sort();
+        extract(body, &fs)
+    };
+    let target_lumps: Vec<Body> = if t_ixs.len() == 1 { vec![] } else { t_ixs.iter().map(|&i| extract(body, &comps[i])).collect() };
     let tools: Vec<Body> = tool_ix.iter().map(|&i| extract(body, &comps[i])).collect();
+    // with several target lumps, a tool whose box misses a lump's box is not run against it
+    let boxes_meet = |a: &Body, b: &Body| -> bool {
+        let ((alo, ahi), (blo, bhi)) = (super::body_box(a), super::body_box(b));
+        let pad = 1e-6 * (1.0 + alo.dist(ahi).max(blo.dist(bhi)));
+        alo.x <= bhi.x + pad && blo.x <= ahi.x + pad && alo.y <= bhi.y + pad && blo.y <= ahi.y + pad && alo.z <= bhi.z + pad && blo.z <= ahi.z + pad
+    };
     let mut spans = vec![];
     let mut used: Option<f64> = None;
     let mut perturb_used: Option<ck_ops::boolean::perturb::Perturbation> = None;
@@ -320,6 +377,14 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     // tools (indices into `tool_ix`) that were united into the result; with `keepTools` a tool that touches nothing is
     // not merged, it stays the kept tool it is (merging it would duplicate it as a second lump)
     let mut merged = vec![true; tool_ix.len()];
+    // target lumps (k-th of `t_ixs`) that come out of a cut or an intersect empty
+    let mut dropped: Vec<String> = vec![];
+    let label = |k: usize| match &body.lump(body.face_lump(comps[t_ixs[k]][0])).name {
+        Some(n) => n.clone(),
+        None => format!("lump {}", t_ixs[k]),
+    };
+    // union tools that touched nothing they were united with
+    let mut was_disjoint = vec![false; tool_ix.len()];
     match spec.op {
         CombineOp::Union => {
             let mut cur = target;
@@ -328,6 +393,7 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
                 if !out.no_effect {
                     // no lump gained or lost: the tool shares nothing with what it was united with
                     if out.body.num_lumps() >= cur.num_lumps() + t.num_lumps() {
+                        was_disjoint[k] = true;
                         disjoint.push(match &body.lump(body.face_lump(comps[tool_ix[k]][0])).name {
                             Some(n) => n.clone(),
                             None => format!("lump {}", tool_ix[k]),
@@ -343,14 +409,25 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             pieces.push(cur);
         }
         CombineOp::Cut => {
-            let mut cur = target;
             let mut changed = false;
-            for t in &tools {
-                let out = run(&cur, t, BOp::Cut)?;
-                if !out.no_effect {
-                    changed = true;
-                    cur = out.body;
+            let one = [target];
+            let lumps: &[Body] = if target_lumps.is_empty() { &one } else { &target_lumps };
+            for (k, lump) in lumps.iter().enumerate() {
+                let mut cur = lump.clone();
+                for t in &tools {
+                    if lumps.len() > 1 && !boxes_meet(&cur, t) {
+                        continue;
+                    }
+                    let out = run(&cur, t, BOp::Cut)?;
+                    if !out.no_effect {
+                        changed = true;
+                        cur = out.body;
+                    }
                 }
+                if cur.num_faces() == 0 {
+                    dropped.push(label(k));
+                }
+                pieces.push(cur);
             }
             // no tool removed anything (misses the target, tangent, touches along an edge or a point, lies in a
             // cavity): the target stays as it was and the warning names the tools; the tools are consumed unless
@@ -364,20 +441,36 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
                     })
                     .collect();
             }
-            pieces.push(cur);
         }
         CombineOp::Intersect => {
-            let mut cur = target;
-            for t in &tools {
-                let out = run(&cur, t, BOp::Intersect)?;
-                if out.body.num_faces() == 0 || (out.no_effect && out.body.num_faces() == 0) {
-                    return Err(FeatureError::new(COMBINE_EMPTY).with("detail", Json::Str("the lumps do not overlap".into())));
+            let one = [target];
+            let lumps: &[Body] = if target_lumps.is_empty() { &one } else { &target_lumps };
+            'lump: for (k, lump) in lumps.iter().enumerate() {
+                let mut cur = lump.clone();
+                for t in &tools {
+                    // a lump of a several-lump target that a tool misses is gone (the warning `combineLumpDropped` names
+                    // it); nothing left at all is the error below
+                    if lumps.len() > 1 && !boxes_meet(&cur, t) {
+                        dropped.push(label(k));
+                        continue 'lump;
+                    }
+                    let out = run(&cur, t, BOp::Intersect)?;
+                    if out.body.num_faces() == 0 || (out.no_effect && out.body.num_faces() == 0) {
+                        if lumps.len() > 1 {
+                            dropped.push(label(k));
+                            continue 'lump;
+                        }
+                        return Err(FeatureError::new(COMBINE_EMPTY).with("detail", Json::Str("the lumps do not overlap".into())));
+                    }
+                    if !out.no_effect {
+                        cur = out.body;
+                    }
                 }
-                if !out.no_effect {
-                    cur = out.body;
-                }
+                pieces.push(cur);
             }
-            pieces.push(cur);
+            if pieces.is_empty() {
+                return Err(FeatureError::new(COMBINE_EMPTY).with("detail", Json::Str("the lumps do not overlap".into())));
+            }
         }
         CombineOp::Split => {
             let mut cutter = tools[0].clone();
@@ -399,7 +492,7 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
 
     // untouched lumps first, then the result pieces, then (keepTools) the tools as they were
     let mut consumed = vec![false; body.faces.len()];
-    for i in std::iter::once(t_ix).chain(tool_ix.iter().copied()) {
+    for i in t_ixs.iter().copied().chain(tool_ix.iter().copied()) {
         for &f in &comps[i] {
             consumed[f.idx()] = true;
         }
@@ -442,15 +535,36 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     if let (Some(l), Some(n)) = (first_result, &result_name) {
         out.lumps[l.idx()].name = Some(n.clone());
     }
-    // `disjoint: "join"`: a union is one body; a lump of it that touched nothing (a disjoint tool) is part of the result
-    // and takes its name; the consumed tools' own names are gone with them. Without it such a lump keeps the tool's name
-    // (what documents written before the option rely on)
-    if spec.op == CombineOp::Union && spec.join_disjoint {
+    // A body is the set of lumps with its name: every lump of the result takes it (the pieces a cut falls into, the
+    // lumps of a several-lump target, and in a union a lump that touched nothing, i.e. a disjoint tool; the consumed
+    // tools' own names are gone with them). A `split` names its first piece only; `disjoint: "keep"` leaves a disjoint
+    // tool's lump under the tool's own name (the older rule).
+    let mut absorbed: Vec<(String, String)> = vec![];
+    // A part written before these rules (`spec.legacy`) named the first piece of a one-lump cut or intersect only, and a
+    // union kept a disjoint tool under its own name; a several-lump target was refused then, so it follows the current
+    // rules.
+    let name_all = match spec.op {
+        CombineOp::Split => false,
+        CombineOp::Union => spec.join_disjoint || (spec.legacy && !spec.disjoint_given && t_ixs.len() > 1),
+        CombineOp::Cut | CombineOp::Intersect => !spec.legacy || t_ixs.len() > 1,
+    };
+    if name_all {
         for &l in &result_lumps {
             out.lumps[l.idx()].name = result_name.clone();
         }
+        if spec.op == CombineOp::Union {
+            for (k, &i) in tool_ix.iter().enumerate() {
+                let l = body.face_lump(comps[i][0]);
+                let Some(n) = body.lump(l).name.clone() else { continue };
+                if merged[k] && was_disjoint[k] && result_name.as_ref() != Some(&n) {
+                    if let Some(o) = super::bodies::origin(body, l) {
+                        absorbed.push((n, o.to_string()));
+                    }
+                }
+            }
+        }
     }
-    Ok(Out { body: out, tolerance_used: used, perturb_used, spans, disjoint, no_effect })
+    Ok(Out { body: out, tolerance_used: used, perturb_used, spans, disjoint, no_effect, absorbed, dropped })
 }
 
 fn renumber(b: &mut Body) {
@@ -459,13 +573,21 @@ fn renumber(b: &mut Body) {
 
 pub fn exec_combine(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let Some(body) = br.body.as_ref() else { return Err(crate::messages::no_body()) };
-    let spec = parse(&f.raw)?;
+    let mut spec = parse_with(&f.raw, br.legacy_bodies)?;
+    spec.absorbed = br.absorbed.clone();
     let out = combine_bodies(body, &spec, &f.id, br.fuzz, br.auto_fuzz, br.retry_perturb)?;
     br.spans.extend(out.spans);
+    br.absorbed.extend(out.absorbed);
     if !out.disjoint.is_empty() {
         let w = FeatureError::new(UNION_DISJOINT)
             .with("tools", Json::Arr(out.disjoint.iter().map(|n| Json::Str(n.clone())).collect()))
             .with("kept", Json::Bool(spec.keep_tools));
+        _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+    }
+    if !out.dropped.is_empty() {
+        let w = FeatureError::new(LUMP_DROPPED)
+            .with("op", Json::Str(if spec.op == CombineOp::Cut { "cut" } else { "intersect" }.into()))
+            .with("lumps", Json::Arr(out.dropped.iter().map(|n| Json::Str(n.clone())).collect()));
         _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
     if !out.no_effect.is_empty() {

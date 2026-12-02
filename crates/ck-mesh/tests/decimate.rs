@@ -1,6 +1,6 @@
 //! Quadric decimation (`ck_mesh::decimate`): noisy procedural scans (sphere, torus, a 120k-triangle blob), a box with
 //! creases, determinism, speed, an independent deviation measurement, and `meshToSolid` on the decimated result. The real
-//! scan of a toy van is used when `CK_VAN_STL` (or ~/Downloads/interceptor/van_86mm_full_120k.stl) exists.
+//! scan of a toy van is used when `CK_VAN_STL` names an existing binary STL (the test skips otherwise).
 
 use ck_geom::Vec3;
 use ck_mesh::decimate::{decimate, DecimateOpts};
@@ -348,7 +348,7 @@ fn read_stl(path: &std::path::Path) -> (Vec<f64>, Vec<u32>) {
 }
 
 fn van_path() -> Option<std::path::PathBuf> {
-    let p = std::env::var("CK_VAN_STL").map(std::path::PathBuf::from).ok().or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join("Downloads/interceptor/van_86mm_full_120k.stl")))?;
+    let p = std::env::var("CK_VAN_STL").map(std::path::PathBuf::from).ok()?;
     p.exists().then_some(p)
 }
 

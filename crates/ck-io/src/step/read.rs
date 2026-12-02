@@ -773,8 +773,20 @@ impl<'a> Rd<'a> {
                 (_, Some(p)) => t1 = t0 + p,
                 (Curve::BSpline(bs), None) => {
                     let (d0, d1) = bs.domain();
-                    t0 = d0;
-                    t1 = d1;
+                    // a whole closed spline from its vertex round to it: when the vertex is not the curve's own start
+                    // (the curve's seam is elsewhere), move the seam to the vertex, so the edge starts where it says
+                    let tv = Self::param(&curve, plo, None);
+                    let tol = 1e-6 * (1.0 + plo.len());
+                    if bs.degree > 0 && tv > d0 && tv < d1 && curve.eval(d0).dist(plo) > tol && curve.eval(tv).dist(plo) <= 1e3 * tol {
+                        let moved = bs.with_seam_at(tv);
+                        let (m0, m1) = moved.domain();
+                        curve = Curve::BSpline(moved);
+                        t0 = m0;
+                        t1 = m1;
+                    } else {
+                        t0 = d0;
+                        t1 = d1;
+                    }
                 }
                 _ => return Err(bad(id, "closed edge on an open curve")),
             }
@@ -1807,9 +1819,15 @@ impl<'a> Rd<'a> {
                     pts.push(p);
                     continue;
                 }
+                // A point of the intersection is at most about `dev` from the written edge. Where the two faces meet at
+                // a tangent (a blend patch running into a torus) their intersection is ill-conditioned: a point on both
+                // surfaces to rounding can lie far to the side of the edge, and a curve through such points zigzags
+                // across the tangent band (0.3 mm off its faces on a multi-body part, with a NaN face area after it).
+                // Such a move is not a correction: the written edge is kept.
+                let moved_ok = |q: &Vec3| q.dist(p) <= 4.0 * dev + 1e-9 * scale;
                 match snap_point_proj(sa, sb, p, 5e-3 * scale, &mut feet).or_else(|| snap_point(sa, sb, p, 5e-3 * scale, &mut hint)) {
-                    Some(q) => pts.push(q),
-                    None => {
+                    Some(q) if moved_ok(&q) => pts.push(q),
+                    _ => {
                         ok = false;
                         break;
                     }
@@ -2387,7 +2405,7 @@ impl Rd<'_> {
                 self.fix_closed_spline_loop(l, &surface, sense);
             }
             self.close_spline_pole_cap(&mut loops, &surface, sense);
-            self.join_spline_rings(&mut loops, &surface, sense);
+            self.join_spline_rings(&mut loops, &surface, sense, rest);
         }
         if periodic {
             if loops.iter().flatten().any(|c| c.pc.is_none()) {
@@ -2646,13 +2664,19 @@ impl Rd<'_> {
         }
     }
 
-    /// A ring of a B-spline surface closed in one direction (a revolved spline): two closed edges, each running once round the
-    /// closed direction on the surface's seam, written as two loops with no seam edge (as other systems write it, and as our
-    /// export does). They become one loop joined by a seam edge, run up the seam and back down, as for a cylinder's ring.
-    /// Left alone when the two do not run opposite ways or the loop would not run the face's way.
-    fn join_spline_rings(&mut self, loops: &mut Vec<Vec<Co>>, surf: &Surface, sense: bool) {
+    /// A ring of a B-spline surface closed in one direction but not periodic (a revolved spline, an extruded closed spline
+    /// stored as one clamped patch): two boundaries, each running once round the closed direction, written as two loops with
+    /// no seam edge (as other systems write it, and as our export did). They become one loop joined by a seam edge on the
+    /// surface's own seam, run up the seam and back down, as for a cylinder's ring.
+    ///
+    /// The boundaries need not start on the seam: a closed edge may start anywhere round the surface (its curve's own seam
+    /// is not the surface's), and a boundary may be several edges. Such a boundary is cut where it crosses the surface's
+    /// seam (the edge is split for every face that uses it), since a non-periodic surface has no parameters beyond its
+    /// seam: a loop must run from the seam round to the seam. Left alone when a boundary does not wind once round the
+    /// closed direction, the two do not run opposite ways, or the loop would not run the face's way.
+    fn join_spline_rings(&mut self, loops: &mut Vec<Vec<Co>>, surf: &Surface, sense: bool, rest: &mut [Option<(ShellId, FaceSpec)>]) {
         let Surface::BSpline(bs) = surf else { return };
-        if loops.len() != 2 || loops.iter().any(|l| l.len() != 1) {
+        if loops.len() != 2 || loops.iter().any(|l| l.is_empty() || l.iter().any(|c| c.pc.is_none())) {
             return;
         }
         let (cu, cv) = ck_geom::pcurve::closed_periods(surf);
@@ -2661,39 +2685,72 @@ impl Rd<'_> {
             (None, Some(p)) => (1usize, p),
             _ => return,
         };
-        let (a, b) = (loops[0][0].clone(), loops[1][0].clone());
-        if a.edge == b.edge {
+        if !(per.is_finite() && per > 0.0) {
             return;
         }
-        let (ea, eb) = (self.b.edge(a.edge), self.b.edge(b.edge));
-        if ea.v0 != ea.v1 || eb.v0 != eb.v1 {
+        if loops[0].iter().any(|c| loops[1].iter().any(|k| k.edge == c.edge)) {
             return;
         }
-        let (va, vb) = (ea.v0, eb.v0);
         let tol = 1e-5 * per;
         let ((u0, u1), (v0, v1)) = bs.domain();
         let (s_lo, s_hi) = if d == 0 { (u0, u1) } else { (v0, v1) };
-        let on_seam = |x: f64| (x - s_lo).abs() <= tol || (x - s_hi).abs() <= tol;
-        let (Some(sa), Some(ea_uv), Some(sb), Some(eb_uv)) = (self.co_uv(&a, true), self.co_uv(&a, false), self.co_uv(&b, true), self.co_uv(&b, false)) else { return };
-        for (x, y) in [(sa, ea_uv), (sb, eb_uv)] {
-            if ((comp(y, d) - comp(x, d)).abs() - per).abs() > tol || (comp(y, 1 - d) - comp(x, 1 - d)).abs() > tol || !on_seam(comp(x, d)) || !on_seam(comp(y, d)) {
+        // a boundary that winds once: from the seam round to the seam, its pcurves chained end to start
+        let mut rings: Vec<Vec<Co>> = vec![];
+        for li in 0..2 {
+            let mut l = loops[li].clone();
+            let starts_on_seam = |rd: &Self, c: &Co| rd.co_uv(c, true).is_some_and(|p| {
+                let x = (comp(p, d) - s_lo).rem_euclid(per);
+                x <= tol || per - x <= tol
+            });
+            if !l.iter().any(|c| starts_on_seam(self, c)) {
+                // (the pcurves are unwrapped within each edge: a whole-turn edge crosses the seam once)
+                if !self.split_loop_at(&mut l, d, s_lo, per, rest) {
+                    return;
+                }
+                loops[li] = l.clone();
+            }
+            let Some(k) = l.iter().position(|c| starts_on_seam(self, c)) else { return };
+            l.rotate_left(k);
+            // chain from s_lo; a ring that runs the other way is moved up a period afterwards, to start at s_hi
+            let mut cur = s_lo;
+            for c in l.iter_mut() {
+                let Some(st) = self.co_uv(c, true) else { return };
+                let sh = ((cur - comp(st, d)) / per).round() * per;
+                if sh != 0.0 {
+                    let Some(pc) = c.pc.as_ref() else { return };
+                    c.pc = Some(translate(pc, unit2(d, sh)));
+                }
+                let Some(en) = self.co_uv(c, false) else { return };
+                cur = comp(en, d);
+            }
+            let (Some(first), Some(last)) = (self.co_uv(&l[0], true), self.co_uv(&l[l.len() - 1], false)) else { return };
+            if (comp(last, 1 - d) - comp(first, 1 - d)).abs() > tol {
                 return;
             }
+            let run = comp(last, d) - comp(first, d);
+            if (run + per).abs() <= tol {
+                for c in l.iter_mut() {
+                    let Some(pc) = c.pc.as_ref() else { return };
+                    c.pc = Some(translate(pc, unit2(d, per)));
+                }
+            } else if (run - per).abs() > tol {
+                return;
+            }
+            rings.push(l);
         }
-        // the two run opposite ways: B starts where A ends (mod the period) and ends where A starts
-        if (comp(sb, d) - comp(ea_uv, d)).abs() > tol && ((comp(sb, d) - comp(ea_uv, d)).abs() - per).abs() > tol {
+        let (a, b) = (rings[0].clone(), rings[1].clone());
+        let (Some(sa), Some(ea_uv), Some(sb)) = (self.co_uv(&a[0], true), self.co_uv(&a[a.len() - 1], false), self.co_uv(&b[0], true)) else { return };
+        // the two run opposite ways: B starts where A ends
+        if (comp(sb, d) - comp(ea_uv, d)).abs() > tol {
             return;
         }
-        let shift = comp(ea_uv, d) - comp(sb, d);
-        let Some(pc_b) = b.pc.as_ref() else { return };
-        let b_shifted = Co { edge: b.edge, rev: b.rev, pc: Some(translate(pc_b, unit2(d, (shift / per).round() * per))) };
+        let (va, vb) = (self.co_start_vertex(&a[0]), self.co_start_vertex(&b[0]));
         let (a_loop, b_loop) = (comp(sa, 1 - d), comp(sb, 1 - d));
         if (a_loop - b_loop).abs() < 1e-9 * (1.0 + a_loop.abs()) {
             return;
         }
         let (v_a_end, v_a_start) = (comp(ea_uv, d), comp(sa, d));
-        let seam_at = v_a_start;
-        let curve = if d == 1 { bs.iso_v(seam_at) } else { bs.iso_u(seam_at) };
+        let curve = if d == 1 { bs.iso_v(s_lo) } else { bs.iso_u(s_lo) };
         let (lo, hi, v_lo, v_hi) = if a_loop < b_loop { (a_loop, b_loop, va, vb) } else { (b_loop, a_loop, vb, va) };
         if curve.eval(a_loop).dist(self.b.vertex(va).p) > 1e-4 * (1.0 + curve.eval(a_loop).len()) || curve.eval(b_loop).dist(self.b.vertex(vb).p) > 1e-4 * (1.0 + curve.eval(b_loop).len()) {
             return;
@@ -2702,7 +2759,10 @@ impl Rd<'_> {
         let seam = self.b.add_edge(Curve::BSpline(curve), lo, hi, v_lo, v_hi);
         let a_below = a_loop < b_loop;
         // up the seam from A's end to B's start, B round, and back down to A's start
-        let l = vec![a, Co { edge: seam, rev: !a_below, pc: Some(line(v_a_end)) }, b_shifted, Co { edge: seam, rev: a_below, pc: Some(line(v_a_start)) }];
+        let mut l = a;
+        l.push(Co { edge: seam, rev: !a_below, pc: Some(line(v_a_end)) });
+        l.extend(b);
+        l.push(Co { edge: seam, rev: a_below, pc: Some(line(v_a_start)) });
         if self.loop_area(&l) * if sense { 1.0 } else { -1.0 } > 0.0 {
             *loops = vec![l];
         } else {
@@ -3047,19 +3107,18 @@ impl Rd<'_> {
         if let Some(po) = per_o.filter(|&po| po.is_finite() && po > 0.0) {
             // B's copy along the other period: the face lies to the left of A's
             // travel (seen against the face normal, so to the right for a
-            // reversed face). When the loops are not half a period apart the
-            // nearest copy is the same thing; at exactly half (a half torus)
-            // this orientation is all there is to decide by.
+            // reversed face). The orientation decides, not the nearer copy: a
+            // band of more than half the tube (a rolled rim) lies on the far
+            // side, and the nearer copy is its complement.
             let plus_o = (if d == 0 { wa > 0 } else { wa < 0 }) == sense;
             let diff = comp(b0, o) - comp(a0, o);
-            let mut k = ((comp(a0, o) - comp(b0, o)) / po).round();
+            let nearest = ((comp(a0, o) - comp(b0, o)) / po).round();
             let lo_hi = |k: f64| diff + k * po;
             // wanted: o_b - o_a in (0, po) for plus_o, (-po, 0) otherwise
             let want_k = if plus_o { (-diff / po).ceil() } else { (-diff / po).floor() };
-            let near_half = ((lo_hi(k)).abs() - 0.5 * po).abs() < 1e-6 * po;
-            if near_half {
-                k = want_k;
-            }
+            // (the two loops at one coordinate: no band either way, keep the nearer copy)
+            let w = lo_hi(want_k).abs();
+            let k = if want_k.is_finite() && w > 1e-9 * po && w < po * (1.0 - 1e-9) { want_k } else { nearest };
             sh = with(sh, o, k * po);
         }
         for c in rb.iter_mut() {
@@ -3152,6 +3211,20 @@ impl Rd<'_> {
                     return Err(fail("cone boundary faces away from the apex"));
                 }
                 va
+            }
+            // a surface of revolution whose profile ends on the axis on the face's side (a dished end): the pole is that
+            // end of the profile
+            Surface::Revolution { profile, axis_o, axis } => {
+                let (lo, hi) = profile.range();
+                let vp = if up { hi } else { lo };
+                let on_axis = vp.is_finite() && {
+                    let p = profile.eval(vp);
+                    (p - *axis_o).cross(axis.normalize()).len() <= 1e-6 * (1.0 + p.len())
+                };
+                if !on_axis {
+                    return Err(ImportError::new("unsupported", Some(id), "single boundary winding a revolution surface whose profile does not reach the axis on the face's side".to_string()));
+                }
+                vp
             }
             _ => return Err(ImportError::new("unsupported", Some(id), format!("single boundary winding a {} surface", surf.kind()))),
         };

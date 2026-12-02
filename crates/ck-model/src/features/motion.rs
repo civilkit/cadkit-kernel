@@ -15,7 +15,7 @@
 //! loop, or the end of the `range`.
 
 use super::mate::{comp_box, solve_all, Assembly, Xf};
-use super::mate_kinds::{drive_value, limit_violation, restore_places, LimitHit};
+use super::mate_kinds::{drive_value, limit_violation, pinion_drive_for_slide, range_hit, restore_places, LimitHit};
 use super::motion_contact::{Contact, Kind, Scene};
 use super::{Brep, MateKind as K};
 use crate::regen::{self, FeatureError};
@@ -26,12 +26,15 @@ use ck_topo::body::Body;
 pub const NOT_DRIVABLE: &str = "notDrivable";
 pub const UNKNOWN_DRIVER: &str = "unknownDriver";
 
+/// A driver value beyond the `min` / `max` of its mate.
+pub const OUT_OF_RANGE: &str = "outOfRange";
+
 /// What a mate can be driven by: `("angle", "deg")` or `("distance", "mm")`;
 /// `None` for mates that cannot be driven (the geometric ones, `limits`).
 pub fn driver_kind(kind: K) -> Option<(&'static str, &'static str)> {
     match kind {
-        K::Hinge | K::Angle | K::Gear | K::Screw | K::RackPinion => Some(("angle", "deg")),
-        K::Slot | K::Distance => Some(("distance", "mm")),
+        K::Hinge | K::Revolute | K::Angle | K::Gear | K::Screw | K::RackPinion => Some(("angle", "deg")),
+        K::Slot | K::Distance | K::Slider => Some(("distance", "mm")),
         _ => None,
     }
 }
@@ -234,8 +237,8 @@ impl Runner {
         let Some(e) = m.ext.as_deref_mut() else { return };
         // a driver the pose does not list is not driven: a hinge or slot holds the value it has (see `solve`), the others follow their mates
         match m.kind {
-            K::Hinge => e.drive = value.map(f64::to_radians),
-            K::Slot => e.drive = value,
+            K::Hinge | K::Revolute => e.drive = value.map(f64::to_radians),
+            K::Slot | K::Slider => e.drive = value,
             K::Gear | K::Screw | K::RackPinion => e.angle = value.map(f64::to_radians).or(self.natural[mate].angle),
             K::Angle => e.angle = value.map(f64::to_radians).or(self.natural[mate].angle),
             _ => {}
@@ -243,6 +246,26 @@ impl Runner {
     }
     /// Solve one pose from the current state. The error is `(code, driver last set)`.
     pub fn solve(&mut self, pose: &[(String, f64)]) -> Result<(), (String, Option<String>)> {
+        // `couple` relations: a follower takes ratio x leader + offset from a driven leader (chains settle in a few passes)
+        let mut pose: Vec<(String, f64)> = pose.to_vec();
+        let listed = pose.len();
+        for _ in 0..=self.br.asm.couples.len() {
+            let mut grew = false;
+            for c in &self.br.asm.couples {
+                let Some(lv) = pose.iter().find(|(id, _)| *id == c.leader).map(|(_, v)| *v) else { continue };
+                if pose.iter().take(listed).any(|(id, _)| *id == c.follower) {
+                    return Err(("mateConflict".to_string(), Some(c.follower.clone())));
+                }
+                if !pose.iter().any(|(id, _)| *id == c.follower) {
+                    pose.push((c.follower.clone(), c.ratio * lv + c.offset));
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let pose = &pose[..];
         let mut first = None;
         let mut last = None;
         self.br.asm.frozen.clear();
@@ -251,29 +274,55 @@ impl Runner {
         let held: Vec<Option<f64>> = (0..self.mates.len())
             .map(|i| {
                 let listed = pose.iter().any(|(id, _)| *id == self.mates[i].0);
-                if listed || !matches!(self.mates[i].1, K::Hinge | K::Slot) || self.on_loop[i] {
+                if listed || !matches!(self.mates[i].1, K::Hinge | K::Slot | K::Revolute | K::Slider) || self.on_loop[i] {
                     return None;
                 }
                 drive_value(&self.br, &self.br.asm.mates[i])
             })
             .collect();
+        // a slide that is the rack of a rack and pinion: the pinion's hinge takes the turn that agrees with it (unless the pose
+        // drives that hinge or the coupling itself)
+        let mut pinion: Vec<Option<f64>> = vec![None; self.mates.len()];
+        for (id, v) in pose {
+            let Some(i) = self.mates.iter().position(|m| m.0 == *id) else { continue };
+            if !matches!(self.mates[i].1, K::Slot | K::Distance) {
+                continue;
+            }
+            if let Some((h, deg)) = pinion_drive_for_slide(&self.br, i, *v) {
+                if !pose.iter().any(|(p, _)| *p == self.mates[h].0) {
+                    pinion[h] = Some(deg);
+                }
+            }
+        }
         for i in 0..self.mates.len() {
             if driver_kind(self.mates[i].1).is_none() {
                 continue;
             }
+            if let Some(deg) = pinion[i] {
+                self.set_drive(i, Some(deg));
+                self.br.asm.frozen.push(self.mates[i].2);
+                first.get_or_insert(self.mates[i].2);
+                continue;
+            }
             let v = pose.iter().find(|(id, _)| *id == self.mates[i].0).map(|(_, v)| *v);
             if let (None, Some(h)) = (v, held[i]) {
-                let hold = if self.mates[i].1 == K::Hinge { h.to_degrees() } else { h };
+                let hold = if matches!(self.mates[i].1, K::Hinge | K::Revolute) { h.to_degrees() } else { h };
                 self.set_drive(i, Some(hold));
                 self.br.asm.frozen.push(self.mates[i].2);
                 continue;
+            }
+            if let (Some(x), false) = (v, self.br.asm.skip_limits) {
+                // a joint range refuses a value beyond it (`sweepDriver` reports it as a `limit` stop)
+                if range_hit(&self.br.asm.mates[i], x).is_some() {
+                    return Err((OUT_OF_RANGE.to_string(), Some(self.mates[i].0.clone())));
+                }
             }
             self.set_drive(i, v);
             if v.is_some() {
                 first.get_or_insert(self.mates[i].2);
                 last = Some(self.mates[i].0.clone());
                 // a hinge or slot is driven by placing its mover; the others then settle around it
-                if matches!(self.mates[i].1, K::Hinge | K::Slot) {
+                if matches!(self.mates[i].1, K::Hinge | K::Slot | K::Revolute | K::Slider) {
                     self.br.asm.frozen.push(self.mates[i].2);
                 }
             }

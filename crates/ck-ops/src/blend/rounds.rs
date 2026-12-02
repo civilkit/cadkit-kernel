@@ -9,10 +9,30 @@ use super::{analytic::*, apply::*, chain::*, diag::*, ends::*, find::*, layout::
 /// Shared fillet / chamfer driver (see [`fillet`]).
 pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Result<Body, BlendError> {
     let _scope = super::dispatch::begin();
+    // a build that cannot finish (a rim round whose tool never settles ran 19 s to its refusal) is cut at a work budget where the
+    // host has a clock: the intersection searches poll it and find nothing once it has passed, and whatever the build then
+    // returns is replaced by a refusal that says why
+    // (a limit the caller already runs that ends sooner is left to govern: a nested feature scope would replace it, and the build
+    // would then run past the caller's featureTimeMs / regenTimeMs; its expiry is reported by the feature as a budget error)
+    let own_cap = super::dispatch::outermost() && ck_core::budget::remaining_ms().is_none_or(|left| left > BLEND_BUILD_MS);
+    let _budget = own_cap.then(|| ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(BLEND_BUILD_MS)));
     let r = blend_edges_paths(b, edges, spec, feature, tol);
+    let r = if ck_core::budget::expired() {
+        Err(BlendError::detail("blendFailed", &format!("the blend did not finish within {} s; try fewer edges, a smaller radius, or round in separate steps", BLEND_BUILD_MS / 1000.0)))
+    } else {
+        r
+    };
     super::dispatch::finish(r.is_ok());
     r
 }
+
+/// Host-clock ms after which a failed attempt of the selection driver starts no alternative attempt (each rebuilds the
+/// whole selection): a selection that took this long to fail is refused with that failure. (Set well above what a part
+/// on a slow host spends before an alternative attempt that builds: 6 s risked cutting those off on the wasm build.)
+pub const RETRY_MS: f64 = 20_000.0;
+
+/// Longest one blend build may run (ms of the host clock; no limit where the host has none).
+pub const BLEND_BUILD_MS: f64 = 40_000.0;
 
 /// The dispatch proper: the builders are tried in this order, and each that declines records why (`dispatch.rs`).
 fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Result<Body, BlendError> {
@@ -58,6 +78,10 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
     // Every attempt is judged by the validity gate: a result that is not a closed valid solid, or that changed the volume
     // by more than the blends can explain, is an error (and lets the next attempt run).
     let rejected: std::cell::RefCell<Option<BlendError>> = std::cell::RefCell::new(None);
+    // the alternative attempts below rebuild the whole selection; once the attempts so far used [`RETRY_MS`] of the host clock
+    // they are not started (a rim of a lofted dome whose closed ring tool never fits took 12 s per attempt and 30 s to refuse)
+    let started = ck_core::budget::mark();
+    let more = || ck_core::budget::since(started) < RETRY_MS;
     let attempt = || {
         let out = blend_edges_inner(b, edges, spec, feature, tol)?;
         super::validity::check(b, out, edges, spec, tol).map_err(|e| {
@@ -76,15 +100,30 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
         TANGENT_FLUSH.with(|c| c.set(true));
         let flush = attempt();
         TANGENT_FLUSH.with(|c| c.set(false));
-        if flush.is_ok() {
-            return flush;
+        if flush.is_ok() || !more() {
+            return match (flush, rejected.into_inner()) {
+                (Err(_), Some(gate)) => Err(gate),
+                (r, _) => r,
+            };
         }
     }
     let first = attempt();
+    // The band over the creases of a rib that runs into a boss (`junction.rs`) is a retry: a selection the builders above
+    // make keeps their result (their rounds are exact cylinders and tori).
+    // (the retry is the band alone: where the band declines, the attempt ends at once and does not build the selection the
+    // ordinary way a second time, which would use up the time of the retries below)
+    if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && first.is_err() && more() && JUNCTION_RETRY.with(|c| c.get()) == 0 {
+        JUNCTION_RETRY.with(|c| c.set(1));
+        let r = attempt();
+        JUNCTION_RETRY.with(|c| c.set(0));
+        if r.is_ok() {
+            return r;
+        }
+    }
     // A selection that is a chain of tangent edges (a rounded outline picked edge by edge) fails when a tool runs on past
     // the junction into the arc's band: retry with the ends of tangent-continuing edges stopping flush. Selections that
     // worked keep their result.
-    if first.is_err() && edges.len() > 1 && !TANGENT_FLUSH.with(|c| c.get()) {
+    if first.is_err() && more() && edges.len() > 1 && !TANGENT_FLUSH.with(|c| c.get()) {
         TANGENT_FLUSH.with(|c| c.set(true));
         let second = attempt();
         TANGENT_FLUSH.with(|c| c.set(false));
@@ -92,9 +131,20 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
             return second;
         }
     }
+    // a straight round that runs into a vertex where an edge left sharp is concave (the corner edge of a base meeting the
+    // flared faces above it at a kink): its tool runs on past the vertex and cuts the base below the flare (the extent check
+    // refuses it). Retry with such ends flush; selections that worked keep their result
+    if first.is_err() && more() && matches!(spec, Spec::Fillet(..)) && !KINK_FLUSH.with(|c| c.get()) && has_kink_ends(b, edges) {
+        KINK_FLUSH.with(|c| c.set(true));
+        let r = attempt();
+        KINK_FLUSH.with(|c| c.set(false));
+        if r.is_ok() {
+            return r;
+        }
+    }
     // chamfers: a vertex where edges of both convexities meet closes in some round orders only; the first valid result
     // of concave-first, then convex-first wins (the selection's own order keeps priority when it works)
-    if first.is_err() && edges.len() > 1 && matches!(spec, Spec::Chamfer(..)) {
+    if first.is_err() && more() && edges.len() > 1 && matches!(spec, Spec::Chamfer(..)) {
         for alt in [1u8, 2] {
             CHAMFER_ORDER.with(|c| c.set(alt));
             let r = attempt();
@@ -105,7 +155,7 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
         }
     }
     // a selection with wall lines the analytic builder refused: the free-form strips, as before that builder took them
-    if first.is_err() && edges.iter().any(|(fa, fb, at)| find_edge(b, fa, fb, *at).is_some_and(|e| super::freeform::needs_freeform(b, e) && super::torus_corner::analytic_wall_edge(b, e))) {
+    if first.is_err() && more() && edges.iter().any(|(fa, fb, at)| find_edge(b, fa, fb, *at).is_some_and(|e| super::freeform::needs_freeform(b, e) && super::torus_corner::analytic_wall_edge(b, e))) {
         if let Ok(x) = super::torus_corner::free_walls(attempt) {
             chosen(BlendPath::FreeWalls);
             return Ok(x);
@@ -138,6 +188,30 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
         }
     }
     res
+}
+
+/// The end vertices of picked straight convex edges where an edge that is not picked is concave (see [`KINK_FLUSH`]).
+pub(super) fn kink_ends(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
+    use super::torus_corner::edge_concave;
+    let mut out = vec![];
+    for &e in sel {
+        let ed = b.edge(e);
+        if !matches!(ed.curve, ck_geom::curve::Curve::Line { .. }) || edge_concave(b, e) != Some(false) {
+            continue;
+        }
+        for v in [ed.v0, ed.v1] {
+            let kink = b.edge_ids().filter(|&x| !sel.contains(&x) && (b.edge(x).v0 == v || b.edge(x).v1 == v)).any(|x| edge_concave(b, x) == Some(true));
+            if kink && !out.iter().any(|q: &Vec3| q.dist(b.vertex(v).p) < 1e-9) {
+                out.push(b.vertex(v).p);
+            }
+        }
+    }
+    out
+}
+
+fn has_kink_ends(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
+    let eids: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    !kink_ends(b, &eids).is_empty()
 }
 
 /// A refused fillet whose selection has all three edges of a vertex, where a face or an edge there is curved (the rim arc,
@@ -244,6 +318,24 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
         return Err(BlendError::code("missingEdge"));
     }
     if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && !has_partial_offsets() {
+        // a concave round along one face across the faces of a rib that runs into it (convex creases between them): one tool
+        // along the ball's centre curve, pivoting on the creases
+        // (only as the retry of a selection the ordinary build could not make, see `blend_edges_paths`)
+        let retry = JUNCTION_RETRY.with(|c| c.get());
+        if retry != 0 {
+            // (1: the selection of the retry itself; 2: the builds the band makes for its stages, which go on to the
+            // ordinary builders)
+            JUNCTION_RETRY.with(|c| c.set(2));
+            let done = super::junction::try_fillet(b, edges, r, feature, tol);
+            JUNCTION_RETRY.with(|c| c.set(retry));
+            if let Some(Ok(done)) = done {
+                super::dispatch::chosen(super::dispatch::BlendPath::Junction);
+                return Ok(done);
+            }
+            if retry == 1 {
+                return Err(BlendError::code("blendUnsupported"));
+            }
+        }
         // a concave vertex of three equal fillets with a free-form edge: staged build with a sphere patch
         if let Some(Ok(done)) = super::concave_vertex::try_fillet(b, edges, r, feature, tol) {
             super::dispatch::chosen(super::dispatch::BlendPath::ConcaveVertex);
@@ -492,6 +584,30 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                 }
             }
         }
+        // a convex or concave corner of three planes whose rounds have different radii: the tools end on the planes square to
+        // their edges at the automatic setback, and the G1 setback patch (`corner::setback_corner_tool`) joins them after
+        // the rounds (a tool run on to the vertex would take material the patch keeps)
+        // (the same for a `setback` asked for, at any radii, when the G1 patch takes it)
+        if let (Spec::Fillet(r_all, FilletProfile::Circular), false) = (spec, NO_AUTO_CORNER.with(|c| c.get())) {
+            let radii = EDGE_RADII.with(|c| c.borrow().clone()).unwrap_or_else(|| vec![r_all; eids.len()]);
+            let explicit = corner_setback();
+            {
+                for corner in super::corner::find_corner(b, &eids).into_iter().filter(|c| !c.curved) {
+                    let rs: Vec<f64> = corner.edges.iter().filter_map(|e| eids.iter().position(|x| x == e)).map(|i| radii[i]).collect();
+                    if rs.len() != 3 || (explicit.is_none() && rs.iter().all(|x| (x - rs[0]).abs() <= 1e-12 * (1.0 + rs[0]))) {
+                        continue;
+                    }
+                    if let Some((u, ends)) = super::corner::setback_ends(b, &corner, [rs[0], rs[1], rs[2]], explicit, tol) {
+                        let vp = b.vertex(corner.vertex).p;
+                        CORNER_TRIMS.with(|t| {
+                            for i in 0..3 {
+                                t.borrow_mut().push(CornerTrim { p: vp, arc: false, dir: u[i], amount: 0.0, centre: Some(ends[i]) });
+                            }
+                        });
+                    }
+                }
+            }
+        }
         // junction vertices of the whole selection (an earlier round shortens the edges that follow)
         let mut junc = if matches!(spec, Spec::Fillet(..)) {
             let mut j = junction_vertices(b, &eids, tol);
@@ -506,7 +622,7 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                     flush.push(p);
                 }
             }
-            EndConditions { ext: vec![], flush, mitre: vec![], patch: vec![], shared: super::ends::shared_ends(b, &eids) }
+            EndConditions { ext: vec![], flush, mitre: vec![], patch: vec![], shared: super::ends::shared_ends(b, &eids), sel_pts: super::ends::selection_points(b, &eids) }
         };
         junc.mitre = mitre_pairs(b, &eids, matches!(spec, Spec::Chamfer(d, ChamferLeg::Dist(d2)) if (d - d2).abs() < 1e-12));
         junc.patch.extend(overhangs.iter().map(|c| c.v));
@@ -625,12 +741,29 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                 }
                 let rs = [rs_vec[0], rs_vec[1], rs_vec[2]];
                 let equal_radii = rs.iter().all(|x| (x - rs[0]).abs() <= 1e-12 * (1.0 + rs[0]));
-                if !equal_radii && explicit_setback.is_none() {
+                // different radii and no setback asked for: the G1 setback patch at the smallest setback; where it
+                // cannot be built or cut the rounds keep their mitre (`cornerNotTangent`)
+                let auto = !equal_radii && explicit_setback.is_none();
+                if auto && NO_AUTO_CORNER.with(|c| c.get()) {
                     continue;
                 }
+                // the rounds of this corner were cut short for the patch: a patch that cannot be made means the whole
+                // selection is built again without it (the rounds then end in their mitre, `cornerNotTangent`)
+                let redo = |why: String| -> Result<Body, BlendError> {
+                    dbg_fail(&format!("unequal corner at {:?}: {why}; built again with the mitre", b.vertex(corner.vertex).p));
+                    CORNER_TRIMS.with(|t| t.borrow_mut().clear());
+                    NO_AUTO_CORNER.with(|c| c.set(true));
+                    let r = blend_edges_inner(b, edges, spec, feature, tol);
+                    NO_AUTO_CORNER.with(|c| c.set(false));
+                    r
+                };
                 let name = FaceName::other(feature, &format!("V{}", corners.len()));
-                let (tool, setback_hex) = match explicit_setback {
-                    Some(sb) => match super::corner::setback_corner_tool(b, &corner, rs, sb, feature, &name, tol) {
+                let (tool, setback_patch) = match explicit_setback {
+                    _ if auto => match super::corner::setback_corner_tool(b, &corner, rs, None, feature, &name, tol) {
+                        Ok(t) => t,
+                        Err(e) => return redo(format!("tool: {} {:?}", e.code, e.detail)),
+                    },
+                    Some(sb) => match super::corner::setback_corner_tool(b, &corner, rs, Some(sb), feature, &name, tol) {
                         Ok(t) => t,
                         Err(e) => {
                             dbg_fail(&format!("setback corner tool at {:?}: {} {:?}", b.vertex(corner.vertex).p, e.code, e.detail));
@@ -648,19 +781,25 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                     },
                 };
                 let op = if corner.concave { Op::Union } else { Op::Cut };
-                let mut cut = if let Some(hex) = &setback_hex {
-                    let patch_f = tool.face_ids().find(|&f| tool.face(f).name == name);
-                    let hook = |_f: FaceId, g: FaceId| -> Option<Vec<ck_geom::curve::Curve>> {
-                        (Some(g) == patch_f).then(Vec::new)
-                    };
-                    let mut c = match apply_tool_hooked(&out, &tool, op, &name, vec![], tol, Some(&hook)) {
-                        Ok((c, _)) => c,
+                let mut cut = if let Some(patch) = &setback_patch {
+                    let names = patch.names(&name);
+                    let patch_f: Vec<FaceId> = tool.face_ids().filter(|&f| names.contains(&tool.face_id_str(f))).collect();
+                    let hook = |_f: FaceId, g: FaceId| -> Option<Vec<ck_geom::curve::Curve>> { patch_f.contains(&g).then(Vec::new) };
+                    let made = apply_tool_hooked(&out, &tool, op, &name, vec![], tol, Some(&hook)).and_then(|(mut c, _)| {
+                        super::corner::fix_setback_pcurves_named(&mut c, &name.id(), patch);
+                        if auto {
+                            super::validity::check_solid(&out, &c, tol)?;
+                        }
+                        Ok(c)
+                    });
+                    let c = match made {
+                        Ok(c) => c,
+                        Err(e) if auto => return redo(format!("cut: {} {:?}", e.code, e.detail)),
                         Err(e) => {
                             dbg_fail(&format!("setback corner cut at {:?}: {} {:?}", b.vertex(corner.vertex).p, e.code, e.detail));
                             return Err(BlendError::detail(&e.code, &format!("the corner setback of {} cannot be cut at the vertex {:?}", explicit_setback.unwrap_or(0.0), b.vertex(corner.vertex).p)));
                         }
                     };
-                    super::corner::fix_setback_pcurves(&mut c, &name.id(), hex);
                     c
                 } else {
                     let mut c = match apply_tool(&out, &tool, op, &name, vec![], tol) {
@@ -704,6 +843,10 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
     {
         let eids: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
         junc.flush = open_tangent_ends(b, &eids);
+        if KINK_FLUSH.with(|c| c.get()) {
+            junc.flush.extend(kink_ends(b, &eids));
+        }
+        junc.sel_pts = super::ends::selection_points(b, &eids);
     }
     let (raw, refs, _) = blend_edges_at(b, edges, spec, feature, tol, &idx, &[], &[], &junc)?;
     Ok(in_place_layout(b, &raw, &refs, tol))
@@ -724,6 +867,8 @@ fn flattest_edge(b: &Body, c: &super::corner::Corner) -> Option<EdgeId> {
 }
 
 thread_local! {
+    /// The selection is being built again without the automatic G1 corner of different radii (it could not be made).
+    static NO_AUTO_CORNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Radius of the fillet of selection index `k` (see [`fillet_unequal`]).
     pub(super) static EDGE_RADII: std::cell::RefCell<Option<Vec<f64>>> = const { std::cell::RefCell::new(None) };
     /// Partial-edge start/end offsets and explicit corner setback distance (see [`super::build::BlendOptsGuard`]).
@@ -780,6 +925,12 @@ thread_local! {
     /// While set, the ends of selected edges that continue each other tangentially stop flush (see
     /// [`junction_vertices`]); used by [`super::mixed`] for the chain rim - arc - rim.
     pub(super) static TANGENT_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Retry: a straight convex round ends flush at a vertex where an edge that is not rounded is concave (a corner edge
+    /// running into a flared top: run on, its tool cuts into the material below the flare).
+    pub(super) static KINK_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Retry: the band over creases (`junction.rs`) is tried before the other builders (0: off; 1: for the selection of
+    /// the retry, which ends there if the band declines; 2: inside the band's own staged builds).
+    pub(super) static JUNCTION_RETRY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// Chamfer round order of a retry: 0 = the selection's order, 1 = concave edges first, 2 = convex edges first (a chamfer
     /// built edge by edge cuts a body the earlier ones changed, and where three edges of mixed convexity meet at a vertex
     /// only some orders close).

@@ -61,7 +61,7 @@
 //! | frame           | sketch, segments, lines, profile, rotate, corner, members, joints, hardware (see frame.rs) |
 //! | wrap            | sketch, profiles, face, op, depth, method, alongAxis, around, rotation, taper, flip, tolerance (see wrap.rs) |
 //! | cellGrid        | face, shape, size, web or pitch, stagger, margin, angle, rows + columns, area or sketch, depth (see cell_grid.rs) |
-//! | knurlBand       | axis, center, radius, from, to, pattern, count, depth, angle, helixAngle, ringPitch (see knurl_band.rs) |
+//! | knurlBand       | axis, center, radius, radius2, from, to, pattern, count, depth, angle, helixAngle, ringPitch (see knurl_band.rs) |
 //! | torus, pipe, coil, boundingSolid, dome | see solids.rs |
 //! | thread          | face, standard, size, class, length, hand, start, modeled (parsed from the raw DOM, see thread.rs) |
 //! | projectCurve    | sketch \| curve, faces, degree, tolerance, direction (see project_curve.rs) |
@@ -361,6 +361,8 @@ pub enum MateKind {
     Slider,
     Cylindrical,
     Planar,
+    /// A relation between two drivers (no geometry): the follower's value is `ratio` x the leader's + `offset`.
+    Couple,
     Unknown,
 }
 
@@ -398,6 +400,7 @@ impl MateKind {
             MateKind::Slider => "slider",
             MateKind::Cylindrical => "cylindrical",
             MateKind::Planar => "planar",
+            MateKind::Couple => "couple",
             MateKind::Unknown => "unknown",
         }
     }
@@ -661,6 +664,7 @@ impl FeatureKind {
                     "slider" => MateKind::Slider,
                     "cylindrical" => MateKind::Cylindrical,
                     "planar" => MateKind::Planar,
+                    "couple" => MateKind::Couple,
                     _ => MateKind::Unknown,
                 },
                 a: r_opt(j, "a"),
@@ -779,6 +783,12 @@ pub struct Brep {
     pub validated: Option<central_validate::Verdict>,
     /// Test hook: damages the body of every feature that ran, before the central result check judges it.
     pub corrupt_for_test: Option<fn(&mut ck_topo::body::Body)>,
+    /// Body names a joining `combine` union consumed, with the origin feature of the lump each became
+    /// (see [`bodies::lumps_named_or_absorbed`]).
+    pub absorbed: Vec<(String, String)>,
+    /// The part was written before [`crate::BODY_RULES`] (no `bodyRules`): the older body naming rules apply (a disjoint
+    /// union keeps the tool's name, a cut names its first piece only); set by [`Brep::exec`].
+    pub legacy_bodies: bool,
 }
 
 /// Everything a [`Brep`] has accumulated, as cheaply shareable pieces: the
@@ -794,6 +804,7 @@ pub struct BrepSnap {
     pub surfs: std::rc::Rc<Vec<(String, ck_topo::body::Body)>>,
     pub sheet: std::rc::Rc<sheet_features::SheetState>,
     pub validated: Option<central_validate::Verdict>,
+    pub absorbed: std::rc::Rc<Vec<(String, String)>>,
 }
 
 /// `a op b` under the feature's fuzzy value `fuzz` (0 = exact). With `auto`, a boolean that fails, comes out
@@ -890,6 +901,7 @@ impl Brep {
             surfs: share(prev.map(|p| &p.surfs), &self.surfs),
             sheet: share(prev.map(|p| &p.sheet), &self.sheet),
             validated: self.validated,
+            absorbed: share(prev.map(|p| &p.absorbed), &self.absorbed),
         }
     }
 
@@ -904,6 +916,7 @@ impl Brep {
         self.surfs = (*s.surfs).clone();
         self.sheet = (*s.sheet).clone();
         self.validated = s.validated;
+        self.absorbed = (*s.absorbed).clone();
         self.spans.clear();
     }
 
@@ -981,7 +994,15 @@ impl Brep {
                         }
                         if out.no_effect && op == BOp::Cut && warn_no_effect {
                             // pinned: body unchanged (original edge order)
-                            return Err(FeatureError::new(CUT_NO_EFFECT));
+                            let mut fe = FeatureError::new(CUT_NO_EFFECT);
+                            // a tool whose box enters the body's by no more than a few tolerances only grazes it (solidcore #1382: a
+                            // plane 5e-7 below the pole of a unit sphere): say that, not that it misses
+                            if let Some(depth) = graze_depth(b, tool, tol) {
+                                fe = fe
+                                    .with("detail", Json::Str(format!("the tool only grazes the body: it reaches {depth:.2e} mm into it, within the geometric tolerance, so it removes nothing")))
+                                    .with("hint", Json::Str("move the tool deeper into the body (by more than the tolerance) to remove material, or leave the cut out".into()));
+                            }
+                            return Err(fe);
                         }
                         if !out.no_effect && op == BOp::Cut && warn_no_effect && cut_left_nothing(b, &out.body) {
                             // wrong but valid-looking: an empty body is not a result, keep the body as it was
@@ -1244,7 +1265,7 @@ impl Brep {
         let hint = |e: FeatureError, h: &str| e.with("field", Json::Str("endRef".into())).with("hint", Json::Str(h.into()));
         let targets: Vec<ck_topo::body::Body> = {
             let body = self.body.as_ref().ok_or_else(|| FeatureError::new(crate::regen::codes::MISSING_REFERENCE))?;
-            let lumps = bodies::lumps_named(Some(body), &tb.name).map_err(|e| hint(e, &format!("no body is named {}; pick the end again", tb.name)))?;
+            let lumps = bodies::lumps_named_or_absorbed(Some(body), &self.absorbed, &tb.name).map_err(|e| hint(e, &format!("no body is named {}; pick the end again", tb.name)))?;
             lumps.into_iter().map(|l| ck_ops::interference::extract_lump(body, l)).collect()
         };
         let missed = || hint(FeatureError::new(extrude_object::END_REF_MISSED).with("name", Json::Str(tb.name.clone())), "the extrusion never meets that body; flip the direction, or move the profile under the body");
@@ -1327,14 +1348,13 @@ impl Brep {
         false
     }
 
-    /// The faces (one per lump) a `target` selects. One selection (`{body}`, `{face}` or a face name) is exactly one lump (a body name
-    /// held by several lumps is `ambiguousBody`); a list selects each entry and a body name there stands for every lump of that name.
+    /// The faces (one per lump) a `target` selects. A `{face}` or a face name selects the lump holding it, a `{body}` every lump with
+    /// that name (a body is the set of lumps that carry its name); a list selects each entry.
     /// An unknown body name is `missingReference {name, nearest, bodies}`: `bodies` lists the names the part has.
     fn target_faces(&self, t: &Json) -> Result<Vec<String>, crate::regen::FeatureError> {
         use crate::regen::FeatureError;
         let missing = || FeatureError::new(crate::regen::codes::MISSING_REFERENCE);
         let body = self.body.as_ref().ok_or_else(|| crate::messages::no_body())?;
-        let many = matches!(t, Json::Arr(_));
         let list = match t {
             Json::Arr(a) if a.is_empty() => return Err(FeatureError::new(crate::regen::codes::INVALID_VALUE).with("detail", Json::Str("target lists at least one body".into()))),
             Json::Arr(a) => a.as_slice(),
@@ -1347,7 +1367,7 @@ impl Brep {
                 continue;
             }
             let Some(name) = t.get_str("body") else { return Err(missing()) };
-            let lumps = bodies::lumps_named(Some(body), name).map_err(|e| {
+            let lumps = bodies::lumps_named_or_absorbed(Some(body), &self.absorbed, name).map_err(|e| {
                 let every: Vec<Json> = body.lump_ids().filter_map(|l| body.lump(l).name.clone()).fold(vec![], |mut v, n| {
                     if !v.contains(&n) {
                         v.push(n);
@@ -1356,9 +1376,6 @@ impl Brep {
                 }).into_iter().map(Json::Str).collect();
                 e.with("bodies", Json::Arr(every)).with("hint", Json::Str("target names bodies made with newBody (or a body name); the bodies the part has are listed in bodies".into()))
             })?;
-            if lumps.len() > 1 && !many {
-                return Err(bodies::ambiguous(body, name, &lumps));
-            }
             for l in lumps {
                 if let Some(&f) = ck_topo::mass::lump_faces(body, l).first() {
                     out.push(body.face_id_str(f));
@@ -1571,6 +1588,17 @@ pub const EDGE_SAG: f64 = 3.74e-4;
 
 /// Bounds of vertices, edges and a uv grid over each face's pcurve box
 /// (ck-topo's `bbox` only sees edges, which misses e.g. a revolved sphere).
+/// How far the box of `tool` enters the box of `body` along the axis where they overlap least, when that is positive and no more
+/// than 10 tolerances (at least 1e-9 of the body's size); `None` for a tool that is clear of the body's box or goes deeper.
+fn graze_depth(body: &ck_topo::body::Body, tool: &ck_topo::body::Body, tol: f64) -> Option<f64> {
+    let ((blo, bhi), (tlo, thi)) = (body_box(body), body_box(tool));
+    let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) - a0.max(b0);
+    let o = [overlap(blo.x, bhi.x, tlo.x, thi.x), overlap(blo.y, bhi.y, tlo.y, thi.y), overlap(blo.z, bhi.z, tlo.z, thi.z)];
+    let least = o.iter().cloned().fold(f64::INFINITY, f64::min);
+    let limit = 10.0 * tol.max(1e-9 * (bhi - blo).len());
+    (least > 0.0 && least <= limit).then_some(least)
+}
+
 pub fn body_box(b: &ck_topo::body::Body) -> (ck_core::linalg::Vec3, ck_core::linalg::Vec3) {
     use ck_core::linalg::Vec3;
     use ck_geom::Vec2;
@@ -1801,8 +1829,9 @@ impl crate::regen::FeatureExec for Brep {
         };
         self.fuzz_used = None;
         self.perturb_used = None;
+        self.legacy_bodies = state.part.legacy_bodies();
         let prior = self.body.as_ref().map(bodies::named).unwrap_or_default();
-        let central = self.central_before(state.validate);
+        let central = self.central_before(state.validate, f);
         let r = self.exec_feature(state, f);
         if r.is_ok() {
             self.keep_body_names(f, &prior);
@@ -1859,11 +1888,12 @@ impl Brep {
                 bodies::stamp_origin(b, &f.id, &name);
             }
         }
-        // a joining union names every lump of its result itself (and consumed tools must not get their names back by origin)
-        if matches!(f.type_name.as_str(), "combine" | "bodyBoolean") && combine::parse(&f.raw).is_ok_and(|s| s.op == combine::CombineOp::Union && s.join_disjoint) {
+        // a joining union (the default) names every lump of its result itself (and consumed tools must not get their names
+        // back by origin)
+        if matches!(f.type_name.as_str(), "combine" | "bodyBoolean") && combine::parse_with(&f.raw, self.legacy_bodies).is_ok_and(|s| s.op == combine::CombineOp::Union && s.join_disjoint) {
             return;
         }
-        bodies::restore(b, prior);
+        bodies::restore(b, prior, !self.legacy_bodies);
     }
 
     fn exec_feature(&mut self, state: &mut crate::regen::RegenState, f: &crate::Feature) -> Result<(), crate::regen::FeatureError> {

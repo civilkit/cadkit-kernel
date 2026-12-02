@@ -1,0 +1,284 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "bodyRules": 2,
+ "name": "two-eyes-and-a-leg",
+ "features": [
+  {
+   "type": "plane",
+   "id": "F1",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "front"
+   },
+   "offset": -110,
+   "visible": false
+  },
+  {
+   "type": "sketch",
+   "id": "F2",
+   "name": "eye front sketch",
+   "plane": {
+    "kind": "feature",
+    "id": "F1"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": -330,
+     "y": 380
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "circle",
+     "c": "p1",
+     "r": 26
+    }
+   ],
+   "constraints": [],
+   "visible": false
+  },
+  {
+   "type": "extrude",
+   "id": "F3",
+   "op": "newBody",
+   "sketch": "F2",
+   "end": "blind",
+   "depth": 40,
+   "name": "eye front",
+   "flip": true,
+   "body": "arm"
+  },
+  {
+   "type": "plane",
+   "id": "F4",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "front"
+   },
+   "offset": 150,
+   "visible": false
+  },
+  {
+   "type": "sketch",
+   "id": "F5",
+   "name": "eye rear sketch",
+   "plane": {
+    "kind": "feature",
+    "id": "F4"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": -330,
+     "y": 380
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "circle",
+     "c": "p1",
+     "r": 26
+    }
+   ],
+   "constraints": [],
+   "visible": false
+  },
+  {
+   "type": "extrude",
+   "id": "F6",
+   "op": "newBody",
+   "sketch": "F5",
+   "end": "blind",
+   "depth": 40,
+   "name": "eye rear",
+   "flip": true,
+   "body": "__tool6"
+  },
+  {
+   "type": "combine",
+   "id": "F7",
+   "name": "eye rear",
+   "op": "union",
+   "target": {
+    "body": "arm"
+   },
+   "tools": [
+    {
+     "body": "__tool6"
+    }
+   ],
+   "keepTools": false
+  },
+  {
+   "type": "plane",
+   "id": "F8",
+   "mode": "frame",
+   "origin": [
+    -330.4787,
+    369.0126,
+    -129.7817
+   ],
+   "xDir": [
+    -0.908794306,
+    0.047799701,
+    0.414497403
+   ],
+   "yDir": [
+    0.414971823,
+    1.907e-06,
+    0.909834263
+   ],
+   "visible": false
+  },
+  {
+   "type": "sketch",
+   "id": "F9",
+   "name": "leg sketch",
+   "plane": {
+    "kind": "feature",
+    "id": "F8"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 0,
+     "y": -14
+    },
+    {
+     "id": "p2",
+     "x": 313.608,
+     "y": -15
+    },
+    {
+     "id": "p3",
+     "x": 313.608,
+     "y": 15
+    },
+    {
+     "id": "p4",
+     "x": 0,
+     "y": 14
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "line",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "id": "e2",
+     "type": "line",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "id": "e3",
+     "type": "line",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "id": "e4",
+     "type": "line",
+     "p1": "p4",
+     "p2": "p1"
+    }
+   ],
+   "constraints": [],
+   "visible": false
+  },
+  {
+   "type": "extrude",
+   "id": "F10",
+   "op": "newBody",
+   "sketch": "F9",
+   "end": "blind",
+   "depth": 22,
+   "name": "leg",
+   "body": "__tool10"
+  },
+  {
+   "type": "combine",
+   "id": "F11",
+   "name": "leg",
+   "op": "union",
+   "target": {
+    "body": "arm"
+   },
+   "tools": [
+    {
+     "body": "__tool10"
+    }
+   ],
+   "keepTools": false
+  }
+ ],
+ "seq": 1,
+ "variables": [
+  {
+   "name": "d1282",
+   "expr": "10"
+  },
+  {
+   "name": "d1283",
+   "expr": "5"
+  },
+  {
+   "name": "d1285",
+   "expr": "10"
+  },
+  {
+   "name": "d1286",
+   "expr": "5"
+  },
+  {
+   "name": "d1288",
+   "expr": "9"
+  },
+  {
+   "name": "d1289",
+   "expr": "4"
+  },
+  {
+   "name": "d1302",
+   "expr": "9"
+  },
+  {
+   "name": "d1303",
+   "expr": "4"
+  }
+ ],
+ "appearance": {
+  "F3": {
+   "color": "#3b3f45",
+   "metallic": 0.6,
+   "roughness": 0.45
+  }
+ }
+}

@@ -683,11 +683,41 @@ impl Tree {
             loops.push(vec![]);
         }
         loops.extend(cut_holes);
+        // a window with a bend rooted on its edge (a tab cut free inside it and bent out): in the flat the tab and its zone lie
+        // inside the window, as a piece of their own after the merge. The hole is the window less that piece (the slot round
+        // the tab), and the piece is no loop of its own
+        let mut window_holes: Vec<Vec<P>> = vec![];
         for p in &self.panels {
             for h in &p.holes {
-                loops.push(h.clone());
+                let mut hole: Vec<Vec<P>> = vec![h.clone()];
+                let mut cut = false;
+                let mut j = 1;
+                while j < loops.len() {
+                    let lp = &loops[j];
+                    let within = lp.len() >= 3 && lp.iter().all(|q| inside(h, *q, 1e-7)) && area(lp).abs() < area(h).abs() - 1e-9;
+                    if !within {
+                        j += 1;
+                        continue;
+                    }
+                    let piece = loops.remove(j);
+                    cut = true;
+                    hole = hole
+                        .iter()
+                        .flat_map(|g| {
+                            let gp: Poly = ccw(g.iter().map(|q| (*q, String::new())).collect());
+                            subtract(&gp, &piece, "").0.into_iter().map(|o| pts_of(&o))
+                        })
+                        .collect();
+                }
+                window_holes.extend(hole.into_iter().map(|mut g| {
+                    if cut && area(&g) > 0.0 {
+                        g.reverse();
+                    }
+                    g
+                }));
             }
         }
+        loops.extend(window_holes);
         let mut bends = vec![];
         let mut zones = vec![];
         for (k, b) in self.bends.iter().enumerate() {

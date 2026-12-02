@@ -59,14 +59,16 @@ fn comp(p: Vec3, i: usize) -> f64 {
     [p.x, p.y, p.z][i]
 }
 
-/// Widen `lo`/`hi` to the extent of every curved face's interior.
-pub fn widen_by_faces(b: &Body, lo: &mut Vec3, hi: &mut Vec3) {
+/// Widen `lo`/`hi` to the extent of every curved face's interior. Returns `complete`: false when the work budget ran out
+/// first, so the box may be smaller than the body (a bound only from below).
+pub fn widen_by_faces(b: &Body, lo: &mut Vec3, hi: &mut Vec3) -> bool {
+    let mut complete = true;
     for f in b.face_ids() {
-        // work budget: once the feature / regen time is spent the box keeps what the faces so far gave (a face
-        // that was not reached can only make it smaller, never wrong), so a body with very many free-form faces
-        // cannot hold the caller for longer than the budget
+        // work budget: once the feature / regen time is spent the box keeps what the faces so far gave, so a body
+        // with very many free-form faces cannot hold the caller for longer than the budget. A face not reached can
+        // make the box too small, so the caller is told (`complete` false)
         if ck_core::budget::expired() {
-            return;
+            return false;
         }
         if !curved(&b.face(f).surface) {
             continue;
@@ -76,11 +78,14 @@ pub fn widen_by_faces(b: &Body, lo: &mut Vec3, hi: &mut Vec3) {
                 continue;
             }
         }
-        widen_by_face(b, f, lo, hi);
+        complete &= widen_by_face(b, f, lo, hi);
     }
+    complete
 }
 
-fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) {
+/// False when the budget stopped the sampling or the uphill search of this face.
+fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) -> bool {
+    let mut complete = true;
     let face = b.face(f);
     let s = &face.surface;
     let loops = face_loops_uv(b, f);
@@ -99,7 +104,7 @@ fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) {
         z = Vec2::new(du1, dv1);
     }
     if ![a.x, a.y, z.x, z.y].iter().all(|v| v.is_finite()) || z.x <= a.x || z.y <= a.y {
-        return;
+        return true;
     }
     let inside = |uv: Vec2| whole || in_face_loops_seam(b, f, uv, &loops, seam);
     let at = |i: usize, n: usize, lo: f64, hi: f64| lo + (hi - lo) * i as f64 / n as f64;
@@ -112,6 +117,7 @@ fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) {
     let mut fhi = -flo;
     for i in 0..=GRID {
         if ck_core::budget::poll() {
+            complete = false;
             break;
         }
         for j in 0..=GRID {
@@ -130,7 +136,7 @@ fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) {
         }
     }
     if !flo.x.is_finite() {
-        return;
+        return complete;
     }
     let diag = (fhi - flo).len().max(1e-9);
     for (k, d) in DIRS.iter().enumerate() {
@@ -147,6 +153,7 @@ fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) {
         let mut iters = 0;
         while (su > tu || sv > tv) && iters < 200 {
             if ck_core::budget::poll() {
+                complete = false;
                 break;
             }
             iters += 1;
@@ -172,6 +179,7 @@ fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) {
     }
     *lo = lo.min(flo);
     *hi = hi.max(fhi);
+    complete
 }
 
 #[cfg(test)]

@@ -1,0 +1,7 @@
+{"format":"ck-part","version":1,"name":"plate-slanted-side-rolled-wall-fillet","features":[
+{"type":"sketch","id":"S1","name":"leg","plane":{"kind":"std","id":"front"},"points":[{"id":"p1","x":-30,"y":-30},{"id":"p2","x":30,"y":-30},{"id":"p3","x":30,"y":0},{"id":"p4","x":0,"y":0},{"id":"p5","x":-30,"y":-10}],"entities":[{"id":"e1","type":"line","p1":"p1","p2":"p2"},{"id":"e2","type":"line","p1":"p2","p2":"p3"},{"id":"e3","type":"line","p1":"p3","p2":"p4"},{"id":"e4","type":"line","p1":"p4","p2":"p5"},{"id":"e5","type":"line","p1":"p5","p2":"p1"}],"constraints":[]},
+{"type":"extrude","id":"E2","op":"add","sketch":"S1","end":"blind","depth":3},
+{"type":"sketch","id":"S3","name":"wall","plane":{"kind":"std","id":"yz"},"points":[{"id":"c","x":0,"y":13},{"id":"o0","x":0,"y":0},{"id":"i0","x":0,"y":3},{"id":"i1","x":10,"y":13},{"id":"o1","x":13,"y":13}],"entities":[{"id":"e1","type":"line","p1":"o0","p2":"i0"},{"id":"e2","type":"arc","c":"c","p1":"i0","p2":"i1"},{"id":"e3","type":"line","p1":"i1","p2":"o1"},{"id":"e4","type":"arc","c":"c","p1":"o0","p2":"o1"}],"constraints":[]},
+{"type":"extrude","id":"E4","op":"add","sketch":"S3","end":"blind","depth":30},
+{"type":"fillet","id":"B1","radius":5,"edges":[{"faces":["E4.C0","E2.S.e4"],"at":[0,0,1.5]}]}
+]}

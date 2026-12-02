@@ -395,3 +395,55 @@ fn connector_mate_error_cases() {
     assert_eq!(res3.errors.len(), 1);
     assert_eq!(res3.errors[0].error.code, regen::codes::MISSING_REFERENCE);
 }
+
+// ------------------------------------------------------------------------------ driving connector joints
+
+fn joint_pair(kind: &str, extra: &str) -> (Brep, ck_topo::body::Body) {
+    let part = box_part_with_connector(20.0, 20.0, 10.0, r#"{"type":"connector","id":"C1","name":"Top","anchor":{"kind":"face","id":"F2.C1"}}"#);
+    let feats = vec![
+        format!(r#"{{"type":"insertPart","id":"I1","name":"A","part":{part},"fixed":true}}"#),
+        format!(r#"{{"type":"insertPart","id":"I2","name":"B","part":{part},"dx":15,"dy":30,"dz":12}}"#),
+        format!(r#"{{"type":"mate","id":"M1","kind":"{kind}","a":{{"kind":"connector","id":"C1","component":"I1"}},"b":{{"kind":"connector","id":"C1","component":"I2"}}{extra}}}"#),
+    ];
+    let (res, brep, _) = assembly_run(&feats);
+    assert!(res.errors.is_empty(), "{:?}", res.errors);
+    let body = brep.body.clone().unwrap();
+    (brep, body)
+}
+fn conn_of(p: &ck_model::features::motion::Pose, brep: &Brep, comp: &str) -> Frame {
+    let c = brep.asm.components.iter().find(|c| c.id == comp).unwrap();
+    let (_, _, local) = c.connectors.iter().find(|x| x.0 == "C1").unwrap();
+    p.places.iter().find(|(id, _)| id == comp).unwrap().1.frame(local)
+}
+
+#[test]
+fn a_connector_revolute_and_slider_are_drivers() {
+    use ck_model::features::motion;
+    let (brep, body) = joint_pair("revolute", "");
+    let degs = [30.0, -45.0, 200.0, 0.0];
+    let poses: Vec<Vec<(String, f64)>> = degs.iter().map(|d| vec![("M1".to_string(), *d)]).collect();
+    let ps = motion::solve_poses(&body, &brep.asm, &poses).unwrap();
+    for (d, p) in degs.iter().zip(&ps) {
+        assert!(p.error.is_none(), "{d}: {:?}", p.error);
+        let (f1, f2) = (conn_of(p, &brep, "I1"), conn_of(p, &brep, "I2"));
+        assert_vec_near(f2.o, f1.o, 1e-6, "revolute origin");
+        let ang = f1.z.dot(f1.x.cross(f2.x)).atan2(f1.x.dot(f2.x)).to_degrees();
+        let diff = (ang - d + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(diff.abs() < 1e-6, "driven {d}: frames at {ang}");
+    }
+    let (brep, body) = joint_pair("slider", r#","min":0,"max":25"#);
+    let mm = [5.0, 20.0, 25.0, 0.0];
+    let poses: Vec<Vec<(String, f64)>> = mm.iter().map(|d| vec![("M1".to_string(), *d)]).collect();
+    let ps = motion::solve_poses(&body, &brep.asm, &poses).unwrap();
+    for (d, p) in mm.iter().zip(&ps) {
+        assert!(p.error.is_none(), "{d}: {:?}", p.error);
+        let (f1, f2) = (conn_of(p, &brep, "I1"), conn_of(p, &brep, "I2"));
+        assert!(((f2.o - f1.o).dot(f1.z) - d).abs() < 1e-6, "driven {d}");
+    }
+    // beyond the range: refused; a sweep stops at the bound
+    let ps = motion::solve_poses(&body, &brep.asm, &[vec![("M1".to_string(), 40.0)]]).unwrap();
+    assert_eq!(ps[0].error.as_ref().map(|e| e.0.as_str()), Some("outOfRange"));
+    let s = motion::sweep(&body, &brep.asm, "M1", 0.0, 60.0, &motion::SweepOpts { tol: 0.005, contact: motion::ContactOpts::off(), ..motion::SweepOpts::default() }).unwrap();
+    assert!(matches!(&s.stop, motion::StopReason::Limit(h) if h.mate == "M1" && h.bound == "max"), "{:?}", s.stop);
+    assert!((s.reached - 25.0).abs() < 0.01, "{}", s.reached);
+}

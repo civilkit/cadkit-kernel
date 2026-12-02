@@ -806,12 +806,35 @@ pub fn settle_vertices(out: &mut Body, tol: f64) {
     }
 }
 
+/// The re-fit deviation (mm) past which [`snap_edge_ends`] tries the shifted curve.
+const SHIFT_OVER: f64 = 2.5e-3;
+
+/// `curve` (a polynomial B-spline) plus the correction `a (1 - s) + b s`, `s` running linearly from 0 at `t0` to 1 at `t1`:
+/// a linear function of the parameter is exact in the spline's own basis (each control point moved by its value at the
+/// point's Greville abscissa), so the new curve passes through the shifted ends and keeps the old curve's shape.
+fn shifted_ends(curve: &Curve3, t0: f64, t1: f64, a: Vec3, b: Vec3) -> Option<ck_geom::nurbs::bspline::BSplineCurve> {
+    let Curve3::BSpline(c) = curve else { return None };
+    if c.degree < 1 || c.weights.as_ref().is_some_and(|w| w.iter().any(|&x| (x - 1.0).abs() > 1e-12)) || !((t1 - t0).abs() > 0.0) {
+        return None;
+    }
+    let mut n = c.clone();
+    for (i, p) in n.ctrl.iter_mut().enumerate() {
+        let g = c.knots[i + 1..=i + c.degree].iter().sum::<f64>() / c.degree as f64;
+        let s = (g - t0) / (t1 - t0);
+        *p = *p + a * (1.0 - s) + b * s;
+    }
+    Some(n)
+}
+
 /// After the endpoint welds/snaps, an edge's end vertex can sit off its
 /// curve (a fitted SSI curve stops short of the face boundary; a weld moved
 /// a shared vertex). Re-fit such an edge so it passes through both vertices:
 /// lines are rebuilt exactly, other curves become a cubic interpolant of the
 /// old curve's samples with the end samples replaced by the vertices (and the
-/// samples nearer than the gap to an end dropped, so no kink forms).
+/// samples nearer than the gap to an end dropped, so no kink forms); a
+/// polynomial spline that this re-fit leaves more than 2.5e-3 off its faces (a
+/// 120 mm loft rim through 32 points: 7e-3) is instead the old curve shifted
+/// onto the vertices (`shifted_ends`), when that is ten times closer.
 pub fn snap_edge_ends(out: &mut Body, tol: f64) {
     let eps = tol.max(1e-7);
     for e in out.edge_ids().collect::<Vec<_>>() {
@@ -830,10 +853,7 @@ pub fn snap_edge_ends(out: &mut Body, tol: f64) {
         if d0.max(d1) > 0.5 * len.max(1e-9) {
             continue;
         }
-        let new_curve = if let Curve3::Line { .. } = ed.curve {
-            let d = (p1 - p0) * (1.0 / len.max(1e-300));
-            Some((Curve3::Line { o: p0, d }, 0.0, len))
-        } else {
+        let resampled = || {
             let n = 32usize;
             let mut pts = vec![p0];
             for i in 1..n {
@@ -843,23 +863,53 @@ pub fn snap_edge_ends(out: &mut Body, tol: f64) {
                 }
             }
             pts.push(p1);
-            ck_geom::fit::interpolate(&pts, 3.min(pts.len() - 1), ck_geom::fit::Param::ChordLength)
-                .ok()
-                .map(|c| {
-                    let (a, b) = (c.knots[0], c.knots[c.knots.len() - 1]);
-                    (Curve3::BSpline(c), a, b)
-                })
+            ck_geom::fit::interpolate(&pts, 3.min(pts.len() - 1), ck_geom::fit::Param::ChordLength).ok().map(|c| {
+                let (a, b) = (c.knots[0], c.knots[c.knots.len() - 1]);
+                (Curve3::BSpline(c), a, b)
+            })
         };
-        if let Some((curve, t0, t1)) = new_curve {
-            if std::env::var("TRIM_DEBUG").is_ok() {
-                eprintln!("  snap edge {e:?}: ends were {d0:.4}/{d1:.4} off");
-            }
+        let set = |out: &mut Body, (curve, t0, t1): (Curve3, f64, f64)| {
             let em = out.edge_mut(e);
             em.curve = curve;
             em.t0 = t0;
             em.t1 = t1;
             for c in out.edge(e).coedges.clone() {
                 out.coedge_mut(c).pcurve = None;
+            }
+        };
+        if std::env::var("TRIM_DEBUG").is_ok() {
+            eprintln!("  snap edge {e:?}: ends were {d0:.4}/{d1:.4} off");
+        }
+        if let Curve3::Line { .. } = ed.curve {
+            let d = (p1 - p0) * (1.0 / len.max(1e-300));
+            set(out, (Curve3::Line { o: p0, d }, 0.0, len));
+            continue;
+        }
+        // a polynomial spline can instead keep its shape, moved by the end gaps blended linearly along the edge: the
+        // resampling put a 120 mm loft rim through 32 points and left it 7e-3 off the loft, while a large gap on a short
+        // edge moves the middle of a shifted curve off its faces. The one that stays closer to the faces is kept.
+        match resampled() {
+            Some(fi) => {
+                set(out, fi);
+                // (only when the re-fit leaves the edge farther off its faces than a blend's weld accuracy: elsewhere the
+                // re-fit stays, as the round's tangency along its contact curves was tuned with it)
+                let dev_fi = ck_check::face_deviation(out, e, 16);
+                if dev_fi > SHIFT_OVER {
+                    if let Some(c) = shifted_ends(&ed.curve, ed.t0, ed.t1, p0 - c0, p1 - c1) {
+                        let fi = (out.edge(e).curve.clone(), out.edge(e).t0, out.edge(e).t1);
+                        set(out, (Curve3::BSpline(c), ed.t0, ed.t1));
+                        // (a clear win only: a shift that is merely closer moved a fillet's contact enough to break its
+                        // tangency on a cylinder wall meeting a cone)
+                        if ck_check::face_deviation(out, e, 16) >= 0.1 * dev_fi {
+                            set(out, fi);
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(c) = shifted_ends(&ed.curve, ed.t0, ed.t1, p0 - c0, p1 - c1) {
+                    set(out, (Curve3::BSpline(c), ed.t0, ed.t1));
+                }
             }
         }
     }

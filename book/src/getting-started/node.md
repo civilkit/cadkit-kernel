@@ -4,7 +4,7 @@ This chapter loads the wasm module from Node, sends messages through its five ex
 
 ## The module's interface
 
-The module exports its memory and five functions, and imports three functions from the module `env`.
+The module exports its memory and five functions, and imports four functions from the module `env`.
 
 | Export | Signature | Use |
 |---|---|---|
@@ -19,6 +19,9 @@ The module exports its memory and five functions, and imports three functions fr
 | `ck_now` | `() -> f64` | monotonic milliseconds, for example `performance.now()`. Used for the `ms` field of replies and for timing budgets. |
 | `ck_unix_ms` | `() -> f64` | wall-clock milliseconds, for example `Date.now()`. Used for time stamps in exported files. |
 | `ck_panic` | `(ptr, len) -> ()` | receives the panic text in memory just before the module traps |
+| `ck_host` | `(kind, ptr, len) -> i32` | an event from inside a running request; kind 1 is regen progress, a JSON object such as `{"i":1234,"n":2828,"reused":800,"id":"f1234","name":"Fillet 12","type":"fillet","ms":251300,"phase":"regen"}` at `ptr`/`len` (copy it out during the call). Return 0. |
+
+Every import must be present when the module is instantiated, or it fails with a `LinkError`. A host that fills each function import it does not know with `() => 0` (listed by `WebAssembly.Module.imports(module)`) keeps working when a later kernel adds one.
 
 The sequence for one call is always the same:
 
@@ -61,6 +64,7 @@ export class Kernel {
       ck_panic: (ptr, len) => {          // called with the panic text just before the module traps
         this.#panic = new TextDecoder().decode(new Uint8Array(this.#x.memory.buffer, ptr, len));
       },
+      ck_host: (kind, ptr, len) => 0,    // events during a call (kind 1: regen progress JSON); 0 = carry on
     };
     this.#x = new WebAssembly.Instance(this.#module, { env }).exports;
   }

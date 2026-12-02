@@ -233,6 +233,26 @@ fn cases() -> Vec<Case> {
     add("circle boss/box base: junction r12 (boss 10 mm tall)", cb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Ok(Analytic), "");
     add("spline boss/box base: junction r12 (boss 10 mm tall)", spb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Refused("blendTooLarge", SplineRim), "the spline builder refuses a size above the wall height, with the size that fits (a circle boss at r12 builds on the analytic path: the two builders differ here)");
     add("spline boss/box base: boss rim r12 (boss 10 mm tall)", spb.clone(), ("E2.C1", "E2.S"), 12.0, Expect::Refused("blendTooLarge", SplineRim), "the round would be taller than the 10 mm wall: refused with the size that fits");
+    // path disagreement survey (a round the other builders take where the spline rim builder refuses, or the reverse): pinned so
+    // that a change on either side shows by name. The circle and ellipse bosses build at every size below, past the wall height too
+    add("ellipse boss/box base: junction r3", eb.clone(), ("E1.C1", "E2.S"), 3.0, Expect::Ok(Freeform), "");
+    add("ellipse boss/box base: junction r12 (boss 10 mm tall)", eb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Ok(Freeform), "");
+    add("circle boss/box base: boss rim r12 (boss 10 mm tall)", cb.clone(), ("E2.C1", "E2.S"), 12.0, Expect::Ok(Analytic), "");
+    add("rounded-rect boss/box base: junction r12 (boss 10 mm tall)", rb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Ok(Analytic), "");
+    add("rounded-rect boss/box base: boss rim r12 (boss 10 mm tall)", rb.clone(), ("E2.C1", "E2.S"), 12.0, Expect::Refused("blendOverflow", Analytic), "the round is taller than the wall and wider than the boss: the analytic builder refuses it");
+    add("spline boss/box base: boss rim r5", spb.clone(), ("E2.C1", "E2.S"), 5.0, Expect::Ok(SplineRim), "");
+    // (the spline boss on the box base sits 2 mm from the base edge: a junction round of 3 mm or more runs off the base top, so
+    // the spline rim refuses it, as the matrix row at r3 on the spline base does; the circle boss has a wide margin, so no disagreement)
+    add("spline boss/box base: junction r3 (wider than the 2 mm margin)", spb.clone(), ("E1.C1", "E2.S"), 3.0, Expect::Refused("blendFailed", SplineRim), "the round runs off the base top (the boss is 2 mm from the base edge); the free-form builder cannot take the ring either (its chain is open at the wall seams)");
+    // a reflex corner in the outline (an L-shaped outline with a spline edge; FreeCAD issue 34509 has the same layout): the
+    // spline rim builder declines ("reflex corner"), and the free-form builder's result fails the validity gate
+    let l_outline = {
+        let pts = [("a", 0.0, 0.0), ("b", 60.0, 0.0), ("c", 60.0, 40.0), ("d", 35.0, 40.0), ("e", 35.0, 20.0), ("f", 0.0, 20.0), ("m1", 20.0, -6.0), ("m2", 40.0, -6.0)];
+        let p: Vec<String> = pts.iter().map(|(n, x, y)| format!(r#"{{"id":"{n}","x":{x},"y":{y}}}"#)).collect();
+        format!(r#"{{"type":"sketch","id":"S1","plane":{TOP},"constraints":[],"points":[{}],"entities":[{{"type":"spline","id":"e1","pts":["a","m1","m2","b"]}},{{"type":"line","id":"l2","p1":"b","p2":"c"}},{{"type":"line","id":"l3","p1":"c","p2":"d"}},{{"type":"line","id":"l4","p1":"d","p2":"e"}},{{"type":"line","id":"l5","p1":"e","p2":"f"}},{{"type":"line","id":"l6","p1":"f","p2":"a"}}]}}"#, p.join(","))
+    };
+    let lb = format!("{l_outline},{}", ext("E1", "S1", 20.0));
+    add("reflex corner (L outline with a spline edge): top rim r1", lb.clone(), ("E1.C1", "E1.S"), 1.0, Expect::Refused("blendResultInvalid", Freeform), "the reflex corner (spline_rim declines it) is not built by the general path either: the two rim strips overlap at the corner; flips when the reflex corner is built (docs/blend-reflex-spline-ring.md)");
     v.push(Case { name: "spline boss/spline base: junction chamfer 1", feats: sps.clone(), ring: ("E1.C1", "E2.S"), size: 1.0, chamfer: true, expect: Expect::Ok(SplineRim), why: "" });
     v
 }

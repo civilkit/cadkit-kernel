@@ -26,7 +26,7 @@ shorthand object `{volume: 1000, faces: 7, edges: {min: 10}}`.
 | `innerLoops` | inner loops over all faces | |
 | `valid` | validator issue count must be 0 | `tol` for the validator |
 
-Reply: `{ok, passed, failed, results:[{index, id?, kind, pass, measured, expected, detail}], measured:{...all}}`.
+Reply: `{ok, passed, failed, results:[{index, id?, kind, pass, measured, expected, detail}], measured:{...all}}`. `measured.boundsPartial: true` appears only when the exact box ran out of work budget and may be too small.
 An unusable expectation (unknown kind, missing value) fails with an explanatory `detail`.
 
 Optional `measured:false`: when every expectation is `{kind:"valid"}` (or `expect` is empty), `check` skips the

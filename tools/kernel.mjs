@@ -1,11 +1,12 @@
 // Minimal host for a kernel wasm (original or rebuilt), mirroring
-// kernelworker.js: env imports ck_now / ck_unix_ms / ck_panic, re-instantiate
+// kernelworker.js: env imports ck_now / ck_unix_ms / ck_panic / ck_host, re-instantiate
 // after a trap.
 export class Kernel {
   constructor(mod, { now = () => 0, unixMs = () => 0 } = {}) {
     this.mod = mod;
     this.env = {
       ck_now: now, ck_unix_ms: unixMs,
+      ck_host: () => 0,   // events from a running request (kind 1: progress); 0 = carry on
       ck_panic: (p, l) => { this.panic = new TextDecoder().decode(new Uint8Array(this.x.memory.buffer, p, l)); },
     };
     this.boot();

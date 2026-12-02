@@ -32,6 +32,9 @@ pub const SCALE: f64 = 1000.0;
 /// body).
 pub const MAX_APPROX_MM: f64 = 0.05;
 
+/// The most a fit through an intersection curve's chart may stay from its supports on the strength of the chart's chordal error.
+const CHORD_CAP_MM: f64 = 0.5;
+
 /// A carrier that is an approximation of the exact curve in the file.
 #[derive(Debug, Clone)]
 pub struct Approx {
@@ -67,6 +70,33 @@ pub struct PartRead {
     pub refused_surfaces: Vec<(i64, Surface, bool)>,
     /// The faces make a sheet body of the file (not a solid region): an open surface, whatever it encloses.
     pub sheet: bool,
+    /// The largest tolerance (mm) the file itself declares on the edges and vertices of this region's faces, read from
+    /// the file's own records (the IR) before the builder changes any tolerance: a tolerance the builder raises while
+    /// fitting curves (`tolerant_edges`, the chordal cap of an intersection curve) is not counted. 0 when the file
+    /// declares none.
+    pub declared_tol: f64,
+}
+
+/// How far (relative) a measured deviation may exceed a tolerance the file declares and still be that tolerance: the
+/// file's figure is exact only to its digits. The tolerance given to such an edge is at most the declared figure times
+/// `1 + DECLARED_DIGITS_SLACK`, so the rule that judges a part against its declared maximum allows the same slack.
+pub const DECLARED_DIGITS_SLACK: f64 = 1e-3;
+
+/// The largest tolerance (mm) the file declares on the edges, and on the vertices at their ends, of `faces`.
+fn declared_tol_of(ir: &Ir, faces: &[IrFace]) -> f64 {
+    let vertex_tol = |v: Option<usize>| v.and_then(|v| ir.vertices.get(v)).and_then(|v| v.tol).unwrap_or(0.0);
+    let mut m = 0.0f64;
+    for f in faces {
+        for l in &f.loops {
+            m = m.max(vertex_tol(l.vertex));
+            for fin in &l.fins {
+                if let Some(e) = ir.edges.get(fin.edge) {
+                    m = m.max(vertex_tol(e.start)).max(vertex_tol(e.end)).max(e.tol.unwrap_or(0.0));
+                }
+            }
+        }
+    }
+    if m.is_finite() { m * SCALE } else { 0.0 }
 }
 
 fn v3(a: V3) -> Vec3 {
@@ -115,14 +145,18 @@ struct Ce {
     pole_jump: bool,
     /// Explicit pcurve (synthesised periodic loops).
     pc: Option<Curve2>,
+    /// A seam along the profile of a surface of revolution, to or from a pole on the axis: its pcurve is the line of
+    /// constant angle where the loop arrives (leaves, for the `pole_jump` one), with the edge's parameter as the other
+    /// coordinate. (The angle of a point on the axis is not defined, so the line is not found by projecting the edge.)
+    meridian: bool,
 }
 
 impl Ce {
     fn new(edge: EdgeId, rev: bool) -> Ce {
-        Ce { edge, ir_edge: usize::MAX, rev, pole_jump: false, pc: None }
+        Ce { edge, ir_edge: usize::MAX, rev, pole_jump: false, pc: None, meridian: false }
     }
     fn jump(edge: EdgeId, rev: bool) -> Ce {
-        Ce { edge, ir_edge: usize::MAX, rev, pole_jump: true, pc: None }
+        Ce { edge, ir_edge: usize::MAX, rev, pole_jump: true, pc: None, meridian: false }
     }
 }
 
@@ -164,7 +198,7 @@ thread_local! {
 pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
     let _ = limits;
     PROJECT_MEMO.with(|m| m.borrow_mut().clear());
-    let mut splits: HashMap<usize, Vec<Vec3>> = HashMap::new();
+    let mut splits: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
     let mut last_err = None;
     for pass in 0..4 {
         // every IR keeps its own split table (edge indices are per IR)
@@ -201,7 +235,7 @@ pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
         }
         for (k, need) in need_all.into_iter().enumerate() {
             for (e, p) in need {
-                let v = splits.entry(k * 1_000_000_000 + e).or_default();
+                let v = splits.entry((k, e)).or_default();
                 if !v.iter().any(|q| q.dist(p) < 1e-6) {
                     v.push(p);
                 }
@@ -213,8 +247,26 @@ pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
     Err(last_err.unwrap_or_else(|| uerr("edge splitting for periodic faces did not converge")))
 }
 
-fn filter_splits(all: &HashMap<usize, Vec<Vec3>>, k: usize) -> HashMap<usize, Vec<Vec3>> {
-    all.iter().filter(|(e, _)| **e / 1_000_000_000 == k).map(|(e, v)| (*e % 1_000_000_000, v.clone())).collect()
+// (the key is a (body, edge) pair: a packed `body * 1e9 + edge` in a usize overflows on wasm32 from the sixth body on)
+fn filter_splits(all: &HashMap<(usize, usize), Vec<Vec3>>, k: usize) -> HashMap<usize, Vec<Vec3>> {
+    all.iter().filter(|((b, _), _)| *b == k).map(|((_, e), v)| (*e, v.clone())).collect()
+}
+
+#[cfg(test)]
+mod split_key_tests {
+    use super::*;
+    #[test]
+    fn splits_of_later_bodies_do_not_mix() {
+        let mut all: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
+        for k in [0usize, 5, 6, 76] {
+            all.insert((k, 3), vec![Vec3::new(k as f64, 0.0, 0.0)]);
+        }
+        for k in [0usize, 5, 6, 76] {
+            let m = filter_splits(&all, k);
+            assert_eq!(m.len(), 1);
+            assert_eq!(m[&3][0].x, k as f64);
+        }
+    }
 }
 
 fn bbox_of(pts: &[Vec3]) -> (Vec3, Vec3) {
@@ -242,12 +294,13 @@ impl<'a> B<'a> {
                 }
                 let lump = self.body.add_lump();
                 let mut shells: Vec<(ShellId, f64)> = vec![];
-                let mut part = PartRead { body: body.id, faces_total: 0, faces: vec![], face_xt: vec![], refused: vec![], refused_surfaces: vec![], sheet: body.kind == BodyKind::Sheet };
+                let mut part = PartRead { body: body.id, faces_total: 0, faces: vec![], face_xt: vec![], refused: vec![], refused_surfaces: vec![], sheet: body.kind == BodyKind::Sheet, declared_tol: 0.0 };
                 for sh in &reg.shells {
                     if sh.faces.is_empty() {
                         continue;
                     }
                     let s = self.body.add_shell(lump);
+                    part.declared_tol = part.declared_tol.max(declared_tol_of(ir, &sh.faces));
                     let mut all: Vec<Vec3> = vec![];
                     for f in &sh.faces {
                         part.faces_total += 1;
@@ -321,8 +374,10 @@ impl<'a> B<'a> {
                     lim = lim.min(on_curve(q));
                 }
             }
-            if dev > lim && dev <= t {
-                self.body.edges[e.idx()].tol = (dev * 1.5).min(t);
+            // the deviation measured here is a few nm above the file's own figure when the file's tolerance is
+            // exact to its digits: a deviation within 0.1% of the declared tolerance is the declared one
+            if dev > lim && dev <= t * (1.0 + DECLARED_DIGITS_SLACK) {
+                self.body.edges[e.idx()].tol = if dev <= t { (dev * 1.5).min(t) } else { (dev * 1.05).min(t * (1.0 + DECLARED_DIGITS_SLACK)) };
             }
         }
     }
@@ -419,130 +474,29 @@ impl<'a> B<'a> {
                 let b = self.curve_t(bi, Some((t1.min(*t2), t1.max(*t2))))?;
                 FwCurve { curve: b.curve.clone(), period: b.period, dir_inc: sense == (t2 > t1), closed_spline: b.closed_spline }
             }
-            IrCurve::Intersection { pts, surfaces, bounds, chordal } => {
-                let mut p: Vec<Vec3> = pts.iter().map(|q| pt(*q)).collect();
-                // chart points are put exactly on both supports and the fit is refined until it stays on them
-                let sups = match (surfaces[0], surfaces[1]) {
-                    (Some(a), Some(b)) => match (self.meeting_support(a), self.meeting_support(b)) {
-                        (Ok(sa), Ok(sb)) => Some([sa, sb]),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                // one support and the boundary of a blend on it: the curve is where the blend's cross-sections end on
-                // that support (the end of the blend's cross-section nearer the support, put onto the support)
-                let bound = match (*surfaces, *bounds) {
-                    ([Some(a), None], [None, Some((b, _))]) | ([None, Some(a)], [Some((b, _)), None]) => match (self.surface(a), self.surface(b)) {
-                        (Ok(sa), Ok(sb)) if matches!(&*sb, Surface::BSpline(_)) => Some((sa, sb)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let fine = |q: Vec3| 1e-6 * (1.0 + q.len());
-                let onto = |q: Vec3| -> Option<Vec3> {
-                    if let Some(sup) = &sups {
-                        // alternating projection settles slowly where the supports meet at a shallow angle (a blend run
-                        // out onto another): where it leaves the point off a support, Newton on the tangent planes
-                        let off_by = |c: Vec3| sup[0].distance(c).max(sup[1].distance(c));
-                        let a = Self::project_offsets(sup, [0.0, 0.0], q);
-                        if a.map_or(true, |c| off_by(c) > fine(c)) {
-                            if let Some(m) = Self::project_meet(sup, [0.0, 0.0], q) {
-                                if a.map_or(true, |c| off_by(m) < off_by(c)) {
-                                    return Some(m);
-                                }
-                            }
-                        }
-                        return a;
-                    }
-                    let (sa, sb) = bound.as_ref()?;
-                    let Surface::BSpline(bb) = &**sb else { return None };
-                    let (u, _) = bb.closest_param(q);
-                    // past the end of the blend's cross-sections the nearest one is not where the curve is
-                    let (u0, u1) = bb.domain().0;
-                    if u <= u0 + 1e-9 * (u1 - u0) || u >= u1 - 1e-9 * (u1 - u0) {
-                        return None;
-                    }
-                    let (v0, v1) = bb.domain().1;
-                    let (e0, e1) = (bb.eval(u, v0), bb.eval(u, v1));
-                    let e = if sa.distance(e0) <= sa.distance(e1) { e0 } else { e1 };
-                    Some(sa.closest_point(e).2)
-                };
-                let can = sups.is_some() || bound.is_some();
-                let mut bs = self.fit_points(&p)?;
-                // the fit is refined until it is on the supports to a tenth of what the validator accepts at model
-                // tolerance 1e-6 (10 * 1e-6 * (1 + |p|) mm): a curve that stays further off puts its edges off their faces
-                let strays = can && {
-                    let (a, b) = bs.domain();
-                    (0..48).any(|k| {
-                        let q = bs.eval(a + (b - a) * (k as f64 + 0.37) / 48.0);
-                        onto(q).map_or(false, |c| c.dist(q) > fine(q))
-                    })
-                };
-                if strays {
-                    // a chart point may be off the curve by the chart's chordal error
-                    let snap = 1e-2f64.max(1.5 * chordal * SCALE);
-                    for q in p.iter_mut() {
-                        if let Some(c) = onto(*q) {
-                            if c.dist(*q) < snap {
-                                *q = c;
-                            }
-                        }
-                    }
-                    p.dedup_by(|a, b| a.dist(*b) <= 1e-9);
-                    bs = self.fit_points(&p)?;
-                    for _ in 0..6 {
-                        if p.len() > 2000 {
-                            break;
-                        }
-                        let params = fit::params(&p, Param::ChordLength);
-                        let (d0, d1) = bs.domain();
-                        let mut ins: Vec<(usize, Vec3)> = vec![];
-                        for i in 0..p.len() - 1 {
-                            let m = bs.eval(d0 + (d1 - d0) * 0.5 * (params[i] + params[i + 1]));
-                            if let Some(q) = onto(m) {
-                                let e = q.dist(m);
-                                if e > 0.5 * fine(m) && e < 0.5 * p[i].dist(p[i + 1]) && q.dist(p[i]) > 1e-9 && q.dist(p[i + 1]) > 1e-9 {
-                                    ins.push((i, q));
-                                }
-                            }
-                        }
-                        if ins.is_empty() {
-                            break;
-                        }
-                        for (i, q) in ins.into_iter().rev() {
-                            p.insert(i + 1, q);
-                        }
-                        bs = self.fit_points(&p)?;
+            IrCurve::Intersection { surfaces, .. } => {
+                // a chart can run past the end of a bounded spline support (and a face's vertices with it, see
+                // [`Self::face`]): where the curve cannot be made on the supports as they are, they are taken continued
+                // past their domain as a blend's support is
+                let extendable = surfaces.iter().flatten().any(|&si| self.surface(si).map_or(false, |sf| extended_support(&sf).is_some()));
+                // the supports as they are and to the strict limit first, then continued, and only then with the fit allowed
+                // to stay its chart's chordal error from the supports
+                let mut r = self.intersection_curve(ci, false, false);
+                if r.is_err() && extendable {
+                    if let Ok(c) = self.intersection_curve(ci, true, false) {
+                        r = Ok(c);
                     }
                 }
-                let closed = Self::is_closed(&bs);
-                let curve = Curve::BSpline(bs);
-                // deviation from the support surfaces at 48 samples
-                let mut worst = 0.0f64;
-                let mut checked = 0;
-                let refined_bound = strays && bound.is_some();
-                for s in surfaces.iter().flatten().chain(bounds.iter().flatten().map(|b| &b.0).filter(|_| refined_bound)) {
-                    if let Ok(sf) = self.meeting_support(*s) {
-                        let (a, b) = curve.range();
-                        for k in 0..48 {
-                            let t = a + (b - a) * (k as f64 + 0.37) / 48.0;
-                            let q = curve.eval(t);
-                            let d = sf.distance(q);
-                            // the file's chart runs on past the end of a bounded patch (the intersection with the surface
-                            // continued): that stretch is not the support's, and the edges that use the curve stop inside it
-                            if d > MAX_APPROX_MM && Self::beyond_patch(&sf, q) {
-                                continue;
-                            }
-                            worst = worst.max(d);
+                if r.is_err() {
+                    if let Ok(c) = self.intersection_curve(ci, false, true) {
+                        r = Ok(c);
+                    } else if extendable {
+                        if let Ok(c) = self.intersection_curve(ci, true, true) {
+                            r = Ok(c);
                         }
-                        checked += 1;
                     }
                 }
-                if worst > MAX_APPROX_MM {
-                    return Err(gerr(format!("intersection curve #{}: the fit stays {worst:.3e} mm from its support surfaces", node.id)));
-                }
-                self.approx.push(Approx { what: format!("intersection curve #{} ({} chart points, {} support surfaces checked)", node.id, pts.len(), checked), max_err_mm: worst });
-                FwCurve { curve, period: None, dir_inc: true, closed_spline: closed }
+                r?
             }
             IrCurve::Sp { surface, uv } => {
                 let (Some(si), Some(uv)) = (surface, uv) else { return Err(gerr("SP-curve without surface or parameter curve")) };
@@ -565,14 +519,23 @@ impl<'a> B<'a> {
                 }
                 let n = (8 * uv.ctrl.len()).clamp(32, 400);
                 // the parameter curve is in the file's unit: lengths in (u, v) scale to mm, angles and spline parameters do not
-                let (su, sv) = match &*sf {
+                // (an offset surface is parameterised as its base: the unit follows the base, however deep)
+                let mut base_sf: &Surface = &sf;
+                while let Surface::Offset { base, .. } = base_sf {
+                    base_sf = base;
+                }
+                let (su, sv) = match base_sf {
                     Surface::Plane { .. } => (SCALE, SCALE),
                     Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Extrusion { .. } => (1.0, SCALE),
                     _ => (1.0, 1.0),
                 };
                 // a spun surface's parameters are (profile, angle about the file's axis): ours are (angle about the
                 // opposite axis, profile)
-                let spun = matches!(self.ir.surfaces[*si].geom, IrSurface::Spun { .. });
+                let mut base_si = *si;
+                while let IrSurface::Offset { base: Some(b), .. } = self.ir.surfaces[base_si].geom {
+                    base_si = b;
+                }
+                let spun = matches!(self.ir.surfaces[base_si].geom, IrSurface::Spun { .. });
                 let eval_t = |t: f64| {
                     let q = c2.eval(t);
                     if spun {
@@ -635,6 +598,139 @@ impl<'a> B<'a> {
         let rc = Rc::new(fc);
         self.curves.insert(key, rc.clone());
         Ok(rc)
+    }
+
+    /// The intersection curve `ci` fitted through its chart points and refined onto its supports (`ext`: the supports
+    /// continued past the domain of a bounded spline; `relaxed`: the fit may stay its chart's chordal error, to a cap, from
+    /// the supports).
+    fn intersection_curve(&mut self, ci: usize, ext: bool, relaxed: bool) -> R<FwCurve> {
+        let node = &self.ir.curves[ci];
+        let IrCurve::Intersection { pts, surfaces, bounds, chordal } = &node.geom else { return Err(gerr("not an intersection curve")) };
+        let mut p: Vec<Vec3> = pts.iter().map(|q| pt(*q)).collect();
+        // chart points are put exactly on both supports and the fit is refined until it stays on them
+        let sups = match (surfaces[0], surfaces[1]) {
+            (Some(a), Some(b)) => match (self.meeting_support(a, ext), self.meeting_support(b, ext)) {
+                (Ok(sa), Ok(sb)) => Some([sa, sb]),
+                _ => None,
+            },
+            _ => None,
+        };
+        // one support and the boundary of a blend on it: the curve is where the blend's cross-sections end on
+        // that support (the end of the blend's cross-section nearer the support, put onto the support)
+        let bound = match (*surfaces, *bounds) {
+            ([Some(a), None], [None, Some((b, _))]) | ([None, Some(a)], [Some((b, _)), None]) => match (if ext { self.support(a) } else { self.surface(a) }, self.surface(b)) {
+                (Ok(sa), Ok(sb)) if matches!(&*sb, Surface::BSpline(_)) => Some((sa, sb)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let fine = |q: Vec3| 1e-6 * (1.0 + q.len());
+        let onto = |q: Vec3| -> Option<Vec3> {
+            if let Some(sup) = &sups {
+                // alternating projection settles slowly where the supports meet at a shallow angle (a blend run
+                // out onto another): where it leaves the point off a support, Newton on the tangent planes
+                let off_by = |c: Vec3| sup[0].distance(c).max(sup[1].distance(c));
+                let a = Self::project_offsets(sup, [0.0, 0.0], q);
+                if a.map_or(true, |c| off_by(c) > fine(c)) {
+                    if let Some(m) = Self::project_meet(sup, [0.0, 0.0], q) {
+                        if a.map_or(true, |c| off_by(m) < off_by(c)) {
+                            return Some(m);
+                        }
+                    }
+                }
+                return a;
+            }
+            let (sa, sb) = bound.as_ref()?;
+            let Surface::BSpline(bb) = &**sb else { return None };
+            let (u, _) = bb.closest_param(q);
+            // past the end of the blend's cross-sections the nearest one is not where the curve is
+            let (u0, u1) = bb.domain().0;
+            if u <= u0 + 1e-9 * (u1 - u0) || u >= u1 - 1e-9 * (u1 - u0) {
+                return None;
+            }
+            let (v0, v1) = bb.domain().1;
+            let (e0, e1) = (bb.eval(u, v0), bb.eval(u, v1));
+            let e = if sa.distance(e0) <= sa.distance(e1) { e0 } else { e1 };
+            Some(sa.closest_point(e).2)
+        };
+        let can = sups.is_some() || bound.is_some();
+        let mut bs = self.fit_points(&p)?;
+        // the fit is refined until it is on the supports to a tenth of what the validator accepts at model
+        // tolerance 1e-6 (10 * 1e-6 * (1 + |p|) mm): a curve that stays further off puts its edges off their faces
+        let strays = can && {
+            let (a, b) = bs.domain();
+            (0..48).any(|k| {
+                let q = bs.eval(a + (b - a) * (k as f64 + 0.37) / 48.0);
+                onto(q).map_or(false, |c| c.dist(q) > fine(q))
+            })
+        };
+        if strays {
+            // a chart point may be off the curve by the chart's chordal error
+            let snap = 1e-2f64.max(1.5 * chordal * SCALE);
+            for q in p.iter_mut() {
+                if let Some(c) = onto(*q) {
+                    if c.dist(*q) < snap {
+                        *q = c;
+                    }
+                }
+            }
+            p.dedup_by(|a, b| a.dist(*b) <= 1e-9);
+            bs = self.fit_points(&p)?;
+            for _ in 0..6 {
+                if p.len() > 2000 {
+                    break;
+                }
+                let params = fit::params(&p, Param::ChordLength);
+                let (d0, d1) = bs.domain();
+                let mut ins: Vec<(usize, Vec3)> = vec![];
+                for i in 0..p.len() - 1 {
+                    let m = bs.eval(d0 + (d1 - d0) * 0.5 * (params[i] + params[i + 1]));
+                    if let Some(q) = onto(m) {
+                        let e = q.dist(m);
+                        if e > 0.5 * fine(m) && e < 0.5 * p[i].dist(p[i + 1]) && q.dist(p[i]) > 1e-9 && q.dist(p[i + 1]) > 1e-9 {
+                            ins.push((i, q));
+                        }
+                    }
+                }
+                if ins.is_empty() {
+                    break;
+                }
+                for (i, q) in ins.into_iter().rev() {
+                    p.insert(i + 1, q);
+                }
+                bs = self.fit_points(&p)?;
+            }
+        }
+        let closed = Self::is_closed(&bs);
+        let curve = Curve::BSpline(bs);
+        // deviation from the support surfaces at 48 samples
+        let mut worst = 0.0f64;
+        let mut checked = 0;
+        let refined_bound = strays && bound.is_some();
+        for s in surfaces.iter().flatten().chain(bounds.iter().flatten().map(|b| &b.0).filter(|_| refined_bound)) {
+            if let Ok(sf) = self.meeting_support(*s, ext) {
+                let (a, b) = curve.range();
+                for k in 0..48 {
+                    let t = a + (b - a) * (k as f64 + 0.37) / 48.0;
+                    let q = curve.eval(t);
+                    let d = sf.distance(q);
+                    // the file's chart runs on past the end of a bounded patch (the intersection with the surface
+                    // continued): that stretch is not the support's, and the edges that use the curve stop inside it
+                    if d > MAX_APPROX_MM && Self::beyond_patch(&sf, q) {
+                        continue;
+                    }
+                    worst = worst.max(d);
+                }
+                checked += 1;
+            }
+        }
+        // a chart is within its own chordal error of the curve: a fit may stay that far from the supports (to a cap)
+        let limit = if relaxed { MAX_APPROX_MM.max((chordal * SCALE).min(CHORD_CAP_MM)) } else { MAX_APPROX_MM };
+        if worst > limit {
+            return Err(gerr(format!("intersection curve #{}: the fit stays {worst:.3e} mm from its support surfaces", node.id)));
+        }
+        self.approx.push(Approx { what: format!("intersection curve #{} ({} chart points, {} support surfaces checked)", node.id, pts.len(), checked), max_err_mm: worst });
+        Ok(FwCurve { curve, period: None, dir_inc: true, closed_spline: closed })
     }
 
     // ------------------------------------------------------------ surfaces
@@ -762,7 +858,11 @@ impl<'a> B<'a> {
             let s = match self.curve(sp)?.curve {
                 Curve::Line { o, d } => Surface::Cylinder { frame: frame_from(o, d, d.cross(Vec3::new(0.0, 0.0, 1.0)) + d.cross(Vec3::new(1.0, 0.0, 0.0))), r: EDGE_PIPE },
                 Curve::Circle { ref frame, r } => Surface::Torus { frame: frame.clone(), major: r, minor: EDGE_PIPE },
-                _ => return Err(uerr(format!("blend #{}: a support is a sharp edge along a {} (only lines and circles)", self.ir.surfaces[si].id, self.curve(sp)?.curve.kind()))),
+                ref c @ Curve::BSpline(_) => match spline_pipe(c) {
+                    Some(s) => s,
+                    None => return Err(gerr(format!("blend #{}: a support is a sharp edge along a spline that the pipe round it could not be built on", self.ir.surfaces[si].id))),
+                },
+                _ => return Err(uerr(format!("blend #{}: a support is a sharp edge along a {} (only lines, circles and splines)", self.ir.surfaces[si].id, self.curve(sp)?.curve.kind()))),
             };
             let s = Rc::new(s);
             self.supports.insert(si, s.clone());
@@ -791,7 +891,8 @@ impl<'a> B<'a> {
         while let Surface::Offset { base: b, .. } = base {
             base = b;
         }
-        if !matches!(base, Surface::BSpline(_)) {
+        // (a swept or spun section is bounded the same way; the analytic surfaces are not, or are periodic)
+        if !matches!(base, Surface::BSpline(_) | Surface::Extrusion { .. } | Surface::Revolution { .. }) {
             return false;
         }
         let ((u0, u1), (v0, v1)) = sf.domain();
@@ -802,8 +903,9 @@ impl<'a> B<'a> {
 
     /// Surface `si` as one of the two supports of an intersection curve: a blend (one blend run out onto another) is
     /// continued past its ends like a blend's own support, since the curve can run on past the end of the section it was built to.
-    fn meeting_support(&mut self, si: usize) -> R<Rc<Surface>> {
-        if matches!(self.ir.surfaces[si].geom, IrSurface::Blend { .. }) {
+    /// `ext`: every support is taken as a blend's support (a bounded spline continued past its domain).
+    fn meeting_support(&mut self, si: usize, ext: bool) -> R<Rc<Surface>> {
+        if ext || matches!(self.ir.surfaces[si].geom, IrSurface::Blend { .. }) {
             self.support(si)
         } else {
             self.surface(si)
@@ -813,7 +915,84 @@ impl<'a> B<'a> {
     /// Tangent foot of a rolling ball of offset `off` centred at `q` on `sup`. When a cylinder or sphere is offset
     /// inward past its axis/centre (`off < -r`), the ball encloses the support and its tangent foot is on the far
     /// (antipodal) side rather than the nearest point.
-    fn blend_foot(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>) -> (f64, f64, Vec3) {
+    fn blend_foot(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>, far: bool) -> (f64, f64, Vec3) {
+        let near = Self::blend_foot_near(sup, off, q, hint, fp);
+        if far && matches!(sup, Surface::BSpline(_)) && off != 0.0 && (near.2.dist(q) - off.abs()).abs() > 0.02 * off.abs() {
+            // the nearest point is not at the ball's radius: the ball is larger than the support's local radius of curvature
+            // and touches it on the far side (as on a cylinder offset past its axis)
+            if let Some(f) = Self::far_foot(sup, off, q, hint) {
+                return f;
+            }
+        }
+        near
+    }
+
+    /// The point of `sup` whose offset by `off` along the normal is `q`, by Gauss-Newton on `S + off n - q` from `hint`
+    /// (or the best of a grid of starts).
+    fn far_foot(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>) -> Option<(f64, f64, Vec3)> {
+        let ((u0, u1), (v0, v1)) = sup.domain();
+        if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
+            return None;
+        }
+        let o = |u: f64, v: f64| sup.eval(u, v) + sup.normal(u, v).normalize() * off;
+        let solve = |mut u: f64, mut v: f64| -> Option<(f64, f64)> {
+            let (hu, hv) = (1e-6 * (u1 - u0), 1e-6 * (v1 - v0));
+            let mut lam = 1e-3;
+            let mut r = o(u, v) - q;
+            for _ in 0..40 {
+                let ju = (o((u + hu).min(u1), v) - o((u - hu).max(u0), v)) / ((u + hu).min(u1) - (u - hu).max(u0));
+                let jv = (o(u, (v + hv).min(v1)) - o(u, (v - hv).max(v0))) / ((v + hv).min(v1) - (v - hv).max(v0));
+                let (a, b, c) = (ju.dot(ju), ju.dot(jv), jv.dot(jv));
+                let (g0, g1) = (ju.dot(r), jv.dot(r));
+                let (a2, c2) = (a * (1.0 + lam), c * (1.0 + lam));
+                let det = a2 * c2 - b * b;
+                if det.abs() < 1e-300 {
+                    return None;
+                }
+                let du = -(c2 * g0 - b * g1) / det;
+                let dv = -(a2 * g1 - b * g0) / det;
+                let (nu, nv) = ((u + du).clamp(u0, u1), (v + dv).clamp(v0, v1));
+                let nr = o(nu, nv) - q;
+                if nr.len() < r.len() {
+                    u = nu;
+                    v = nv;
+                    r = nr;
+                    lam = (lam * 0.3).max(1e-9);
+                    if r.len() < 1e-10 * (1.0 + q.len()) {
+                        break;
+                    }
+                } else {
+                    lam *= 10.0;
+                    if lam > 1e9 {
+                        break;
+                    }
+                }
+            }
+            (r.len() < 1e-7 * (1.0 + q.len())).then_some((u, v))
+        };
+        let mut starts: Vec<(f64, f64)> = vec![];
+        if let Some(h) = hint {
+            starts.push(h);
+        }
+        let n = 24;
+        let mut grid: Vec<(f64, f64, f64)> = vec![];
+        for i in 0..=n {
+            for j in 0..=n {
+                let (u, v) = (u0 + (u1 - u0) * i as f64 / n as f64, v0 + (v1 - v0) * j as f64 / n as f64);
+                grid.push(((o(u, v) - q).len(), u, v));
+            }
+        }
+        grid.sort_by(|a, b| a.0.total_cmp(&b.0));
+        starts.extend(grid.iter().take(3).map(|g| (g.1, g.2)));
+        for (u, v) in starts {
+            if let Some((u, v)) = solve(u, v) {
+                return Some((u, v, sup.eval(u, v)));
+            }
+        }
+        None
+    }
+
+    fn blend_foot_near(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>) -> (f64, f64, Vec3) {
         match sup {
             Surface::Cylinder { r, .. } if off < -*r => {
                 let (u, v, _) = sup.closest_point(q);
@@ -866,7 +1045,10 @@ impl<'a> B<'a> {
                 return r;
             }
         }
-        let r = Self::project_offsets_search(sup, off, p);
+        let mut r = Self::project_offsets_search(sup, off, p, false);
+        if r.is_none() && (0..2).any(|k| matches!(*sup[k], Surface::BSpline(_)) && off[k] != 0.0) {
+            r = Self::project_offsets_search(sup, off, p, true);
+        }
         if let Some(k) = memo_key {
             PROJECT_MEMO.with(|m| {
                 let mut m = m.borrow_mut();
@@ -894,7 +1076,7 @@ impl<'a> B<'a> {
         }
     }
 
-    fn project_offsets_search(sup: &[Rc<Surface>; 2], off: [f64; 2], p: Vec3) -> Option<Vec3> {
+    fn project_offsets_search(sup: &[Rc<Surface>; 2], off: [f64; 2], p: Vec3, far: bool) -> Option<Vec3> {
         let mut hint: [Option<(f64, f64)>; 2] = [None, None];
         let mut c = p;
         // the first foot on each support is the global closest point; the iteration moves the centre a little each
@@ -902,7 +1084,7 @@ impl<'a> B<'a> {
         // search again whenever that foot is not a stationary point of the distance)
         let fps = [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])];
         let foot_of = |k: usize, q: Vec3, hint: &mut [Option<(f64, f64)>; 2]| -> (f64, f64, Vec3) {
-            let r = Self::blend_foot(&sup[k], off[k], q, hint[k], fps[k]);
+            let r = Self::blend_foot(&sup[k], off[k], q, hint[k], fps[k], far);
             hint[k] = Some((r.0, r.1));
             r
         };
@@ -1060,7 +1242,7 @@ impl<'a> B<'a> {
         }
         let fps = [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])];
         let feet_of = |c: Vec3| -> Option<(Vec3, Vec3)> {
-            let f = [Self::blend_foot(&sup[0], off[0], c, None, fps[0]).2, Self::blend_foot(&sup[1], off[1], c, None, fps[1]).2];
+            let f = [Self::blend_foot(&sup[0], off[0], c, None, fps[0], true).2, Self::blend_foot(&sup[1], off[1], c, None, fps[1], true).2];
             let (f0, f1) = if swap { (f[1], f[0]) } else { (f[0], f[1]) };
             let (r0, r1) = (c.dist(f0), c.dist(f1));
             let ok = (r0 - r1).abs() <= 0.02 * r0.max(r1) + 1e-9 && (expect == 0.0 || ((r0 - expect).abs() <= 0.02 * expect && (r1 - expect).abs() <= 0.02 * expect));
@@ -1104,9 +1286,15 @@ impl<'a> B<'a> {
         if analytic.is_none() && entries.len() >= 2 && expect > 0.0 && !closed_spine {
             for front in [false, true] {
                 let n = entries.len();
-                let (mut last, prev) = if front { (entries[0].0, entries[1].0) } else { (entries[n - 1].0, entries[n - 2].0) };
-                let d = (last - prev).normalize();
                 let step = 0.25 * expect;
+                // the direction to continue in, from the end section and the first one a little way in (the chart's
+                // terminator and its first point can be a fraction of a micrometre apart, and the chord between them
+                // points anywhere: on a tightly curved spine the sections added along it ran back over the blend)
+                let last = if front { entries[0].0 } else { entries[n - 1].0 };
+                let inward: Vec<Vec3> = if front { entries.iter().skip(1).map(|e| e.0).collect() } else { entries.iter().rev().skip(1).map(|e| e.0).collect() };
+                let prev = inward.iter().copied().find(|p| p.dist(last) > 0.05 * step).unwrap_or(inward[0]);
+                let mut last = last;
+                let d = (last - prev).normalize();
                 let mut more = vec![];
                 for _ in 0..4 {
                     let Some(c) = Self::project_offsets(&sup, off, last + d * step) else { break };
@@ -1157,54 +1345,67 @@ impl<'a> B<'a> {
         let (mut surf, mut params) = build(&entries)?;
         let mut worst_final = 0.0f64;
         let mut prev_worst = f64::INFINITY;
-        for round in 0..6 {
-            if entries.len() >= 400 {
+        // refinement stops when a round no longer gains much (a quarter): where the sections stay further off than the
+        // reader accepts, it goes on while a round still gains a little (near a crease of a support, where a spline
+        // support has a double knot, the error only halves with each halving of the spacing)
+        for (rounds, stall) in [(0..6, 0.75), (6..12, 0.95)] {
+            if rounds.start > 0 && !(worst_final > MAX_APPROX_MM) {
                 break;
             }
-            let mut inserts: Vec<(usize, f64, (Vec3, Vec<Vec3>, f64))> = vec![];
-            let mut round_worst = 0.0f64;
-            for i in 0..entries.len() - 1 {
-                let (ca, cb) = (entries[i].0, entries[i + 1].0);
-                if ca.dist(cb) < 1e-7 {
-                    continue;
+            for round in rounds {
+                if entries.len() >= 400 {
+                    break;
                 }
-                let m = ca.lerp(cb, 0.5);
-                let tm = 0.5 * (entries[i].2 + entries[i + 1].2);
-                let q = match &analytic {
-                    Some((c, t0, t1)) => Some(c.eval(t0 + (t1 - t0) * tm)),
-                    None => Self::project_offsets(&sup, off, m),
-                };
-                let Some(q) = q else { continue };
-                if q.dist(m) > 0.5 * ca.dist(cb) || q.dist(ca) < 1e-9 || q.dist(cb) < 1e-9 {
-                    continue;
+                let mut inserts: Vec<(usize, f64, (Vec3, Vec<Vec3>, f64))> = vec![];
+                let mut round_worst = 0.0f64;
+                for i in 0..entries.len() - 1 {
+                    let (ca, cb) = (entries[i].0, entries[i + 1].0);
+                    if ca.dist(cb) < 1e-7 {
+                        continue;
+                    }
+                    let m = ca.lerp(cb, 0.5);
+                    let tm = 0.5 * (entries[i].2 + entries[i + 1].2);
+                    let q = match &analytic {
+                        Some((c, t0, t1)) => Some(c.eval(t0 + (t1 - t0) * tm)),
+                        None => Self::project_offsets(&sup, off, m),
+                    };
+                    let Some(q) = q else { continue };
+                    if q.dist(m) > 0.5 * ca.dist(cb) || q.dist(ca) < 1e-9 || q.dist(cb) < 1e-9 {
+                        continue;
+                    }
+                    let Some((f0, f1)) = feet_of(q) else { continue };
+                    let mut row = Self::blend_row(q, f0, f1, narc, widen);
+                    if flip_v {
+                        row.reverse();
+                    }
+                    // where the refined section lies between its neighbours (not half way: it is on the locus, off the chord)
+                    let um = {
+                        let d = cb - ca;
+                        let fr = ((q - ca).dot(d) / d.len2()).clamp(0.0, 1.0);
+                        params[i] + fr * (params[i + 1] - params[i])
+                    };
+                    let worst = (0..narc).map(|k| surf.eval(um, k as f64 / (narc - 1) as f64).dist(row[k])).fold(0.0f64, f64::max);
+                    round_worst = round_worst.max(worst);
+                    if worst > 2e-6 {
+                        inserts.push((i, worst, (q, row, tm)));
+                    }
                 }
-                let Some((f0, f1)) = feet_of(q) else { continue };
-                let mut row = Self::blend_row(q, f0, f1, narc, widen);
-                if flip_v {
-                    row.reverse();
+                worst_final = round_worst;
+                if inserts.is_empty() || (round > 0 && round_worst > stall * prev_worst) {
+                    break;
                 }
-                let um = 0.5 * (params[i] + params[i + 1]);
-                let worst = (0..narc).map(|k| surf.eval(um, k as f64 / (narc - 1) as f64).dist(row[k])).fold(0.0f64, f64::max);
-                round_worst = round_worst.max(worst);
-                if worst > 2e-6 {
-                    inserts.push((i, worst, (q, row, tm)));
+                prev_worst = round_worst;
+                inserts.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let room = 400usize.saturating_sub(entries.len());
+                let mut chosen: Vec<_> = inserts.into_iter().take(room).collect();
+                chosen.sort_by_key(|c| c.0);
+                for (i, _, e) in chosen.into_iter().rev() {
+                    entries.insert(i + 1, e);
                 }
+                let (s, p) = build(&entries)?;
+                surf = s;
+                params = p;
             }
-            worst_final = round_worst;
-            if inserts.is_empty() || (round > 0 && round_worst > 0.75 * prev_worst) {
-                break;
-            }
-            prev_worst = round_worst;
-            inserts.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let room = 400usize.saturating_sub(entries.len());
-            let mut chosen: Vec<_> = inserts.into_iter().take(room).collect();
-            chosen.sort_by_key(|c| c.0);
-            for (i, _, e) in chosen.into_iter().rev() {
-                entries.insert(i + 1, e);
-            }
-            let (s, p) = build(&entries)?;
-            surf = s;
-            params = p;
         }
         if worst_final > MAX_APPROX_MM {
             return Err(gerr(format!("blend #{nid}: the rolling-ball surface could not be reproduced within {MAX_APPROX_MM} mm (best {worst_final:.3e} mm)")));
@@ -1265,6 +1466,16 @@ impl<'a> B<'a> {
             (m, 0.0)
         } else {
             (p, tol.max(worst * (1.0 + 1e-9)))
+        }
+    }
+
+    /// How far a carrier fitted through the chart points of IR curve `ci` may stay from what it is meant to lie on: the
+    /// default, or the chart's own chordal error when that is larger (to a cap).
+    fn fit_limit(&self, ci: usize) -> f64 {
+        match &self.ir.curves[ci].geom {
+            IrCurve::Intersection { chordal, .. } => MAX_APPROX_MM.max((chordal * SCALE).min(CHORD_CAP_MM)),
+            IrCurve::Trimmed { basis: Some(b), .. } => self.fit_limit(*b),
+            _ => MAX_APPROX_MM,
         }
     }
 
@@ -1344,6 +1555,23 @@ impl<'a> B<'a> {
         Some(FwCurve { curve, period: None, dir_inc: true, closed_spline: closed })
     }
 
+    /// The intersection curve `ci` (or the intersection curve a trimmed curve `ci` is on) built on its supports continued
+    /// past the domain of a bounded spline ([`Self::intersection_curve`] with `ext`), with `ci`'s direction; `None` when
+    /// `ci` is no such curve, no support can be continued, or the curve cannot be built so.
+    fn intersection_on_extended(&mut self, ci: usize) -> Option<FwCurve> {
+        let (cj, dir_inc) = match &self.ir.curves[ci].geom {
+            IrCurve::Trimmed { basis: Some(b), t1, t2, .. } => (*b, self.ir.curves[ci].sense_plus == (t2 > t1)),
+            _ => (ci, true),
+        };
+        let IrCurve::Intersection { surfaces, .. } = &self.ir.curves[cj].geom else { return None };
+        let surfaces = *surfaces;
+        if !surfaces.iter().flatten().any(|&si| self.surface(si).map_or(false, |sf| extended_support(&sf).is_some())) {
+            return None;
+        }
+        let c = self.intersection_curve(cj, true, false).ok()?;
+        Some(FwCurve { dir_inc, ..c })
+    }
+
     /// Build an IR edge (split where the previous pass asked for it).
     fn edge(&mut self, ei: usize) -> R<EdgeInfo> {
         if let Some(e) = self.edges.get(&ei) {
@@ -1363,6 +1591,35 @@ impl<'a> B<'a> {
             if miss > geo_tol(ps).max(geo_tol(pe)).max(vtol) {
                 if let Some(alt) = self.sp_on_blend_between(ci, ps, pe) {
                     fc = Rc::new(alt);
+                } else if let Some(alt) = (miss > MAX_APPROX_MM || !self.is_fitted(ci)).then(|| self.intersection_on_extended(ci)).flatten() {
+                    // a chart that runs past the end of a bounded spline support could not be refined onto it there, and
+                    // the vertices are further off it than a fitted carrier may be: the same curve on the supports
+                    // continued past their domain, when it is nearer the vertices
+                    let m = alt.curve.eval(alt.curve.closest_param(ps)).dist(ps).max(alt.curve.eval(alt.curve.closest_param(pe)).dist(pe));
+                    if m < miss {
+                        fc = Rc::new(alt);
+                    }
+                }
+            }
+        }
+        // An edge of a closed spline between two vertices away from its closing point may run the long way round, over
+        // the closing point (the other edges of the same cut take the arc between them the short way): the carrier is
+        // then the curve rotated to run through the closing point, so that the edge is one interval of it.
+        if fc.closed_spline {
+            if let (Some(sv), Some(ev), Curve::BSpline(bs)) = (e.start, e.end, &fc.curve) {
+                let ((vs, ps), (ve, pe)) = (self.vertex(sv), self.vertex(ev));
+                let (d0, d1) = fc.curve.range();
+                let close = fc.curve.eval(d0);
+                let (ta, tb) = (fc.curve.closest_param(ps), fc.curve.closest_param(pe));
+                let away = close.dist(ps) > geo_tol(ps) && close.dist(pe) > geo_tol(pe);
+                let wraps = if fc.dir_inc { ta > tb } else { ta < tb };
+                if away && wraps && vs != ve && ps.dist(pe) > 1e-9 {
+                    let (lo, hi) = if fc.dir_inc { (ta, tb) } else { (tb, ta) };
+                    let tail = bs.segment(lo, d1);
+                    let head = bs.segment(d0, hi);
+                    let head = head.reparam(d1, d1 + (hi - d0));
+                    let joined = ck_geom::procedural::join_nurbs(vec![tail, head]);
+                    fc = Rc::new(FwCurve { curve: Curve::BSpline(joined), period: None, dir_inc: fc.dir_inc, closed_spline: false });
                 }
             }
         }
@@ -1387,7 +1644,7 @@ impl<'a> B<'a> {
                 }
                 let miss = curve.eval(ta).dist(ps).max(curve.eval(tb).dist(pe));
                 let vtol = self.body.vertex(vs).tol.max(self.body.vertex(ve).tol);
-                if miss > geo_tol(ps).max(geo_tol(pe)).max(vtol) && miss <= MAX_APPROX_MM && self.is_fitted(ci) {
+                if miss > geo_tol(ps).max(geo_tol(pe)).max(vtol) && miss <= self.fit_limit(ci) && self.is_fitted(ci) {
                     // a carrier fitted through the file's chart points is within the chart's error of the exact curve, so
                     // the file's vertices can be that far off it: they take it as their tolerance
                     for (v, p, t) in [(vs, ps, ta), (ve, pe, tb)] {
@@ -1544,7 +1801,7 @@ impl<'a> B<'a> {
                 let rev = (!fin.forward) ^ info.flip;
                 let order: Vec<EdgeId> = if rev { info.segs.iter().rev().copied().collect() } else { info.segs.clone() };
                 for id in order {
-                    ring.push(Ce { edge: id, ir_edge: fin.edge, rev, pole_jump: false, pc: None });
+                    ring.push(Ce { edge: id, ir_edge: fin.edge, rev, pole_jump: false, pc: None, meridian: false });
                     let e = self.body.edge(id);
                     pts.push(self.vpos(e.v0));
                     pts.push(self.vpos(e.v1));
@@ -1590,6 +1847,27 @@ impl<'a> B<'a> {
             }
         }
         let is_spline = matches!(surface, Surface::BSpline(_));
+        // a face can run on past the domain of its bounded spline surface (or the base of an offset of one), on the
+        // surface's natural continuation (the end spans' polynomials): the surface is taken continued, when every vertex
+        // is on that continuation and some vertex is off the surface as it is
+        {
+            let tol_of = |p: Vec3| if is_spline { 20.0 * geo_tol(p) } else { 5.0 * geo_tol(p) };
+            let off = |s: &Surface| checked.iter().any(|p| s.distance(*p) > tol_of(*p));
+            let spline_based = {
+                let mut b = &surface;
+                while let Surface::Offset { base, .. } = b {
+                    b = base;
+                }
+                matches!(b, Surface::BSpline(_))
+            };
+            if spline_based && off(&surface) {
+                if let Some(ext) = extended_support(&surface) {
+                    if !off(&ext) {
+                        surface = ext;
+                    }
+                }
+            }
+        }
         for p in &checked {
             let d = surface.distance(*p);
             let tol = if is_spline { 20.0 * geo_tol(*p) } else { 5.0 * geo_tol(*p) };
@@ -1607,15 +1885,40 @@ impl<'a> B<'a> {
         }
 
         self.reaxis_sphere(&mut surface, &loops);
+        // A swept surface whose section is a closed spline is closed round the section, and a face with loops that run
+        // right round it (the wall of an extruded closed spline, between two rings) has no seam edge in the file. Such
+        // a face takes the same surface, over the face's own extent along the sweep, as a B-spline surface closed in
+        // u (same parameters), which gets its seam along the closing isoline like any closed spline face.
+        let (mut as_spline, asked) = (false, self.need_split.len());
+        if let Some(bs) = self.swept_closed_as_spline(&surface, &loops) {
+            surface = bs;
+            as_spline = true;
+        }
         let loops = self.closed_spline_face(&mut surface, loops);
+        if as_spline {
+            // a split asked for where the edge is already split would be asked for again in every pass (the vertex made
+            // there is not taken as lying on the closing isoline) and fail the whole file: it is dropped, and this face
+            // comes in without its seam
+            let (splits, need) = (&self.splits, &mut self.need_split);
+            let mut k = asked;
+            while k < need.len() {
+                if splits.get(&need[k].0).map_or(false, |v| v.iter().any(|q| q.dist(need[k].1) < 1e-6)) {
+                    need.remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+        }
         let loops = self.seam_wrapping(fid, &mut surface, sense, loops)?;
         let loops = self.order_loops(fid, &surface, sense, loops)?;
 
         let name = FaceName::other("sldprt", &format!("F{fid}"));
         let face = self.body.add_face(shell, surface.clone(), sense, name);
         let (pu, pv) = surface.periods();
+        // (per loop: its coedges with their pcurves and the uv points they start and end at)
+        let mut rings: Vec<Vec<(Ce, Option<Curve2>, Option<(Vec2, Vec2)>, bool)>> = vec![];
         for ring in loops {
-            let lp = self.body.add_loop(face);
+            let mut out = vec![];
             let mut prev_end: Option<Vec2> = None;
             let mut loop_start: Option<Vec2> = None;
             for ce in ring {
@@ -1623,9 +1926,12 @@ impl<'a> B<'a> {
                 let (t0, t1, curve) = (e.t0, e.t1, e.curve.clone());
                 let (ts, te) = if ce.rev { (t1, t0) } else { (t0, t1) };
                 let explicit = ce.pc.is_some();
-                let mut pc = match ce.pc.clone() {
-                    Some(p) => Some(p),
-                    None => pcurve_of_dense(&surface, &curve, t0, t1, 1e-6, 1e-6).ok(),
+                // (a seam to a pole of a surface of revolution: the line at the angle the loop has there)
+                let at = if ce.pole_jump { loop_start } else { prev_end };
+                let mut pc = match (ce.pc.clone(), ce.meridian, at) {
+                    (Some(p), _, _) => Some(p),
+                    (None, true, Some(q)) => Some(Curve2::Line { o: Vec2::new(q.x, 0.0), d: Vec2::new(0.0, 1.0) }),
+                    _ => pcurve_of_dense(&surface, &curve, t0, t1, 1e-6, 1e-6).ok(),
                 };
                 if let (Some(c), false) = (pc.as_mut(), explicit) {
                     if ce.pole_jump {
@@ -1645,12 +1951,69 @@ impl<'a> B<'a> {
                         }
                     }
                 }
-                if let Some(c) = pc.as_ref() {
+                let ends = pc.as_ref().map(|c| (c.eval(ts), c.eval(te)));
+                if let Some((a, b)) = ends {
                     if loop_start.is_none() {
-                        loop_start = Some(c.eval(ts));
+                        loop_start = Some(a);
                     }
-                    prev_end = Some(c.eval(te));
+                    prev_end = Some(b);
                 }
+                out.push((ce, pc, ends, explicit));
+            }
+            rings.push(out);
+        }
+        // A band of a torus between two rings that each wrap the tube and not the axis (a bend of a tube) has no seam,
+        // and each ring's pcurve is found on its own: a ring lands on either side of the period, and on the wrong one
+        // the two rings bound the rest of the torus instead of the band. The face lies to the left of its loops (to the
+        // right for a reversed face), so the ring that runs up the tube is the band's high side: it is moved by whole
+        // periods to lie less than one above the other. A ring of several edges closes in (u, v) only as well as its
+        // edges meet (the file's tolerance) and its pcurves are fitted, so its turns are counted to the nearest whole
+        // one; and a ring that is no meridian has no single u, so the rings are compared by their mean u over the tube
+        // angle (the difference of the two means is the band's area in (u, v) over the tube's period).
+        if let (Surface::Torus { .. }, Some(per), Some(pvv), 2) = (&surface, pu, pv, rings.len()) {
+            let body = &self.body;
+            // (net (du, dv) of the ring, the integral of u dv along it)
+            let net = |r: &[(Ce, Option<Curve2>, Option<(Vec2, Vec2)>, bool)]| {
+                if r.is_empty() || r.iter().any(|x| x.2.is_none() || x.3) {
+                    return None;
+                }
+                let (mut d, mut udv) = ((0.0, 0.0), 0.0);
+                for (ce, pc, ends, _) in r {
+                    let (c, (s, e), edge) = (pc.as_ref()?, (*ends)?, body.edge(ce.edge));
+                    d = (d.0 + e.x - s.x, d.1 + e.y - s.y);
+                    let (ts, te) = if ce.rev { (edge.t1, edge.t0) } else { (edge.t0, edge.t1) };
+                    let n = if matches!(c, Curve2::Line { .. }) { 1 } else { 64 };
+                    let mut p = s;
+                    for k in 1..=n {
+                        let q = c.eval(ts + (te - ts) * k as f64 / n as f64);
+                        udv += 0.5 * (p.x + q.x) * (q.y - p.y);
+                        p = q;
+                    }
+                }
+                Some((d, udv))
+            };
+            if let (Some(((du0, dv0), i0)), Some(((du1, dv1), i1))) = (net(&rings[0]), net(&rings[1])) {
+                let off = |d: f64, p: f64, turns: f64| (d - turns * p).abs() < 1e-3;
+                let wraps = |du: f64, dv: f64| off(du, per, 0.0) && off(dv.abs(), pvv, 1.0);
+                if wraps(du0, dv0) && wraps(du1, dv1) && dv0 * dv1 < 0.0 {
+                    // (index and mean u of the high ring, mean u of the low one)
+                    let (u0, u1) = (i0 / dv0, i1 / dv1);
+                    let (hi, uh, ul) = if (dv0 > 0.0) == sense { (0, u0, u1) } else { (1, u1, u0) };
+                    let d = uh - ul;
+                    let want = d.rem_euclid(per);
+                    if want > 1e-9 && (want - d).abs() > 1e-9 {
+                        for x in rings[hi].iter_mut() {
+                            if let Some(c) = x.1.as_mut() {
+                                *c = shift_pc(c, want - d, 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ring in rings {
+            let lp = self.body.add_loop(face);
+            for (ce, pc, _, _) in ring {
                 self.body.add_coedge(lp, ce.edge, ce.rev, pc);
             }
         }
@@ -1762,6 +2125,59 @@ impl<'a> B<'a> {
             let (o, r) = (frame.o, *r);
             *surface = Surface::Sphere { frame: frame_from(o, best.1, ck_geom::any_perp(best.1)), r };
         }
+    }
+
+    /// The swept surface `surface` of a closed spline section as a B-spline surface (degree of the section by 1, the
+    /// section's parameter and the distance along the sweep, as the swept surface has them), over the extent of `loops`
+    /// along the sweep with a margin: only when some loop runs right round the section (`None` otherwise, and for any
+    /// other surface).
+    fn swept_closed_as_spline(&self, surface: &Surface, loops: &[Vec<Ce>]) -> Option<Surface> {
+        let Surface::Extrusion { profile, dir } = surface else { return None };
+        let Curve::BSpline(sec) = profile.as_ref() else { return None };
+        if !Self::is_closed(sec) || loops.is_empty() || loops.iter().flatten().any(|c| c.pc.is_some()) {
+            return None;
+        }
+        let sec = sec.clamp_ends();
+        let o = sec.start();
+        let rings: Vec<Vec<Vec3>> = loops
+            .iter()
+            .map(|ring| {
+                let mut pts: Vec<Vec3> = vec![];
+                for ce in ring {
+                    let mut p = self.ce_points(ce, 64);
+                    p.pop();
+                    pts.extend(p);
+                }
+                pts
+            })
+            .collect();
+        let (mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in rings.iter().flatten() {
+            let v = (*p - o).dot(*dir);
+            v0 = v0.min(v);
+            v1 = v1.max(v);
+        }
+        if !(v0.is_finite() && v1.is_finite()) {
+            return None;
+        }
+        let pad = 0.05 * (v1 - v0) + 1e-3 * (1.0 + o.len());
+        let (v0, v1) = (v0 - pad, v1 + pad);
+        let ctrl: Vec<Vec3> = sec.ctrl.iter().flat_map(|c| [*c + *dir * v0, *c + *dir * v1]).collect();
+        let weights = sec.weights.as_ref().map(|w| w.iter().flat_map(|x| [*x, *x]).collect());
+        let bs = BSplineSurface::new(sec.degree, 1, sec.knots.clone(), vec![v0, v0, v1, v1], sec.ctrl.len(), 2, ctrl, weights).ok()?;
+        let out = Surface::BSpline(Box::new(bs));
+        let (d0, d1) = sec.domain();
+        let per = d1 - d0;
+        let wraps = rings.iter().any(|pts| {
+            if pts.is_empty() {
+                return false;
+            }
+            let mut closed = pts.clone();
+            closed.push(pts[0]);
+            let uv = ck_geom::pcurve::project_points(&out, &closed);
+            ((uv[uv.len() - 1].x - uv[0].x) / per).round() != 0.0
+        });
+        wraps.then_some(out)
     }
 
     /// B-spline faces closed in one parameter (a blend round a closed spine, a spun spline) have no seam edge in
@@ -2203,6 +2619,7 @@ impl<'a> B<'a> {
         let frame = match surface {
             Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } | Surface::Torus { frame, .. } => frame.clone(),
             Surface::Revolution { .. } if wrap.len() == 2 => axis_frame(surface).expect("revolution frame"),
+            Surface::Revolution { .. } if wrap.len() == 1 && w[wrap[0]].abs() == 1 => return self.revolution_cap_seam(fid, surface, sense, loops, wrap[0]),
             _ => return Err(uerr(format!("face #{fid}: {} face with a loop wrapping its axis (needs poles/seams)", surface.kind()))),
         };
         if wrap.len() == 1 {
@@ -2266,18 +2683,19 @@ impl<'a> B<'a> {
             return Ok(out);
         }
         let seam = if let Surface::Torus { major, minor, .. } = surface {
-            // meridian circle at azimuth ua; the shorter arc between the two loops
+            // meridian circle at azimuth ua, on the side of the first loop the face lies on: to the left of a loop (to
+            // the right for a reversed face), so up the tube from a loop that runs with the azimuth and down from one
+            // that runs against it. (The shorter of the two arcs is the wrong one for a band of more than half the tube.)
             let radial = frame.x * ua.cos() + frame.y * ua.sin();
             let cc = frame.o + radial * *major;
             let n = radial.cross(frame.z);
             let _ = minor;
             let tv = |p: Vec3| (p - cc).dot(frame.z).atan2((p - cc).dot(radial));
-            let (ta, mut tb) = (tv(pa), tv(pb));
-            while tb - ta > PI {
-                tb -= TAU;
-            }
-            while ta - tb > PI {
-                tb += TAU;
+            let (ta, tb) = (tv(pa), tv(pb));
+            let up = (w[wrap[0]] > 0) == sense;
+            let tb = if up { ta + (tb - ta).rem_euclid(TAU) } else { ta - (ta - tb).rem_euclid(TAU) };
+            if (ta - tb).abs() < 1e-9 {
+                return Err(gerr(format!("face #{fid}: zero-length seam")));
             }
             let curve = Curve::circle_x(cc, n, radial, (pa - cc).len());
             let (lo, hi, vlo, vhi) = if ta < tb { (ta, tb, va, vb) } else { (tb, ta, vb, va) };
@@ -2341,6 +2759,50 @@ impl<'a> B<'a> {
         let mut joined = ring;
         joined.push(Ce::new(seam, true));
         joined.push(Ce::jump(seam, false));
+        let mut out = vec![joined];
+        for (i, l) in loops.into_iter().enumerate() {
+            if i != wi {
+                out.push(l);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A face of a surface of revolution bounded by one loop round the axis reaches the axis where its profile ends on it
+    /// (a dished end; the file marks the pole with a loop of one vertex and no edge): seam along the profile, at the
+    /// azimuth of the loop's first vertex, to the pole and back. The pole is the end of the profile on the side of the
+    /// loop the face lies on (to the left of the loop, to the right for a reversed face).
+    fn revolution_cap_seam(&mut self, fid: i64, surface: &Surface, sense: bool, loops: Vec<Vec<Ce>>, wi: usize) -> R<Vec<Vec<Ce>>> {
+        let Surface::Revolution { profile, axis_o, axis } = surface else { unreachable!() };
+        let (o, z) = (*axis_o, *axis);
+        let (a, b) = profile.range();
+        let ring = loops[wi].clone();
+        let va = self.ce_start(&ring[0]);
+        let pa = self.vpos(va);
+        let (u, ta) = surface.closest_param(pa);
+        let (su, cu) = u.sin_cos();
+        let rot = move |w: Vec3| w * cu + z * (z.dot(w) * (1.0 - cu)) + z.cross(w) * su;
+        let curve = profile.transform(|p| o + rot(p - o), rot);
+        if !(a.is_finite() && b.is_finite()) || curve.eval(ta).dist(pa) > 10.0 * geo_tol(pa) {
+            return Err(gerr(format!("face #{fid}: revolution seam does not meet its loop")));
+        }
+        let pts = self.ce_points(&ring[0], 8);
+        let n = if sense { surface.normal(u, ta) } else { -surface.normal(u, ta) };
+        let tp = if n.cross(pts[1] - pts[0]).dot(curve.deriv(ta)) > 0.0 { b } else { a };
+        let pole = curve.eval(tp);
+        if (pole - o).cross(z).len() > 10.0 * geo_tol(pole) {
+            return Err(uerr(format!("face #{fid}: revolution face with one loop wrapping its axis whose profile does not reach the axis on the face's side (needs poles/seams)")));
+        }
+        if !((tp - ta).abs() > 1e-12) {
+            return Err(gerr(format!("face #{fid}: zero-length seam")));
+        }
+        let vp = self.vertex_at(pole);
+        let (lo, hi, vlo, vhi) = if ta < tp { (ta, tp, va, vp) } else { (tp, ta, vp, va) };
+        let e = self.body.add_edge(curve, lo, hi, vlo, vhi);
+        let to_pole_rev = ta > tp;
+        let mut joined = ring;
+        joined.push(Ce { meridian: true, ..Ce::new(e, to_pole_rev) });
+        joined.push(Ce { meridian: true, ..Ce::jump(e, !to_pole_rev) });
         let mut out = vec![joined];
         for (i, l) in loops.into_iter().enumerate() {
             if i != wi {
@@ -2622,6 +3084,62 @@ fn reverse_u(bs: &BSplineSurface) -> BSplineSurface {
 /// Radius (mm) of the pipe that stands for a sharp edge a blend's ball runs along.
 const EDGE_PIPE: f64 = 1e-7;
 
+/// The pipe of radius [`EDGE_PIPE`] round `c` as a B-spline surface (u along the curve, v once round, the natural normal
+/// pointing out), on cross-sections taken at equal steps of the parameter in a frame carried along the curve
+/// (parallel transport).
+fn spline_pipe(c: &Curve) -> Option<Surface> {
+    let (t0, t1) = c.range();
+    if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
+        return None;
+    }
+    let Curve::BSpline(bs) = c else { return None };
+    let n = (4 * bs.ctrl.len()).clamp(64, 400);
+    let m = 9usize;
+    let mut grid: Vec<Vec<Vec3>> = vec![];
+    let mut u: Vec<f64> = vec![];
+    let mut frame: Option<(Vec3, Vec3)> = None;
+    let mut last: Option<Vec3> = None;
+    for i in 0..=n {
+        let t = t0 + (t1 - t0) * i as f64 / n as f64;
+        let p = c.eval(t);
+        let tan = c.deriv(t);
+        if tan.len() < 1e-12 {
+            return None;
+        }
+        let tan = tan.normalize();
+        let (n1, n2) = match frame {
+            None => {
+                let a = if tan.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+                let n1 = (a - tan * a.dot(tan)).normalize();
+                (n1, tan.cross(n1))
+            }
+            Some((p1, _)) => {
+                let n1 = (p1 - tan * p1.dot(tan)).normalize();
+                (n1, tan.cross(n1))
+            }
+        };
+        frame = Some((n1, n2));
+        if let Some(l) = last {
+            if l.dist(p) < 1e-6 {
+                continue;
+            }
+            u.push(u[u.len() - 1] + l.dist(p));
+        } else {
+            u.push(0.0);
+        }
+        last = Some(p);
+        grid.push((0..m).map(|k| {
+            let a = -TAU * k as f64 / (m - 1) as f64;
+            p + (n1 * a.cos() + n2 * a.sin()) * EDGE_PIPE
+        }).collect());
+    }
+    if grid.len() < 4 {
+        return None;
+    }
+    let v: Vec<f64> = (0..m).map(|k| k as f64 / (m - 1) as f64).collect();
+    fit::grid_surface(&grid, &u, &v, 3, 3).ok().map(|s| Surface::BSpline(Box::new(s)))
+}
+
 /// Fraction of a B-spline's parameter range added at each end when it is extended as a blend support.
 const SUPPORT_EXTENSION: f64 = 0.5;
 
@@ -2895,7 +3413,7 @@ mod tests {
         for off in [[1.0, 1.0], [1.5, 1.0]] {
             for k in 0..8 {
                 let p = Vec3::new(5.0, 2.0 + 2.0 * k as f64, 1.0);
-                let fresh = B::project_offsets_search(&sup, off, p);
+                let fresh = B::project_offsets_search(&sup, off, p, false);
                 assert_eq!(fresh, B::project_offsets(&sup, off, p));
                 assert_eq!(fresh, B::project_offsets(&sup, off, p));
                 assert_eq!(fresh, B::project_offsets(&sup2, off, p));
@@ -3084,6 +3602,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_round_a_spline_edge_is_on_the_edge_and_faces_out() {
+        // a quarter of a circle of radius 10 as a spline: every point of the pipe is EDGE_PIPE from the curve, and a point
+        // outside the bend is on the pipe's positive side
+        let pts: Vec<Vec3> = (0..=24).map(|k| { let a = 0.5 * PI * k as f64 / 24.0; Vec3::new(10.0 * a.cos(), 10.0 * a.sin(), 0.0) }).collect();
+        let bs = fit::interpolate(&pts, 3, Param::ChordLength).unwrap();
+        let curve = Curve::BSpline(bs);
+        let pipe = spline_pipe(&curve).expect("a pipe");
+        let q = Vec3::new(12.0 * (0.4f64).cos(), 12.0 * (0.4f64).sin(), 0.0);
+        assert!((pipe.distance(q) - (2.0 - EDGE_PIPE)).abs() < 1e-6, "{}", pipe.distance(q));
+        let (u, v, foot) = pipe.closest_point(q);
+        assert!(foot.dist(Vec3::new(10.0 * (0.4f64).cos(), 10.0 * (0.4f64).sin(), 0.0)) < 1e-3, "{foot:?}");
+        let n = pipe.normal(u, v);
+        assert!(n.dot(q - foot) > 0.99 * (q - foot).len(), "the natural normal points out");
+    }
+
+    #[test]
     fn a_ball_along_a_sharp_edge_touches_the_edge() {
         // support 1 is a zero-radius blend: the sharp edge along y through (1, 0, 1) mm; the 1 mm ball on the plane
         // z = 0 that touches the edge has its centre at (0, y, 1) and its arc runs from the plane's foot to the edge
@@ -3214,6 +3748,33 @@ mod tests {
         assert!(worst < 2e-6, "the fit is {worst:.3e} (1 + |p|) mm off its supports");
     }
 
+    /// An intersection curve whose chart (two points: a chord of the curve) runs past the end of a bounded spline
+    /// support is made on that support continued past its domain: on both supports, not the chord (which is 0.2 mm off
+    /// the cylinder and could not be refined onto the patch, whose nearest point there is on its rim).
+    #[test]
+    fn an_intersection_chart_past_the_end_of_a_spline_patch_is_on_its_continuation() {
+        let r = 0.01f64; // m
+        // the plane z = 0.3 x as a bilinear patch over x in [-1, 1] mm (the chart runs from x = 1.7 to -1.8 mm)
+        let z = |x: f64| 0.3 * x;
+        let ctrl = vec![[-0.001, -0.02, z(-0.001)], [-0.001, 0.02, z(-0.001)], [0.001, -0.02, z(0.001)], [0.001, 0.02, z(0.001)]];
+        let patch = NurbsSurfIr { du: 1, dv: 1, nu: 2, nv: 2, ctrl, weights: None, uknots: vec![0.0, 0.0, 1.0, 1.0], vknots: vec![0.0, 0.0, 1.0, 1.0], u_periodic: false, v_periodic: false };
+        let surfaces = vec![sn(1, IrSurface::Nurbs(patch)), sn(2, IrSurface::Cylinder { o: [0.0; 3], axis: [0.0, 0.0, 1.0], r, x: [1.0, 0.0, 0.0] })];
+        let at = |th: f64| [r * th.cos(), r * th.sin(), z(r * th.cos())];
+        let pts: Vec<V3> = vec![at(1.40), at(1.75)];
+        let curves = vec![cn(3, IrCurve::Intersection { pts, surfaces: [Some(0), Some(1)], bounds: [None, None], chordal: 0.0 })];
+        let ir = Ir { schema: "test".into(), surfaces, curves, ..Default::default() };
+        let mut b = builder(&ir);
+        let c = b.curve(0).unwrap();
+        let (t0, t1) = c.curve.range();
+        let worst = (0..=400).map(|k| {
+            let p = c.curve.eval(t0 + (t1 - t0) * k as f64 / 400.0);
+            let on_plane = (p.z - 0.3 * p.x).abs() / (1.0f64 + 0.09).sqrt();
+            let on_cyl = ((p.x * p.x + p.y * p.y).sqrt() - r * SCALE).abs();
+            on_plane.max(on_cyl) / (1.0 + p.len())
+        }).fold(0.0, f64::max);
+        assert!(worst < 2e-6, "the curve is {worst:.3e} (1 + |p|) mm off its supports");
+    }
+
     /// An edge whose file tolerance covers its distance from a face (a tolerant edge: here a cap circle 0.3 um below the
     /// cap's plane) takes that deviation as its tolerance and the solid is valid; an exact edge that far off is not.
     #[test]
@@ -3240,6 +3801,11 @@ mod tests {
         assert!(ck_check::validate(&exact, 1e-6).iter().any(|i| i.code == "EDGE_OFF_SURFACE"));
         let tolerant = mk(Some(1e-6));
         assert!(ck_check::validate(&tolerant, 1e-6).is_empty(), "{:?}", ck_check::validate(&tolerant, 1e-6));
+        // a deviation a hair above the declared figure (the figure is exact to its digits only) gets at most that figure
+        // plus the digits' slack, so a rule that judges the part against its declared maximum is not exceeded by it
+        let hair = mk(Some(d * (1.0 - 5e-4)));
+        let t = hair.edge_ids().map(|e| hair.edge(e).tol).fold(0.0, f64::max);
+        assert!(t >= d * SCALE * 0.999 && t <= d * (1.0 - 5e-4) * SCALE * (1.0 + DECLARED_DIGITS_SLACK) * (1.0 + 1e-12), "edge tolerance {t}");
         let t = tolerant.edge_ids().map(|e| tolerant.edge(e).tol).fold(0.0, f64::max);
         assert!(t >= d * SCALE && t <= 1e-3, "edge tolerance {t}");
     }
@@ -3299,6 +3865,21 @@ mod tests {
         assert!((m.area - PI * 100.0).abs() < 1e-6 * PI * 100.0, "area {}", m.area);
     }
 
+    #[test]
+    fn the_declared_tolerance_is_the_files_largest_edge_or_vertex_figure() {
+        let mut ir = Ir { schema: "test".into(), ..Default::default() };
+        ir.vertices = vec![IrVertex { id: 1, p: [0.0; 3], tol: Some(2e-5) }, IrVertex { id: 2, p: [0.01, 0.0, 0.0], tol: None }];
+        ir.edges = vec![IrEdge { id: 3, curve: None, start: Some(0), end: Some(1), fin_curve: None, tol: Some(6e-5) }, IrEdge { id: 4, curve: None, start: Some(1), end: Some(1), fin_curve: None, tol: None }];
+        let lp = |edge| IrLoop { id: 9, fins: vec![IrFin { edge, forward: true }], vertex: None };
+        let face = |loops| IrFace { id: 1, surface: None, same_sense: true, loops, back: false, colour: None, sw_id: None, sw_ids: vec![] };
+        assert!((declared_tol_of(&ir, &[face(vec![lp(0)])]) - 6e-5 * SCALE).abs() < 1e-12);
+        // an exact edge ending at exact vertices declares nothing
+        assert_eq!(declared_tol_of(&ir, &[face(vec![lp(1)])]), 0.0);
+        // a vertex alone (no edge tolerance) is counted at its own figure
+        ir.edges[0].tol = None;
+        assert!((declared_tol_of(&ir, &[face(vec![lp(0)])]) - 2e-5 * SCALE).abs() < 1e-12);
+    }
+
     fn vtx(id: i64, p: [f64; 3]) -> IrVertex {
         IrVertex { id, p, tol: None }
     }
@@ -3347,6 +3928,9 @@ mod tests {
         let info = b.edge(0).unwrap_or_else(|e| panic!("{e:?}"));
         let ed = b.body.edge(info.segs[0]);
         assert!(b.body.vertex(ed.v0).tol >= 0.0099 && b.body.vertex(ed.v1).tol >= 0.0099);
+        // the file declares no tolerance here: the raised vertex tolerances are the builder's, not the file's
+        let face = IrFace { id: 1, surface: Some(0), same_sense: true, loops: vec![IrLoop { id: 2, fins: vec![IrFin { edge: 0, forward: true }], vertex: None }], back: false, colour: None, sw_id: None, sw_ids: vec![] };
+        assert_eq!(declared_tol_of(&ir, &[face]), 0.0);
         // a gap beyond what a fitted carrier can be off is still refused
         ir.vertices[0].p = [0.5e-3, -0.005, 0.0];
         let mut b = builder(&ir);
@@ -3494,5 +4078,218 @@ mod tests {
         let mp = ck_topo::mass::mass_props(&built.body);
         let expect = 4.0 / 3.0 * PI * 40.0 * 40.0 * 30.0;
         assert!((mp.volume - expect).abs() < 1e-3 * expect, "vol {} vs {expect}", mp.volume);
+    }
+
+    #[test]
+    fn the_wall_of_an_extruded_closed_spline_between_two_rings_is_a_closed_solid() {
+        // A closed cubic spline section (clamped, first control point = last, counter-clockwise) swept 10 mm along z,
+        // closed by two planes: the swept wall has two loops that each run right round the section and no seam, as the
+        // file gives it. The top ring is an SP-curve, a straight line in the swept surface's parameters, sampled all
+        // the way round to the closing point. The bottom ring is one ring edge on the section, or two edges between
+        // vertices away from the closing point (one of them runs over it and has to be split where the seam goes).
+        let h = 0.010;
+        let poly = [[10.0, 0.0], [10.0, 8.0], [0.0, 12.0], [-10.0, 8.0], [-10.0, -8.0], [0.0, -12.0], [10.0, -8.0], [10.0, 0.0]];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0, 1.0];
+        let sec_mm = BSplineCurve::new(3, knots.clone(), poly.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect()).unwrap();
+        let n = 20000;
+        let pts: Vec<Vec3> = (0..n).map(|i| sec_mm.eval(i as f64 / n as f64)).collect();
+        let (mut area, mut len) = (0.0, 0.0);
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            area += 0.5 * (a.x * b.y - b.x * a.y);
+            len += a.dist(b);
+        }
+        for two_edges in [false, true] {
+            let section = NurbsCurveIr { degree: 3, dim: 3, ctrl: poly.iter().map(|p| vec![p[0] * 1e-3, p[1] * 1e-3, 0.0]).collect(), weights: None, knots: knots.clone(), periodic: false, closed: true };
+            let uv = NurbsCurveIr { degree: 1, dim: 2, ctrl: vec![vec![0.0, h], vec![1.0, h]], weights: None, knots: vec![0.0, 0.0, 1.0, 1.0], periodic: false, closed: false };
+            let surfaces = vec![
+                sn(1, IrSurface::Swept { section: Some(0), dir: [0.0, 0.0, 1.0] }),
+                sn(2, IrSurface::Plane { o: [0.0; 3], n: [0.0, 0.0, -1.0], x: [1.0, 0.0, 0.0] }),
+                sn(3, IrSurface::Plane { o: [0.0, 0.0, h], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }),
+            ];
+            let curves = vec![cn(10, IrCurve::BCurve(section)), cn(11, IrCurve::Sp { surface: Some(0), uv: Some(uv) })];
+            let at = |u: f64| { let p = sec_mm.eval(u); [p.x * 1e-3, p.y * 1e-3, 0.0] };
+            let vertices = vec![vtx(20, at(0.3)), vtx(21, at(0.7))];
+            let edge = |id: i64, curve: usize, ends: Option<(usize, usize)>| IrEdge { id, curve: Some(curve), start: ends.map(|e| e.0), end: ends.map(|e| e.1), fin_curve: None, tol: None };
+            // edges: 0 the top ring; then the bottom ring as one edge, or as two
+            let (edges, bottom): (Vec<IrEdge>, Vec<usize>) = if two_edges { (vec![edge(30, 1, None), edge(31, 0, Some((0, 1))), edge(32, 0, Some((1, 0)))], vec![1, 2]) } else { (vec![edge(30, 1, None), edge(31, 0, None)], vec![1]) };
+            let lp = |id: i64, fins: Vec<(usize, bool)>| IrLoop { id, fins: fins.into_iter().map(|(edge, forward)| IrFin { edge, forward }).collect(), vertex: None };
+            let face = |id: i64, surface: usize, loops: Vec<IrLoop>| IrFace { id, surface: Some(surface), same_sense: true, loops, back: false, colour: None, sw_id: None, sw_ids: vec![] };
+            let fwd: Vec<(usize, bool)> = bottom.iter().map(|&e| (e, true)).collect();
+            let back: Vec<(usize, bool)> = bottom.iter().rev().map(|&e| (e, false)).collect();
+            let faces = vec![face(40, 0, vec![lp(50, fwd), lp(51, vec![(0, false)])]), face(41, 1, vec![lp(52, back)]), face(42, 2, vec![lp(53, vec![(0, true)])])];
+            let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+            let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: false };
+            let built = build(&[&ir], &Limits::default()).unwrap();
+            assert!(built.parts[0].refused.is_empty(), "two edges {two_edges}: refused: {:?}", built.parts[0].refused);
+            let issues = ck_check::validate(&built.body, 1e-6);
+            assert!(issues.is_empty(), "two edges {two_edges}: issues: {issues:?}");
+            let wall = built.parts[0].faces[0];
+            let wa = ck_topo::mass::faces_moments(&built.body, &[wall], Vec3::ZERO).area.abs();
+            assert!((wa - len * 10.0).abs() < 1e-5 * len * 10.0, "two edges {two_edges}: wall area {wa} vs {}", len * 10.0);
+            let v = ck_topo::mass::mass_props(&built.body).volume;
+            assert!((v - area * 10.0).abs() < 1e-5 * area * 10.0, "two edges {two_edges}: volume {v} vs {}", area * 10.0);
+        }
+    }
+
+    #[test]
+    fn a_dished_end_of_a_spun_spline_with_one_loop_and_a_pole_is_a_closed_solid() {
+        // A dished end: the parabola z = h (1 - (r/R)^2) (R = 20 mm, h = 6 mm, a degree 2 B-curve from the rim to the
+        // axis) spun about the axis, closed by a disc. The spun face has one loop round the axis (the rim, two arcs)
+        // and a loop of one vertex at the pole, as the file gives it; with the file's axis either way along the line,
+        // and with the profile running from the rim to the pole or from the pole to the rim.
+        let (r, h) = (0.020, 0.006);
+        for (az, flip) in [(1.0, false), (-1.0, false), (1.0, true), (-1.0, true)] {
+            let surfaces = vec![
+                sn(1, IrSurface::Spun { profile: Some(0), base: [0.0, 0.0, 0.1], axis: [0.0, 0.0, az] }),
+                sn(2, IrSurface::Plane { o: [0.0; 3], n: [0.0, 0.0, -1.0], x: [1.0, 0.0, 0.0] }),
+            ];
+            let mut ctrl = vec![vec![r, 0.0, 0.0], vec![0.5 * r, 0.0, h], vec![0.0, 0.0, h]];
+            if flip {
+                ctrl.reverse();
+            }
+            let prof = NurbsCurveIr { degree: 2, dim: 3, ctrl, weights: None, knots: vec![0.0, 0.0, 0.0, 0.7, 0.7, 0.7], periodic: false, closed: false };
+            let curves = vec![cn(10, IrCurve::BCurve(prof)), cn(11, IrCurve::Circle { c: [0.0; 3], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r })];
+            let vertices = vec![vtx(20, [0.6 * r, 0.8 * r, 0.0]), vtx(21, [-r, 0.0, 0.0]), vtx(22, [0.0, 0.0, h])];
+            let edge = |id: i64, s: usize, e: usize| IrEdge { id, curve: Some(1), start: Some(s), end: Some(e), fin_curve: None, tol: None };
+            let edges = vec![edge(30, 0, 1), edge(31, 1, 0)];
+            let lp = |id: i64, fins: &[(usize, bool)]| IrLoop { id, fins: fins.iter().map(|&(edge, forward)| IrFin { edge, forward }).collect(), vertex: None };
+            let pole = IrLoop { id: 52, fins: vec![], vertex: Some(2) };
+            // (the natural normal of the spun surface is the file's: profile direction x direction of the turn about its
+            // axis; the face is given the sense that makes it face out of the solid)
+            let out = (az > 0.0) == flip;
+            let faces = vec![
+                IrFace { id: 40, surface: Some(0), same_sense: out, loops: vec![lp(50, &[(0, true), (1, true)]), pole], back: false, colour: None, sw_id: None, sw_ids: vec![] },
+                IrFace { id: 41, surface: Some(1), same_sense: true, loops: vec![lp(51, &[(1, false), (0, false)])], back: false, colour: None, sw_id: None, sw_ids: vec![] },
+            ];
+            let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+            let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: false };
+            let built = build(&[&ir], &Limits::default()).unwrap();
+            assert!(built.parts[0].refused.is_empty(), "axis {az} flip {flip}: refused: {:?}", built.parts[0].refused);
+            let issues = ck_check::validate(&built.body, 1e-6);
+            assert!(issues.is_empty(), "axis {az} flip {flip}: issues: {issues:?}");
+            let dome = built.body.face_ids().find(|&f| matches!(built.body.face(f).surface, Surface::Revolution { .. })).expect("spun face");
+            let area = ck_topo::mass::faces_moments(&built.body, &[dome], Vec3::ZERO).area.abs();
+            let (rr, hh) = (20.0f64, 6.0f64);
+            let expect = PI * rr / (6.0 * hh * hh) * ((rr * rr + 4.0 * hh * hh).powf(1.5) - rr.powi(3));
+            assert!((area - expect).abs() < 1e-5 * expect, "axis {az} flip {flip}: dome area {area} vs {expect}");
+            let v = ck_topo::mass::mass_props(&built.body).volume;
+            let ve = 0.5 * PI * rr * rr * hh;
+            assert!((v - ve).abs() < 1e-5 * ve, "axis {az} flip {flip}: volume {v} vs {ve}");
+        }
+    }
+
+    #[test]
+    fn a_torus_band_from_its_closing_isoline_is_the_band_not_the_rest_of_the_torus() {
+        // A 15 degree bend of a tube (ring radius 2 mm, tube radius 1 mm) between two meridian circles, one of them on the
+        // torus's closing isoline (azimuth 180 degrees), capped by two discs; with the torus axis either way up.
+        let (major, minor) = (0.002, 0.001);
+        let (s, c) = (195f64.to_radians().sin(), 195f64.to_radians().cos());
+        for az in [-1.0, 1.0] {
+            let surfaces = vec![
+                sn(1, IrSurface::Torus { c: [0.0; 3], axis: [0.0, 0.0, az], major, minor, x: [1.0, 0.0, 0.0] }),
+                sn(2, IrSurface::Plane { o: [-major, 0.0, 0.0], n: [0.0, 1.0, 0.0], x: [0.0, 0.0, 1.0] }),
+                sn(3, IrSurface::Plane { o: [major * c, major * s, 0.0], n: [-s, c, 0.0], x: [0.0, 0.0, 1.0] }),
+            ];
+            let curves = vec![
+                cn(10, IrCurve::Circle { c: [-major, 0.0, 0.0], n: [0.0, 1.0, 0.0], x: [0.0, 0.0, 1.0], r: minor }),
+                cn(11, IrCurve::Circle { c: [major * c, major * s, 0.0], n: [s, -c, 0.0], x: [0.0, 0.0, 1.0], r: minor }),
+            ];
+            let ring = |id: i64, curve: usize| IrEdge { id, curve: Some(curve), start: None, end: None, fin_curve: None, tol: None };
+            let edges = vec![ring(30, 0), ring(31, 1)];
+            let lp = |id: i64, edge: usize, forward: bool| IrLoop { id, fins: vec![IrFin { edge, forward }], vertex: None };
+            let face = |id: i64, surface: usize, loops: Vec<IrLoop>| IrFace { id, surface: Some(surface), same_sense: true, loops, back: false, colour: None, sw_id: None, sw_ids: vec![] };
+            let faces = vec![face(40, 0, vec![lp(50, 1, true), lp(51, 0, false)]), face(41, 1, vec![lp(52, 0, true)]), face(42, 2, vec![lp(53, 1, false)])];
+            let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+            let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices: vec![], edges, notes: vec![], import_sheets: false };
+            let built = build(&[&ir], &Limits::default()).unwrap();
+            assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
+            let band = built.body.face_ids().find(|&f| matches!(built.body.face(f).surface, Surface::Torus { .. })).expect("torus face");
+            let area = ck_topo::mass::faces_moments(&built.body, &[band], Vec3::ZERO).area.abs();
+            let expect = 4.0 * PI * PI * 2.0 * 1.0 * 15.0 / 360.0;
+            assert!((area - expect).abs() < 1e-6 * expect, "axis {az}: band area {area} vs {expect}");
+            let v = ck_topo::mass::mass_props(&built.body).volume;
+            let ve = PI * 2.0 * 15f64.to_radians();
+            assert!((v - ve).abs() < 1e-6 * ve, "axis {az}: volume {v} vs {ve}");
+        }
+    }
+
+    #[test]
+    fn a_torus_band_whose_ring_of_several_edges_closes_only_to_the_files_tolerance_is_the_band() {
+        // A 100 degree bend of a tube (ring radius 40 mm, tube radius 20 mm) from azimuth 300 to 40 degrees, across the
+        // torus's closing isoline, capped by two discs. The ring at 300 degrees is one circle; the ring at 40 degrees
+        // is two arcs that meet at one end only to within 6e-5 mm (two vertices 3e-6 rad apart round the tube), as the
+        // edges of a ring cut by other faces do in a file: the ring's pcurves then run 3e-6 rad short of a whole turn.
+        let (major, minor, gap) = (0.040, 0.020, 3e-6);
+        let (sl, cl) = 300f64.to_radians().sin_cos();
+        let (sh, ch) = 40f64.to_radians().sin_cos();
+        let surfaces = vec![
+            sn(1, IrSurface::Torus { c: [0.0; 3], axis: [0.0, 0.0, 1.0], major, minor, x: [1.0, 0.0, 0.0] }),
+            sn(2, IrSurface::Plane { o: [major * cl, major * sl, 0.0], n: [sl, -cl, 0.0], x: [0.0, 0.0, 1.0] }),
+            sn(3, IrSurface::Plane { o: [major * ch, major * sh, 0.0], n: [-sh, ch, 0.0], x: [0.0, 0.0, 1.0] }),
+        ];
+        // (meridian circles whose parameter is the tube angle)
+        let curves = vec![
+            cn(10, IrCurve::Circle { c: [major * cl, major * sl, 0.0], n: [sl, -cl, 0.0], x: [cl, sl, 0.0], r: minor }),
+            cn(11, IrCurve::Circle { c: [major * ch, major * sh, 0.0], n: [sh, -ch, 0.0], x: [ch, sh, 0.0], r: minor }),
+        ];
+        let on_high = |v: f64| { let r = major + minor * v.cos(); [r * ch, r * sh, minor * v.sin()] };
+        let vertices = vec![vtx(20, on_high(0.0)), vtx(21, on_high(PI)), vtx(22, on_high(PI + gap))];
+        let edge = |id: i64, curve: usize, ends: Option<(usize, usize)>| IrEdge { id, curve: Some(curve), start: ends.map(|e| e.0), end: ends.map(|e| e.1), fin_curve: None, tol: None };
+        let edges = vec![edge(30, 0, None), edge(31, 1, Some((0, 1))), edge(32, 1, Some((2, 0)))];
+        let lp = |id: i64, fins: &[(usize, bool)]| IrLoop { id, fins: fins.iter().map(|&(edge, forward)| IrFin { edge, forward }).collect(), vertex: None };
+        let face = |id: i64, surface: usize, loops: Vec<IrLoop>| IrFace { id, surface: Some(surface), same_sense: true, loops, back: false, colour: None, sw_id: None, sw_ids: vec![] };
+        let faces = vec![
+            face(40, 0, vec![lp(50, &[(1, true), (2, true)]), lp(51, &[(0, false)])]),
+            face(41, 1, vec![lp(52, &[(0, true)])]),
+            face(42, 2, vec![lp(53, &[(2, false), (1, false)])]),
+        ];
+        let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+        let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: false };
+        let built = build(&[&ir], &Limits::default()).unwrap();
+        assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
+        let band = built.body.face_ids().find(|&f| matches!(built.body.face(f).surface, Surface::Torus { .. })).expect("torus face");
+        assert!(built.body.face(band).sense, "the band faces out of the tube");
+        let area = ck_topo::mass::faces_moments(&built.body, &[band], Vec3::ZERO).area.abs();
+        let expect = 4.0 * PI * PI * 40.0 * 20.0 * 100.0 / 360.0;
+        assert!((area - expect).abs() < 1e-4 * expect, "band area {area} vs {expect}");
+        let v = ck_topo::mass::mass_props(&built.body).volume;
+        let ve = PI * 20.0 * 20.0 * 40.0 * 100f64.to_radians();
+        assert!((v - ve).abs() < 1e-4 * ve, "volume {v} vs {ve}");
+    }
+
+    #[test]
+    fn a_torus_band_round_the_axis_of_more_than_half_the_tube_is_not_the_shorter_one() {
+        // A rolled rim: a tube (ring radius 40 mm, tube radius 8 mm) with its top cut off flat 4 mm above its middle.
+        // The torus face runs between the two circles of the cut the long way, 240 degrees round the tube through the
+        // bottom; the 120 degrees over the top are not part of it.
+        let (major, minor) = (0.040, 0.008);
+        let (h, w) = (minor * 0.5, minor * 30f64.to_radians().cos());
+        let surfaces = vec![
+            sn(1, IrSurface::Torus { c: [0.0; 3], axis: [0.0, 0.0, 1.0], major, minor, x: [1.0, 0.0, 0.0] }),
+            sn(2, IrSurface::Plane { o: [0.0, 0.0, h], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }),
+        ];
+        let circle = |id: i64, r: f64| cn(id, IrCurve::Circle { c: [0.0, 0.0, h], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r });
+        let curves = vec![circle(10, major - w), circle(11, major + w)];
+        let ring = |id: i64, curve: usize| IrEdge { id, curve: Some(curve), start: None, end: None, fin_curve: None, tol: None };
+        let edges = vec![ring(30, 0), ring(31, 1)];
+        let lp = |id: i64, edge: usize, forward: bool| IrLoop { id, fins: vec![IrFin { edge, forward }], vertex: None };
+        let face = |id: i64, surface: usize, loops: Vec<IrLoop>| IrFace { id, surface: Some(surface), same_sense: true, loops, back: false, colour: None, sw_id: None, sw_ids: vec![] };
+        let faces = vec![face(40, 0, vec![lp(50, 0, true), lp(51, 1, false)]), face(41, 1, vec![lp(52, 1, true), lp(53, 0, false)])];
+        let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+        let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices: vec![], edges, notes: vec![], import_sheets: false };
+        let built = build(&[&ir], &Limits::default()).unwrap();
+        assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
+        let band = built.body.face_ids().find(|&f| matches!(built.body.face(f).surface, Surface::Torus { .. })).expect("torus face");
+        assert!(built.body.face(band).sense, "the band faces out of the tube");
+        let area = ck_topo::mass::faces_moments(&built.body, &[band], Vec3::ZERO).area.abs();
+        let expect = 4.0 * PI * PI * 40.0 * 8.0 * 240.0 / 360.0;
+        assert!((area - expect).abs() < 1e-6 * expect, "band area {area} vs {expect}");
+        let v = ck_topo::mass::mass_props(&built.body).volume;
+        let third = TAU / 3.0;
+        let ve = TAU * 40.0 * (PI * 64.0 - 32.0 * (third - third.sin()));
+        assert!((v - ve).abs() < 1e-6 * ve, "volume {v} vs {ve}");
+        let issues = ck_check::validate(&built.body, 1e-6);
+        assert!(issues.is_empty(), "issues: {issues:?}");
     }
 }

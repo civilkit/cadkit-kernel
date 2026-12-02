@@ -50,7 +50,7 @@ impl FeatureExec for Exec {
 
 /// Regenerate `features`; returns the body (if any) and the error codes (`feature: code`).
 pub fn rebuild(features: &[Json]) -> Result<(Option<Body>, Vec<String>), String> {
-    let part_json = Obj::new().put("format", "ck-part").put("version", 1.0).put("features", Json::Arr(features.to_vec())).build();
+    let part_json = Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("features", Json::Arr(features.to_vec())).build();
     let part = Part::from_json(&part_json)?;
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     let r = regen::regen(&part, &RegenOpts::default(), &mut ex);

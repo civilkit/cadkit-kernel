@@ -110,7 +110,7 @@ fn corpus_stored_frames() {
 /// a dimension of the same name and value on the same sketch (millimetres or degrees).
 #[test]
 fn corpus_dimensions_measure_their_operands() {
-    let (mut n, mut named, mut kinds) = (0usize, 0usize, [0usize; 6]);
+    let (mut n, mut named, mut kinds) = (0usize, 0usize, [0usize; 7]);
     let mut unlisted: Vec<String> = vec![];
     let mut contradicted = 0usize;
     let mut checked = 0usize;
@@ -132,12 +132,18 @@ fn corpus_dimensions_measure_their_operands() {
                     DimKind::Radius => 3,
                     DimKind::Diameter => 4,
                     DimKind::Angle => 5,
+                    DimKind::DoubleDistance => 6,
                 };
                 kinds[k] += 1;
                 // the measure, recomputed here from the points
                 if let (DimKind::Distance, [RelTarget::Point(a), RelTarget::Point(b)]) = (d.kind, d.targets.as_slice()) {
                     let (p, q) = (pt(*a), pt(*b));
                     assert!(((p.0 - q.0).hypot(p.1 - q.1) - d.value).abs() <= 1e-9 + 1e-7 * d.value.abs(), "{} {}", s.name, d.name);
+                }
+                // a distance shown doubled: twice the distance of its two points
+                if let (DimKind::DoubleDistance, [RelTarget::Point(a), RelTarget::Point(b)]) = (d.kind, d.targets.as_slice()) {
+                    let (p, q) = (pt(*a), pt(*b));
+                    assert!((2.0 * (p.0 - q.0).hypot(p.1 - q.1) - d.value).abs() <= 1e-9 + 1e-7 * d.value.abs(), "{} {}", s.name, d.name);
                 }
                 if let (DimKind::Radius | DimKind::Diameter, [RelTarget::Arc(h)]) = (d.kind, d.targets.as_slice()) {
                     let c = s.curves.iter().find(|c| matches!(c, SkCurve::Arc { handle: Some(x), .. } | SkCurve::Circle { handle: Some(x), .. } if x == h)).unwrap();
@@ -166,7 +172,7 @@ fn corpus_dimensions_measure_their_operands() {
         }
     }
     eprintln!("{contradicted} contradicted by the tree");
-    eprintln!("{n} dimensions kept (distance {}, horizontal {}, vertical {}, radius {}, diameter {}, angle {}), {named} of the {checked} in documents whose unit is known are listed by name and value in the file's tree", kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5]);
+    eprintln!("{n} dimensions kept (distance {}, horizontal {}, vertical {}, radius {}, diameter {}, angle {}, doubled distance {}), {named} of the {checked} in documents whose unit is known are listed by name and value in the file's tree", kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5], kinds[6]);
     for u in &unlisted {
         eprintln!("  not in the tree: {u}");
     }
@@ -202,4 +208,44 @@ fn corpus_ellipses_lie_on_their_points() {
         }
     }
     eprintln!("ellipses read: {found}");
+}
+
+/// The transform at the end of a sketch object (`Sketch::own_frame`): a rotation, and with a plane selector the frame of that
+/// standard plane (3 Front: no rotation; 2 Top; 1 Right), whatever the plane feature's id.
+#[test]
+fn corpus_own_frames() {
+    let (mut sketches, mut own, mut front, mut top, mut right, mut other) = (0, 0, 0, 0, 0, 0);
+    for p in corpus() {
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let Ok(c) = container::open(&bytes, &Limits::default()) else { continue };
+        let Ok(set) = sketch::read(&c, &Limits::default()) else { continue };
+        for s in &set.sketches {
+            sketches += 1;
+            let (Some(f), Some((_, sel))) = (s.own_frame, s.own_ref) else { continue };
+            own += 1;
+            let d = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            assert!((d(f.x, f.x) - 1.0).abs() < 1e-6 && (d(f.y, f.y) - 1.0).abs() < 1e-6 && d(f.x, f.y).abs() < 1e-6, "{}", s.name);
+            let is = |x: [f64; 3], y: [f64; 3]| (0..3).all(|i| (f.x[i] - x[i]).abs() < 1e-9 && (f.y[i] - y[i]).abs() < 1e-9);
+            match sel {
+                3 => {
+                    front += 1;
+                    assert!(is([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), "{}: Front {:?}", s.name, f);
+                }
+                2 => {
+                    top += 1;
+                    assert!(is([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]), "{}: Top {:?}", s.name, f);
+                }
+                1 => {
+                    right += 1;
+                    assert!(is([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]), "{}: Right {:?}", s.name, f);
+                }
+                _ => other += 1,
+            }
+            // a sketch on a standard plane lies through the origin
+            if sel != 0 {
+                assert!(f.o.iter().all(|v| v.abs() < 1e-9), "{}: {:?}", s.name, f.o);
+            }
+        }
+    }
+    eprintln!("{own} of {sketches} sketches have their own transform (Front {front}, Top {top}, Right {right}, another plane or a face {other})");
 }

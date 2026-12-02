@@ -159,3 +159,64 @@ fn registered_with_its_empty_payload_error() {
     let o = run_doc(r#"{"format":"ck-part","version":1,"features":[{"type":"importBody","id":"F1"}]}"#);
     assert!(o.errors[0].starts_with(&format!("F1:{want} ")), "{:?}", o.errors);
 }
+
+/// `format: "f3d"`: a Fusion design's history blob read at one of its states. The synthetic cube's history (ck-asm
+/// testdata) moved a corner at state 3, which leaves the 10 mm cube; read at state 3 it replaces the box built before it.
+#[test]
+fn an_f3d_history_state_replaces_the_bodies_so_far() {
+    let blob = ck_asm::testdata::cube_with_history_blob();
+    let at = |state: &str| {
+        let f = format!(r#"{BOX},{{"type":"importBody","id":"F3","name":"Stored","format":"f3d","blob":"{{key}}","state":{state},"replace":true}}"#);
+        run_doc(&doc(&blob, &f))
+    };
+    let three = at("3");
+    assert!(three.errors.is_empty(), "{:?}", three.errors);
+    let b = three.body.expect("a body");
+    assert!((vol(&b) - 1000.0).abs() < 1e-6, "the 10 mm cube, not the 60 x 40 x 10 box: {}", vol(&b));
+    let ids: Vec<ck_topo::body::FaceId> = b.face_ids().collect();
+    assert!(!ids.is_empty() && ids.iter().all(|&f| b.face_id_str(f).starts_with("F3.I1F")), "{:?}", ids.iter().map(|&f| b.face_id_str(f)).collect::<Vec<_>>());
+    // a state the history does not have, and no state
+    assert!(at("9").errors.iter().any(|e| e.contains("importBodyInvalid")), "{:?}", at("9").errors);
+    assert!(at("0").errors.iter().any(|e| e.contains("importBodyInvalid")));
+}
+
+/// A part of several bodies the file names: the names are the parts' labels and the names of the bodies in the solid,
+/// a name met twice gets a number, and a body without a name keeps the numbered label.
+#[test]
+fn the_bodies_take_the_names_the_file_gives_them() {
+    use ck_model::features::import_body::sort_sldprt_named;
+    let imp = ck_sldprt::import_sldprt(&fixture("sw2022_cube_10mm.sldprt")).unwrap();
+    assert_eq!(imp.parts.len(), 1);
+    // three copies of the cube side by side, as the bodies of an imported multi-body part come in: each with its own faces
+    let mut body = imp.body.clone();
+    let mut parts = imp.parts.clone();
+    for k in 1..3u32 {
+        let mut b = imp.body.clone();
+        b.transform(&ck_core::xform::Xform::translation(ck_core::linalg::Vec3::new(25.0 * k as f64, 0.0, 0.0)));
+        for f in b.face_ids().collect::<Vec<_>>() {
+            let n = b.face(f).name.clone();
+            b.faces[f.idx()].name = ck_topo::body::FaceName::other(&n.feature, &format!("B{k}{}", n.id().replace('.', "_")));
+        }
+        let first = body.faces.len() as u32;
+        body.append(&b);
+        let mut p = imp.parts[0].clone();
+        p.faces.iter_mut().for_each(|f| f.0 += first);
+        parts.push(p);
+    }
+    let names = [Some("Drum".to_string()), Some("Drum".to_string()), None];
+    for rename in [None, Some("F1")] {
+        let s = sort_sldprt_named(body.clone(), &parts, &names, "import", rename);
+        assert!(s.surfaces.is_empty());
+        let labels: Vec<&str> = s.parts.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels[..2], ["Drum", "Drum"], "{rename:?}");
+        assert!(labels[2].starts_with("body 3"), "{labels:?}");
+        let mut got = ck_topo::mass::body_names(&s.solid);
+        got.sort();
+        assert_eq!(got, vec![None, Some("Drum".to_string()), Some("Drum 2".to_string())], "{rename:?}");
+        assert!((vol(&s.solid) - 3.0 * vol(&imp.body)).abs() < 1e-6);
+    }
+    // without names nothing is named, as before
+    let s = sort_sldprt(body, &parts, "import", None);
+    assert!(ck_topo::mass::body_names(&s.solid).iter().all(|n| n.is_none()));
+    assert!(s.parts[0].label.starts_with("body 1"));
+}

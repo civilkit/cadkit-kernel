@@ -3,7 +3,11 @@
 //! exports: `memory`, `ck_alloc(n) -> ptr`, `ck_request(ptr, len) -> u32`,
 //!          `ck_reply() -> ptr`, `ck_commit() -> ptr`, `ck_commit_len() -> u32`
 //! imports (module `env`): `ck_panic(ptr, len)`, `ck_now() -> f64`,
-//!          `ck_unix_ms() -> f64`
+//!          `ck_unix_ms() -> f64`, `ck_host(kind, ptr, len) -> i32`
+//!
+//! `ck_host` carries events from inside a running request (docs/kernel-interface.md): kind 1 is regen
+//! progress, a small JSON object `{i, n, reused, id, name, type, ms, phase}` (see [`progress`]); the host copies
+//! the bytes out during the call. Its return value is reserved (a future "stop"); a host returns 0.
 //!
 //! Evidence (kernel.wat):
 //! - `ck_alloc` (type i32->i32): one-time init, then allocates `max(n, 1)`
@@ -38,6 +42,7 @@ pub mod view_cache;
 pub mod sketch_q;
 pub mod f3d_features;
 pub mod sldasm;
+pub mod sldprt_preview;
 
 #[cfg(target_arch = "wasm32")]
 mod host {
@@ -46,6 +51,7 @@ mod host {
         pub fn ck_panic(ptr: *const u8, len: usize);
         pub fn ck_now() -> f64;
         pub fn ck_unix_ms() -> f64;
+        pub fn ck_host(kind: u32, ptr: *const u8, len: usize) -> i32;
     }
 }
 
@@ -62,6 +68,9 @@ mod host {
     pub unsafe fn ck_unix_ms() -> f64 {
         0.0
     }
+    pub unsafe fn ck_host(_kind: u32, _ptr: *const u8, _len: usize) -> i32 {
+        0
+    }
 }
 
 fn now() -> f64 {
@@ -70,6 +79,29 @@ fn now() -> f64 {
 
 fn unix_ms() -> f64 {
     unsafe { host::ck_unix_ms() }
+}
+
+/// `ck_host` event kind of a regen progress post.
+pub const HOST_PROGRESS: u32 = 1;
+
+/// The JSON payload of a progress post: `{"i","n","reused","id","name","type","ms","phase"}`.
+pub fn progress_json(p: &ck_core::budget::Progress) -> String {
+    let o = ck_json::Obj::new()
+        .put("i", p.index as f64)
+        .put("n", p.total as f64)
+        .put("reused", p.reused as f64)
+        .put("id", p.id)
+        .put("name", p.name)
+        .put("type", p.type_name)
+        .put("ms", p.elapsed_ms.round())
+        .put("phase", p.phase);
+    ck_json::to_string(&o.build())
+}
+
+/// The progress hook the wasm installs: posts each throttled progress event to the host through `ck_host`.
+fn progress(p: &ck_core::budget::Progress) -> bool {
+    let s = progress_json(p);
+    unsafe { host::ck_host(HOST_PROGRESS, s.as_ptr(), s.len()) != 0 }
 }
 
 thread_local! {
@@ -86,6 +118,8 @@ fn init() {
         ck_server::clock::set_now(now);
         ck_server::clock::set_unix_ms(unix_ms);
         engine::install();
+        // the wasm entry only: native hosts (ck-native, tests) call engine::install and get no progress hook
+        ck_core::budget::set_progress(Some(progress));
     });
 }
 
@@ -147,5 +181,11 @@ mod tests {
         assert_eq!(&r[4..45], br#"{"ok":true,"result":{"pong":true},"ms":0}"#);
         assert_eq!(ck_commit_len() as usize, COMMIT.len());
         assert!(COMMIT.starts_with("ck ") && COMMIT.len() > 3);
+    }
+
+    #[test]
+    fn progress_payload() {
+        let p = ck_core::budget::Progress { index: 1234, total: 2828, reused: 800, id: "f1234", name: "Fillet \"12\"", type_name: "fillet", elapsed_ms: 251300.4, phase: "regen" };
+        assert_eq!(progress_json(&p), r#"{"i":1234,"n":2828,"reused":800,"id":"f1234","name":"Fillet \"12\"","type":"fillet","ms":251300,"phase":"regen"}"#);
     }
 }

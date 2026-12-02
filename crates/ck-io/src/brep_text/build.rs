@@ -24,6 +24,8 @@ const EXACT: f64 = 1e-6;
 const VTOL: f64 = 1e-7;
 const CELL: f64 = 1e-4;
 const MAX_DEPTH: usize = 64;
+/// Most shape visits either walk makes (a crafted file can list a compound twice per level, so the paths grow as 2^depth).
+const MAX_VISITS: usize = 200_000;
 /// Largest tolerance taken from the file (mm), as for the tolerant-geometry pass.
 const TOL_CAP: f64 = ck_check::DEFAULT_TOL_CAP;
 
@@ -90,6 +92,7 @@ struct Numbering {
     /// Map indices of the faces using each edge (by position in `edges`).
     edge_faces: Vec<Vec<u32>>,
     seen: HashSet<Key>,
+    visits: usize,
 }
 
 fn key(shape: usize, m: &M) -> Key {
@@ -127,10 +130,18 @@ fn bad(e: Option<u32>, msg: impl Into<String>) -> ImportError {
     ImportError::new("badEntity", e, msg)
 }
 
+fn too_many() -> ImportError {
+    bad(None, "the shape lists the same parts so many times that reading it would not finish (more than 200000 placements)")
+}
+
 /// Depth first over the whole shape in the order OCCT's explorer reaches things, numbering faces and edges.
 fn number(raw: &Raw, n: &mut Numbering, shape: usize, loc: &M, depth: usize, face: Option<u32>) -> Result<(), ImportError> {
     if depth > MAX_DEPTH {
         return Err(bad(None, "the shape nests too deeply"));
+    }
+    n.visits += 1;
+    if n.visits > MAX_VISITS {
+        return Err(too_many());
     }
     let sh = &raw.shapes[shape];
     match sh.kind {
@@ -195,9 +206,30 @@ struct PartSpec {
     shells: Vec<Vec<(usize, Ori)>>,
 }
 
-fn collect_parts(raw: &Raw, n: &Numbering, parts: &mut Vec<PartSpec>, free: &mut usize, shape: usize, loc: &M, ori: Ori, depth: usize, loose: &mut Vec<(usize, Ori)>) -> Result<(), ImportError> {
+/// Compounds already walked (shape, placement, orientation) and the visits so far.
+#[derive(Default)]
+struct PartWalk {
+    seen: HashSet<(Key, u8)>,
+    visits: usize,
+}
+
+fn ori_code(o: Ori) -> u8 {
+    match o {
+        Ori::Fwd => 0,
+        Ori::Rev => 1,
+        Ori::Internal => 2,
+        Ori::External => 3,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_parts(raw: &Raw, n: &Numbering, w: &mut PartWalk, parts: &mut Vec<PartSpec>, free: &mut usize, shape: usize, loc: &M, ori: Ori, depth: usize, loose: &mut Vec<(usize, Ori)>) -> Result<(), ImportError> {
     if depth > MAX_DEPTH {
         return Err(bad(None, "the shape nests too deeply"));
+    }
+    w.visits += 1;
+    if w.visits > MAX_VISITS {
+        return Err(too_many());
     }
     let sh = &raw.shapes[shape];
     let face_of = |s: usize, l: &M| n.face_ix.get(&key(s, l)).copied();
@@ -252,8 +284,12 @@ fn collect_parts(raw: &Raw, n: &Numbering, parts: &mut Vec<PartSpec>, free: &mut
             parts.push(PartSpec { kind: PartKind::Solid, shells });
         }
         Kind::Compound | Kind::CompSolid => {
+            // (the same compound reached again by the same placement and orientation holds the same parts)
+            if !w.seen.insert((key(shape, loc), ori_code(ori))) {
+                return Ok(());
+            }
             for kid in &sh.kids {
-                collect_parts(raw, n, parts, free, kid.idx, &mat_mul(loc, &raw.locs[kid.loc]), ori.compose(kid.ori), depth + 1, loose)?;
+                collect_parts(raw, n, w, parts, free, kid.idx, &mat_mul(loc, &raw.locs[kid.loc]), ori.compose(kid.ori), depth + 1, loose)?;
             }
         }
     }
@@ -816,7 +852,7 @@ pub fn build(raw: &Raw) -> Result<BrepImport, ImportError> {
     let mut parts: Vec<PartSpec> = vec![];
     let mut free = 0usize;
     let mut loose: Vec<(usize, Ori)> = vec![];
-    collect_parts(raw, &num, &mut parts, &mut free, root.idx, &rloc, root.ori, 0, &mut loose)?;
+    collect_parts(raw, &num, &mut PartWalk::default(), &mut parts, &mut free, root.idx, &rloc, root.ori, 0, &mut loose)?;
     if !loose.is_empty() {
         parts.push(PartSpec { kind: PartKind::Faces, shells: vec![loose] });
     }

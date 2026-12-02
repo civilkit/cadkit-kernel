@@ -14,7 +14,7 @@ strings from kernel.strings, and dispatch to ck-ops/ck-topo.
 | sphere | op(add/cut/newBody), center([x,y,z], exprs), radius(expr, above 0), body; no sketch: the revolve of a half disc about +Y through the centre, one face `<id>.S.e1` (a true sphere); `extrude.rs exec_sphere` |
 | sweep | op, sketch, path ({kind: curve or sketch, id}; a `sketch` id may name a `sketch3d` holding one `spline` (tangent-constrained end lines allowed) or a connected chain of `line` / `arc` entities; a chain's joints are tangent or a corner between two lines, and a composite's pieces may be as far apart as the composite's `gapTolerance`), twist (deg), (+guides, guideMode, surface: not reconstructed) |
 | loft | op, sketches[], surface, guides[{sketch, influence next only}], centreLine ({sketch}: a planar open chain the loft follows, a moving frame carries the sections (ck-ops `loft/centre.rs`); a straight one is a no-op; errors loftCentreLineInvalid / Kink / Reach / Tight / Apex / Guides, each with detail + hint), startNormal / endNormal (tension; `true` = 1), connectors[null\|fraction]; startTangent / *Continuity -> `loftTangentEdges` (sketch profiles); regions with inner loops loft HOLLOW (outer loft minus the per-hole lofts, holes matched by centroid, a point section is the apex of each hole loft, inner-loop counts must agree else loftProfile {detail, hint}) |
-| fillet | radius(expr), edges[] (a pick may carry radius, or radii [near, far] with filletType "variable"), propagate; see docs/blend-corpus.md |
+| fillet | radius(expr), edges[] (a pick may carry radius, or radii [near, far] and points with filletType "variable"), propagate; variable: radiusLaw linear (default) / smooth, points [{at, radius}] (docs/kernel-interface.md); filletType "distances": distance (first face of the pick), distance2 (second; default distance), an ellipse-arc section, straight edges between planes; see docs/blend-corpus.md |
 | chamfer | chamferType(equal/distances=distanceDistance/angle=angleDistance/vertex/variable), distance, angle, distance2, startDistance + endDistance (variable: distance runs linearly from the end nearer the pick to the other; a pick may carry its own), face, flip, propagate, edges[]; see docs/blend-corpus.md |
 | draft | neutral, faces[], angle(expr), flip |
 | shell | faces[], thickness(expr) |
@@ -49,8 +49,8 @@ strings from kernel.strings, and dispatch to ck-ops/ck-topo.
 | meshToSolid | blob (SHA-256 key into the part's `blobs` table; the entry is the mesh as base64 text: the app's packed `CKM2` payload or `u32 nVerts, u32 nTris, f32 xyz.., u32 idx..`, either optionally deflated), opts (the `meshToSolid` options: close, weldTol, planeTol, angleTolDeg, maxTriangles, maxFaces, analytic, deviation, tol, fitTol), replace (default false), preview (default false: dry run, builds nothing), body, source ({name, format}, informational only); faces `<id>.I1F<n>`; not an importer (the app reads the file format and hands over triangles); the result is cached in `built` (mesh_solid.rs, book: io/mesh-to-solid) |
 | torus, pipe, coil, boundingSolid, dome | sketch-free solids: a ring (majorRadius, minorRadius, axis, center), a tube along a path (path, radius, wall), a helical wire (radius, wireRadius, pitch, revolutions or height, leftHand), the box around bodies (bodies, padding), a cap on a round planar face (face, height) (solids.rs) |
 | wrap | sketch, profiles[], face (a cylindrical face), op(add/cut), depth, method(auto/wrap; project not built), alongAxis, around, rotation, taper, flip, target, tolerance; text / closed profiles laid on the face by length along the surface, one boolean; faces `<id>.S.<tag>`, `<id>.C0` (wrap.rs, wrap_tool.rs, docs/spec-agent-interface.md) |
-| cellGrid | face, shape(rect/circle/hex/slot), size, web or pitch, stagger, margin, angle, rows + columns, area {width, height, offset} or sketch (+ profiles), depth(number or "through"), keepPartial(refused). A grid of cells cut through a planar face or round a cylinder wall in one boolean; walls `<id>.S.c<j>r<i>e<k>`; errors cellGridCellsOverlap / WebTooThin / Empty / OutsideFace / TooMany / FaceUnsupported / Solid / Failed (cell_grid.rs, docs/kernel-interface.md) |
-| knurlBand | axis, center[2], radius, from, to, pattern(diamond/pyramid), count or pitch, depth, angle, helixAngle, ringPitch; a diamond or pyramid knurl built as faces and cut in one boolean, faces `<id>.K<n>` (knurl_band.rs, docs/knurl-band.md) |
+| cellGrid | face, shape(rect/circle/hex/slot), size, web or pitch, stagger, margin, angle, rows + columns, area {width, height, offset} or sketch (+ profiles), depth(number or "through"), keepPartial(flat faces: cells crossing the face edge are cut trimmed; marker partialCells, droppedSlivers; refused on cylinders). A grid of cells cut through a planar face or round a cylinder wall in one boolean; walls `<id>.S.c<j>r<i>e<k>`; errors cellGridCellsOverlap / WebTooThin / Empty / OutsideFace / TooMany / FaceUnsupported / Solid / Failed (cell_grid.rs, docs/kernel-interface.md) |
+| knurlBand | axis, center[2], radius, radius2 (radius at `to`: a cone or frustum; absent = cylinder), from, to, pattern(diamond/pyramid), count or pitch, depth, angle, helixAngle, ringPitch; a diamond or pyramid knurl built as faces and cut in one boolean, faces `<id>.K<n>` (knurl_band.rs, docs/knurl-band.md) |
 | moveFace | faces[], mode(offset/translate), distance, translate[x,y,z], flip. Offsets / translates faces via ck-ops `move_faces_body`; neighbours extend, tangent fillets travel, names unchanged; errors noFaces, missingReference, moveFaceUnsupported, moveFaceFailed (move_face.rs) |
 | pressPull | faces[], continue(straight), distance(expr, not 0; + joins, - cuts), taper {type none/draft/scale, angle (deg, -85..85, outward +), endScale (> 0)}. A flat face continued as an extrude of its outline (draft: as extrude draft, opposite sign; scale about the face area centre); the moved end keeps the face name, new walls `<id>.S.<tag>`; errors noFaces, missingReference, invalidValue, pressPullUnsupported, draftTooLarge, moveFaceFailed (+ maxSize); query `faceRun` (press_pull.rs) |
 | moveBody | bodies[]({face}/{surface}/{feature}/{body}, default all), translate[x,y,z], rotate{axis,origin,angle deg}, copy, body (name of the copies when copy:true); rigid, names unchanged (copy: `@<id>.1`); `{feature}`/bare non-face id = lumps of faces made by that feature incl. `@...` copies (move_body.rs) |
@@ -66,16 +66,23 @@ strings from kernel.strings, and dispatch to ck-ops/ck-topo.
   default the target's name). Stored in `Lump::name` (ck-topo); `Brep::exec` puts the names of the lumps present before a
   feature back on the lumps with the same origin afterwards (`bodies::restore`), so every feature keeps them.
 - `target` on extrude / revolve / sweep / loft (op add or cut): the bodies the feature acts on, the others stay as they are. One
-  selection (`{body: name}`, `{face: name}` or a face name; a body name held by several lumps is `ambiguousBody`) or a list of them
-  (a body name there stands for every lump of that name). With a list, a body the tool misses is skipped; `cutNoEffect` only when
+  selection (`{body: name}`, `{face: name}` or a face name) or a list of them (a body name stands for every lump of that name: a
+  body is the set of lumps that carry its name). With a list, a body the tool misses is skipped; `cutNoEffect` only when
   it changes none; nothing changes unless the whole feature works. An unknown name: `missingReference {name, nearest, bodies,
   hint}` (`bodies` = the names the part has). With `op: newBody`: `invalidValue`. Without `target` the feature acts on every body
   it overlaps. Tests: `tests/cut_from_bodies.rs`, `tests/coincident_lumps.rs`.
 - `combine` `cut` whose tools remove nothing (miss, tangent, edge / point contact, inside a cavity): not an error; the target stays
   unchanged, the tools are consumed unless `keepTools`, warning `cutNoEffect {tools, kept}` (`Out::no_effect`). `split` that changes
   nothing stays the error. Tests: `tests/combine_cut_noop.rs`.
-- Selector `{body: name}` in moveBody.bodies, combine target / tools, deleteBody.bodies. Errors: `bodyNameConflict {name,
-  features}`, `missingReference {name, nearest}`, `ambiguousBody {name, candidates}`.
+- Selector `{body: name}` in moveBody.bodies, combine target / tools, deleteBody.bodies: every lump with the name. A `combine`
+  union of a tool that touches nothing joins it as another lump of the target body (`unionDisjoint` warning; `disjoint: "keep"`
+  for the older rule, the tool keeps its own name); the consumed tool's name, while no lump carries it, still selects the lumps it
+  became (`Brep::absorbed`, `bodies::lumps_named_or_absorbed`). The pieces a cut falls into keep the body's name
+  (`bodies::restore`). Errors: `bodyNameConflict {name, features}`, `missingReference {name, nearest}`, `ambiguousBody {name,
+  candidates}` (a `split` target that names several lumps). Tests: `tests/disjoint_union_name.rs`. These rules hold for
+  parts with `bodyRules: 2` (`ck_model::BODY_RULES`, every new document); a part without it keeps the older ones
+  (`Brep::legacy_bodies`: `disjoint` defaults to `"keep"`, a one-lump cut or intersect names its first piece only,
+  `bodies::restore` gives a name to one lump). Tests: `tests/body_rules.rs`.
 - `massProps {bodies:true}` entries and `interference` pairs carry the name; `validate` adds `info: [bodiesOverlap]`.
 
 ## Error strings (kernel.strings, verbatim per feature)
@@ -98,7 +105,7 @@ strings from kernel.strings, and dispatch to ck-ops/ck-topo.
 - importBody: importBodyInvalid {detail, hint?, reason?}; warning importBodyParts
 - meshToSolid: the refusal codes of meshToSolid (meshNotWatertight, meshNonManifold, meshHoleTooLarge, meshHoleSelfIntersects, meshGapAmbiguous, meshTooLarge, meshDegenerate, meshBadInput) with params {detail, message, hint, positions?, holes?, ..}; meshToSolidInvalid {detail, hint}; warnings meshToSolidReport {detail, report} (every successful run) and meshToSolidPreview {detail, report} (`preview: true`)
 - wrap: wrapCurveTooLong (projectCurve method wrap), wrapNoInput, wrapFaceUnsupported, wrapPlane, wrapProfileTooWide, wrapProfileOffFace, wrapProfilesOverlap, wrapDepthTooLarge, wrapTaperTooLarge, wrapToolInvalid, invalidValue {field, detail}, missingSketch, missingReference, nothingToCut, cutNoEffect, booleanFailed (warnings wrapApproximated, wrapCutThrough)
-- knurlBand: invalidValue {field, detail}, knurlBandTooLarge, knurlBandInvalid {detail}, nothingToCut, cutNoEffect, booleanFailed
+- knurlBand: invalidValue {field, detail} (a cone: radius2 not positive, near the apex, half angle above 45 degrees), knurlBandTooLarge, knurlBandInvalid {detail}, nothingToCut, cutNoEffect, booleanFailed
 - thread: threadSizeUnknown, threadFaceNotCylinder (warnings: threadDiameterMismatch, threadModelFallback)
 - pipeCut: pipeCutRadius, pipeCutFailed, pipeCutNothingLeft, alignPipeCutOneBody
 - projectCurve: projectCurveNoInput, projectCurveNoFaces, projectCurveMisses,

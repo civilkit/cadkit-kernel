@@ -149,7 +149,89 @@ pub fn hole_loop(h: &[P], tag: &str) -> ProfileLoop {
             return ProfileLoop::new(vec![ProfileSeg::circle(tag, v2(c), r)]);
         }
     }
-    ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("{tag}{i}"), v2(h[i]), v2(h[(i + 1) % n]))).collect())
+    // runs of samples of one arc (a slot end, a rounded corner of a window, the arc of a cut) stay true arcs, the rest are lines
+    let arcs = arc_runs(h);
+    if arcs.is_empty() {
+        return ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("{tag}{i}"), v2(h[i]), v2(h[(i + 1) % n]))).collect());
+    }
+    let mut segs = vec![];
+    let start = arcs[0].0;
+    let mut i = start;
+    let mut k = 0;
+    loop {
+        match arcs.iter().find(|a| a.0 == i) {
+            Some(&(_, m, c)) => {
+                let (pa, pm, pb) = (h[i], h[(i + m / 2) % n], h[(i + m) % n]);
+                let ccw = (pm[0] - pa[0]) * (pb[1] - pm[1]) - (pm[1] - pa[1]) * (pb[0] - pm[0]) > 0.0;
+                let name = format!("{tag}{i}");
+                segs.push(if ccw { ProfileSeg::arc(&name, v2(c), v2(pa), v2(pb)) } else { ProfileSeg::arc(&name, v2(c), v2(pb), v2(pa)).reversed() });
+                i = (i + m) % n;
+                k += m;
+            }
+            None => {
+                segs.push(ProfileSeg::line(&format!("{tag}{i}"), v2(h[i]), v2(h[(i + 1) % n])));
+                i = (i + 1) % n;
+                k += 1;
+            }
+        }
+        if k >= n {
+            break;
+        }
+    }
+    ProfileLoop::new(segs)
+}
+
+/// The runs of a closed polygon that are samples of one circular arc: `(first point, edge count, centre)`. A run is at least
+/// three edges of equal length turning by the same angle (below 0.5 rad) at every inner point, all its points on one circle.
+/// Not the whole loop (a full circle is handled by the caller).
+fn arc_runs(h: &[P]) -> Vec<(usize, usize, P)> {
+    let n = h.len();
+    if n < 4 {
+        return vec![];
+    }
+    let edge = |i: usize| [h[(i + 1) % n][0] - h[i % n][0], h[(i + 1) % n][1] - h[i % n][1]];
+    let elen = |i: usize| edge(i)[0].hypot(edge(i)[1]);
+    let turn = |i: usize| {
+        // the turn from edge i to edge i + 1
+        let (a, b) = (edge(i), edge(i + 1));
+        (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1])
+    };
+    // link[i]: edges i and i + 1 continue one arc
+    let link: Vec<bool> = (0..n)
+        .map(|i| {
+            let (la, lb) = (elen(i), elen(i + 1));
+            let tw = turn(i);
+            la > 1e-9 && (la - lb).abs() < 1e-6 * la.max(1.0) && tw.abs() > 1e-9 && tw.abs() < 0.5
+        })
+        .collect();
+    // equal turns along a run
+    let same = |i: usize| (turn(i) - turn((i + n - 1) % n)).abs() < 1e-6;
+    let Some(s0) = (0..n).find(|&i| !link[(i + n - 1) % n]) else { return vec![] };
+    let mut out = vec![];
+    let mut i = s0;
+    let mut k = 0;
+    while k < n {
+        // edges i, i + 1, ..., i + m - 1 form a run when each link between them holds with the same turn
+        let mut m = 1;
+        while m < n - k && link[(i + m - 1) % n] && (m == 1 || same((i + m - 1) % n)) {
+            m += 1;
+        }
+        if m >= 3 && m < n {
+            let (pa, pm, pb) = (h[i], h[(i + m / 2) % n], h[(i + m) % n]);
+            if let Some(c) = circumcenter(pa, pm, pb) {
+                let r = (pa[0] - c[0]).hypot(pa[1] - c[1]);
+                if (0..=m).all(|q| {
+                    let p = h[(i + q) % n];
+                    ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < 1e-7 * r.max(1.0)
+                }) {
+                    out.push((i, m, c));
+                }
+            }
+        }
+        i = (i + m) % n;
+        k += m;
+    }
+    out
 }
 
 fn panel_body(tree: &Tree, i: usize, t: f64, id: &str) -> Result<Body, FeatureError> {
@@ -290,8 +372,39 @@ pub fn flat_on(tree: &Tree, xfs: &[Xform], i: usize, w: Vec3) -> P {
     tree.flat.flat_of(local).0
 }
 
-/// The wall of a panel nearest to a world point, and whether the point is on the cap (back) side of that panel.
-pub fn nearest_wall(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<(usize, usize, bool)> {
+/// Distance from `w` to the segment `a`-`b`.
+fn seg_dist3(w: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab = b - a;
+    let l2 = ab.dot(ab);
+    let s = if l2 < 1e-24 { 0.0 } else { ((w - a).dot(ab) / l2).clamp(0.0, 1.0) };
+    w.dist(a + ab * s)
+}
+
+/// The panel whose hole (window) has the edge nearest to a world point, and that distance (measured to the mid-thickness line of
+/// the edge, as for `nearest_wall`).
+pub fn nearest_hole_edge(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, pn) in tree.panels.iter().enumerate() {
+        if pn.area() < 1e-9 {
+            continue;
+        }
+        for h in &pn.holes {
+            let n = h.len();
+            for j in 0..n {
+                let a = xfs[i].apply_point(tree.flat.point(h[j], t * 0.5));
+                let b = xfs[i].apply_point(tree.flat.point(h[(j + 1) % n], t * 0.5));
+                let d = seg_dist3(w, a, b);
+                if best.map_or(true, |x| d < x.1) {
+                    best = Some((i, d));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The wall of a panel nearest to a world point, whether the point is on the cap (back) side of that panel, and the distance.
+pub fn nearest_wall(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<(usize, usize, bool, f64)> {
     let mut best: Option<(f64, usize, usize, bool)> = None;
     for (i, pn) in tree.panels.iter().enumerate() {
         if pn.area() < 1e-9 {
@@ -316,7 +429,7 @@ pub fn nearest_wall(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<(usiz
             }
         }
     }
-    best.map(|b| (b.1, b.2, b.3))
+    best.map(|b| (b.1, b.2, b.3, b.0))
 }
 
 /// The tools that cut the bends: for every cut that crosses a bend zone, the wedges of the bend (sectors about its axis, extruded

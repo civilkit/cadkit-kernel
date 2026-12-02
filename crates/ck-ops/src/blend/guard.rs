@@ -16,6 +16,7 @@
 //!   solid or on its boundary (within `0.02 r`, `0.15 r` for a fitted free-form face; both classifiers agreeing); one of concave edges only adds material, so none lies strictly inside the input;
 //! - collateral: no edge away from the blend (on no new face, more than `3 r` outside the new faces' box) lies off its faces
 //!   where the input's edge with the same ends did not (a whole-body clean-up that reached past the blend);
+//! - on faces: no edge the blend made or trimmed lies off the faces it bounds by more than [`WELD_OFF`] where the input's did not;
 //! - slivers: no new face narrower (twice its area over its perimeter) than `2e-4 r` (and `50 tol`).
 //!
 //! `CK_BLEND_GUARD=0` switches the guard off (native runs only); `CK_BLEND_GUARD_DEBUG=1` prints the measurements.
@@ -187,6 +188,41 @@ fn off_surface(b: &Body, e: EdgeId, tol: f64) -> Option<f64> {
     (dev > lim).then_some(dev)
 }
 
+/// How far off its faces an edge (or a vertex off its edge) of a blend result may lie before the blend is refused for it: the
+/// validator's own limit, but at least 10 times the free-form weld tolerance (1e-3). Blends the kernel has long accepted
+/// leave edges up to several 1e-3 off (planar slot walls into a cone or cylinder: 6e-4 to 7e-3, a twisted extrude's end
+/// edge 7e-4, a spline basin's rim 2e-3), which `validate` names and the feature reports as `resultSuspect`; a contact
+/// curve 6e-2 off a lofted dome, or a vertex 0.1 off its edge, is a wrong result and is refused.
+pub const WELD_OFF: f64 = 1e-2;
+
+/// `off_surface` past [`WELD_OFF`].
+fn far_off_surface(b: &Body, e: EdgeId, tol: f64) -> Option<f64> {
+    off_surface(b, e, tol).filter(|&d| d > WELD_OFF)
+}
+
+/// Edges of `b` that lie farther off their faces, and vertices farther off their edges, than [`WELD_OFF`] (and the
+/// validator's limit): the count, and the worst as `(edge, deviation)`.
+pub fn far_off(b: &Body, tol: f64) -> (usize, Option<(EdgeId, f64)>) {
+    let mut n = 0;
+    let mut worst: Option<(EdgeId, f64)> = None;
+    for e in b.edge_ids() {
+        let ed = b.edge(e);
+        let scale = 1.0 + ed.curve.eval(ed.t0).len();
+        let lim = (tol * scale * 10.0).max(1e-6 * scale).max(ed.tol).max(WELD_OFF);
+        let dv = ck_check::vertex_deviation(b, e);
+        let vlim = lim.max(b.vertex(ed.v0).tol).max(b.vertex(ed.v1).tol);
+        let dev = ck_check::face_deviation(b, e, 8);
+        let dev = if dv[0].max(dv[1]) > vlim { dev.max(dv[0].max(dv[1])) } else { dev };
+        if dev > lim {
+            n += 1;
+            if worst.is_none_or(|w| dev > w.1) {
+                worst = Some((e, dev));
+            }
+        }
+    }
+    (n, worst)
+}
+
 /// Collateral: an edge of the result away from the blend (not on a new face, its samples more than `3 r` outside the
 /// new faces' box) that lies off its faces, where the input's edge with the same end points did not (or there is no such
 /// edge: its ends moved). A blend changes only the geometry next to the edges it rounds; a clean-up of the whole result
@@ -233,6 +269,51 @@ fn collateral(input: &Body, out: &Body, new: &[FaceId], r: f64, tol: f64) -> Res
     Ok(())
 }
 
+/// On its faces: no edge the blend made or changed (an edge of a new face, or one whose end points the input has no edge
+/// between: an edge the blend trimmed) lies off the faces it bounds (`ck_check`'s `EDGE_OFF_SURFACE`), unless the input
+/// already had such an edge between the same faces. A contact curve fitted to a free-form face (a loft's end-cap rim) that
+/// strays from it, or a loft's rim edge trimmed by the round and left 1e-3 off the loft, makes a body `validate` rejects; it
+/// was returned as a success. The cost is that of the changed edges only.
+fn on_faces(input: &Body, out: &Body, new: &[FaceId], tol: f64) -> Result<(), BlendError> {
+    let key = |p: Vec3| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64, (p.z * 1e6).round() as i64);
+    let pair = |b: &Body, e: EdgeId| {
+        let (a, c) = (key(b.vertex(b.edge(e).v0).p), key(b.vertex(b.edge(e).v1).p));
+        if a <= c { (a, c) } else { (c, a) }
+    };
+    let names = |b: &Body, e: EdgeId| {
+        let mut n: Vec<String> = b.edge_faces(e).iter().map(|&f| base_id(b, f)).collect();
+        n.sort();
+        n
+    };
+    let old: std::collections::HashSet<_> = input.edge_ids().map(|x| pair(input, x)).collect();
+    for e in out.edge_ids() {
+        let fs = out.edge_faces(e);
+        if !(fs.iter().any(|f| new.contains(f)) || (fs.len() == 2 && !old.contains(&pair(out, e)))) {
+            continue;
+        }
+        if ck_core::budget::poll() {
+            return Err(out_of_time());
+        }
+        let Some(dev) = far_off_surface(out, e, tol) else { continue };
+        let (k, n) = (pair(out, e), names(out, e));
+        if input.edge_ids().any(|x| (pair(input, x) == k || names(input, x) == n) && far_off_surface(input, x, tol).is_some()) {
+            continue;
+        }
+        let ed = out.edge(e);
+        let p = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+        let names: Vec<String> = fs.iter().map(|&g| out.face_id_str(g)).collect();
+        return Err(refuse("edgeOffSurface", format!("the edge between {} near ({:.4}, {:.4}, {:.4}) lies {dev:.2e} mm off its faces", names.join(" and "), p.x, p.y, p.z)));
+    }
+    Ok(())
+}
+
+/// The guard ran out of the time the caller's limit gave it (a size-search trial, the blend's own cap): the result was not
+/// judged, so it is refused (never passed unchecked). The tessellation, containment and crossing checks are quadratic in the
+/// size of the faces they compare, and a large blend on a busy part ran for minutes in them without looking at the clock.
+fn out_of_time() -> BlendError {
+    BlendError::detail("blendFailed", "the blend's result could not be checked within the time limit; try fewer edges, a smaller radius, or round in separate steps")
+}
+
 /// Judge `out`, the blend of `picks` of `input` with size `r` (the largest radius or distance of the selection).
 /// `convex` / `concave`: the selection is of convex (resp. concave) edges only.
 pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], r: f64, convex: bool, concave: bool, tol: f64) -> Result<(), BlendError> {
@@ -249,6 +330,7 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
         return Ok(());
     }
     collateral(input, out, &new, r, tol)?;
+    on_faces(input, out, &new, tol)?;
     // tessellate the new faces and the faces whose boxes meet theirs
     let ttol = ck_tess::mesh::body_tol(out);
     let samples = ck_tess::mesh::sample_edges(out, &ttol);
@@ -273,8 +355,17 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
     let mut mesh: std::collections::HashMap<usize, Vec<Tri>> = std::collections::HashMap::new();
     let mut verts: std::collections::HashMap<usize, Vec<Vec3>> = std::collections::HashMap::new();
     for &f in &need {
+        if ck_core::budget::expired() {
+            return Err(out_of_time());
+        }
         // (a face the tessellator cannot mesh is judged by the other checks only)
+        #[cfg(not(target_arch = "wasm32"))]
+        let t_face = super::diag::on().then(std::time::Instant::now);
         let Ok(m) = ck_tess::face::mesh_face(out, f, &samples.params, &samples.virt, &samples.ssi, samples.cuts[f.idx()], &ttol) else { continue };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t) = t_face.filter(|t| t.elapsed().as_secs_f64() > 0.2) {
+            eprintln!("blend guard: meshing {} ({}) took {:.1} s, {} points, {} triangles", out.face_id_str(f), out.face(f).surface.kind(), t.elapsed().as_secs_f64(), m.pts.len(), m.tris.len());
+        }
         let tris: Vec<Tri> = m.tris.iter().map(|t| tri([m.pts[t[0] as usize], m.pts[t[1] as usize], m.pts[t[2] as usize]])).collect();
         mesh.insert(f.idx(), tris);
         verts.insert(f.idx(), m.pts.clone());
@@ -319,6 +410,9 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
         for &f in &new {
             let Some(ps) = verts.get(&f.idx()) else { continue };
             for &q in ps {
+                if ck_core::budget::poll() {
+                    return Err(out_of_time());
+                }
                 let c = solid.classify(q, Vec3::Z);
                 use crate::boolean::classify::Class;
                 let bad = if convex {
@@ -362,6 +456,9 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
             let shared_v: Vec<Vec3> = eg.iter().flat_map(|&e| [out.edge(e).v0, out.edge(e).v1]).filter(|v| vf.contains(v)).map(|v| out.vertex(v).p).collect();
             let near_shared = |x: Vec3| shared_v.iter().any(|p| p.dist(x) < ign) || shared_e.iter().any(|pl| pl.len() >= 2 && nearest(pl, x).0 < ign);
             for a in tf {
+                if ck_core::budget::poll() {
+                    return Err(out_of_time());
+                }
                 for c in tg {
                     if a.hi.x < c.lo.x || c.hi.x < a.lo.x || a.hi.y < c.lo.y || c.hi.y < a.lo.y || a.hi.z < c.lo.z || c.hi.z < a.lo.z {
                         continue;
@@ -408,6 +505,26 @@ mod tests {
     use crate::surfacing::knit::BodyExt;
     use ck_geom::curve::Curve;
     use ck_geom::Vec3;
+
+    /// Once the caller's time limit has passed (a size-search trial's 1.5 s, the blend's own cap), the guard refuses the
+    /// result it has not finished judging instead of running on: its quadratic crossing check ran for minutes on a refused
+    /// fillet's trials (a 12-edge round on a drafted part) without looking at the clock. Without a limit the same result
+    /// passes.
+    #[test]
+    fn the_guard_stops_at_the_time_limit_and_refuses() {
+        use ck_core::budget::{self, Scope, Which};
+        let input = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let picks = vec![("F2.C1".to_string(), "F2.S.e1".to_string(), Vec3::new(20.0, 10.0, 0.0))];
+        let out = super::super::build::fillet(&input, &picks, 2.0, "F3", 1e-6).unwrap();
+        // (a clock that moves 1 ms per reading, on this test's thread only)
+        thread_local! { static T: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
+        budget::set_clock(|| T.with(|t| { t.set(t.get() + 1.0); t.get() }));
+        assert!(super::check(&input, &out, &picks, 2.0, true, false, 1e-6).is_ok());
+        let _limit = Scope::start(Which::Feature, Some(0.5));
+        let err = super::check(&input, &out, &picks, 2.0, true, false, 1e-6).unwrap_err();
+        assert_eq!(err.code, "blendFailed");
+        assert!(err.detail.as_deref().is_some_and(|d| d.contains("time limit")), "{:?}", err.detail);
+    }
 
     /// A round of one box edge, then a far edge (the opposite bottom edge, 18 mm away) moved 7.5e-4 off its faces with its
     /// pcurves dropped, as the old whole-body sliver collapse left the fan shroud's grille: the collateral check refuses it,

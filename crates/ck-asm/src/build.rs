@@ -2,10 +2,11 @@
 //! of the reader that is ours (upstream's counterpart feeds an OCCT builder).
 //!
 //! Surfaces: plane, cylinder, cone, sphere, torus, B-spline (a closed one on its one period), extrusion and
-//! revolution of a line, circle, ellipse or B-spline, offset of a B-spline. Curves: line, circle, ellipse,
-//! B-spline (a periodic one cut at its seam). A face on any other surface (ruled, arc sweep, blend, unknown,
-//! a self-intersecting torus) or with an edge on any other curve (helix, interpolated, curve on surface,
-//! unknown) is left out
+//! revolution of a line, circle, ellipse or B-spline, offset of a B-spline, and the ruled surfaces and arc sweeps
+//! between B-splines or helices (thread flanks and roots, as the B-spline surface of the sections' B-splines, exact
+//! for them). Curves: line, circle, ellipse, B-spline (a periodic one cut at its seam), helix (as its degree-7
+//! B-spline, `Helix::bspline`, within nanometres). A face on any other surface (blend, unknown, a self-intersecting
+//! torus) or with an edge on any other curve (interpolated, curve on surface, unknown) is left out
 //! and reported; so is a face whose geometry the builder cannot make consistent (its vertices off
 //! its surface, loops that cannot be closed over a seam). A body that lost a face is not a closed
 //! solid, and the caller says so.
@@ -149,9 +150,11 @@ struct B<'a> {
     verts: HashMap<usize, VertexId>,
     edges: HashMap<usize, EdgeId>,
     /// An edge to split (neutral index and parameter) before the pass is run again.
-    split: Option<(usize, f64)>,
+    split: Vec<(usize, f64)>,
     /// Edges made here whose pcurve is known exactly (a meridian to the pole of a closed B-spline surface).
     pc_override: HashMap<EdgeId, Curve2>,
+    /// Faces whose closed B-spline surface is built with its seam moved off them (they crossed it).
+    reseam: std::collections::HashSet<usize>,
 }
 
 /// Why one face was left out: code, message and the kind of surface or curve concerned.
@@ -175,24 +178,37 @@ pub fn build_body(out: &mut Body, src: &NBody, tag: &str) -> Result<Built, Strin
     // across the seam of a periodic B-spline curve are cut there first.
     let mut edited: Option<NBody> = cut_periodic_edges(src);
     let mut splits = 0usize;
+    // Faces built on their surface with its seam moved (`face`): those that crossed the seam as the file has it.
+    let mut reseam: std::collections::HashSet<usize> = std::collections::HashSet::new();
     // Faces that fail to build are found on a scratch body and left out of the next pass (an
     // edge or loop made for a face that fails would stay behind, unused); an edge a periodic
     // face needs split is split and the pass run again.
-    for _ in 0..(4 + MAX_SPLITS) {
+    let mut split_passes = 0usize;
+    for _ in 0..(4 + MAX_SPLIT_PASSES) {
         let work = edited.as_ref().unwrap_or(src);
         let mut scratch = Body::new();
-        let (failed, split) = pass(&mut scratch, work, &xf, &skip, tag);
-        if let Some((edge, t)) = split {
-            if splits >= MAX_SPLITS {
+        let (failed, mut split) = pass(&mut scratch, work, &xf, &skip, &reseam, tag);
+        if !split.is_empty() {
+            // one split per edge in a pass (a second one on the same edge is asked for again on the split body)
+            let mut seen = std::collections::HashSet::new();
+            split.retain(|(e, _)| seen.insert(*e));
+            split_passes += 1;
+            if splits + split.len() > MAX_SPLITS || split_passes > MAX_SPLIT_PASSES {
                 return Err("too many edges need splitting to join the loops of periodic faces".into());
             }
             let w = edited.get_or_insert_with(|| src.clone());
-            split_edge(w, edge, t);
-            splits += 1;
+            for (edge, t) in split {
+                split_edge(w, edge, t);
+                splits += 1;
+            }
             continue;
         }
         if !failed.is_empty() {
             for (i, w) in failed {
+                // a closed B-spline face that crosses its seam: once more with the seam moved off it
+                if w.0 == "seam" && matches!(work.surfaces[work.faces[i].surface], brep::Surface::BSpline(_)) && reseam.insert(i) {
+                    continue;
+                }
                 skip.insert(i, w);
             }
             continue;
@@ -298,8 +314,10 @@ fn cut_periodic_edges(src: &NBody) -> Option<NBody> {
     Some(w)
 }
 
-/// The most edges split in one body.
-const MAX_SPLITS: usize = 64;
+/// The most edges split in one body, and the most passes that split edges (each pass splits every edge its faces ask
+/// for, one split per edge: a body of 763 faces with many cylinders needed more than 64 splits one per pass).
+const MAX_SPLITS: usize = 1024;
+const MAX_SPLIT_PASSES: usize = 64;
 
 /// Splits edge `ei` of the neutral body at its parameter `t`: the edge keeps the part before,
 /// a new edge takes the part after, and every loop that uses it runs through both.
@@ -374,6 +392,9 @@ fn pre_check(src: &NBody, f: &brep::Face) -> Option<Why> {
             }
         }
         brep::Surface::Offset { basis, .. } if matches!(**basis, brep::Surface::BSpline(_)) => {}
+        // thread flanks and roots: B-spline surfaces of their helices' B-splines (`sections_surface`)
+        brep::Surface::Ruled { from, to } if has_ncurve(from) && has_ncurve(to) => {}
+        brep::Surface::ArcSweep { sections, .. } if sections.iter().all(has_ncurve) => {}
         other => {
             return Some((
                 "unsupportedSurface",
@@ -389,7 +410,7 @@ fn pre_check(src: &NBody, f: &brep::Face) -> Option<Why> {
         for c in lp {
             let e = &src.edges[c.edge];
             match &src.curves[e.curve] {
-                brep::Curve::Line { .. } | brep::Curve::Ellipse { .. } | brep::Curve::BSpline(_) => {}
+                brep::Curve::Line { .. } | brep::Curve::Ellipse { .. } | brep::Curve::BSpline(_) | brep::Curve::Helix(_) => {}
                 brep::Curve::Unknown(m) => {
                     return Some(why(
                         "unknownGeometry",
@@ -418,16 +439,18 @@ fn pass(
     src: &NBody,
     xf: &Xf,
     skip: &HashMap<usize, Why>,
+    reseam: &std::collections::HashSet<usize>,
     tag: &str,
-) -> (Vec<(usize, Why)>, Option<(usize, f64)>) {
+) -> (Vec<(usize, Why)>, Vec<(usize, f64)>) {
     let mut b = B {
         src,
         xf: *xf,
         out,
         verts: HashMap::new(),
         edges: HashMap::new(),
-        split: None,
+        split: Vec::new(),
         pc_override: HashMap::new(),
+        reseam: reseam.clone(),
     };
     let mut failed = Vec::new();
     for lump in &src.lumps {
@@ -438,16 +461,18 @@ fn pass(
                 if skip.contains_key(&fi) {
                     continue;
                 }
+                let asked = b.split.len();
                 if let Err(w) = b.face(sh, fi, tag) {
-                    if b.split.is_some() {
-                        return (vec![], b.split);
+                    // a face that asked for an edge split is built again on the split body
+                    if b.split.len() == asked {
+                        failed.push((fi, w));
                     }
-                    failed.push((fi, w));
                 }
             }
         }
     }
-    (failed, None)
+    let split = std::mem::take(&mut b.split);
+    (failed, split)
 }
 
 fn bspline_curve(c: &NCurve, xf: &Xf) -> Result<BSplineCurve, String> {
@@ -486,6 +511,123 @@ fn bspline_surface(s: &NSurface, xf: &Xf) -> Result<BSplineSurface, String> {
         s.poles.iter().map(|p| xf.pt(*p)).collect(),
         s.weights.clone(),
     )
+}
+
+/// A self-intersecting torus as the builder makes it (the revolution of its tube's circle, see `surface`): its frame
+/// (origin on the axis, z the axis), major and minor radius, so that its faces get the seams of a torus.
+fn spindle_torus(s: &Surface) -> Option<(ck_geom::Frame, f64, f64)> {
+    let Surface::Revolution { profile, axis_o, axis } = s else { return None };
+    let Curve::Circle { frame: cf, r } = &**profile else { return None };
+    let d = cf.o - *axis_o;
+    let foot = *axis_o + *axis * d.dot(*axis);
+    let radial = cf.o - foot;
+    // the circle must lie in a plane through the axis, with its centre off it
+    if radial.len() < 1e-9 || cf.z.dot(*axis).abs() > 1e-9 || cf.z.dot(radial.normalize()).abs() > 1e-9 {
+        return None;
+    }
+    Some((frame_from(foot, *axis, radial.normalize()), radial.len(), *r))
+}
+
+fn has_ncurve(c: &brep::Curve) -> bool {
+    matches!(c, brep::Curve::BSpline(_) | brep::Curve::Helix(_))
+}
+
+/// The same surface with its u seam at `us` (inside the domain): the part from `us` to the end, then the part from the
+/// start to `us` moved on by the period, joined where the old seam was (C0 there). Exact. `None` when the surface is not
+/// closed in u (its first and last rows of poles differ) or `us` is not inside.
+fn reseam_u(s: &BSplineSurface, us: f64) -> Option<BSplineSurface> {
+    let p = s.deg_u;
+    let k0 = &s.knots_u;
+    let (a, b) = (k0[p], k0[k0.len() - 1 - p]);
+    let span = b - a;
+    if !(us > a + 1e-9 * span && us < b - 1e-9 * span) {
+        return None;
+    }
+    let nv = s.nv;
+    let scale = s.ctrl.iter().fold(0.0f64, |m, c| m.max(c.x.abs()).max(c.y.abs()).max(c.z.abs())).max(1.0);
+    let closed = (0..nv).all(|j| s.cp(0, j).dist(s.cp(s.nu - 1, j)) <= 1e-9 * scale && (s.weight(0, j) - s.weight(s.nu - 1, j)).abs() <= 1e-12);
+    if !closed {
+        return None;
+    }
+    let have = k0.iter().filter(|k| (**k - us).abs() <= 1e-12 * span).count();
+    let t = if have < p { s.insert_knot_u(us, p - have) } else { s.clone() };
+    let kt = &t.knots_u;
+    let nu = t.nu;
+    let j = kt.iter().position(|k| (*k - us).abs() <= 1e-12 * span)?;
+    if j < p + 1 || j + p > nu {
+        return None;
+    }
+    let k = j - 1;
+    let rows: Vec<usize> = (k..nu).chain(1..=k).collect();
+    let mut knots = vec![us; p + 1];
+    knots.extend_from_slice(&kt[j + p..nu]);
+    knots.extend(std::iter::repeat_n(b, p));
+    knots.extend(kt[p + 1..j].iter().map(|x| x + span));
+    knots.extend(std::iter::repeat_n(us + span, p + 1));
+    let ctrl: Vec<Vec3> = rows.iter().flat_map(|&i| (0..nv).map(move |jj| (i, jj))).map(|(i, jj)| t.cp(i, jj)).collect();
+    let weights = t.weights.as_ref().map(|_| rows.iter().flat_map(|&i| (0..nv).map(move |jj| (i, jj))).map(|(i, jj)| t.weight(i, jj)).collect());
+    BSplineSurface::new(p, t.deg_v, knots, t.knots_v.clone(), rows.len(), nv, ctrl, weights).ok()
+}
+
+/// Where to put the seam of a closed parameter so that the values `us` (a face's boundary, in `[a, a + period)`) do
+/// not cross it: the middle of the widest gap between them; `None` when they already do not cross the seam (the widest
+/// gap is the one over the seam) or leave no gap (the face wraps round).
+fn seam_for(mut us: Vec<f64>, a: f64, period: f64) -> Option<f64> {
+    if us.len() < 2 {
+        return None;
+    }
+    us.iter_mut().for_each(|u| *u = a + (*u - a).rem_euclid(period));
+    us.sort_by(f64::total_cmp);
+    let wrap = us[0] + period - us[us.len() - 1];
+    let (gap, at) = us.windows(2).map(|w| (w[1] - w[0], 0.5 * (w[0] + w[1]))).fold((0.0, a), |m, x| if x.0 > m.0 { x } else { m });
+    (gap > wrap && gap > 1e-3 * period).then_some(at)
+}
+
+/// A curve as a neutral B-spline: a B-spline itself, a helix as [`brep::Helix::bspline`] (its own spans).
+fn as_ncurve(c: &brep::Curve) -> Option<NCurve> {
+    match c {
+        brep::Curve::BSpline(b) => Some(b.clone()),
+        brep::Curve::Helix(h) => Some(h.bspline(h.spans)),
+        _ => None,
+    }
+}
+
+/// The B-spline surface whose u rows are the poles of `curves` (one row per curve, along v), of degree `deg_u` over the
+/// flat knots `knots_u`, rational with `weights_u` (one per curve) when given. The curves must share their degree, knots and
+/// pole count, as the helices of one thread surface do (they are made with the same range and spans): then the surface is
+/// exactly the ruled surface or the arc sweep between them.
+fn sections_surface(curves: &[NCurve], deg_u: usize, knots_u: &[f64], weights_u: Option<&[f64]>, xf: &Xf) -> Result<BSplineSurface, String> {
+    let first = &curves[0];
+    if !first.is_valid() {
+        return Err("a section's knots and poles do not fit".into());
+    }
+    let tol = 1e-9 * (1.0 + first.knots.iter().fold(0.0f64, |m, k| m.max(k.abs())));
+    for c in &curves[1..] {
+        if !c.is_valid()
+            || c.degree != first.degree
+            || c.mults != first.mults
+            || c.poles.len() != first.poles.len()
+            || c.knots.iter().zip(&first.knots).any(|(a, b)| (a - b).abs() > tol)
+        {
+            return Err("the sections of a ruled or swept surface do not share their knots".into());
+        }
+    }
+    let mut kv = Vec::new();
+    for (k, m) in first.knots.iter().zip(&first.mults) {
+        kv.extend(std::iter::repeat_n(*k, *m));
+    }
+    let (nu, nv) = (curves.len(), first.poles.len());
+    let rational = weights_u.is_some() || curves.iter().any(|c| c.weights.is_some());
+    let mut ctrl = Vec::with_capacity(nu * nv);
+    let mut w = Vec::with_capacity(nu * nv);
+    for (i, c) in curves.iter().enumerate() {
+        let wu = weights_u.map_or(1.0, |ws| ws[i]);
+        for j in 0..nv {
+            ctrl.push(xf.pt(c.poles[j]));
+            w.push(wu * c.weights.as_ref().map_or(1.0, |ws| ws[j]));
+        }
+    }
+    BSplineSurface::new(deg_u, first.degree, knots_u.to_vec(), kv, nu, nv, ctrl, rational.then_some(w))
 }
 
 impl B<'_> {
@@ -536,6 +678,10 @@ impl B<'_> {
                 }
             }
             brep::Curve::BSpline(b) => bspline_curve(b, xf)
+                .map(|c| (Curve::BSpline(c), 1.0))
+                .map_err(|e| why("geometry", e)),
+            // a helix as its B-spline (degree 7, within nanometres of it, `Helix::bspline`), whose parameter is the helix's angle
+            brep::Curve::Helix(_) => bspline_curve(&as_ncurve(c).expect("a helix has a B-spline"), xf)
                 .map(|c| (Curve::BSpline(c), 1.0))
                 .map_err(|e| why("geometry", e)),
             _ => Err(why("unsupportedCurve", "an edge's curve is not imported")),
@@ -645,10 +791,21 @@ impl B<'_> {
                     return Err(bad("a torus has no radius"));
                 }
                 if minor >= major {
-                    return Err(why(
-                        "unsupportedSurface",
-                        "its surface is a self-intersecting torus (minor radius not below the major one), which is not imported",
-                    ));
+                    // A self-intersecting (spindle) torus: the kernel's torus is a ring torus, so the same surface is made as
+                    // the revolution of its tube's circle about the axis, exactly; its natural normal is turned to the
+                    // torus's (outward from the tube) by the circle's sense.
+                    let (c, a, r) = (xf.pt(*center), xf.unit(*axis), xf.unit(*ref_dir));
+                    if a.len() < 0.5 || r.len() < 0.5 {
+                        return Err(bad("a torus has no axis"));
+                    }
+                    let tube = c + r * major;
+                    let make = |n: Vec3| Surface::Revolution { profile: Box::new(Curve::circle_x(tube, n, r, minor)), axis_o: c, axis: a };
+                    let s = make(a.cross(r));
+                    // at v = 0 the point is on the outer side of the tube (radial direction `r` rotated by u)
+                    let p = s.eval(0.3, 0.0);
+                    let radial = (p - c) - a * (p - c).dot(a);
+                    let outward = (p - c) - radial.normalize() * major;
+                    return Ok(if s.normal(0.3, 0.0).dot(outward) < 0.0 { make(r.cross(a)) } else { s });
                 }
                 Ok(Surface::Torus {
                     frame: frame_from(xf.pt(*center), xf.unit(*axis), xf.unit(*ref_dir)),
@@ -687,6 +844,36 @@ impl B<'_> {
                     axis_o: xf.pt(*origin),
                     axis: a,
                 })
+            }
+            brep::Surface::Ruled { from, to } => {
+                // S(u, v) = (1 - u) from(v) + u to(v): degree 1 in u
+                let curves = [from, to].map(as_ncurve);
+                let [Some(a), Some(b)] = curves else {
+                    return Err(why("unsupportedSurface", "its surface is a ruled surface between curves that are not B-splines or helices"));
+                };
+                sections_surface(&[a, b], 1, &[0.0, 0.0, 1.0, 1.0], None, xf)
+                    .map(|s| Surface::BSpline(Box::new(s)))
+                    .map_err(|e| why("geometry", e))
+            }
+            brep::Surface::ArcSweep { sections, weights } => {
+                // the rational quadratic arcs through the sections' points, one arc per two sections (u in [0, 1])
+                let n = sections.len();
+                if n < 3 || n % 2 == 0 || weights.len() != n {
+                    return Err(why("geometry", "an arc sweep whose sections do not make arcs"));
+                }
+                let arcs = (n - 1) / 2;
+                let mut ku = vec![0.0; 3];
+                for k in 1..arcs {
+                    let t = k as f64 / arcs as f64;
+                    ku.extend([t, t]);
+                }
+                ku.extend([1.0; 3]);
+                let Some(cs) = sections.iter().map(as_ncurve).collect::<Option<Vec<_>>>() else {
+                    return Err(why("unsupportedSurface", "its surface is an arc sweep of curves that are not B-splines or helices"));
+                };
+                sections_surface(&cs, 2, &ku, Some(weights), xf)
+                    .map(|s| Surface::BSpline(Box::new(s)))
+                    .map_err(|e| why("geometry", e))
             }
             brep::Surface::Offset { basis, distance } => {
                 let base = self.surface(basis)?;
@@ -745,21 +932,51 @@ impl B<'_> {
             return self.whole_face(shell, &surface, sense, tag, fi);
         }
 
+        // a closed B-spline surface whose face crosses its seam: the same surface with the seam moved off the face
+        let mut surface = surface;
+        if self.reseam.contains(&fi)
+            && let (Surface::BSpline(bs), brep::Surface::BSpline(src)) = (&surface, &self.src.surfaces[nf.surface])
+        {
+            let mut moved = (**bs).clone();
+            for (dir, closed) in [(0, src.u_periodic || src.u_closed), (1, src.v_periodic || src.v_closed)] {
+                if !closed {
+                    continue;
+                }
+                let t = if dir == 0 { moved.clone() } else { moved.transposed() };
+                let p = t.deg_u;
+                let (a, b) = (t.knots_u[p], t.knots_u[t.knots_u.len() - 1 - p]);
+                let mut us = Vec::new();
+                for ring in &loops {
+                    for ce in ring {
+                        for q in self.ce_points(ce, 8) {
+                            let (u, v) = moved.closest_param(q);
+                            us.push(if dir == 0 { u } else { v });
+                        }
+                    }
+                }
+                if let Some(at) = seam_for(us, a, b - a)
+                    && let Some(r) = reseam_u(&t, at)
+                {
+                    moved = if dir == 0 { r } else { r.transposed() };
+                }
+            }
+            if moved != **bs {
+                surface = Surface::BSpline(Box::new(moved));
+            }
+        }
         let loops = match self.bspline_pole_cap(&surface, &self.src.surfaces[nf.surface], &point_loops, &loops) {
             Some(l) => l,
             None => self.seam_wrapping(&surface, sense, loops, &point_loops)?,
         };
         let loops = self.order_planar(&surface, sense, loops)?;
 
-        let name = FaceName::other("f3d", &format!("{tag}f{fi}"));
-        let f = self.out.add_face(shell, surface.clone(), sense, name);
         let (mut pu, mut pv) = surface.periods();
         let closed_bs = match &self.src.surfaces[nf.surface] {
             brep::Surface::BSpline(b) if b.u_periodic || b.v_periodic || b.u_closed || b.v_closed => Some((b.u_periodic || b.u_closed, b.v_periodic || b.v_closed)),
             _ => None,
         };
         let mut seam_gap: Option<f64> = None;
-        let ((du0, du1), (dv0, dv1)) = surface.domain();
+        let ((mut du0, mut du1), (mut dv0, mut dv1)) = surface.domain();
         let (ext_u, ext_v) = ((du1 - du0).abs(), (dv1 - dv0).abs());
         // a closed B-spline surface wraps in its closed direction as a periodic one does: the coedges of a
         // loop are placed one after the other (a seam of the file is a coedge at the start or the end of the domain)
@@ -771,11 +988,13 @@ impl B<'_> {
                 pv = Some(ext_v);
             }
         }
-        let gap = |a: Vec2, b: Vec2| ((a.x - b.x).abs() / ext_u.max(1e-12)).max((a.y - b.y).abs() / ext_v.max(1e-12));
+        let mut rings: Vec<Vec<(Ce, Option<Curve2>, f64, f64)>> = Vec::with_capacity(loops.len());
         for ring in loops {
-            let lp = self.out.add_loop(f);
+            // the coedges' parameter curves, each placed where the one before it ends (a periodic or closed
+            // surface: shifted by whole periods)
             let mut prev_end: Option<Vec2> = None;
             let mut loop_start: Option<Vec2> = None;
+            let mut placed: Vec<(Ce, Option<Curve2>, f64, f64)> = Vec::with_capacity(ring.len());
             for ce in ring {
                 let e = &self.out.edges[ce.edge.idx()];
                 let (t0, t1, curve) = (e.t0, e.t1, e.curve.clone());
@@ -802,20 +1021,130 @@ impl B<'_> {
                             *c = shift_pc(c, du, dv);
                         }
                     }
-                    if closed_bs.is_some() {
-                        // (a coedge leaving a pole starts anywhere along the pole: not a junction)
-                        if let (Some(pe), false) = (prev_end, ce.pole_jump) {
-                            let g = gap(pe, c.eval(ts));
-                            seam_gap = Some(seam_gap.unwrap_or(0.0).max(g));
+                    if loop_start.is_none() {
+                        loop_start = Some(c.eval(ts));
+                    }
+                    prev_end = Some(c.eval(te));
+                }
+                placed.push((ce, pc, ts, te));
+            }
+            // a closed B-spline surface has one period of domain: a loop placed a whole period beside it (its first
+            // coedge runs along the closing isoline, which is at both ends) is moved into it as a whole
+            if let Some((cu, cv)) = closed_bs {
+                let slack = 1e-6;
+                let ends: Vec<Vec2> = placed.iter().filter_map(|(_, pc, ts, te)| pc.as_ref().map(|c| [c.eval(*ts), c.eval(*te)])).flatten().collect();
+                let fit = |vals: Vec<f64>, lo: f64, hi: f64, per: f64| -> f64 {
+                    let (mn, mx) = vals.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, &x| (m.0.min(x), m.1.max(x)));
+                    if !(mn.is_finite() && mx.is_finite() && per > 0.0) {
+                        return 0.0;
+                    }
+                    let k = ((lo - mn) / per).round();
+                    let sh = k * per;
+                    if k != 0.0 && mn + sh >= lo - slack * per && mx + sh <= hi + slack * per { sh } else { 0.0 }
+                };
+                let du = if cu { fit(ends.iter().map(|q| q.x).collect(), du0.min(du1), du0.max(du1), ext_u) } else { 0.0 };
+                let dv = if cv { fit(ends.iter().map(|q| q.y).collect(), dv0.min(dv1), dv0.max(dv1), ext_v) } else { 0.0 };
+                if du != 0.0 || dv != 0.0 {
+                    for (_, pc, _, _) in placed.iter_mut() {
+                        if let Some(c) = pc.as_mut() {
+                            *c = shift_pc(c, du, dv);
                         }
-                        // the placed coedge must lie in the surface's domain, not beyond its seam
-                        let slack = 1e-6;
-                        for q in [c.eval(ts), c.eval(te)] {
-                            if q.x < du0.min(du1) - slack * ext_u || q.x > du0.max(du1) + slack * ext_u || q.y < dv0.min(dv1) - slack * ext_v || q.y > dv0.max(dv1) + slack * ext_v {
-                                seam_gap = Some(seam_gap.unwrap_or(0.0).max(1.0));
+                    }
+                }
+            }
+            rings.push(placed);
+        }
+        // a face of a closed B-spline surface whose loop runs exactly one period (a whole turn, with the file's own
+        // seam edges) but not from the surface's seam: the surface's seam is moved to where the loop starts (exact,
+        // `reseam_u`) and the loops shifted by whole periods into the new domain
+        if let Some((cu, cv)) = closed_bs {
+            let slack = 1e-4;
+            let ends = |r: &Vec<(Ce, Option<Curve2>, f64, f64)>, d: usize| -> Vec<f64> {
+                r.iter().filter_map(|(_, pc, ts, te)| pc.as_ref().map(|c| [c.eval(*ts), c.eval(*te)])).flatten().map(|q| if d == 0 { q.x } else { q.y }).collect()
+            };
+            let range = |v: &[f64]| v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, &x| (m.0.min(x), m.1.max(x)));
+            for (d, closed) in [(0usize, cu), (1, cv)] {
+                let (lo, hi) = if d == 0 { ((du0.min(du1)), du0.max(du1)) } else { (dv0.min(dv1), dv0.max(dv1)) };
+                let per = hi - lo;
+                if !closed || !(per > 0.0) {
+                    continue;
+                }
+                let out_of_domain = rings.iter().any(|r| {
+                    let (mn, mx) = range(&ends(r, d));
+                    mn < lo - slack * per || mx > hi + slack * per
+                });
+                // the loop that spans the whole period gives the new seam
+                let whole = rings.iter().map(|r| range(&ends(r, d))).find(|(mn, mx)| ((mx - mn) - per).abs() <= slack * per);
+                let (Some((start, _)), true) = (whole, out_of_domain) else { continue };
+                let us = lo + (start - lo).rem_euclid(per);
+                if us - lo <= slack * per || hi - us <= slack * per {
+                    continue;
+                }
+                let Surface::BSpline(bs) = &surface else { continue };
+                let t = if d == 0 { (**bs).clone() } else { bs.transposed() };
+                let Some(r) = reseam_u(&t, us) else { continue };
+                surface = Surface::BSpline(Box::new(if d == 0 { r } else { r.transposed() }));
+                let (nlo, nhi) = (us, us + per);
+                for r in rings.iter_mut() {
+                    let (mn, _) = range(&ends(r, d));
+                    let k = ((nlo - mn) / per).round();
+                    if k != 0.0 {
+                        for (_, pc, _, _) in r.iter_mut() {
+                            if let Some(c) = pc.as_mut() {
+                                *c = if d == 0 { shift_pc(c, k * per, 0.0) } else { shift_pc(c, 0.0, k * per) };
                             }
                         }
                     }
+                }
+                if d == 0 {
+                    (du0, du1) = (nlo, nhi);
+                } else {
+                    (dv0, dv1) = (nlo, nhi);
+                }
+            }
+        }
+        // (a jump along a collapsed boundary of the surface, a pole of a revolved B-spline, is no gap: the straight
+        // uv segment between the ends is one point in space)
+        let pole_scale = 1.0 + surface.eval(du0, dv0).len();
+        let gap = |a: Vec2, b: Vec2| {
+            let g = ((a.x - b.x).abs() / ext_u.max(1e-12)).max((a.y - b.y).abs() / ext_v.max(1e-12));
+            if g <= 1e-2 {
+                return g;
+            }
+            let p0 = surface.eval(a.x, a.y);
+            if (1..=8).all(|k| {
+                let t = f64::from(k) / 8.0;
+                surface.eval(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t).dist(p0) <= 1e-7 * pole_scale
+            }) {
+                0.0
+            } else {
+                g
+            }
+        };
+        let name = FaceName::other("f3d", &format!("{tag}f{fi}"));
+        let f = self.out.add_face(shell, surface.clone(), sense, name);
+        for placed in rings {
+            let lp = self.out.add_loop(f);
+            let mut prev_end: Option<Vec2> = None;
+            let mut loop_start: Option<Vec2> = None;
+            for (ce, pc, ts, te) in placed {
+                if let (Some(c), Some(_)) = (pc.as_ref(), closed_bs) {
+                    // (a coedge leaving a pole starts anywhere along the pole: not a junction)
+                    if let (Some(pe), false) = (prev_end, ce.pole_jump) {
+                        let g = gap(pe, c.eval(ts));
+                        seam_gap = Some(seam_gap.unwrap_or(0.0).max(g));
+                    }
+                    // the placed coedge must lie in the surface's domain, not beyond its seam (a vertex on the seam may
+                    // project a hair past it: 1.5e-6 of the period on a bottle cap's thread face; a face that crosses the
+                    // seam is out by a large part of the period)
+                    let slack = 1e-4;
+                    for q in [c.eval(ts), c.eval(te)] {
+                        if q.x < du0.min(du1) - slack * ext_u || q.x > du0.max(du1) + slack * ext_u || q.y < dv0.min(dv1) - slack * ext_v || q.y > dv0.max(dv1) + slack * ext_v {
+                            seam_gap = Some(seam_gap.unwrap_or(0.0).max(1.0));
+                        }
+                    }
+                }
+                if let Some(c) = pc.as_ref() {
                     if loop_start.is_none() {
                         loop_start = Some(c.eval(ts));
                     }
@@ -979,12 +1308,16 @@ impl B<'_> {
 
     /// Total u-winding (in turns) of each loop on a u-periodic surface.
     fn windings(&self, surface: &Surface, loops: &[Vec<Ce>]) -> Vec<i32> {
+        let rt = spindle_torus(surface);
         let frame = match surface {
             Surface::Cylinder { frame, .. }
             | Surface::Cone { frame, .. }
             | Surface::Sphere { frame, .. }
             | Surface::Torus { frame, .. } => frame,
-            _ => return vec![0; loops.len()],
+            _ => match &rt {
+                Some((frame, ..)) => frame,
+                None => return vec![0; loops.len()],
+            },
         };
         loops
             .iter()
@@ -1038,6 +1371,7 @@ impl B<'_> {
             Surface::Sphere { .. } => return self.sphere_seam(surface, sense, loops, &wrap, &w),
             Surface::Torus { .. } => {}
             Surface::Cylinder { .. } | Surface::Cone { .. } => {}
+            _ if spindle_torus(surface).is_some() => {}
             _ => {
                 return Err(why(
                     "seam",
@@ -1066,7 +1400,10 @@ impl B<'_> {
         let (frame, torus) = match surface {
             Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => (*frame, None),
             Surface::Torus { frame, major, minor } => (*frame, Some((*major, *minor))),
-            _ => unreachable!(),
+            _ => match spindle_torus(surface) {
+                Some((frame, major, minor)) => (frame, Some((major, minor))),
+                None => unreachable!(),
+            },
         };
         let a = loops[wrap[0]].clone();
         let mut bl = loops[wrap[1]].clone();
@@ -1163,7 +1500,7 @@ impl B<'_> {
                     let t = 0.5 * (lo + hi);
                     if t > e.t0 + 1e-9 * (e.t1 - e.t0) && t < e.t1 - 1e-9 * (e.t1 - e.t0) {
                         if let Some(n) = neutral_of(ce.edge) {
-                            self.split = Some((n, t));
+                            self.split.push((n, t));
                             return why("split", "an edge is split so that the loops of a periodic face can be joined");
                         }
                     }
@@ -1473,5 +1810,281 @@ fn shift_pc(pc: &Curve2, du: f64, dv: f64) -> Curve2 {
             ccw: *ccw,
         },
         Curve2::BSpline(b) => Curve2::BSpline(b.map(|p| p + d)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helix(scale: f64, center: brep::P3) -> brep::Helix {
+        brep::Helix {
+            center,
+            major: [2.0, 0.0, 0.0],
+            minor: [0.0, 2.0, 0.0],
+            pitch: [0.0, 0.0, 0.5],
+            scale,
+            growth: 0.0,
+            range: [0.0, 3.0 * TAU],
+            spans: 36,
+        }
+    }
+
+    #[test]
+    fn a_ruled_surface_between_two_helices_is_their_b_spline_surface() {
+        let (a, b) = (helix(1.0, [0.0; 3]), helix(0.8, [0.0, 0.0, 0.1]));
+        let cs = [brep::Curve::Helix(a.clone()), brep::Curve::Helix(b.clone())].map(|c| as_ncurve(&c).unwrap());
+        let s = sections_surface(&cs, 1, &[0.0, 0.0, 1.0, 1.0], None, &Xf::identity()).unwrap();
+        for k in 0..=40 {
+            let v = 3.0 * TAU * f64::from(k) / 40.0;
+            for u in [0.0, 0.3, 1.0] {
+                let (p, q) = (a.eval(v), b.eval(v));
+                let want = Vec3::new(p[0] + u * (q[0] - p[0]), p[1] + u * (q[1] - p[1]), p[2] + u * (q[2] - p[2]));
+                assert!(s.eval(u, v).dist(want) < 1e-7, "u {u} v {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_arc_sweep_is_the_rational_arcs_through_its_sections() {
+        // a quarter circle of radius 1 about z, swept straight up: sections are vertical lines
+        let line = |x: f64, y: f64| NCurve {
+            degree: 1,
+            knots: vec![0.0, 1.0],
+            mults: vec![2, 2],
+            poles: vec![[x, y, 0.0], [x, y, 1.0]],
+            weights: None,
+            periodic: false,
+        };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let s = sections_surface(&[line(1.0, 0.0), line(1.0, 1.0), line(0.0, 1.0)], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], Some(&[1.0, w, 1.0]), &Xf::identity()).unwrap();
+        for k in 0..=10 {
+            let p = s.eval(f64::from(k) / 10.0, 0.5);
+            assert!((p.x.hypot(p.y) - 1.0).abs() < 1e-12 && (p.z - 0.5).abs() < 1e-12, "{p:?}");
+        }
+        // sections that do not share their knots are refused
+        let mut other = line(0.0, 1.0);
+        other.knots = vec![0.0, 2.0];
+        assert!(sections_surface(&[line(1.0, 0.0), line(1.0, 1.0), other], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], Some(&[1.0, w, 1.0]), &Xf::identity()).is_err());
+    }
+
+    #[test]
+    fn a_self_intersecting_torus_is_a_revolution_with_the_torus_normal_and_seams() {
+        let (src, mut out) = (NBody::default(), Body::default());
+        let b = B { src: &src, xf: Xf::identity(), out: &mut out, verts: HashMap::new(), edges: HashMap::new(), split: Vec::new(), pc_override: HashMap::new(), reseam: Default::default() };
+        let t = brep::Surface::Torus { center: [1.0, 2.0, 3.0], axis: [0.0, 0.0, 1.0], ref_dir: [1.0, 0.0, 0.0], major: 1.0, minor: 1.5 };
+        let s = b.surface(&t).unwrap();
+        let (frame, major, minor) = spindle_torus(&s).expect("seams of a torus");
+        assert!((major - 1.0).abs() < 1e-12 && (minor - 1.5).abs() < 1e-12 && frame.z.dot(Vec3::Z) > 0.999);
+        let c = Vec3::new(1.0, 2.0, 3.0);
+        for (u, v) in [(0.1, 0.2), (2.0, 1.0), (4.0, -0.5)] {
+            let p = s.eval(u, v);
+            // on the torus, and the normal points away from the tube's centre
+            let radial = Vec3::new(p.x - c.x, p.y - c.y, 0.0);
+            let tube = c + radial.normalize() * major;
+            assert!((p.dist(tube) - minor).abs() < 1e-9);
+            assert!(s.normal(u, v).dot(p - tube) > 0.0);
+        }
+    }
+
+    #[test]
+    fn a_closed_b_spline_surface_moved_to_another_seam_is_the_same_surface() {
+        // a cylinder of radius 2 and height 3: the rational circle (9 poles, 4 arcs) in u, a line in v
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0), (-1.0, 1.0, w), (-1.0, 0.0, 1.0), (-1.0, -1.0, w), (0.0, -1.0, 1.0), (1.0, -1.0, w), (1.0, 0.0, 1.0)];
+        let (mut ctrl, mut ws) = (Vec::new(), Vec::new());
+        for &(x, y, wt) in &circle {
+            for z in [0.0, 3.0] {
+                ctrl.push(Vec3::new(2.0 * x, 2.0 * y, z));
+                ws.push(wt);
+            }
+        }
+        let ku = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+        let s = BSplineSurface::new(2, 1, ku, vec![0.0, 0.0, 1.0, 1.0], 9, 2, ctrl, Some(ws)).unwrap();
+        let r = reseam_u(&s, 0.6).expect("closed in u");
+        assert!((r.knots_u[0] - 0.6).abs() < 1e-12 && (r.knots_u[r.knots_u.len() - 1] - 1.6).abs() < 1e-12);
+        for k in 0..=40 {
+            let u = 0.6 + f64::from(k) / 40.0;
+            for v in [0.0, 0.4, 1.0] {
+                let p = r.eval(u, v);
+                assert!((p.x.hypot(p.y) - 2.0).abs() < 1e-9 && (p.z - 3.0 * v).abs() < 1e-9, "{u} {v} {p:?}");
+                // the same point as the old surface's at the same angle
+                let q = s.eval(u.rem_euclid(1.0), v);
+                assert!(p.dist(q) < 1e-9, "{u}: {p:?} vs {q:?}");
+            }
+        }
+        // the seam goes to the widest gap of a face's values, if the face crosses it
+        assert_eq!(seam_for(vec![0.9, 0.95, 0.05, 0.1], 0.0, 1.0), Some(0.5));
+        assert_eq!(seam_for(vec![0.2, 0.3, 0.6], 0.0, 1.0), None);
+        // a surface that is not closed is not moved
+        let open = BSplineSurface::new(1, 1, vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0], 2, 2, vec![Vec3::ZERO, Vec3::Y, Vec3::X, Vec3::new(1.0, 1.0, 0.0)], None).unwrap();
+        assert!(reseam_u(&open, 0.5).is_none());
+    }
+
+    /// A cylinder of radius `r`, height `h` as ASM can store it: the rational circle swept up, closed in u (not periodic).
+    fn closed_tube(r: f64, h: f64) -> NSurface {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0), (-1.0, 1.0, w), (-1.0, 0.0, 1.0), (-1.0, -1.0, w), (0.0, -1.0, 1.0), (1.0, -1.0, w), (1.0, 0.0, 1.0)];
+        let (mut poles, mut ws) = (Vec::new(), Vec::new());
+        for &(x, y, wt) in &circle {
+            for z in [0.0, h] {
+                poles.push([r * x, r * y, z]);
+                ws.push(wt);
+            }
+        }
+        NSurface {
+            u_degree: 2,
+            v_degree: 1,
+            u_knots: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            u_mults: vec![3, 2, 2, 2, 3],
+            v_knots: vec![0.0, 1.0],
+            v_mults: vec![2, 2],
+            nu: 9,
+            nv: 2,
+            poles,
+            weights: Some(ws),
+            u_periodic: false,
+            v_periodic: false,
+            u_closed: true,
+            v_closed: false,
+        }
+    }
+
+    fn sheet(faces: Vec<brep::Face>, edges: Vec<brep::Edge>, vertices: Vec<brep::Vertex>, curves: Vec<brep::Curve>, surfaces: Vec<brep::Surface>) -> NBody {
+        NBody { lumps: vec![brep::Lump { shells: vec![brep::Shell { faces: (0..faces.len()).collect(), wire_edges: vec![] }] }], faces, edges, vertices, curves, surfaces, transform: None }
+    }
+
+    /// The whole side of a tube on a closed B-spline surface with the file's own seam edge: its loop starting with that
+    /// edge (which lies on the closing isoline, at both ends of the domain) was placed a whole period beside the domain
+    /// (a keycap in the Fusion corpus); a seam edge away from the surface's seam made the loop cross it whatever the
+    /// period shift (a robot wheel's tyre). Both faces were left out as ones that "cross or wrap the seam".
+    #[test]
+    fn a_whole_turn_face_with_its_own_seam_edge_is_placed_in_the_domain() {
+        let (r, h) = (2.0, 3.0);
+        for a in [0.0f64, 0.3, 4.0] {
+        let (c, sn) = (a.cos(), a.sin());
+        let v = |z: f64| brep::Vertex { point: [r * c, r * sn, z], tolerance: 1e-6 };
+        let ring = |z: f64| brep::Curve::Ellipse { center: [0.0, 0.0, z], normal: [0.0, 0.0, 1.0], major_dir: [1.0, 0.0, 0.0], major: r, minor: r };
+        let seam = brep::Curve::Line { origin: [r * c, r * sn, 0.0], dir: [0.0, 0.0, 1.0] };
+        // edges: 0 bottom ring, 1 top ring, 2 the seam (bottom to top)
+        let edges = vec![
+            brep::Edge { curve: 0, t: [a, a + TAU], vertices: [0, 0], tolerance: 1e-6 },
+            brep::Edge { curve: 1, t: [a, a + TAU], vertices: [1, 1], tolerance: 1e-6 },
+            brep::Edge { curve: 2, t: [0.0, h], vertices: [0, 1], tolerance: 1e-6 },
+        ];
+        let ce = |edge, forward| brep::Coedge { edge, forward };
+        // the face's boundary in uv runs bottom +u, seam up, top -u, seam down; every rotation of it
+        let full = [ce(0, true), ce(2, true), ce(1, false), ce(2, false)];
+        for start in 0..4 {
+            let lp: Vec<brep::Coedge> = (0..4).map(|k| full[(start + k) % 4]).collect();
+            let face = brep::Face { surface: 0, reversed: false, double_sided: false, loops: vec![lp], point_loops: vec![] };
+            let src = sheet(vec![face], edges.clone(), vec![v(0.0), v(h)], vec![ring(0.0), ring(h), seam.clone()], vec![brep::Surface::BSpline(closed_tube(r, h))]);
+            let mut out = Body::new();
+            let built = build_body(&mut out, &src, "t").unwrap();
+            assert!(built.skipped.is_empty(), "seam at {a}, start {start}: {:?}", built.skipped.iter().map(|s| &s.message).collect::<Vec<_>>());
+            let area = ck_topo::mass::mass_props(&out).area;
+            assert!((area - TAU * r * h).abs() < 1e-6 * area, "seam at {a}, start {start}: area {area}");
+        }
+        }
+    }
+
+    /// Many cylinder faces whose two circles have their vertices at different angles: each needs one edge split for
+    /// its seam. Asked for one per pass, a body of a few hundred such faces ran out of passes ("too many edges need
+    /// splitting", a 763-face robot base in the Fusion corpus); every split a pass asks for is now made at once.
+    #[test]
+    fn the_edge_splits_of_many_cylinder_faces_are_made_together() {
+        let (r, h, n) = (2.0, 1.0, 70usize);
+        let (mut faces, mut edges, mut vertices, mut curves, mut surfaces) = (vec![], vec![], vec![], vec![], vec![]);
+        for i in 0..n {
+            let z0 = i as f64 * 2.0 * h;
+            let (a0, a1) = (0.0, 0.5);
+            for (z, a) in [(z0, a0), (z0 + h, a1)] {
+                vertices.push(brep::Vertex { point: [r * f64::cos(a), r * f64::sin(a), z], tolerance: 1e-6 });
+                curves.push(brep::Curve::Ellipse { center: [0.0, 0.0, z], normal: [0.0, 0.0, 1.0], major_dir: [1.0, 0.0, 0.0], major: r, minor: r });
+                edges.push(brep::Edge { curve: curves.len() - 1, t: [a, a + TAU], vertices: [vertices.len() - 1, vertices.len() - 1], tolerance: 1e-6 });
+            }
+            surfaces.push(brep::Surface::Cone { origin: [0.0, 0.0, z0], axis: [0.0, 0.0, 1.0], ref_dir: [1.0, 0.0, 0.0], radius: r, half_angle: 0.0 });
+            let (eb, et) = (edges.len() - 2, edges.len() - 1);
+            faces.push(brep::Face {
+                surface: surfaces.len() - 1,
+                reversed: false,
+                double_sided: false,
+                loops: vec![vec![brep::Coedge { edge: eb, forward: true }], vec![brep::Coedge { edge: et, forward: false }]],
+                point_loops: vec![],
+            });
+        }
+        let src = sheet(faces, edges, vertices, curves, surfaces);
+        let mut out = Body::new();
+        let built = build_body(&mut out, &src, "t").expect("the splits are made");
+        assert!(built.skipped.is_empty(), "{:?}", built.skipped.iter().take(3).map(|s| &s.message).collect::<Vec<_>>());
+        assert_eq!(built.faces_built, n);
+        assert_eq!(built.splits, n);
+    }
+
+    /// A sector of a cone on a B-spline surface closed round its axis (v) whose u = 0 isoline is the apex: the loop
+    /// (meridian, rim arc, meridian) closes in space through the apex, and in the parameters by a jump along the
+    /// collapsed isoline, which is no gap (the face was left out as one that "crosses or wraps the seam").
+    #[test]
+    fn a_cone_sector_on_a_closed_b_spline_surface_closes_through_its_apex() {
+        let (r, h) = (2.0, 3.0);
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0), (-1.0, 1.0, w), (-1.0, 0.0, 1.0), (-1.0, -1.0, w), (0.0, -1.0, 1.0), (1.0, -1.0, w), (1.0, 0.0, 1.0)];
+        let (mut poles, mut ws) = (Vec::new(), Vec::new());
+        // u: apex (row 0) to rim (row 1); v: round the axis
+        for row in 0..2 {
+            for &(x, y, wt) in &circle {
+                poles.push(if row == 0 { [0.0, 0.0, h] } else { [r * x, r * y, 0.0] });
+                ws.push(wt);
+            }
+        }
+        let cone = NSurface {
+            u_degree: 1,
+            v_degree: 2,
+            u_knots: vec![0.0, 1.0],
+            u_mults: vec![2, 2],
+            v_knots: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            v_mults: vec![3, 2, 2, 2, 3],
+            nu: 2,
+            nv: 9,
+            poles,
+            weights: Some(ws),
+            u_periodic: false,
+            v_periodic: false,
+            u_closed: false,
+            v_closed: true,
+        };
+        let (a, b) = (0.3, 1.5);
+        let rim = |t: f64| [r * t.cos(), r * t.sin(), 0.0];
+        let meridian = |t: f64| {
+            let p = rim(t);
+            let l = (p[0] * p[0] + p[1] * p[1] + h * h).sqrt();
+            brep::Curve::Line { origin: [0.0, 0.0, h], dir: [p[0] / l, p[1] / l, -h / l] }
+        };
+        let slant = (r * r + h * h).sqrt();
+        let vtx = |p: [f64; 3]| brep::Vertex { point: p, tolerance: 1e-6 };
+        let src = sheet(
+            vec![brep::Face {
+                surface: 0,
+                reversed: false,
+                double_sided: false,
+                loops: vec![vec![brep::Coedge { edge: 0, forward: true }, brep::Coedge { edge: 1, forward: true }, brep::Coedge { edge: 2, forward: false }]],
+                point_loops: vec![],
+            }],
+            vec![
+                brep::Edge { curve: 0, t: [0.0, slant], vertices: [0, 1], tolerance: 1e-6 },
+                brep::Edge { curve: 1, t: [a, b], vertices: [1, 2], tolerance: 1e-6 },
+                brep::Edge { curve: 2, t: [0.0, slant], vertices: [0, 2], tolerance: 1e-6 },
+            ],
+            vec![vtx([0.0, 0.0, h]), vtx(rim(a)), vtx(rim(b))],
+            vec![meridian(a), brep::Curve::Ellipse { center: [0.0; 3], normal: [0.0, 0.0, 1.0], major_dir: [1.0, 0.0, 0.0], major: r, minor: r }, meridian(b)],
+            vec![brep::Surface::BSpline(cone)],
+        );
+        let mut out = Body::new();
+        let built = build_body(&mut out, &src, "t").unwrap();
+        assert!(built.skipped.is_empty(), "{:?}", built.skipped.iter().map(|s| &s.message).collect::<Vec<_>>());
+        // the sector's area: (b - a) / 2pi of the cone's side, pi r slant
+        let area = ck_topo::mass::mass_props(&out).area;
+        let want = (b - a) / TAU * std::f64::consts::PI * r * slant;
+        assert!((area - want).abs() < 1e-4 * want, "area {area} vs {want}");
     }
 }

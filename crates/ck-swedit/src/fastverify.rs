@@ -17,6 +17,32 @@ use ck_recog::model::{Kind, Model};
 use ck_recog::rebuild::Verify;
 use ck_topo::body::{Body, FaceId};
 
+/// The body's faces by surface, with a circle swept along its own normal taken as the cylinder it is (a round section
+/// swept along the straight piece of a path is built as a surface of extrusion: the same surface as the file's cylinder).
+fn model(b: &Body) -> Model<'_> {
+    use ck_geom::curve::Curve;
+    use ck_geom::surface::Surface;
+    let m = Model::new(b);
+    let mut over = vec![];
+    for &f in &m.faces {
+        let face = b.face(f);
+        let Surface::Extrusion { profile, dir } = &face.surface else { continue };
+        let Curve::Circle { frame, r } = profile.as_ref() else { continue };
+        let Some(a) = dir.try_normalize() else { continue };
+        if a.cross(frame.z).len() > 1e-9 {
+            continue;
+        }
+        let (p, n) = (face.surface.eval(0.0, 0.0), face.surface.normal(0.0, 0.0));
+        let radial = (p - frame.o) - a * (p - frame.o).dot(a);
+        over.push((f, Kind::Cyl { o: frame.o, a, r: *r, convex: (n.dot(radial) > 0.0) == face.sense }));
+    }
+    if over.is_empty() {
+        m
+    } else {
+        m.with_kinds(&over)
+    }
+}
+
 fn close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * (1.0 + a.abs().max(b.abs()))
 }
@@ -107,16 +133,39 @@ fn same_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &HashMap<F
     if orig.num_faces() != new.num_faces() {
         return false;
     }
-    let (mo, mn) = (Model::new(orig), Model::new(new));
+    let (mo, mn) = (model(orig), model(new));
     let mut free: Vec<(ck_topo::body::FaceId, f64)> = mn.faces.iter().map(|&f| (f, an.get(&f).copied().unwrap_or_else(|| mn.area(f)))).collect();
     for &f in &mo.faces {
         let a = ao.get(&f).copied().unwrap_or_else(|| mo.area(f));
-        let Some(i) = free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && same_surface(mo.kind(f), mn.kind(g), 1e-6)) else {
+        let Some(i) = free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g))) else {
             return false
         };
         free.swap_remove(i);
     }
     true
+}
+
+/// Face `f` of the import lies on a stored surface of revolution (a profile curve spun about an axis: how a file keeps
+/// a torus whose tube is wider than its ring) and face `g` of the rebuild on a cylinder, sphere or torus that this
+/// surface is: points of the profile, turned about the axis, lie on it to 1e-6.
+fn spun_on_quadric(orig: &Body, f: FaceId, new: &Body, g: FaceId) -> bool {
+    use ck_geom::surface::Surface;
+    let Surface::Revolution { profile, axis_o, axis } = &orig.face(f).surface else { return false };
+    let sg = &new.face(g).surface;
+    if matches!(sg, Surface::Plane { .. }) {
+        return false;
+    }
+    let (t0, t1) = profile.range();
+    let a = axis.normalize();
+    (0..=8).all(|i| {
+        let p = profile.eval(t0 + (t1 - t0) * i as f64 / 8.0);
+        [0.0f64, 2.1, 4.2].iter().all(|&phi| {
+            // (Rodrigues' rotation of `p` about the axis)
+            let v = p - *axis_o;
+            let q = *axis_o + v * phi.cos() + a.cross(v) * phi.sin() + a * (a.dot(v) * (1.0 - phi.cos()));
+            quadric_dist(sg, q).is_some_and(|d| d <= 1e-6 * (1.0 + v.len()))
+        })
+    })
 }
 
 pub fn verify(orig: &Body, new: &Body) -> Verify {
@@ -175,6 +224,15 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
         let ok = bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len());
         return v(false, ok);
     }
+    // Analytic faces only, split differently (a torus face the rebuild cuts in two at its seam) or with a face or two a
+    // few 1e-6 off in area (the edges of a torus that touches a plane tangentially, of a cone a plane cuts, made by the
+    // booleans to their own tolerance), so that the faces do not pair above: every surface of either body is a surface
+    // of the other and carries the same area to 5e-4, with volume and area inside 1e-5. The same solid, close. (The
+    // boolean difference of two such bodies, all faces coincident, runs for minutes.)
+    if dv < 1e-5 && area_rel < 1e-5 && same_surface_areas(orig, new) {
+        let ok = bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len());
+        return v(false, ok);
+    }
     // Bodies whose face counts differ and that no shortcut above could place within tolerance: the boolean
     // difference of two nearly coincident free-form boundaries (blend patches) does not finish, and a body missing
     // faces of the import is not the import. Not close (`rel` carries the volume and area error).
@@ -220,7 +278,7 @@ pub fn verify_split(orig: &Body, new: &Body, split: usize) -> Verify {
 
 /// The pairing of [`verify_split`].
 fn same_faces_split(orig: &Body, new: &Body) -> bool {
-    let (mo, mn) = (Model::new(orig), Model::new(new));
+    let (mo, mn) = (model(orig), model(new));
     let mut free: Vec<(FaceId, f64)> = mo.faces.iter().map(|&f| (f, mo.area(f))).collect();
     let mut left = vec![];
     // (two free-form faces have no surface parameters to compare: they pair by area and by their box, to 1e-6 of
@@ -271,7 +329,7 @@ fn same_faces_split(orig: &Body, new: &Body) -> bool {
 /// where the file has a patch, slivers at a thread's ends) has the area of the import's free-form faces to 1e-4 of
 /// the whole. The import has free-form faces.
 fn same_analytic_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &HashMap<FaceId, f64>) -> bool {
-    let (mo, mn) = (Model::new(orig), Model::new(new));
+    let (mo, mn) = (model(orig), model(new));
     let free_o: f64 = mo.faces.iter().filter(|&&f| matches!(mo.kind(f), Kind::Other(_))).map(|&f| ao.get(&f).copied().unwrap_or_else(|| mo.area(f))).sum();
     if free_o <= 0.0 {
         return false;
@@ -303,6 +361,26 @@ fn same_analytic_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &
     }
     let rest: f64 = left.iter().map(|l| l.1).sum();
     (rest - free_o).abs() <= 1e-4 * total
+}
+
+/// Both bodies have analytic faces only, on the same surfaces, each surface carrying the same area in both to 5e-4 (a
+/// face of the import on a stored surface of revolution counts as the cylinder, sphere or torus it is: [`spun_on_quadric`]).
+fn same_surface_areas(orig: &Body, new: &Body) -> bool {
+    let (go, gn) = (surface_groups(orig), surface_groups(new));
+    let (mo, mn) = (model(orig), model(new));
+    if go.len() != gn.len() || mn.faces.iter().any(|&f| matches!(mn.kind(f), Kind::Other(_))) {
+        return false;
+    }
+    let mut left = gn;
+    for (f, a) in go {
+        match left.iter().position(|&(g, ga)| (a - ga).abs() <= 5e-4 * a.abs() + 1e-9 && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g))) {
+            Some(i) => {
+                left.swap_remove(i);
+            }
+            None => return false,
+        }
+    }
+    true
 }
 
 /// One in this many quadrature points of a face is measured by [`shell_deviation`].
@@ -420,7 +498,7 @@ fn shell_deviation_any(a: &Body, b: &Body, lim: f64) -> Option<(f64, f64)> {
 
 /// The faces of a body grouped by surface: `(a face of the group, the group's total area)`.
 fn surface_groups(b: &Body) -> Vec<(FaceId, f64)> {
-    let m = Model::new(b);
+    let m = model(b);
     let mut groups: Vec<(FaceId, f64)> = vec![];
     for &f in &m.faces {
         let a = m.area(f);
@@ -436,23 +514,69 @@ fn surface_groups(b: &Body) -> Vec<(FaceId, f64)> {
 /// apart per feature (a bend's end face beside the leg's side face) are one face here and the faces do not pair one to one. Volume
 /// and area agree to 1e-6 and the faces pair up by surface: every surface of the import carries the same total area in the rebuild
 /// and the other way round. The same solid, `close` (not `exact`: the face partition differs).
+///
+/// A rebuild whose volume or area is off by 1e-6 to 1e-5 cannot pair that way. Where the import has free-form faces (the end
+/// faces of a bend whose line is not square to the edge it starts from: spline patches in the file, planes here, so the bend's
+/// cylinders are a few 1e-4 longer), the rule of [`same_analytic_faces`] decides, by surface instead of by face: every analytic
+/// surface of the import carries the same area in the rebuild to 5e-4, and what the rebuild has on other surfaces has the area
+/// of the import's free-form faces to 1e-4 of the whole. Also `close`.
 pub fn close_by_shell(orig: &Body, new: &Body, v: &Verify) -> Option<Verify> {
-    if !(v.rel < 1e-6) {
-        return None;
-    }
+    let b0 = orig.bbox();
+    let near = v.bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len());
+    let shut = || Verify { vol_orig: v.vol_orig, vol_new: v.vol_new, sym_diff: None, rel: v.rel, bbox_dev: v.bbox_dev, area_rel: v.area_rel, exact: false, close: true };
     let (go, gn) = (surface_groups(orig), surface_groups(new));
+    let (mo, mn) = (model(orig), model(new));
+    if !(v.rel < 1e-6) {
+        if !(v.rel < 1e-5) || !near {
+            return None;
+        }
+        let free_form = |m: &Model, f: FaceId| matches!(m.kind(f), Kind::Other(_));
+        let free_o: f64 = go.iter().filter(|g| free_form(&mo, g.0)).map(|g| g.1).sum();
+        if free_o <= 0.0 {
+            return None;
+        }
+        let total: f64 = go.iter().map(|g| g.1).sum();
+        let mut left: Vec<(FaceId, f64)> = gn;
+        for &(f, a) in go.iter().filter(|g| !free_form(&mo, g.0)) {
+            let i = left.iter().position(|&(g, ga)| !free_form(&mn, g) && (a - ga).abs() <= 5e-4 * a.abs() + 1e-9 && same_surface(mo.kind(f), mn.kind(g), 1e-6))?;
+            left.swap_remove(i);
+        }
+        let rest: f64 = left.iter().map(|l| l.1).sum();
+        return ((rest - free_o).abs() <= 1e-4 * total).then(shut);
+    }
     if go.len() != gn.len() {
         return None;
     }
-    let (mo, mn) = (Model::new(orig), Model::new(new));
     let mut free: Vec<(FaceId, f64)> = gn;
     for (f, a) in go {
         let i = free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && same_surface(mo.kind(f), mn.kind(g), 1e-6))?;
         free.swap_remove(i);
     }
-    let b0 = orig.bbox();
-    if v.bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len()) {
-        return Some(Verify { vol_orig: v.vol_orig, vol_new: v.vol_new, sym_diff: None, rel: v.rel, bbox_dev: v.bbox_dev, area_rel: v.area_rel, exact: false, close: true });
+    near.then(shut)
+}
+
+/// The surfaces on which two bodies carry different areas, one line each (a diagnostic: which faces of a rebuilt body
+/// miss the file's).
+pub fn surface_diff(orig: &Body, new: &Body) -> Vec<String> {
+    let (go, gn) = (surface_groups(orig), surface_groups(new));
+    let (mo, mn) = (model(orig), model(new));
+    let mut out = vec![format!("faces {} / {}, surfaces {} / {}", orig.num_faces(), new.num_faces(), go.len(), gn.len())];
+    let mut free = gn;
+    for (f, a) in go {
+        match free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && same_surface(mo.kind(f), mn.kind(g), 1e-6)) {
+            Some(i) => {
+                free.swap_remove(i);
+            }
+            None => {
+                let near: Vec<String> = free.iter().filter(|&&(g, _)| same_surface(mo.kind(f), mn.kind(g), 1e-6)).map(|&(_, ga)| format!("{ga:.6}")).collect();
+                out.push(format!("file: area {a:.6} on {:?}; the rebuild has {near:?} there", mo.kind(f)));
+            }
+        }
     }
-    None
+    for (g, ga) in free {
+        if !mo.faces.iter().any(|&f| same_surface(mo.kind(f), mn.kind(g), 1e-6)) {
+            out.push(format!("rebuild only: area {ga:.6} on {:?}", mn.kind(g)));
+        }
+    }
+    out
 }

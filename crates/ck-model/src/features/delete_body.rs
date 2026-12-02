@@ -23,7 +23,7 @@ pub fn exec_delete_body(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> 
     for r in refs {
         let missing = || FeatureError::new(codes::MISSING_REFERENCE);
         if let Some(name) = r.get_str("body") {
-            let lumps = super::bodies::lumps_named(br.body.as_ref(), name)?;
+            let lumps = super::bodies::lumps_named_or_absorbed(br.body.as_ref(), &br.absorbed, name)?;
             let b = br.body.as_ref().ok_or_else(missing)?;
             for l in lumps {
                 solid_faces.extend(ck_topo::mass::lump_faces(b, l));

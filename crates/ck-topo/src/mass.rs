@@ -1474,17 +1474,28 @@ pub fn lump_moments(b: &Body) -> Vec<Moments> {
 /// Signed volume of a set of faces (negative = inside-out / void shell).
 pub fn signed_volume(b: &Body, faces: &[FaceId]) -> f64 {
     let r = ref_point(b);
-    faces
-        .iter()
-        .map(|&f| face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0])
-        .sum()
+    let mut total = 0.0;
+    for &f in faces {
+        // a time limit that ran out stops the sum (the caller's own budget check reports it; the partial sum is not used)
+        if ck_core::budget::expired() {
+            return 0.0;
+        }
+        total += face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0];
+    }
+    total
 }
 
 /// Signed volume of a set of faces to about 1e-3, for sign tests (orientation, `VOLUME_NONPOSITIVE`):
 /// the coarse quadrature tier with per-face memoisation, which is several times cheaper than
 /// [`signed_volume`] on free-form faces and shared between calls on the same faces.
 pub fn signed_volume_quick(b: &Body, faces: &[FaceId]) -> f64 {
-    let parts: Vec<f64> = faces.iter().map(|&f| face_volume_memo(b, f, true).0).collect();
+    let mut parts: Vec<f64> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if ck_core::budget::expired() {
+            return 0.0;
+        }
+        parts.push(face_volume_memo(b, f, true).0);
+    }
     let (total, scale) = (parts.iter().sum::<f64>(), parts.iter().map(|x| x.abs()).sum::<f64>());
     // a total lost in cancellation (or a non-finite share, e.g. a pole-closed cone) is not a sign to trust
     if total.is_finite() && total.abs() > 1e-6 * scale && scale > 0.0 {

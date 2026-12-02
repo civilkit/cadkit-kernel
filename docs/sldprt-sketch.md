@@ -34,7 +34,8 @@ for s in &set.sketches {                                          // in stream o
     s.relations;// Relation { kind: RelationKind, targets: [RelTarget] }
     s.params;   // dimension parameters D1, D2, ... (metres or radians)
     s.dims;     // Dimension { name, kind: Distance|HDist|VDist|Radius|Diameter|Angle, value, targets }: operands decoded, value = measure
-    s.frame();  // PlaneFrame { x, y, o }: the three standard planes, or the transform stored with the plane reference
+    s.own_frame; s.own_ref;  // the sketch's own transform (the record at the end of its object) and its (source id, selector)
+    s.frame();  // PlaneFrame { x, y, o }: the sketch's own transform; else the three standard planes or the plane reference's
     // (sketch_profile.rs of ck-swedit places a sketch with no frame by matching it to the faces' profile)
     s.exact();  // every curve resolved and every centre certain, no notes
 }
@@ -91,6 +92,36 @@ sample bar a few flag bytes; two records of the same header carry zeros there an
   records are in id order and the two coincide; the circle sketches' and the sphere's do not), `flag` is 0 for construction
   geometry and 1 otherwise. A circle has `first == last`, its rim point. A line and the arc of a half circle over the same two
   points are two records with the same numbers; each takes one of the handles both end points list.
+* what tells the records apart (found on the NIST test parts, where the earlier reading lost records): the two words of the
+  head after its i32 -1 are `FF FF FF FF` in most records and a small number in some (`04 00 FF FF`), so a head is told by the
+  f32 -1 after them; a curve record has the double -1.0 eight bytes after its first index, and that is tested first, because
+  a first index of 30 reads as the point mask `1E 00`; a point's coordinate mask is `1E 00` in most records and `1F 00` (the
+  origin feature's point), `1A 00` or `12 00` in others (bit 4 set: two coordinates; clear, `0E 00`: three). A point record
+  that is skipped shifts every later index of the sketch (the arcs of one NIST part named points one to three places off).
+  A curve converted from a model edge carries its reference object like an external point and is read as a curve.
+* the curve's class is in its own record: the u16 after the double -1.0 (the low half of the *sense*) is 0 for a line and 1
+  or `FFFF` for an arc or circle (a line can have 1 in the high half). The id of a curve's handle is its position among the
+  records of its class in the sketch (lines; arcs and circles), counted from 0 over every record, construction lines and
+  the records whose indices lie outside the point list included (checked: wherever both ends list handles, they list that
+  one). So a relation that names a construction line is matched, and the handle tags are classed by the records that use
+  them (`tags_by_records`) instead of by the drifting class numbers.
+* the stream of the body's configuration: a part with several configurations stores one `Config-N-ResolvedFeatures` each
+  (with that configuration's dimension values and sketch coordinates); `read_config` takes the one whose `N` is the `N` of the
+  partition the body came from (`import_sldprt` does), `read` the lowest.
+* the head of a record, from its `FF FF`: +17 a u32 (the order of the curve in its contour), +23 `04 00 02 00` or `05 00 01 00`,
+  +27 a u16 role (1; 2 for construction geometry), +29 a u16 state (1: in a profile contour; mirrored by the curve's `flag`),
+  +35 a u16 that is not zero when a reference object follows, +37 the selector word. In front of the head: a u16 (1 with a
+  reference object, 2 or 4 on some construction records), the contour ordinal (u32) and the id (u32). In the local corpora
+  (NIST and the private parts: 166 distinct streams, 14 721 curve records without a reference object) the state and the
+  curve's `flag` are always equal, and the selector is 4 with state 1 for 5704 records; bit 3 (8, 12, 13, ...) marks
+  construction geometry: 6648 records, all with state 0. Bit 0 does *not* mean "not a sketch curve" here, as the cadmpeg notes
+  have it: 667 records with bit 0 are in a contour (state 1) and are real lines of the profile (the fourth side of a rectangle
+  in one NIST part). With state 0 (2142 records) a record with bit 0 is no curve of the sketch: 46 of the 50 records whose
+  index lies past the point list (or whose flag is above 1) are of this kind, so such a record is skipped without a note (the
+  other 4 keep the note). `construction` stays "state 0": bit 3, the bit 0 records in no contour, and 181 records with
+  selector 4 and state 0 (real geometry in no contour, some of them a copy of a contour line).
+* the compact record generation of the cadmpeg notes (`FF FF 07 00 01`, every field 14 bytes earlier) is not in the corpora:
+  the 3834 records with schema `07` have the layout of the others and were always read.
 * sketches: the records between one feature record and the next. The sketch's own header record (`first = 31`) and records with
   other flags or numbers outside the point list belong to other kinds of record and are counted in a note, not read.
 
@@ -150,7 +181,11 @@ anchors, the feature whose face it is on): after the sub-record tag found behind
 `resolve_plane(planes, features, ignore)` (run by `read` with the `KeyWords` plane features and the origin feature) gives
 `PlaneRef::Plane(id)` when exactly one reference is a plane feature and none is another feature, `OnFeature(id)` when exactly
 one is a non-plane feature, else `Ambiguous` or `Unknown`. In the 2022 streams all 13 sketches resolve to a plane (2 is Front, 3
-Top, 4 Right in these parts; an offset plane resolves to its own id). In the 2018 streams 15 of 240 resolve to a plane, 5 to a
+Top, 4 Right in these parts; an offset plane resolves to its own id). The three standard planes are not numbered 2, 3, 4 in
+every part: they are the first three plane features a part makes, so their ids follow each other, but a part whose template
+made another folder first numbers them 3, 4, 5 and an old part 1, 2, 3 (one file each in the local corpora). `principal_planes`
+takes the three lowest plane ids of the `KeyWords` tree when they follow each other, and `Sketch::frame` gives the Front, Top
+and Right frames by that place, not by the number (their names are no guide: other languages, and `Plane1` to `Plane3`). In the 2018 streams 15 of 240 resolve to a plane, 5 to a
 feature, 10 are ambiguous and 210 are `Unknown`: most of those streams do not declare `moCompRefPlane_c` at all (the class was
 declared in another section), so the marker is not found. 2011 and 2016 streams: `Unknown`.
 
@@ -175,8 +210,40 @@ The cadmpeg notes also name an offset plane's data object (point, unit normal, f
 transform of the sketch's own reference is enough (unverified: a sketch on an offset plane whose reference has no transform).
 Plane normals from cylinder sketches: plane 2 about +Z, 4 about X, 3 about Y.
 
-*No frame in the stream.* 244 of the 289 sketches have no plane reference the reader can find (the 2018 and older streams: the
-class is declared in another section). `ck-swedit` then places the sketch by matching it to the profile the faces give (below).
+*The sketch's own transform (30 Nov 2026).* Every sketch object ends with a record that places the sketch in the model, in
+all the versions of the corpus (it is what the cadmpeg notes call the principal component record; found here from the end of
+the object, so no class token is needed):
+
+| bytes | field |
+|---|---|
+| u32 | source feature id: the plane's (2 for Front in most parts), 0 or 1 where the sketch is on a face |
+| u32 | save stamp (0 with source 0) |
+| `00 00` | |
+| u32 | plane selector: 3 Front, 2 Top, 1 Right, 0 any other plane or a face |
+| u8 | 1 when a rotation follows, 0 for none (the identity: Front, or a face parallel to it) |
+| 9 f64 | with flag 1: the rotation row by row; its columns are the sketch's x axis, y axis and normal in the model |
+| 3 f64 | a translation `t`, in the sketch's axes |
+| f64 | 1.0 |
+
+A sketch point `s` is at `R (s - t)` in the model and the sketch origin at `-R t` (the same reading as the plane reference's
+transform below). After the record come `00 00 00`, or `00`, a u32 1, 23 zero bytes, the f64 1.0 and `00`; then the mark the
+reader finds it by: a u32 between 1 and 8, a u32 between -5 and -1, four zero bytes. Checks on the corpus:
+
+* the selector agrees with the rotation wherever it is not 0: selector 3 stores no rotation, selector 2 stores
+  `1 0 0, 0 0 1, 0 -1 0` and selector 1 `0 0 1, 0 1 0, -1 0 0` (the Top and Right frames found before), in every record;
+* the origin `-R t` is the point of the plane data written earlier in the same sketch (point, unit normal, flag, the same
+  matrix), which tells rows from columns on a face that is not symmetric;
+* `ck-swedit` places a sketch with this frame and compares it with the profile of the faces (numbers below);
+* the selectors 3, 2 and 1 always come with the source ids 2, 3 and 4 in these corpora (no part numbers its planes otherwise).
+
+`Sketch::own_frame` holds it, `Sketch::own_ref` the source id and the selector, and `Sketch::frame` takes it first: the plane
+found by elimination among the plane references (`resolve_plane`) was another plane's for 14 of the 40 NIST sketches where
+both are read (a dimension anchored on Top in a sketch that lies on a face), and the standard frames by feature id are right
+only in parts that number Front, Top and Right 2, 3 and 4. A 3D sketch (points with three coordinates) gets none: its points
+are model points. `SKETCH_NO_OWN_FRAME=1` gives the reading without the record, the selector and the measure code.
+
+*No frame in the stream.* Sketches whose object does not end in the usual way (instances `Sketch2<3>`, derived sketches,
+sketch folders) have no own transform; `ck-swedit` then places the sketch by matching it to the profile the faces give (below).
 
 *Dimensions.* The operands of a dimension are written right after its parameter record: `<tag> <u16 slot> FF FF FF FF 00 00 00 00`
 (the handle shape of the relation records; first found within 240 bytes of the value, before the next parameter record). A
@@ -190,6 +257,13 @@ lines, a point and a line a distance; the dimension is kept (`Sketch::dims`, `Di
 measure on the sketch's own geometry (to 1e-7 relative). In `read` the parameter record whose number the `KeyWords` tree lists for
 that sketch and name (millimetres, degrees) is the driving one, so a display record that happens to equal a measure is never taken
 for it, and a dimension the tree lists under another number is never kept.
+The trailer of a dimension's parameter record states what it measures (`Param::measure`): after the value three zero bytes,
+the u32 object id, fourteen zero bytes, a u16 0 or 1, then the measure code (u32) and the operand count (u16). The codes are
+the numbers of SolidWorks' public constraint list: 1 distance, 2 angle, 3 radius, 15 diameter, 41 a distance shown doubled (the
+diameter of a turned profile, dimensioned across its centre line), also 16 and 47 (not read). The code is used for 41 only
+(`DimKind::DoubleDistance`: the value is twice the distance of the operands); the other kinds stay settled by operands and
+value, because a few records with code 3 hold a diameter. The distance of two parallel lines is given with the start point of
+the first line in place of that line (the operands of a point-to-line distance, which the history writes).
 Kinds that are not read: three-entity angles (`sgValG3Dim`), offset distances, pattern counts, point to plane distances. Corpus: 534 dimensions are kept over the 289 sketches (below).
 
 *Ellipses.* A curve record with first = last (like a circle's, the point the curve is stored by) whose six u16 after the sense are
@@ -240,7 +314,55 @@ Local corpus: 38 part files (the NIST test cases, the pendulum parts, the SW2011
   streams and in 5 of the 2018 files' sketches; older streams and the other 2018 sketches give `Unknown` (the record is there
   but the marker class is not declared in this stream, or the nested layout differs).
 
+## The own transform, the selector and the measure code (30 Nov 2026)
+
+Measured with `examples/dump_sketch` (the reader alone) and `ck-swedit`'s `examples/dump_steps` with `SKETCH_JSON=1
+SKETCH_DEBUG=1` (the history), each with and without `SKETCH_NO_OWN_FRAME=1`, on the 11 NIST test cases and on a private
+corpus of 100 parts. The reading without the switch's features is byte for byte the output of the build before the change.
+
+| | NIST before | NIST after | private before | private after |
+|---|---|---|---|---|
+| sketches read | 242 | 242 | 464 | 464 |
+| sketches with a frame | 42 | 234 | 58 | 245 |
+| sketches that decode exactly | 221 | 235 | 445 | 446 |
+| curves read | 2252 | 2252 | 4655 | 4655 |
+| relations (with a target not placed) | 1459 (15) | 1459 (15) | 2777 (10) | 2777 (10) |
+| dimensions kept | 991 | 1130 | 1100 | 1244 |
+| of them doubled distances (code 41) | 0 | 139 | 0 | 144 |
+| dimension names with a dimension, of those the sketches list | 863 of 1338 | 919 of 1338 | 1017 of 1441 | 1128 of 1441 |
+| history: sketches with constraints, of the sketches written | 52 of 154 | 52 of 154 | 34 of 80 | 34 of 80 |
+| history: constraints | 656 | 730 | 383 | 405 |
+| history: steps with the file's sketch placed by the stream's frame / by matching | 11 / 43 | 42 / 12 | 19 / 10 | 27 / 2 |
+| histories complete | 8 of 11 | 8 of 11 | 76 of 100 | 76 of 100 |
+
+* The sketches with no frame after: 3D sketches (7 and 84) and objects that end another way (1 and 135: derived sketches
+  named after another part, instances, the sketch a transformation feature moves).
+* The frame against the body: a step takes the file's sketch only when the sketch, placed by the frame, draws the profile the
+  faces give, piece on piece, where the faces are. That holds for the 42 and 27 steps above (11 and 19 before, when the frame
+  came from the plane reference). Of the 12 NIST steps still placed by matching, 8 are sketches of several contours (the
+  frame path of `sketch_profile::build_for` does not choose contours; the matching path does), 1 is the first sketch of a part
+  whose body a Move/Copy feature shifts by 62.5 mm afterwards (the frame is where the sketch was drawn, the faces are where
+  the body ended: matching hides the move), and 3 have no own transform. No step was found where the frame is wrong: every
+  sketch whose frame did not draw the profile and which was then placed by matching is one of these.
+* Where the frame does not draw the faces' profile and the step does not take the sketch (NIST 24, private 24 sketches), the
+  sketch is not the feature's profile: the cross-section sketch of a hole (perpendicular to the face, "not parallel": 7 and
+  12), a sketch with more than the profile, or the wrong sketch by adjacency. These cases are the same before and after.
+* The file's own states (`examples/oracle_steps`): of the steps that take the file's sketch by the stream's frame and have a
+  state before and after on both sides, the step changes the volume as the file's does in 9 of 14 (NIST) and 11 of 15
+  (private). The others are steps on a body that already differs from the file's (the drafted bosses of two NIST parts) and
+  are the same with the sketch drawn from the faces: the rebuilt step is made from the faces' profile, so this oracle checks
+  the step, and the sketch only through "draws the same profile in place".
+* The gain in constraints is the distances of parallel lines, now written (74 and 22). Doubled distances are read but not
+  written by `ck-swedit` yet (no constraint of that kind there).
+
 ## Not read, and doubts
+
+* Relation rows with the row flag 1 (`<u32 type> 02 00 01 00 00 00 FE FF 00 00`; the reader takes flag 0 only): 411 in the
+  NIST streams and 3243 in the private ones, most of them coincidences (151 and 1854). The cadmpeg notes say such rows often
+  do not hold; not tested here.
+* Derived sketches end with another record (the mark's second word is -7); not read.
+* Dimension names still without a dimension are mostly those of hole wizard sketches, which hold several sets of records under
+  one name (only the set that fits the geometry is kept), and display-only records.
 
 * Splines (no file of the corpus has a spline handle or a `cptsSplineList_c`: the cadmpeg notes' record is not read, unverified),
   text (the `sgTextHandle` records of three NIST parts, `moDimText_c`), offset entities and their `sgOffsetDim` / `sgSkOffsetDim`
@@ -267,9 +389,24 @@ Local corpus: 38 part files (the NIST test cases, the pendulum parts, the SW2011
   the sketch only where it draws the profile the faces give.
 * The revolve's axis reference (`moLineRef_w` after the sketch, a point, a direction) is not decoded; the axis is the line of the
   sketch that lies on the axis the faces give (below).
-* Only the first configuration's stream (`Config-0-...`, else the lowest) is read.
+* One configuration's stream is read: the one of the body (`read_config`), else of the configuration the file was saved in
+  (`meta::active_config`), else the lowest-numbered.
 
 ## Using it for the editable rebuild (`ck-swedit`)
+
+*Since the record fixes (see "What was found").* Three additions to what this section describes: (1) the plane sub-record's tag is
+found without the `moCompRefPlane_c` declaration (the tag most often in front of `02 00`, 41 zero bytes, 16 `FF`), so the 2018
+streams give plane references and frames too; a frame from the stream that does not draw the faces' profile (the reference
+taken for the sketch's own by elimination was another one, or the plane is not parallel) falls back to matching. (2) A sketch
+that is *wider* than the faces' profile is taken as well (`explains`: the faces' outline lies in the sketch's region and at
+least half of its pieces, two or more, lie on sketch curves: a sketch that runs past the stock, which the body clips); the
+read with such sketches is kept only when the whole history verifies, else the history is read again without them. (3) Points
+drawn at the same place that no relation read from the file ties (the centres of the concentric arcs of an offset outline)
+get a coincidence, and points and arcs whose record has no id (`FFFFFFFF`: left over from an edit) are not written. (4) A sketch
+whose curves meet at T-junctions (several regions, of which the feature uses some) does not chain into loops: with the faces'
+profile to go by, the curves that lie on it are the profile and the sketch's other curves are written as construction
+geometry (`place_on`; the file's own selection, `moContourChooser_c`, is not read). Where a line of the sketch runs on past
+a junction, so that the faces use only part of it, the sketch is still refused ("the sketch outline does not close").
 
 `crates/ck-swedit/src/sketch_profile.rs`. `profile::extrude` reads the profile from the faces as before. It also places the file's
 sketch (the nearest sketch before the feature in the stream; every non-construction curve resolved) in the frame of the profile:

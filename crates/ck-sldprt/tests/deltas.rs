@@ -23,11 +23,15 @@ fn check(name: &str, bytes: &[u8]) -> Option<Inv> {
     assert_eq!(d.trailing_bytes, 0, "{name}: bytes after the last section");
     assert_eq!(d.maps.len(), d.pmark_sections.len() + usize::from(d.final_terminator), "{name}: map / PMARK section alternation");
     let cur = d.current_pmark.as_ref().unwrap();
-    // every change is backward, the mark identifiers fall along the chain (older marks), and it ends at the initial mark
+    // every change is backward, and the chain of `preceding` marks ends at the initial mark with no mark met twice (the
+    // identifiers mostly fall along it, but not in every file)
     let marks: Vec<&xt::Node> = std::iter::once(cur).chain(d.pmark_sections.iter().flat_map(|s| s.pmarks.iter())).collect();
     assert!(marks.iter().all(|n| n.i("delta_is_forward") == 0), "{name}: forward change");
-    assert!(marks.windows(2).all(|w| w[0].i("identifier") > w[1].i("identifier")), "{name}: mark identifiers not falling");
-    assert_eq!(marks.last().unwrap().i("preceding"), 0, "{name}: chain does not end at the initial mark");
+    // (along `preceding` from the current mark: the sections of the stream are not always in that order)
+    let line = ck_sldprt::states::main_line(&d).unwrap_or_else(|e| panic!("{name}: {}", e.message));
+    let ids: std::collections::HashSet<i64> = line.iter().map(|m| m.id).collect();
+    assert_eq!(ids.len(), line.len(), "{name}: a mark identifier repeats along the chain");
+    assert!(line.last().unwrap().initial && line.len() <= marks.len(), "{name}: chain does not end at the initial mark");
     // the partition is at the mark the deltas call current
     let tp = ts.iter().find(|t| t.kind == TransmitKind::Partition && t.stream == td.stream).unwrap();
     let x = xt::read_xt(&tp.data, &lim).unwrap();

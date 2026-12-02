@@ -75,12 +75,27 @@ pub struct FeatureImport {
     pub notes: Vec<Note>,
     /// The next feature number (the part's `seq`).
     pub seq: u64,
+    /// The part's `blobs` table (key: the SHA-256 of the base64 text): the design's ASM history blob when an item was
+    /// replaced by its stored bodies.
+    pub blobs: BTreeMap<String, String>,
+    /// The timeline items (indices) that did not map and were replaced by the file's stored bodies at their history state
+    /// (an `importBody` of format `f3d` after their placeholder), so the items after them build on the file's geometry.
+    pub stored: Vec<i64>,
+    /// Whether an item that does not map can be replaced by its stored bodies (the document was given, it has one history
+    /// blob, and the design's bodies are in one component).
+    pub can_store: bool,
+    /// The design's bodies are in several components (each named after its component).
+    pub multi: bool,
 }
 
 impl FeatureImport {
     /// The part document, `{"format":"ck-part","version":1,"features":[...],"seq":n}`.
     pub fn part(&self) -> Value {
-        json!({"format": "ck-part", "version": 1, "features": self.features, "seq": self.seq})
+        let mut part = json!({"format": "ck-part", "version": 1, "bodyRules": ck_model::BODY_RULES, "features": self.features, "seq": self.seq});
+        if !self.blobs.is_empty() {
+            part["blobs"] = json!(self.blobs);
+        }
+        part
     }
 
     pub fn mapped(&self) -> usize {
@@ -159,6 +174,13 @@ pub(crate) struct Builder {
     pub consumed: std::collections::BTreeSet<String>,
     /// The fillets and chamfers mapped, by timeline index (a pattern that repeats one: `pattern.rs`).
     pub blends: BTreeMap<i64, Vec<blend::BlendRec>>,
+    /// The design's ASM history blobs (`.smbh`) as (key, base64 text), when the document was given: an item that does
+    /// not map is then replaced by its stored bodies (one blob: the design's; several: one per component, see `links`).
+    pub sources: Vec<(String, String)>,
+    /// The blobs a feature reads (the part then carries them).
+    pub used: std::collections::BTreeSet<usize>,
+    /// The blob of each component (by name) in a design with several: the one holding the history states its items made.
+    pub links: BTreeMap<String, usize>,
 }
 
 /// A component's placement in the design: a rotation and a translation (mm).
@@ -293,6 +315,16 @@ fn placements(dump: &Dump) -> BTreeMap<String, Where> {
 }
 
 impl Builder {
+    /// The part written so far, as the kernel regenerates it (with the blob when a stored body is in it).
+    pub(crate) fn part_so_far(&self) -> Value {
+        let mut part = json!({"format": "ck-part", "version": 1, "bodyRules": ck_model::BODY_RULES, "features": self.features});
+        if !self.used.is_empty() {
+            let blobs: serde_json::Map<String, Value> = self.used.iter().map(|&i| (self.sources[i].0.clone(), json!(self.sources[i].1))).collect();
+            part["blobs"] = Value::Object(blobs);
+        }
+        part
+    }
+
     pub(crate) fn next_id(&mut self) -> String {
         self.next += 1;
         format!("F{}", self.next)
@@ -372,7 +404,140 @@ fn builds_nothing(kind: &str) -> bool {
 
 /// Maps the timeline of a design dump. A pure function of the dump.
 pub fn timeline_to_features(dump: &Dump) -> FeatureImport {
+    timeline_to_features_from(dump, None)
+}
+
+/// The one ASM history blob (`.smbh`) of a document (an `.f3d`, or one document of an `.f3z`), as (key, base64 text);
+/// `None` when it has none or several (a design with bodies in several components keeps one per component, and an item's
+/// state number does not say whose).
+pub fn history_source(doc: &[u8]) -> Option<(String, String)> {
+    let mut all = history_sources(doc);
+    (all.len() == 1).then(|| all.remove(0))
+}
+
+/// Every ASM history blob (`.smbh`) of a document, as (key, base64 text), in the container's order.
+pub fn history_sources(doc: &[u8]) -> Vec<(String, String)> {
+    let Ok(blobs) = ck_asm::container::read_blobs(doc) else { return Vec::new() };
+    blobs.iter().filter(|b| b.history).map(|b| source_of_blob(&b.data)).collect()
+}
+
+/// [`timeline_to_features`] with the design's document (`doc`, the bytes of the `.f3d` or of the package's document):
+/// a timeline item that changes a body and does not map is then followed by the file's stored bodies at its history state
+/// (`importBody` of format `f3d`, `replace`), so the items after it build on the file's own geometry instead of waiting on
+/// it (MitCad's and Dutchman's stored-body fallback). Only for a design with one history blob and its bodies in one
+/// component (else every item after one that did not map stays a placeholder, as without the document).
+pub fn timeline_to_features_from(dump: &Dump, doc: Option<&[u8]>) -> FeatureImport {
+    map_timeline(dump, doc.map(history_sources).unwrap_or_default(), &std::collections::BTreeSet::new())
+}
+
+/// The body-changing item types whose result the file stores as a history state, which [`timeline_to_features_checked`]
+/// compares with the regenerated history.
+fn checks_state(kind: &str) -> bool {
+    !builds_nothing(kind)
+}
+
+/// [`timeline_to_features_from`], checked item by item against the file's stored bodies (MitCad's rule): when the
+/// regenerated history differs from the design's body, the first mapped item whose regenerated result differs from the
+/// file's stored body at its history state (volume and box, the guard's tolerances), or whose feature fails to regenerate,
+/// is replaced by its stored body too, and the timeline is mapped again; at most `rounds` times. Returns the import and its
+/// check against `reference` (the design's imported body).
+pub fn timeline_to_features_checked(dump: &Dump, doc: &[u8], reference: Option<&Measure>, rounds: usize) -> (FeatureImport, Check) {
+    timeline_to_features_checked_with(dump, history_sources(doc), reference, rounds)
+}
+
+/// The design's one ASM history blob (`.smbh`, its bytes) as the source a stored-body fallback reads: (key, base64 text).
+pub fn source_of_blob(smbh: &[u8]) -> (String, String) {
+    let text = ck_text::base64_encode(smbh);
+    (ck_model::features::import_step::blob_key(&text), text)
+}
+
+/// [`timeline_to_features_checked`] given the history blobs as [`history_sources`] / [`source_of_blob`] give them (none:
+/// the mapping alone, then the check). The item-by-item comparison with stored states needs the design's one blob (bodies
+/// in one component); a design with several takes the stored bodies of the items that do not map or fail.
+pub fn timeline_to_features_checked_with(dump: &Dump, sources: Vec<(String, String)>, reference: Option<&Measure>, rounds: usize) -> (FeatureImport, Check) {
+    // the blob the item-by-item comparison reads: the design's one, or its root component's
+    let compare_with = match sources.len() {
+        1 => Some(0),
+        0 => None,
+        _ => root_component(dump).and_then(|r| component_blobs(dump, &sources).get(&r).copied()),
+    };
+    let raw = compare_with.and_then(|i| ck_text::base64_decode(&sources[i].1).ok());
+    let mut forced = std::collections::BTreeSet::new();
+    let mut stored: BTreeMap<i64, Option<Measure>> = BTreeMap::new();
+    let items = dump.timeline_items();
+    loop {
+        let import = map_timeline(dump, sources.clone(), &forced);
+        let check = guard::verify(&import, reference);
+        if !(import.can_store && check.verdict != Verdict::Verified && forced.len() < rounds) {
+            return (import, check);
+        }
+        let empty = Vec::new();
+        let (raw, compare) = match raw.as_ref() {
+            Some(r) if !import.multi => (r, true),
+            _ => (&empty, false),
+        };
+        // a feature that fails to regenerate: its item
+        let failed = check.errors.iter().filter_map(|e| e.split(':').next()).find_map(|fid| {
+            import.items.iter().find(|it| it.status == Status::Mapped && it.features.iter().any(|f| f == fid)).map(|it| it.index)
+        });
+        // else the first mapped body item whose result differs from its stored state (once off, the history stays off)
+        let candidates: Vec<(usize, i64, i64)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, it)| {
+                let rep = import.items.get(pos)?;
+                let r = it.f3d.as_ref().and_then(|f| f.result_no).filter(|r| *r > 0)?;
+                (rep.status == Status::Mapped
+                    && checks_state(&rep.object_type)
+                    && it.file_state() == ck_f3d_dump::ItemState::Normal
+                    && it.is_rolled_back != Some(true)
+                    && !forced.contains(&rep.index))
+                .then_some((pos, rep.index, i64::from(r)))
+            })
+            .collect();
+        let mut differs = |c: &(usize, i64, i64)| -> bool {
+            if !compare {
+                return false;
+            }
+            let want = *stored.entry(c.2).or_insert_with(|| guard::measure_state(raw, c.2));
+            let Some(want) = want else { return false };
+            let Some(last) = import.items[c.0].features.last() else { return false };
+            let Some(end) = import.features.iter().position(|f| f.get("id").and_then(Value::as_str) == Some(last.as_str())) else { return false };
+            let mut part = json!({"format": "ck-part", "version": 1, "bodyRules": ck_model::BODY_RULES, "features": import.features[..=end]});
+            if !import.blobs.is_empty() {
+                part["blobs"] = json!(import.blobs);
+            }
+            match guard::regenerate(&part) {
+                Ok((Some(h), errors)) => !errors.is_empty() || !guard::compare(&want, &h).0,
+                _ => true,
+            }
+        };
+        let culprit = match failed {
+            Some(i) => Some(i),
+            None if candidates.last().is_some_and(&mut differs) => {
+                let (mut lo, mut hi) = (0usize, candidates.len() - 1);
+                // the first that differs, in lo..=hi; hi differs
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if differs(&candidates[mid]) { hi = mid } else { lo = mid + 1 }
+                }
+                Some(candidates[hi].1)
+            }
+            None => None,
+        };
+        match culprit {
+            Some(i) if forced.insert(i) => {}
+            _ => return (import, check),
+        }
+    }
+}
+
+fn map_timeline(dump: &Dump, sources: Vec<(String, String)>, forced: &std::collections::BTreeSet<i64>) -> FeatureImport {
+    let links = component_blobs(dump, &sources);
     let mut b = Builder {
+        sources,
+        used: Default::default(),
+        links,
         features: Vec::new(),
         next: 0,
         next_plane: 0,
@@ -429,9 +594,13 @@ pub fn timeline_to_features(dump: &Dump) -> FeatureImport {
         let bodies = b.comp_bodies.clone();
         let new_bodies = b.new_bodies;
         let named_bodies = (b.bodies.clone(), b.consumed.clone());
-        let result = map_item(&mut b, item, idx, &name, &kind, root.as_deref(), &where_);
+        let result = if forced.contains(&idx) {
+            Err("its regenerated result differs from the file's stored body after it".to_owned())
+        } else {
+            map_item(&mut b, item, idx, &name, &kind, root.as_deref(), &where_)
+        };
         let (status, note) = match result {
-            Ok(note) => (Status::Mapped, note),
+            Ok(note) => (Status::Mapped, settle_symmetric(&mut b, item, before).map_or(note.clone(), |n| Some(note.map_or(n.clone(), |o| format!("{o}; {n}"))))),
             Err(why) => {
                 // nothing the failed mapping wrote stays (a sketch adds nothing when it fails, but be sure)
                 b.features.truncate(before);
@@ -442,6 +611,17 @@ pub fn timeline_to_features(dump: &Dump) -> FeatureImport {
                 (b.bodies, b.consumed) = named_bodies;
                 b.lost = lost || !builds_nothing(&kind);
                 b.placeholder(&name, if kind.is_empty() { "unknown" } else { &kind }, &why);
+                let result = item.f3d.as_ref().and_then(|f| f.result_no).filter(|r| *r > 0);
+                let suppressed = item.file_state() != ck_f3d_dump::ItemState::Normal || item.is_rolled_back == Some(true);
+                let mut why = why;
+                if !builds_nothing(&kind)
+                    && !suppressed
+                    && let Some(r) = result
+                    && let Some(note) = stored_body(&mut b, &name, idx, &kind, &why, r, item, root.as_deref(), &where_)
+                {
+                    out.stored.push(idx);
+                    why = format!("{why}; {note}");
+                }
                 (Status::Placeholder, Some(why))
             }
         };
@@ -471,8 +651,175 @@ pub fn timeline_to_features(dump: &Dump) -> FeatureImport {
         }
     }
     out.seq = b.next + 1;
+    out.can_store = (!b.multi && b.sources.len() == 1) || !b.links.is_empty();
+    out.multi = b.multi;
+    for &i in &b.used {
+        out.blobs.insert(b.sources[i].0.clone(), b.sources[i].1.clone());
+    }
     out.features = b.features;
     out
+}
+
+/// A symmetric extrude given by one distance: Fusion measures it either as the whole length or as the length to each side,
+/// and the dump's flags do not say which reliably (a corpus cube of 100 mm whole length carries the same flags as extrudes
+/// measured to each side). The mapping writes the length to each side; when the design's one history blob has the item's
+/// state and the history so far differs from it, the whole length is tried and kept if it matches the stored body (the
+/// file's own result decides, as MitCad's replay does). Returns the note.
+fn settle_symmetric(b: &mut Builder, item: &TimelineItem, before: usize) -> Option<String> {
+    let Some(Detail::Extrude(d)) = item.detail.as_ref() else { return None };
+    let symmetric = d.extent_type.as_deref().is_some_and(|t| t.contains("Symmetric"));
+    let plain = d.extent_one.as_ref().and_then(|e| e.definition_type.as_deref()) == Some("DistanceExtentDefinition");
+    let r = item.f3d.as_ref().and_then(|f| f.result_no).filter(|r| *r > 0)?;
+    if !symmetric || !plain || b.multi || b.sources.len() != 1 || item.file_state() != ck_f3d_dump::ItemState::Normal || item.is_rolled_back == Some(true) {
+        return None;
+    }
+    let pos = b.features[before..].iter().position(|f| f.get("type").and_then(Value::as_str) == Some("extrude") && f.get("end").and_then(Value::as_str) == Some("mid"))? + before;
+    let raw = ck_text::base64_decode(&b.sources[0].1).ok()?;
+    let want = guard::measure_state(&raw, i64::from(r))?;
+    let agrees = |b: &Builder| -> bool {
+        matches!(guard::regenerate(&b.part_so_far()), Ok((Some(h), errs)) if errs.is_empty() && guard::compare(&want, &h).0)
+    };
+    if agrees(b) {
+        return None;
+    }
+    let each = b.features[pos].get("depth").and_then(Value::as_f64)?;
+    b.features[pos]["depth"] = json!(each / 2.0);
+    if agrees(b) {
+        return Some("the distance is the whole length (the file's stored body after it says so)".into());
+    }
+    b.features[pos]["depth"] = json!(each);
+    None
+}
+
+/// The history blob of each component in a design with several blobs: the blob holding the most of the component's items'
+/// result numbers, when no other blob holds as many (the numbers count per blob, so they say whose only by majority).
+fn component_blobs(dump: &Dump, sources: &[(String, String)]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    if sources.len() < 2 {
+        return out;
+    }
+    let ids: Vec<std::collections::BTreeSet<i64>> = sources
+        .iter()
+        .map(|(_, t)| {
+            let Ok(raw) = ck_text::base64_decode(t) else { return Default::default() };
+            let Ok(file) = ck_asm::asm::AsmFile::parse(&raw) else { return Default::default() };
+            match ck_asm::asm::history::History::parse(&file) {
+                Ok(Some(h)) => h.states.iter().map(|s| s.id).collect(),
+                _ => Default::default(),
+            }
+        })
+        .collect();
+    let mut results: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for it in dump.timeline_items() {
+        if let (Some(Some(c)), Some(r)) = (it.component.as_ref(), it.f3d.as_ref().and_then(|f| f.result_no).filter(|r| *r > 0)) {
+            results.entry(c.clone()).or_default().push(i64::from(r));
+        }
+    }
+    for (c, rs) in results {
+        let counts: Vec<usize> = ids.iter().map(|set| rs.iter().filter(|r| set.contains(r)).count()).collect();
+        let most = counts.iter().copied().max().unwrap_or(0);
+        if most > 0 && counts.iter().filter(|&&n| n == most).count() == 1 {
+            out.insert(c, counts.iter().position(|&n| n == most).expect("the most"));
+        }
+    }
+    out
+}
+
+/// After an item that changes a body and does not map: the file's stored bodies right after it (history state `r`), in place
+/// of the bodies so far. One component: an `importBody` that replaces them all. Several: the item's component's bodies are
+/// deleted and its stored bodies (from its own history blob) come in under its names and are moved to where its occurrence
+/// is. `None` when the file's stored bodies cannot be told (no blob, the component's blob unknown, no placement). The note
+/// says what was done.
+#[allow(clippy::too_many_arguments)]
+fn stored_body(
+    b: &mut Builder,
+    name: &str,
+    idx: i64,
+    kind: &str,
+    why: &str,
+    r: i32,
+    item: &TimelineItem,
+    root: Option<&str>,
+    where_: &BTreeMap<String, Where>,
+) -> Option<String> {
+    let from = json!({"id": idx, "name": name, "kind": kind});
+    if !b.multi {
+        // the design's blob: its one, or (bodies moved to new components later keep blobs of their own) its component's
+        let src = match b.sources.len() {
+            0 => return None,
+            1 => 0,
+            _ => *b.links.get(item.component.clone().flatten()?.as_str())?,
+        };
+        // a state with no body that builds (a sheet the reader cannot make, nothing at all) is nothing to put in place
+        let raw = ck_text::base64_decode(&b.sources[src].1).ok()?;
+        if !guard::state_has_faces(&raw, i64::from(r)) {
+            return None;
+        }
+        let id = b.next_id();
+        b.features.push(json!({
+            "type": "importBody", "id": id, "name": format!("{name} (stored body)"), "format": "f3d", "blob": b.sources[src].0,
+            "state": r, "replace": true, "from": from, "reason": why,
+        }));
+        b.used.insert(src);
+        b.lost = false;
+        b.builds = true;
+        // the stored bodies have no name the file's references give: a later item naming a body made before this one does
+        // not find it (and is replaced by its stored body in turn)
+        b.bodies.clear();
+        b.consumed.clear();
+        return Some("the file's stored body after it is used in its place".into());
+    }
+    let comp = item.component.clone().flatten()?;
+    let src = *b.links.get(&comp)?;
+    let place = if root == Some(comp.as_str()) {
+        None
+    } else {
+        match where_.get(&comp) {
+            Some(Where::One(p)) => *p,
+            Some(Where::Many(ps)) => ps[0],
+            _ => return None,
+        }
+    };
+    // how many solids the component has at that state (they are named `<comp> body`, `<comp> body 2`, ...)
+    let raw = ck_text::base64_decode(&b.sources[src].1).ok()?;
+    let solids = guard::state_solids(&raw, i64::from(r))?;
+    let own = format!("{comp} body");
+    let names = |n: usize| -> Vec<String> { (0..n).map(|k| if k == 0 { own.clone() } else { format!("{own} {}", k + 1) }).collect() };
+    let alive: Vec<String> = names(b.comp_bodies.get(&comp).copied().unwrap_or(0)).into_iter().filter(|n| !b.consumed.contains(n)).collect();
+    if !alive.is_empty() {
+        let id = b.next_id();
+        b.features.push(json!({
+            "type": "deleteBody", "id": id, "name": format!("{name}: {comp}'s bodies before its stored body"),
+            // the last first: the names of a component's bodies count up (`<comp> body`, `<comp> body 2`, ...), and a body
+            // deleted before the later ones would hand its name on to the next
+            "bodies": alive.iter().rev().map(|n| json!({"body": n})).collect::<Vec<_>>(),
+        }));
+    }
+    if solids > 0 {
+        let id = b.next_id();
+        b.features.push(json!({
+            "type": "importBody", "id": id, "name": format!("{name} (stored body)"), "format": "f3d", "blob": b.sources[src].0,
+            "state": r, "body": own, "from": from, "reason": why,
+        }));
+        if let Some(p) = place {
+            let id = b.next_id();
+            let mut f = json!({
+                "type": "moveBody", "id": id, "name": format!("{name} (stored body) at its occurrence"),
+                "bodies": names(solids).iter().map(|n| json!({"body": n})).collect::<Vec<_>>(), "translate": p.t,
+            });
+            if let Some((axis, angle)) = p.axis_angle() {
+                f["rotate"] = json!({"axis": axis, "origin": [0.0, 0.0, 0.0], "angle": angle});
+            }
+            b.features.push(f);
+        }
+    }
+    b.used.insert(src);
+    b.comp_bodies.insert(comp.clone(), solids);
+    b.consumed.retain(|n| !n.starts_with(&own));
+    b.bodies.retain(|_, (_, c)| *c != comp);
+    b.lost = false;
+    b.builds = true;
+    Some(format!("the file's stored bodies of component {comp} after it are used in their place"))
 }
 
 /// Copies of a component's bodies at its other occurrences (`moveBody` with `copy`), as moves from the first occurrence's

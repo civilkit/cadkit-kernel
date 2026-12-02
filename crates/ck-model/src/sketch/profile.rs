@@ -1034,7 +1034,8 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
             scale = scale.max(p[0].abs()).max(p[1].abs());
         }
     }
-    let mut g = Graph { verts: Vec::new(), tol: 1e-9 * scale.max(1.0) * 10.0 };
+    let exact_tol = 1e-9 * scale.max(1.0) * 10.0;
+    let mut g = Graph { verts: Vec::new(), tol: exact_tol.max(CLOSE_GAP) };
     let mut pcs: Vec<Piece> = Vec::new();
     for (ci, c) in curves.iter().enumerate() {
         let mut ts = params[ci].clone();
@@ -1252,8 +1253,62 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     }
     fills.sort_by_key(|r| r.0);
     let fills: Vec<Region> = fills.into_iter().map(|r| r.1).collect();
+    // ends that met only through the closing gap (up to `CLOSE_GAP`) are moved together, so the loops are closed
+    // curves for everything downstream; ends that already met exactly (within the old vertex tolerance) are left alone
+    let snap_region = |r: &mut Region| {
+        snap_loop(&mut r.outer, exact_tol);
+        for h in r.holes.iter_mut() {
+            snap_loop(h, exact_tol);
+        }
+    };
+    regions.iter_mut().for_each(snap_region);
+    let mut fills = fills;
+    fills.iter_mut().for_each(snap_region);
     regions.extend(super::text::regions(texts));
     Profiles { open: regions.is_empty() && any, regions, fills }
+}
+
+/// Largest gap between two curve ends (mm) that still counts as closed: the ends are snapped together.
+pub const CLOSE_GAP: f64 = 1e-5;
+
+/// Move the end of segment `i` and the start of the next onto one point when they are more than `exact` apart. A
+/// line gives way to the other piece (its end is moved, the line re-drawn through the new end points); two curved
+/// pieces keep their own ends (the gap stays under `CLOSE_GAP`).
+fn snap_loop(l: &mut Vec<Seg>, exact: f64) {
+    let n = l.len();
+    if n < 2 {
+        return;
+    }
+    let is_line = |s: &Seg| matches!(s.curve.geom, Geom::Line { .. });
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (e, st) = (l[i].b, l[j].a);
+        if dist(e, st) <= exact {
+            continue;
+        }
+        let target = match (is_line(&l[i]), is_line(&l[j])) {
+            (true, false) => st,
+            (false, true) => e,
+            (true, true) => [(e[0] + st[0]) / 2.0, (e[1] + st[1]) / 2.0],
+            (false, false) => continue,
+        };
+        if is_line(&l[i]) {
+            move_line_end(&mut l[i], true, target);
+        }
+        if is_line(&l[j]) {
+            move_line_end(&mut l[j], false, target);
+        }
+    }
+}
+
+/// Re-draw a line segment with its end (`end`) or start moved to `to`.
+fn move_line_end(s: &mut Seg, end: bool, to: P) {
+    if end {
+        s.b = to;
+    } else {
+        s.a = to;
+    }
+    s.curve = SegGeom { geom: Geom::Line { p: s.a, d: sub(s.b, s.a) }, ta: 0.0, tb: 1.0 };
 }
 
 /// The non-construction curves of `sk` as ONE open chain (surface-loft

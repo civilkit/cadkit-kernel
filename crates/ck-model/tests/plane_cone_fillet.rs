@@ -36,6 +36,12 @@ struct Built {
 }
 
 /// Regen the first `upto` features of a fixture (all when `None`).
+///
+/// Checks structure only (`ck_topo::check`, pcurves up to 5e-3 off ignored), not `ck_check::validate`: several of these
+/// rounds still fail `validate` with EDGE_OFF_SURFACE, e.g. `cylwall_hollow_b2_inner_r2` has an edge about 6.8e-3 mm off
+/// its face, the planar slot walls into a cylinder or cone 6e-4 to 1e-3, `cylwall_hollow_b-2_inner_r2` 7.8e-4. The
+/// fillet feature keeps them with a `resultSuspect` warning: it refuses a blend only for edges (or vertices) off by more
+/// than `ck_ops::blend::guard::WELD_OFF` = 1e-2 mm.
 fn build_upto(src: &str, upto: Option<usize>) -> Built {
     let mut part = Part::from_json(&ck_json::parse(src).unwrap()).unwrap();
     part.rollback = upto;

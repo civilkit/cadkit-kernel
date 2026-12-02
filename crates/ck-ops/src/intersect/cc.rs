@@ -341,6 +341,10 @@ fn near(c: &Curve, t: f64, m: f64) -> f64 {
 /// of curve 1 lying on curve 2.
 pub fn general(c1: &Curve, r1: (f64, f64), c2: &Curve, r2: (f64, f64), tol: f64) -> CcResult {
     let mut out = CcResult::default();
+    // (past a work budget the scan finds nothing: the operation that set the budget refuses the result, see `blend_edges`)
+    if ck_core::budget::poll() {
+        return out;
+    }
     if !(r1.0.is_finite() && r1.1.is_finite() && r2.0.is_finite() && r2.1.is_finite()) {
         // bound infinite lines by the other curve's box
         let (lo, hi) = range_box(c2, r2).or_else(|| range_box(c1, r1)).unwrap_or((Vec3::ZERO, Vec3::ZERO));

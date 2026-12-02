@@ -28,12 +28,14 @@ pub(crate) fn private_regen(part_json: &Json) -> Result<(Option<Body>, Vec<(Stri
         let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal: None };
         let keys = regen_cache::chain_keys(part_json, &ko, run_n);
         let mut chained = None;
+        let mut times = (0.0, 0.0);
         if let Some(h) = regen_cache::with(|c| c.lookup(&keys)) {
+            times = (h.cum_ms, h.max_ms);
             ex.brep.load(&h.snap);
             chained = Some((h.result.clone(), h.snap));
             resume = Some(regen::Resume { next: h.next, result: h.result, axes: h.axes });
         }
-        rec = Some(regen_cache::Recorder::new(keys, chained));
+        rec = Some(regen_cache::Recorder::new(keys, chained).resumed_times(times.0, times.1));
     }
     let ck = rec.as_mut().map(|r| r as &mut dyn regen::Checkpoint);
     let res = regen::regen_from(&part, &opts, &mut ex, resume, ck);

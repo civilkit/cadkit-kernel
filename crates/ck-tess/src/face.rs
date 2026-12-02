@@ -1439,8 +1439,13 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         // result does not depend on the start except on exact ties, so small
         // faces keep the original's walk).
         let hinted = cands.len() > 4000;
+        // (a caller's time limit that has run out ends the refinement: the joint guard of a blend meshes the faces beside the
+        // new ones, and one large face took seconds here, so a size-search trial of a refused fillet ran far past its limit.
+        // The coarser mesh is only ever seen by a caller whose own work is then refused for the time; without a limit,
+        // as for a display mesh, nothing changes)
+        let out_of_time = ck_core::budget::poll();
         for (p, hint) in cands {
-            if inserted >= budget {
+            if inserted >= budget || ck_core::budget::poll() {
                 break;
             }
             if hinted && (hint as usize) < tri.cdt.tris.len() {
@@ -1454,7 +1459,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
                 any = true;
             }
         }
-        if !any || inserted >= budget {
+        if !any || inserted >= budget || out_of_time || ck_core::budget::expired() {
             break;
         }
     }
@@ -1914,7 +1919,11 @@ fn pole_loop_fix(poly: &[BPt], jumps: &[(usize, usize)], pu: Option<f64>, sense:
         return None;
     }
     let (first, last) = (poly[0], *poly.last()?);
-    let close_pole = !same_uv(first.uv, last.uv) && first.p.dist(last.p) <= 1e-9 * (1.0 + first.p.len()) && (first.uv.y - last.uv.y).abs() <= 1e-9 * (1.0 + first.uv.y.abs());
+    // (a loop that ends a whole period from where it started is not closing over a pole line: it has wound once round, the
+    // lune of a sphere cut on a plane through its poles whose second pole crossing was unwrapped the same way as the first)
+    let du = (first.uv.x - last.uv.x).abs();
+    let winds = du > 0.5 * per && ((du / per) - (du / per).round()).abs() <= 1e-9;
+    let close_pole = !winds && !same_uv(first.uv, last.uv) && first.p.dist(last.p) <= 1e-9 * (1.0 + first.p.len()) && (first.uv.y - last.uv.y).abs() <= 1e-9 * (1.0 + first.uv.y.abs());
     // runs: [0, before_1), [after_1, before_2), ... [after_n, len)
     let mut runs: Vec<(usize, usize)> = vec![];
     let mut s = 0;

@@ -47,8 +47,14 @@ fn a_round_too_small_to_change_the_part_names_a_size_that_builds() {
     assert!(errs.is_empty(), "{errs:?}");
     // the plate is 5 x 195.625 = 978.125; a 5 degree crease rounded 0.5 takes a sliver off
     assert!(v < 978.125 && v > 978.125 - 1.0, "{v}");
+    // r 0.05 takes a sliver of r^2 (tan(t/2) - t/2) 5 = 3.46e-7 (t = 5 degrees, edge length 5), its fillet face 4.8e-5 off the crease:
+    // a thin cap that the boolean used to classify as lying on the plate and drop ("no blend face in result"); it builds, valid, one more face
+    let (errs, v) = round(0.05);
+    assert!(errs.is_empty(), "{errs:?}");
+    let dv = 978.125 - v;
+    assert!(dv > 3.0e-7 && dv < 4.0e-7, "{dv}");
     // radii that fail: named as too small, with a bigger size that builds (building it is the proof)
-    for r in [0.001, 0.05] {
+    for r in [0.001] {
         let (errs, _) = round(r);
         assert_eq!(errs.len(), 1, "r {r}: {errs:?}");
         let (code, params) = &errs[0];

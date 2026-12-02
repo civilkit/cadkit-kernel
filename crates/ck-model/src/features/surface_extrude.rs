@@ -249,6 +249,100 @@ pub fn crosses_axis(profile: &Profile, o: Vec3, d: Vec3) -> bool {
     })
 }
 
+/// A closed profile that crosses the revolve axis only as a whole circle or ellipse centred on the axis (an ellipse with one
+/// of its axes along the revolve axis: mirror symmetric about it), with holes of the same kind, revolved a full turn: each
+/// half sweeps the same solid, so the solid is the revolve of the half on the positive side of the axis (a sphere, a
+/// spheroid, or one with spheroidal voids). Returns that profile: the regions clear of the axis as they are, each crossing
+/// region replaced by its half (the outer curve's half from its lower to its upper axis point, then down the axis past
+/// each hole's half, highest first). `Err` names why it cannot be read so: the text for the refusal's `detail`.
+pub fn axis_symmetric_half(profile: &Profile, o: Vec3, d: Vec3) -> Result<Profile, String> {
+    use ck_geom::curve2::Curve2;
+    use ck_geom::Vec2;
+    let fr = &profile.frame;
+    let o2 = Vec2::new((o - fr.o).dot(fr.x), (o - fr.o).dot(fr.y));
+    let d2 = Vec2::new(d.dot(fr.x), d.dot(fr.y));
+    if d2.len() < 1e-9 {
+        return Err("the axis is not in the sketch's plane".into());
+    }
+    let d2 = d2.normalize();
+    let along = |p: Vec2| (p - o2).dot(d2);
+    let off = |p: Vec2| (p - o2).x * d2.y - (p - o2).y * d2.x;
+    let crossing = |reg: &ProfileRegion| {
+        let (mut pos, mut neg) = (false, false);
+        for l in reg.loops() {
+            for s in &l.segs {
+                for k in 0..=8 {
+                    let side = off(s.curve.eval(s.t0 + (s.t1 - s.t0) * k as f64 / 8.0));
+                    pos |= side > 1e-9;
+                    neg |= side < -1e-9;
+                }
+            }
+        }
+        pos && neg
+    };
+    const WHY: &str = "the profile lies on both sides of the axis; only a whole circle, or an ellipse with an axis along the revolve axis, centred on the axis is read as its half";
+    // (the curve rebuilt about the foot of its centre with its first axis along the revolve axis, its half on the positive
+    // side running from t = pi (lower axis point) to t = 2 pi, the axis points, and the tag)
+    let half = |l: &ProfileLoop| -> Result<(Curve2, Vec2, Vec2, String), String> {
+        let [s] = l.segs.as_slice() else { return Err(WHY.into()) };
+        if s.t1 - s.t0 < TAU - 1e-9 {
+            return Err(WHY.into());
+        }
+        let (c, ext, curve) = match s.curve {
+            Curve2::Circle { c, r, .. } => (c, r, None),
+            Curve2::Ellipse { c, x, a, b, .. } => {
+                let x = x.normalize();
+                let cross = (x.x * d2.y - x.y * d2.x).abs();
+                let (ax, rad) = if cross < 1e-7 {
+                    (a, b)
+                } else if (1.0 - cross).abs() < 1e-7 {
+                    (b, a)
+                } else {
+                    return Err("the ellipse lies on both sides of the axis, centred on it but tilted to it: it is not symmetric about the axis and its two halves sweep different solids".into());
+                };
+                (c, ax, Some((ax, rad)))
+            }
+            _ => return Err(WHY.into()),
+        };
+        if off(c).abs() > 1e-7 * ext.max(1.0) {
+            return Err(WHY.into());
+        }
+        let c = o2 + d2 * along(c);
+        let curve = match curve {
+            None => Curve2::Circle { c, x: d2, r: ext, ccw: true },
+            Some((ax, rad)) => Curve2::Ellipse { c, x: d2, a: ax, b: rad, ccw: true },
+        };
+        Ok((curve, c - d2 * ext, c + d2 * ext, s.tag.clone()))
+    };
+    let mut regions = vec![];
+    for reg in &profile.regions {
+        if !crossing(reg) {
+            regions.push(reg.clone());
+            continue;
+        }
+        let (oc, lo, hi, tag) = half(&reg.outer)?;
+        let mut holes = reg.holes.iter().map(&half).collect::<Result<Vec<_>, _>>()?;
+        holes.sort_by(|a, b| along(b.1).total_cmp(&along(a.1)));
+        let arc = |c: Curve2, tag: &str, rev: bool| ProfileSeg { tag: tag.into(), curve: c, t0: std::f64::consts::PI, t1: TAU, rev };
+        let mut segs = vec![arc(oc, &tag, false)];
+        let mut at = hi;
+        for (k, (hc, hlo, hhi, htag)) in holes.into_iter().enumerate() {
+            if along(hhi) > along(at) - 1e-9 {
+                return Err("holes of the profile overlap along the axis or touch the outline there".into());
+            }
+            segs.push(ProfileSeg::line(&format!("{tag}~axis{k}"), at, hhi));
+            segs.push(arc(hc, &htag, true));
+            at = hlo;
+        }
+        if along(at) < along(lo) + 1e-9 {
+            return Err("holes of the profile overlap along the axis or touch the outline there".into());
+        }
+        segs.push(ProfileSeg::line(&format!("{tag}~axis"), at, lo));
+        regions.push(ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] });
+    }
+    Ok(Profile::new(profile.frame.clone(), regions))
+}
+
 pub fn exec_surface_revolve(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::SurfaceRevolve { end, flip, .. } = &f.kind else { unreachable!() };
     let sk = sketch_of(state, f)?;

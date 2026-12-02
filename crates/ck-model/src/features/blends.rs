@@ -40,8 +40,12 @@ fn size_refusal(
     e.params.retain(|(k, _)| k != ck_ops::blend::spline_rim::RIM_BOUND && k != ck_ops::blend::spline_rim::RIM_REFUSAL);
     let near = bound.filter(|b| *b > 0.0 && b.is_finite() && *b < asked).map(|b| super::max_size::floor_nice(0.998 * b)).filter(|c| *c > 0.0);
     let big = faces > super::max_size::big_body_faces();
+    // a refusal that took seconds to reach is not searched at other sizes: every probe would take as long (a rim round that
+    // ran 9 s to a refusal spent four times that, 37 s, looking for a size to name)
+    let search_on = super::max_size::blend_search_enabled() && ck_ops::blend::dispatch::last_blend_ms() <= super::max_size::SLOW_REFUSAL_MS;
     let mut budget = super::max_size::BigBudget::new();
-    let near_ok = near.is_some_and(|c| super::max_size::blend_search_enabled() && (!big || budget.allow()) && builds_clean(&mut build, c, before));
+    let clock = super::max_size::SearchClock::new();
+    let near_ok = near.is_some_and(|c| search_on && (!big || budget.allow()) && builds_clean(&mut build, c, before, &clock));
     // (a refusal that names a corner the builder does not take is not about the size: no size is offered)
     let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius"));
     // a round the kernel's tolerance cannot tell from the sharp edge: its result holds no blend face. The size is too SMALL,
@@ -63,16 +67,16 @@ fn size_refusal(
         return super::max_size::with_max_size(fe, param, near.unwrap(), "mm");
     }
     if too_small {
-        if super::max_size::blend_search_enabled() && asked > 0.0 && asked.is_finite() {
-            let ok = |v: f64| (!big || budget.allow()) && builds_clean(&mut build, v, before);
+        if search_on && asked > 0.0 && asked.is_finite() {
+            let ok = |v: f64| (!big || budget.allow()) && builds_clean(&mut build, v, before, &clock);
             if let Some(m) = super::max_size::smallest_that_builds(asked, ok) {
                 fe = super::max_size::with_min_size(fe, "radius", m, "mm");
             }
         }
         return fe;
     }
-    if size && super::max_size::blend_search_enabled() && asked > 0.0 && asked.is_finite() {
-        let mut ok = |v: f64| (!big || budget.allow()) && builds_clean(&mut build, v, before);
+    if size && search_on && asked > 0.0 && asked.is_finite() {
+        let mut ok = |v: f64| (!big || budget.allow()) && builds_clean(&mut build, v, before, &clock);
         if let Some(m) = super::max_size::largest_that_builds(asked, None, &mut ok) {
             // (passing is not monotonic in the radius: a bounded sweep around the answer checks it, see max_size.rs)
             // (a spline rim's refusal skips the verification sweep: its builds are slow near the limit and the sweep spent as many
@@ -87,7 +91,9 @@ fn size_refusal(
 /// Whether `build(size)` gives a body no less valid than the input (`before` issues) WITHOUT a blend running off a face
 /// that is narrower than it (the warning `blendRanOffFace`): a size that only builds by running off a face is not the
 /// "largest size that builds" to offer, because taking it leaves a wedge and a warning.
-fn builds_clean(build: &mut impl FnMut(f64) -> Result<ck_topo::body::Body, ck_ops::blend::BlendError>, size: f64, before: usize) -> bool {
+fn builds_clean(build: &mut impl FnMut(f64) -> Result<ck_topo::body::Body, ck_ops::blend::BlendError>, size: f64, before: usize, clock: &super::max_size::SearchClock) -> bool {
+    // (each trial runs under its own short limit and the search under a small share of the feature's: see SearchClock)
+    let Some(_trial) = clock.trial() else { return false };
     ck_ops::blend::build::take_ran_off();
     let ok = build(size).is_ok_and(|b| ck_check::validate(&b, super::TOL).len() <= before);
     let ran_off = !ck_ops::blend::build::take_ran_off().is_empty();
@@ -213,6 +219,9 @@ fn exec_full_round(br: &mut Brep, f: &Feature) -> Result<(), FeatureError> {
 /// pick point; for `chord` the widths), `profile` as for constant fillets, `rhos: [a, b]` for conic.
 /// Oracle: radii missing / not two positive numbers -> `invalidValue`; `blendTooLarge` when a contact
 /// line leaves its face.
+/// (ours) `radiusLaw: "linear"` (default) or `"smooth"` (cubic, zero slope at both ends of the edge: SolidWorks'
+/// smooth transition) and `points: [{at, radius}]`, radii at fractions `0 < at < 1` of each edge from its near end
+/// (a pick may carry its own `points`); see `ck_ops::blend::interp::SizeLaw`.
 fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: &[crate::EdgeRef]) -> Result<(), FeatureError> {
     use ck_ops::blend::build::FilletProfile as P;
     let radii: Vec<f64> = match f.raw.get("radii").and_then(|a| a.as_arr()) {
@@ -244,8 +253,28 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
     let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
     br.spans.push(Span::leaf(fillet_label(&f.id, radii[0], sel.len())));
     let spec = ck_ops::blend::interp::VarSpec { radii: [radii[0], radii[1]], profile, rhos };
+    let law = radius_law(f)?;
     // a pick may carry its own `radii: [near, far]`; the feature's pair is the default
     let picks = f.raw.get("edges").and_then(|a| a.as_arr());
+    // inner radius points: the pick's own `points`, else the feature's
+    let feature_points = radius_points(state, f.raw.get("points"))?;
+    let mut pick_points: Vec<Vec<(f64, f64)>> = vec![];
+    for i in 0..sel.len() {
+        let own = picks.and_then(|a| a.get(i)).and_then(|p| p.get("points"));
+        pick_points.push(if own.is_some() { radius_points(state, own)? } else { feature_points.clone() });
+    }
+    let laws_for = |pp: &[[f64; 2]]| -> Vec<ck_ops::blend::interp::SizeLaw> {
+        pp.iter()
+            .zip(&pick_points)
+            .map(|(p, pts)| {
+                let mut st = vec![(0.0, p[0])];
+                st.extend(pts.iter().copied());
+                st.push((1.0, p[1]));
+                ck_ops::blend::interp::SizeLaw { law, stations: st }
+            })
+            .collect()
+    };
+    let has_points = pick_points.iter().any(|p| !p.is_empty());
     let per_pick: Vec<[f64; 2]> = (0..sel.len())
         .map(|i| {
             let own = picks.and_then(|a| a.get(i)).and_then(|p| p.get("radii")).and_then(|r| r.as_arr()).filter(|r| r.len() == 2);
@@ -259,7 +288,7 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
         })
         .collect();
     // several edges with one constant radius: the constant-radius builder (sphere patches at corners)
-    if sel.len() > 1 && profile == P::Circular && per_pick.iter().all(|p| (p[0] - p[1]).abs() < 1e-12 && (p[0] - per_pick[0][0]).abs() < 1e-12) {
+    if sel.len() > 1 && profile == P::Circular && !has_points && per_pick.iter().all(|p| (p[0] - p[1]).abs() < 1e-12 && (p[0] - per_pick[0][0]).abs() < 1e-12) {
         let out = ck_ops::blend::build::blend_edges(body, &sel, ck_ops::blend::build::Spec::Fillet(per_pick[0][0], profile), &f.id, super::TOL).map_err(blend_error)?;
         br.body = Some(out);
         return Ok(());
@@ -276,7 +305,7 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
             let fix = |r: f64| if r == 0.0 { eps } else { r };
             let pp: Vec<[f64; 2]> = per_pick.iter().map(|p| [fix(p[0]), fix(p[1])]).collect();
             let sp = ck_ops::blend::interp::VarSpec { radii: [fix(radii[0]), fix(radii[1])], profile, rhos };
-            match ck_ops::blend::interp::variable_fillet_picks(body, &sel, &pp, sp, &f.id, super::TOL) {
+            match ck_ops::blend::interp::variable_fillet_laws(body, &sel, &laws_for(&pp), sp, &f.id, super::TOL) {
                 Ok(out) => {
                     corner_warnings(state, &f.id, &out);
                     state.result.warnings.push(crate::regen::RegenError {
@@ -309,7 +338,97 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
             }));
         }
     }
-    let out = ck_ops::blend::interp::variable_fillet_picks(body, &sel, &per_pick, spec, &f.id, super::TOL).map_err(blend_error)?;
+    let out = ck_ops::blend::interp::variable_fillet_laws(body, &sel, &laws_for(&per_pick), spec, &f.id, super::TOL).map_err(blend_error)?;
+    corner_warnings(state, &f.id, &out);
+    br.body = Some(out);
+    Ok(())
+}
+
+/// `radiusLaw` of a variable fillet: `linear` (default) or `smooth`.
+fn radius_law(f: &Feature) -> Result<ck_ops::blend::interp::RadiusLaw, FeatureError> {
+    use ck_ops::blend::interp::RadiusLaw as L;
+    match f.raw.get("radiusLaw") {
+        None | Some(Json::Null) => Ok(L::Linear),
+        Some(Json::Str(s)) if s == "linear" => Ok(L::Linear),
+        Some(Json::Str(s)) if s == "smooth" => Ok(L::Smooth),
+        Some(other) => Err(FeatureError::new("invalidValue")
+            .with("field", Json::Str("radiusLaw".into()))
+            .with("detail", Json::Str(format!("unknown radius law {}: a variable fillet takes \"linear\" or \"smooth\"", other)))
+            .with("hint", Json::Str("set radiusLaw to \"linear\" (straight between the radii) or \"smooth\" (no slope at the edge ends)".into()))),
+    }
+}
+
+/// `points: [{at, radius}]` of a variable fillet (or of one pick): inner radius points, `at` a fraction of the edge
+/// from its end nearer the pick, strictly between 0 and 1 and increasing; `radius` > 0. Absent: none.
+fn radius_points(state: &RegenState, j: Option<&Json>) -> Result<Vec<(f64, f64)>, FeatureError> {
+    let bad = |detail: String| {
+        FeatureError::new("invalidValue")
+            .with("field", Json::Str("points".into()))
+            .with("detail", Json::Str(detail))
+            .with("hint", Json::Str("give each radius point an at between 0 and 1 (in increasing order) and a positive radius, e.g. points [{at: 0.5, radius: 3}]".into()))
+    };
+    let Some(j) = j else { return Ok(vec![]) };
+    if matches!(j, Json::Null) {
+        return Ok(vec![]);
+    }
+    let Some(arr) = j.as_arr() else { return Err(bad("radius points must be a list of {at, radius}".into())) };
+    let mut out: Vec<(f64, f64)> = vec![];
+    for (k, p) in arr.iter().enumerate() {
+        let g = |key: &str| p.get(key).map(|x| crate::expr::eval_field(Some(x), &state.vars, f64::NAN).unwrap_or(f64::NAN)).unwrap_or(f64::NAN);
+        let (at, r) = (g("at"), g("radius"));
+        if !(at > 0.0 && at < 1.0) {
+            return Err(bad(format!("radius point {k}: at must lie strictly between 0 and 1 (the edge ends take radii), not {at}")));
+        }
+        if !(r > 0.0 && r.is_finite()) {
+            return Err(bad(format!("radius point {k}: the radius must be a positive number, not {r}")));
+        }
+        if let Some(&(prev, _)) = out.last() {
+            if at <= prev {
+                return Err(bad(format!("radius point {k}: at {at} does not come after the previous point's {prev}")));
+            }
+        }
+        out.push((at, r));
+    }
+    Ok(out)
+}
+
+/// `filletType: "distances"` (ours): a round that touches the first face of each pick `distance` from the edge and the second
+/// `distance2` from it (default `distance`), its section the ellipse arc tangent to both faces there (equal distances on a
+/// right-angled edge: the circular round of that radius). Straight edges between two planar faces (the variable-section
+/// builder); `invalidValue {field}` for a distance that is not positive, `blendUnsupported` with the reason elsewhere.
+fn exec_two_distance_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: &[crate::EdgeRef]) -> Result<(), FeatureError> {
+    use ck_ops::blend::build::FilletProfile as P;
+    let d1 = state.size(f, "distance", f64::NAN)?;
+    let d2 = if f.raw.get("distance2").is_some() { state.size(f, "distance2", f64::NAN)? } else { d1 };
+    for (field, d) in [("distance", d1), ("distance2", d2)] {
+        if !(d > 0.0) || !d.is_finite() {
+            return Err(blend_opt_error(field, format!("a two-distance fillet needs {field} > 0, not {d}"), "give the distance from the edge to where the round meets that face, in mm"));
+        }
+    }
+    let mut sel = select_edges(br, edges)?;
+    // the selection lists each edge's faces in its own (forward first) order: `distance` belongs to the face the pick names first
+    for (s, e) in sel.iter_mut().zip(edges) {
+        let base = |n: &str| super::lip::base_id(n).to_string();
+        if e.faces.len() == 2 && base(&s.0) == base(&e.faces[1]) && base(&s.1) == base(&e.faces[0]) {
+            std::mem::swap(&mut s.0, &mut s.1);
+        }
+    }
+    let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
+    {
+        use super::blend_options::{facts, unsupported, BlendOpt};
+        if let Some(reason) = unsupported(&facts(body, &sel), BlendOpt::FilletVariable) {
+            return Err(blend_error(ck_ops::blend::BlendError {
+                detail: Some(reason.to_string()),
+                params: vec![("hint".into(), "a two-distance fillet takes straight edges between two flat faces; use a constant radius or a conic fillet here".into())],
+                ..ck_ops::blend::BlendError::code("blendUnsupported")
+            }));
+        }
+    }
+    br.spans.push(Span::leaf(format!("{}: Fillet({d1:?}, {d2:?}) of {} edge{}", f.id, sel.len(), if sel.len() == 1 { "" } else { "s" })));
+    let spec = ck_ops::blend::interp::VarSpec { radii: [d1, d1], profile: P::Distances(d2 / d1), rhos: [0.5, 0.5] };
+    let laws: Vec<ck_ops::blend::interp::SizeLaw> =
+        sel.iter().map(|_| ck_ops::blend::interp::SizeLaw { law: ck_ops::blend::interp::RadiusLaw::Linear, stations: vec![(0.0, d1), (1.0, d1)] }).collect();
+    let out = ck_ops::blend::interp::variable_fillet_laws(body, &sel, &laws, spec, &f.id, super::TOL).map_err(blend_error)?;
     corner_warnings(state, &f.id, &out);
     br.body = Some(out);
     Ok(())
@@ -471,6 +590,7 @@ pub fn exec_chamfer(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
     br.spans.push(Span::leaf(chamfer_label(&f.id, d, sel.len())));
     let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
     ck_ops::blend::build::take_ran_off();
+    ck_ops::blend::dispatch::reset_last_blend_ms();
     let build = |dist: f64| ck_ops::blend::build::chamfer(body, &sel, dist, &f.id, super::TOL);
     let out = build(d).map_err(|e| {
         // a size refusal searches for the largest distance that builds and names it in `maxSize`, as a fillet's does (a refusal
@@ -857,6 +977,9 @@ pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
         if t == "fullRound" {
             return exec_full_round(br, f);
         }
+        if t == "distances" {
+            return exec_two_distance_fillet(br, state, f, edges);
+        }
         return Err(FeatureError::new("unsupported").with("what", Json::Str(format!("fillet {t}"))));
     }
     let r = state.size(f, "radius", 0.0)?;
@@ -944,6 +1067,7 @@ pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
     };
     ck_ops::blend::build::take_rounds_cross();
     ck_ops::blend::build::take_ran_off();
+    ck_ops::blend::dispatch::reset_last_blend_ms();
     let out = build(r).map_err(|e| size_refusal(e, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build))?;
     ran_off_warning(state, &f.id);
     rounds_cross_warning(state, &f.id);
@@ -1028,6 +1152,7 @@ pub fn fillet_picks(br: &mut Brep, id: &str, sel: &[(String, String, Vec3)], r: 
         };
     }
     let build = |radius: f64| ck_ops::blend::build::blend_edges(body, sel, ck_ops::blend::build::Spec::Fillet(radius, ck_ops::blend::build::FilletProfile::Circular), id, super::TOL);
+    ck_ops::blend::dispatch::reset_last_blend_ms();
     let out = build(r).map_err(|e| size_refusal(e, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build))?;
     br.body = Some(out);
     Ok(())

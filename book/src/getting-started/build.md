@@ -22,7 +22,7 @@ The module is written to
 target/wasm32-unknown-unknown/release/ck_wasm.wasm
 ```
 
-It is about 8 MB. The module exports `memory` and five functions and imports three functions from the module `env`; [Call it from Node](node.md) lists them and gives a complete host.
+It is about 8 MB. The module exports `memory` and five functions and imports four functions from the module `env`; [Call it from Node](node.md) lists them and gives a complete host.
 
 ### Profiles
 

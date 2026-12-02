@@ -85,6 +85,17 @@ impl ValidateMode {
 }
 
 impl RegenOpts {
+    /// The limits a run of these options enforces, in ms: `(feature, regen)`, `None` = unlimited (the feature limit's
+    /// default applied, `<= 0` meaning none). The regen cache compares them with the build time of a stored state.
+    pub fn effective_limits(&self) -> (Option<f64>, Option<f64>) {
+        let feature = match self.feature_time_ms {
+            None => Some(ck_core::budget::DEFAULT_FEATURE_MS),
+            Some(ms) if ms > 0.0 => Some(ms),
+            Some(_) => None,
+        };
+        (feature, self.regen_time_ms.filter(|ms| *ms > 0.0))
+    }
+
     /// Parse `msg.opts` (`{"upTo": n}`; negative / non-numbers ignored).
     pub fn from_json(j: Option<&Json>) -> RegenOpts {
         let up_to = j.and_then(|o| o.get("upTo")).and_then(|v| v.as_f64()).filter(|v| *v >= 0.0).map(|v| v as u32);
@@ -1125,8 +1136,10 @@ fn budget_error(e: FeatureError) -> FeatureError {
     };
     let code = match which {
         Which::Regen => codes::REGEN_BUDGET,
+        // a stage that reports its own budget code (`booleanBudgetExceeded`, ...) keeps it; a feature that never started because
+        // the pre-start check found its limit gone carries the regen code, and the limit that ran out is the feature's
         Which::Feature => {
-            if e.code.ends_with("BudgetExceeded") {
+            if e.code.ends_with("BudgetExceeded") && e.code != codes::REGEN_BUDGET {
                 e.code.as_str()
             } else {
                 codes::FEATURE_BUDGET
@@ -1238,11 +1251,11 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
     let run: Vec<&Feature> = part.features[..n].iter().filter(|f| !f.suppressed).collect();
     exec.prepare(&state, &run);
     let _regen_budget = ck_core::budget::Scope::start(ck_core::budget::Which::Regen, opts.regen_time_ms);
-    let feature_ms = match opts.feature_time_ms {
-        None => Some(ck_core::budget::DEFAULT_FEATURE_MS),
-        Some(ms) if ms > 0.0 => Some(ms),
-        Some(_) => None,
-    };
+    let feature_ms = opts.effective_limits().0;
+    // progress to the host (outermost regen only; nothing without a hook): before each feature, throttled, and at
+    // the end; features resumed from the cache or suppressed count as done
+    let mut progress = ck_core::budget::ProgressRun::start(n, start.min(n));
+    let last_run = part.features[..n].iter().rposition(|f| !f.suppressed);
     for (i, f) in part.features[..n].iter().enumerate().skip(start) {
         if f.suppressed {
             if let Some(c) = ck.as_deref_mut() {
@@ -1250,6 +1263,7 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
             }
             continue;
         }
+        progress.feature(i, &f.id, &f.name, &f.type_name, Some(i) == last_run);
         let label = format!("{} {}", f.id, f.type_name);
         let span = exec.tracer().map(|t| t.begin(&label));
         let r = {
@@ -1288,6 +1302,10 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
         if let Some(c) = ck.as_deref_mut() {
             c.after(i, true, &state, exec);
         }
+    }
+    match part.features[..n].last() {
+        Some(f) => progress.finish(&f.id, &f.name, &f.type_name),
+        None => progress.finish("", "", ""),
     }
     state.result
 }
@@ -1585,6 +1603,28 @@ mod tests {
         // without geometry: F7's face plane is unresolved, so F8 loses its sketch
         let errs: Vec<(&str, &str)> = r.errors.iter().map(|e| (e.feature.as_str(), e.error.code.as_str())).collect();
         assert_eq!(errs, vec![("F7", "missingReference"), ("F8", "missingSketch")]);
+    }
+
+    /// A regen posts progress before its first and last features and once at the end (`index == total`); with no
+    /// clock nothing else goes out. A suppressed last feature counts as done, so the last post before the end is the
+    /// last feature that runs.
+    #[test]
+    fn regen_posts_progress_first_last_and_end() {
+        thread_local! { static POSTS: std::cell::RefCell<Vec<(usize, usize, String)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+        fn rec(p: &ck_core::budget::Progress) -> bool {
+            POSTS.with(|v| v.borrow_mut().push((p.index, p.total, p.id.to_string())));
+            false
+        }
+        let sk = |id: &str, sup: bool| format!(r#"{{"type":"sketch","id":"{id}","suppressed":{sup},"plane":{{"kind":"std","id":"top"}},"points":[],"entities":[],"constraints":[]}}"#);
+        let src = format!(r#"{{"format":"ck-part","features":[{},{},{},{},{}]}}"#, sk("F1", false), sk("F2", false), sk("F3", false), sk("F4", false), sk("F5", true));
+        let part = Part::parse(&src).unwrap();
+        let plain = regen(&part, &RegenOpts::default(), &mut NoGeometry).to_json();
+        ck_core::budget::set_progress(Some(rec));
+        let with = regen(&part, &RegenOpts::default(), &mut NoGeometry).to_json();
+        ck_core::budget::set_progress(None);
+        assert_eq!(ck_json::to_string(&with), ck_json::to_string(&plain));
+        let got = POSTS.with(|v| v.borrow().clone());
+        assert_eq!(got, vec![(0, 5, "F1".into()), (3, 5, "F4".into()), (5, 5, "F5".into())]);
     }
 
     /// With the B-rep exec: F2 builds the L body, F7's face plane (F2.C1)

@@ -104,8 +104,16 @@ pub(super) fn ring_siblings(b: &Body, e: EdgeId) -> Vec<EdgeId> {
     let fs = b.edge_faces(e);
     let mut group = vec![];
     let mut total = sp;
+    // (the arcs of one split ring are all of one sense: the half of a boss's base circle that stands on the plate is concave, the half
+    // that overhangs it is convex, and they are two different edges to blend, not one ring)
+    let sense = super::validity::edge_info(b, e).filter(|i| i.alpha > 1e-3).map(|i| i.convex);
     for x in b.edge_ids().filter(|&x| x != e) {
         let Some((c2, a2, r2, sp2)) = circle_of(x) else { continue };
+        if let (Some(s0), Some(i)) = (sense, super::validity::edge_info(b, x).filter(|i| i.alpha > 1e-3)) {
+            if i.convex != s0 {
+                continue;
+            }
+        }
         if (c2 - c).len() < 1e-7 * (1.0 + r) && a2.cross(a).len() < 1e-7 && (r2 - r).abs() < 1e-7 * (1.0 + r) && b.edge_faces(x).iter().any(|f| fs.contains(f)) {
             group.push(x);
             total += sp2;

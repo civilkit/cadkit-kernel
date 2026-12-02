@@ -1,0 +1,669 @@
+//! The history read a feature at a time, each from the file's own solid after that feature (see `oracle`).
+//!
+//! The final body shows a feature only as far as the later features left it: a boss a later draft tilted, a chamfer a later
+//! cut took a part of, a wall a mirror or a fillet replaced. The file keeps its solid after every feature of the last
+//! rebuild, with the feature tags the faces had then, so each feature is read from the solid in which it is the last one:
+//! all of its faces are there, as it made them. A face keeps its id in the file from state to state, which carries the names
+//! the rebuilt document gives the faces from one state to the next; a draft is read as the planes that differ between the
+//! solid before it and the one after.
+
+use crate::later_draft::Later;
+use crate::{classify, full_regen_in, hoist, keep_prefix_by, later_draft, moveface, oracle, read_class, session, Class, Cx, Outcome, Status, Step, Tagged};
+use ck_geom::Vec3;
+use ck_json::Obj;
+use ck_recog::emit::Tree;
+use ck_recog::model::{Kind, Model};
+use ck_sldprt::meta::SwFeature;
+use ck_topo::body::FaceId;
+use std::collections::HashMap;
+
+type Key = (i64, i64);
+
+/// A face the rebuilt document names: the name, and the surface and feature tags it had in the last state read.
+struct Named {
+    name: String,
+    kind: Kind,
+    tags: Vec<i64>,
+}
+
+/// A face an earlier draft step tilted (the patterns after it tilt their copies again, `later_draft::after_pattern`).
+struct Drafted {
+    face: Key,
+    neutral: Key,
+    pos: usize,
+    feat: i64,
+    angle: f64,
+    before: Kind,
+}
+
+/// The history of `t` read from the file's states; `None` when the file keeps none (or the part is one this reading does
+/// not cover: imported starting bodies, sheet metal). With the outcome: whether every step that emitted features was
+/// compared with a sound state of the file.
+pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
+    if t.start.is_some() {
+        return None;
+    }
+    let feats: Vec<SwFeature> = oracle::regen_order(t.body, t.features).unwrap_or_else(|| t.features.to_vec());
+    let classes: Vec<Class> = feats.iter().map(classify).collect();
+    if classes.iter().any(|c| matches!(c, Class::SheetRules | Class::BaseFlange | Class::EdgeFlange | Class::SweptFlange)) {
+        return None;
+    }
+    let backs: Vec<Option<usize>> = feats.iter().map(|f| oracle::back_after(t.body, f.id)).collect();
+    if backs.iter().flatten().count() < 2 {
+        return None;
+    }
+    let mut tree = Tree::default();
+    let mut sess: std::cell::RefCell<session::Session> = Default::default();
+    let mut notes: Vec<String> = vec![];
+    let mut named: HashMap<Key, Named> = HashMap::new();
+    let mut drafted: Vec<Drafted> = vec![];
+    let mut made: HashMap<i64, (usize, usize)> = HashMap::new();
+    let mut steps: Vec<Step> = vec![];
+    let mut ranges: Vec<(usize, usize)> = vec![];
+    let mut fallback = None;
+    // per step: the state of its own the file keeps
+    let mut step_backs: Vec<Option<usize>> = vec![];
+    let mut unchecked = false;
+    for (k, f) in feats.iter().enumerate() {
+        let class = &classes[k];
+        if *class == Class::Skip {
+            continue;
+        }
+        // (a feature the file keeps no state for is read from the next state it keeps)
+        let back = backs[k].or_else(|| backs[k + 1..].iter().flatten().next().copied()).unwrap_or(0);
+        let sb = oracle::state(t.body, back).filter(|s| s.faults == 0)?;
+        step_backs.push(backs[k]);
+        let m = Model::new(&sb.body);
+        let ids = |g: FaceId| -> Vec<i64> {
+            let mut v: Vec<i64> = sb.tags.get(g.idx()).map(|v| v.iter().map(|t| t.0).collect()).unwrap_or_default();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let mut groups: HashMap<i64, Vec<FaceId>> = HashMap::new();
+        let mut by_key: HashMap<Key, FaceId> = HashMap::new();
+        for &g in &m.faces {
+            for id in ids(g) {
+                groups.entry(id).or_default().push(g);
+            }
+            if let Some(key) = sb.keys.get(g.idx()).copied().flatten() {
+                by_key.insert(key, g);
+            }
+        }
+        let faces = groups.get(&f.id).cloned().unwrap_or_default();
+        // the names so far: a face by its id; a piece this feature cut off an earlier face (a new id) is named like the face
+        // of its surface and feature
+        let mut names: HashMap<FaceId, String> = HashMap::new();
+        for (key, &g) in &by_key {
+            if let Some(n) = named.get(key) {
+                names.insert(g, n.name.clone());
+            }
+        }
+        let piece_of = |g: FaceId, named: &HashMap<Key, Named>| -> Option<String> {
+            let tg = ids(g);
+            let mut c: Vec<(&Key, &Named)> = named.iter().filter(|(_, n)| n.tags.iter().any(|x| tg.contains(x)) && crate::fastverify::same_surface(&n.kind, m.kind(g), 1e-6)).collect();
+            c.sort_by_key(|x| *x.0);
+            c.first().map(|x| x.1.name.clone())
+        };
+        for &g in &m.faces {
+            if !names.contains_key(&g) && !ids(g).contains(&f.id) {
+                if let Some(n) = piece_of(g, &named) {
+                    names.insert(g, n);
+                }
+            }
+        }
+        let mut later: Vec<Later> = drafted.iter().filter_map(|d| Some(Later { face: *by_key.get(&d.face)?, pos: d.pos, feat: d.feat, angle: d.angle, neutral: *by_key.get(&d.neutral)?, before: d.before.clone() })).collect();
+        let mine = if *class == Class::Draft { oracle::before(t.body, f.id).filter(|b| b.faults == 0).map(|b| tilted(&m, &sb.keys, &b.kinds, f, k)).unwrap_or_default() } else { vec![] };
+        later.extend(mine.iter().cloned());
+        // a combine: the file's solid has several bodies before it and fewer after
+        let joined: Option<usize> = if f.kind == "Combine" && faces.is_empty() { oracle::before(t.body, f.id).filter(|b| b.faults == 0).map(|b| b.body.lump_ids().count()).filter(|&n| n > 1 && sb.body.lump_ids().count() < n) } else { None };
+        // a mirror whose faces are whole bodies of the file's solid: the mirror plane and the bodies it copied
+        let mirrored: Option<BodyMirror> = if f.kind.starts_with("Mirror") && sb.body.lump_ids().count() > 1 { body_mirror(&sb.body, &faces) } else { None };
+        // a body move: the rigid motion that carries the planes of the solid before it onto those after it
+        // (the body and its faces have new ids after it: the names go over by the faces the motion pairs)
+        let moved: Option<Motion> = if f.kind.starts_with("Body-Move") && faces.is_empty() {
+            oracle::before(t.body, f.id).filter(|b| b.faults == 0).and_then(|b| {
+                let mv = motion(&b, &sb)?;
+                for &(g, h) in &mv.faces {
+                    if let Some(n) = b.keys.get(h.idx()).copied().flatten().and_then(|k| named.get(&k)) {
+                        names.insert(g, n.name.clone());
+                    }
+                }
+                Some(mv)
+            })
+        } else {
+            None
+        };
+        // the step, read; where the body rebuilt with it has not the volume of the file's solid after the feature, an extrude
+        // is read once more with its ends from its faces alone (not from the depth the file lists), and that reading is
+        // kept when it gives the file's solid
+        let first = tree.feats.len();
+        let ids0 = tree.ids.0;
+        let own_state = backs[k].is_some();
+        struct Try {
+            feats: Vec<ck_json::Json>,
+            ids: usize,
+            names: HashMap<FaceId, String>,
+            step: Step,
+            r: Result<(), String>,
+            notes: Vec<String>,
+            good: bool,
+        }
+        let mut tries: Vec<Try> = vec![];
+        for variant in 0..2 {
+            tree.feats.truncate(first);
+            tree.ids.0 = ids0;
+            let prev = crate::profile::listed_depth(variant == 0);
+            let prev_all = crate::blend::all_edges(true);
+            let mut cx = Cx { m: &m, tags: &sb.tags, unit_mm: t.unit_mm, tree: std::mem::take(&mut tree), names: names.clone(), notes: vec![], later: later.clone(), undrafted: None, sess: std::mem::take(&mut sess), shift: HashMap::new(), regen_failed: false, start_names: HashMap::new() };
+            let mut step = Step { sw_id: f.id, name: f.name.clone(), kind: f.kind.clone(), faces: faces.len(), status: Status::Rebuilt, note: String::new() };
+            let r: Result<(), String> = if *class == Class::Draft {
+                later_draft::rebuild(&mut cx, f).map(|(note, status)| {
+                    step.note = note;
+                    step.status = status;
+                })
+            } else if faces.is_empty() && f.kind == "Move Face" && moveface::rebuild(&mut cx, f, &feats, &steps, &mut ranges, &mut made, &groups).map(|note| step.note = note).is_some() {
+                Ok(())
+            } else if let Some(bm) = &mirrored {
+                let rebuilt = cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b);
+                let ours = rebuilt.as_ref().map(lumps_of).unwrap_or_default();
+                let seeds: Option<Vec<String>> = bm.sources.iter().map(|s| ours.iter().find(|o| same_lump(o, s)).map(|o| o.name.clone())).collect();
+                match seeds {
+                    Some(seeds) => {
+                        let plane = cx.frame(bm.n, bm.n * bm.c).plane;
+                        let id = cx.tree.ids.next();
+                        let bodies = ck_json::Json::Arr(seeds.iter().map(|n| Obj::new().put("face", n.as_str()).build()).collect());
+                        cx.tree.push(Obj::new().put("type", "moveBody").put("id", id.as_str()).put("bodies", bodies).put("copy", true).put("mirror", plane).build());
+                        // the copies' faces by the names the rebuilt document gives them
+                        if let Ok((Some(b), _)) = cx.sess.borrow_mut().rebuild(&cx.tree.feats) {
+                            let mb = Model::new(&b);
+                            for &g in &faces {
+                                let pts = crate::face_points(&m, g);
+                                let hit: Vec<FaceId> = mb.faces.iter().copied().filter(|&h| crate::fastverify::same_surface(m.kind(g), mb.kind(h), 1e-6) && pts.iter().any(|&q| !matches!(ck_ops::boolean::classify::point_in_face(&b, h, q, 1e-6), ck_ops::boolean::classify::Where::Out))).collect();
+                                if let [h] = hit[..] {
+                                    cx.names.insert(g, b.face_id_str(h));
+                                }
+                            }
+                        }
+                        step.note = format!("mirror in the plane n=({:.4}, {:.4}, {:.4}) at {:.4} of {} whole bodies", bm.n.x, bm.n.y, bm.n.z, bm.c, bm.sources.len());
+                        Ok(())
+                    }
+                    None => Err("a body the mirror copies is not in the rebuilt document".to_string()),
+                }
+            } else if let Some(mv) = moved.as_ref().filter(|mv| !mv.still(1.0 + sb.volume.abs().cbrt())) {
+                let id = cx.tree.ids.next();
+                let mut o = Obj::new().put("type", "moveBody").put("id", id.as_str());
+                if mv.angle.abs() > 1e-12 {
+                    o = o.put("rotate", Obj::new().put("axis", ck_recog::emit::vec3(mv.axis)).put("origin", ck_recog::emit::vec3(Vec3::new(0.0, 0.0, 0.0))).put("angle", ck_recog::emit::n(mv.angle.to_degrees())).build());
+                }
+                o = o.put("translate", ck_recog::emit::vec3(mv.t));
+                cx.tree.push(o.build());
+                step.note = format!("the body turned {:.4} deg about ({:.4}, {:.4}, {:.4}) through the origin, then moved by ({:.4}, {:.4}, {:.4})", mv.angle.to_degrees(), mv.axis.x, mv.axis.y, mv.axis.z, mv.t.x, mv.t.y, mv.t.z);
+                Ok(())
+            } else if let Some(n) = joined {
+                // the bodies of the document rebuilt so far, each by the name of a face of it: the one with the most faces
+                // is the body the others join
+                let rebuilt = cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b);
+                match rebuilt.as_ref().and_then(bodies_by_name).filter(|x| x.1.len() + 1 == n) {
+                    Some((target, tools)) => {
+                        let id = cx.tree.ids.next();
+                        let face = |n: &String| Obj::new().put("face", n.as_str()).build();
+                        cx.tree.push(Obj::new().put("type", "combine").put("id", id.as_str()).put("op", "union").put("target", face(&target)).put("tools", ck_json::Json::Arr(tools.iter().map(face).collect())).build());
+                        step.note = format!("the {n} bodies of the file's solid before the feature joined into one");
+                        Ok(())
+                    }
+                    None => Err(format!("the file's solid has {n} bodies before the feature, the rebuilt document {}", rebuilt.map_or(0, |b| b.lump_ids().count()))),
+                }
+            } else if faces.is_empty() {
+                step.status = Status::Skipped;
+                step.note = "no faces on the file's solid after the feature".into();
+                Ok(())
+            } else {
+                let mut holes = None;
+                read_class(&mut cx, &feats, f, class, &faces, &groups, &made, &mut holes, None).map(|note| {
+                    step.note = note;
+                    if matches!(class, Class::Cosmetic | Class::Fillet | Class::Extrude { .. }) && cx.tree.feats.len() == first {
+                        step.status = Status::Skipped;
+                    }
+                })
+            };
+            crate::profile::listed_depth(prev);
+            crate::blend::all_edges(prev_all);
+            let Cx { tree: tr, notes: ns, sess: ss, names: nm, .. } = cx;
+            tree = tr;
+            sess = ss;
+            let emitted = tree.feats.len() > first;
+            if emitted && !(own_state && sb.sound) {
+                unchecked = true;
+            }
+            let good = r.is_ok()
+                && (!own_state || !emitted || !sb.sound || {
+                    let (vol, same) = match sess.borrow_mut().rebuild(&tree.feats) {
+                        Ok((Some(b), errs)) if errs.is_empty() => {
+                            let mp = ck_topo::mass::mass_props(&b);
+                            (Some((mp.volume, mp.com)), oracle::same_mass(&b, &sb))
+                        }
+                        other => {
+                            if std::env::var("SW_STAGED_DEBUG").is_ok() {
+                                eprintln!("STAGED step {} variant {variant}: the document does not rebuild: {}", f.name, match &other { Ok((_, errs)) => errs.join("; "), Err(e) => e.clone() });
+                            }
+                            (None, false)
+                        }
+                    };
+                    if std::env::var("SW_STAGED_DEBUG").is_ok() && (!same || std::env::var("SW_STAGED_DUMP").is_ok_and(|d| f.name.contains(&d))) {
+                        eprintln!("STAGED step {} variant {variant}: rebuilt {vol:?}, the file's solid {:.3} com {:?}", f.name, sb.volume, sb.com);
+                        for j in &tree.feats[first..] {
+                            eprintln!("    {}", j.to_string().chars().take(1500).collect::<String>());
+                        }
+                        for &g in &faces {
+                            let pts = crate::face_points(&m, g);
+                            let (mut lo, mut hi) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+                            for q in pts {
+                                lo = Vec3::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z));
+                                hi = Vec3::new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z));
+                            }
+                            eprintln!("    own face {} area {:.4} box ({:.3} {:.3} {:.3})..({:.3} {:.3} {:.3}) tags {:?} {:?}", sb.body.face_id_str(g), m.area(g), lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, sb.tags[g.idx()], m.kind(g));
+                        }
+                    }
+                    same
+                });
+            tries.push(Try { feats: tree.feats[first..].to_vec(), ids: tree.ids.0, names: nm, step, r, notes: ns, good });
+            if good || !matches!(class, Class::Extrude { .. }) {
+                break;
+            }
+        }
+        let pick = tries.iter().position(|x| x.good).or_else(|| tries.iter().position(|x| x.r.is_ok())).unwrap_or(0);
+        let Try { feats: tf, ids: ti, names: read_names, step, r, notes: ns, .. } = tries.swap_remove(pick);
+        let mut step = step;
+        if pick > 0 {
+            step.note.push_str("; ends from the faces of the file's solid after the feature (the listed depth does not give that solid)");
+        }
+        tree.feats.truncate(first);
+        tree.feats.extend(tf);
+        tree.ids.0 = ti;
+        notes.extend(ns);
+        // the names the step gave, by the faces' ids
+        for &g in &m.faces {
+            let name = read_names.get(&g).cloned().or_else(|| piece_of(g, &named));
+            if let (Some(name), Some(key)) = (name, sb.keys.get(g.idx()).copied().flatten()) {
+                named.insert(key, Named { name, kind: m.kind(g).clone(), tags: ids(g) });
+            }
+        }
+        if std::env::var("SW_STAGED_DEBUG").is_ok() {
+            let un: Vec<String> = m.faces.iter().filter(|&&g| sb.keys.get(g.idx()).copied().flatten().is_none_or(|k| !named.contains_key(&k))).map(|&g| format!("{} {:?} tags {:?}", sb.body.face_id_str(g), sb.keys.get(g.idx()).copied().flatten(), sb.tags.get(g.idx()))).collect();
+            if !un.is_empty() {
+                eprintln!("STAGED after {}: {} face(s) of the file's solid have no name: {}", f.name, un.len(), un.iter().take(12).cloned().collect::<Vec<_>>().join("; "));
+            }
+        }
+        match r {
+            Ok(()) => {
+                let (a, b) = if step.note.is_empty() && step.status == Status::Skipped { (first, first) } else { (first.min(tree.feats.len()), tree.feats.len()) };
+                // (a move-face step rewrites the ranges itself and takes the last feature)
+                let (a, b) = if f.kind == "Move Face" && step.status == Status::Rebuilt && faces.is_empty() { (b.saturating_sub(1), b) } else { (a, b) };
+                made.insert(f.id, (a, b));
+                ranges.push((a, b));
+                if *class == Class::Draft && step.status == Status::Rebuilt {
+                    for l in &mine {
+                        if let (Some(face), Some(neutral)) = (sb.keys.get(l.face.idx()).copied().flatten(), sb.keys.get(l.neutral.idx()).copied().flatten()) {
+                            drafted.push(Drafted { face, neutral, pos: k, feat: f.id, angle: l.angle, before: l.before.clone() });
+                        }
+                    }
+                }
+                steps.push(step);
+            }
+            Err(why) => {
+                tree.feats.truncate(first);
+                ranges.push((first, first));
+                step.status = Status::Unsupported;
+                step.note = why.clone();
+                fallback = Some(format!("{} ({}): {}", f.name, f.kind, why));
+                steps.push(step);
+                break;
+            }
+        }
+    }
+    // (`SW_STAGED_WRITE=<file>`: every feature read, also those of the steps after the first that misses, as a part document)
+    if let Ok(path) = std::env::var("SW_STAGED_WRITE") {
+        let doc = Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("name", "staged read").put("features", ck_json::Json::Arr(tree.feats.clone())).build();
+        let _ = std::fs::write(path, doc.to_string());
+    }
+    let mut hfeats = tree.feats.clone();
+    hoist::apply(&mut hfeats, &mut ranges, &steps);
+    notes.push("each feature read from the file's own solid after that feature (its saved states), in the order the file rebuilt them".to_string());
+    let mut out = Outcome { features: hfeats, steps, body: None, verify: None, errors: vec![], fallback, notes, prefix: 0, remainder: None, checks: vec![], ranges };
+    let t2 = Tagged { body: t.body, tags: t.tags.clone(), features: &feats, unit_mm: t.unit_mm, start: None };
+    if out.fallback.is_some() {
+        keep_prefix_by(&t2, &mut out, &sess, Some(&step_backs));
+        return Some((out, !unchecked));
+    }
+    if out.features.is_empty() {
+        return None;
+    }
+    full_regen_in(&t2, &mut out, &sess);
+    if out.fallback.is_some() {
+        keep_prefix_by(&t2, &mut out, &sess, Some(&step_backs));
+    }
+    Some((out, !unchecked))
+}
+
+/// The faces draft `f` tilted: the planar faces of the solid after it (`m`) that lay on another plane in the solid before
+/// it (`before`, by the file's face ids), each with the plane it turned about. A face turns about the line its two planes
+/// share; the neutral plane holds that line of every face, so it is a planar face of the solid that holds the lines of the
+/// most faces (and stands across the faces, not along them).
+fn tilted(m: &Model, keys: &[Option<Key>], before: &HashMap<Key, Kind>, f: &SwFeature, pos: usize) -> Vec<Later> {
+    // (face, plane before, hinge point and direction, angle)
+    let mut found: Vec<(FaceId, Kind, Vec3, Vec3, f64)> = vec![];
+    for &g in &m.faces {
+        let Some(key) = keys.get(g.idx()).copied().flatten() else { continue };
+        let (Kind::Plane { n, d }, Some(Kind::Plane { n: nb, d: db })) = (m.kind(g).clone(), before.get(&key).cloned()) else { continue };
+        if oracle::same_plane((nb, db), (n, d)) {
+            continue;
+        }
+        let u = nb.cross(n);
+        let uu = u.dot(u);
+        if uu < 1e-18 {
+            continue;
+        }
+        let p = (n.cross(u) * db + u.cross(nb) * d) * (1.0 / uu);
+        found.push((g, Kind::Plane { n: nb, d: db }, p, u.normalize(), uu.sqrt().asin().to_degrees()));
+    }
+    let holds = |h: FaceId, x: &(FaceId, Kind, Vec3, Vec3, f64)| -> bool {
+        let (Kind::Plane { n: nh, d: dh }, Kind::Plane { n: nb, .. }) = (m.kind(h), &x.1) else { return false };
+        nh.dot(x.3).abs() < 1e-7 && (nh.dot(x.2) - dh).abs() < 1e-6 * (1.0 + dh.abs()) && nh.dot(*nb).abs() < 0.5
+    };
+    let cands: Vec<FaceId> = m.faces.iter().copied().filter(|h| !found.iter().any(|x| x.0 == *h)).collect();
+    let best = cands.iter().copied().map(|h| (found.iter().filter(|x| holds(h, x)).count(), h)).filter(|x| x.0 > 0).max_by(|a, b| a.0.cmp(&b.0).then(b.1.idx().cmp(&a.1.idx()))).map(|x| x.1);
+    let listed = later_draft::angle(f);
+    let mut out = vec![];
+    for x in &found {
+        let neutral = match best.filter(|&h| holds(h, x)) {
+            Some(h) => Some(h),
+            None => cands.iter().copied().find(|&h| holds(h, x)),
+        };
+        if let Some(neutral) = neutral {
+            out.push(Later { face: x.0, pos, feat: f.id, angle: listed.unwrap_or(x.4), neutral, before: x.1.clone() });
+        }
+    }
+    out
+}
+
+/// The bodies of `b`, each by the name of one of its faces: the body with the most faces, then the others. `None` when
+/// it is one body.
+fn bodies_by_name(b: &ck_topo::body::Body) -> Option<(String, Vec<String>)> {
+    let mut lumps: Vec<(ck_topo::body::LumpId, usize, String)> = vec![];
+    for g in b.face_ids() {
+        let l = b.face_lump(g);
+        match lumps.iter_mut().find(|x| x.0 == l) {
+            Some(x) => x.1 += 1,
+            None => lumps.push((l, 1, b.face_id_str(g))),
+        }
+    }
+    if lumps.len() < 2 {
+        return None;
+    }
+    lumps.sort_by(|x, y| y.1.cmp(&x.1));
+    let mut names: Vec<String> = lumps.into_iter().map(|x| x.2).collect();
+    let target = names.remove(0);
+    Some((target, names))
+}
+
+/// One body of a solid: its volume and centre of mass, and the name of one of its faces.
+struct LumpOf {
+    lump: ck_topo::body::LumpId,
+    volume: f64,
+    com: Vec3,
+    name: String,
+}
+
+fn lumps_of(b: &ck_topo::body::Body) -> Vec<LumpOf> {
+    let mut out: Vec<LumpOf> = vec![];
+    for g in b.face_ids() {
+        let l = b.face_lump(g);
+        if !out.iter().any(|x| x.lump == l) {
+            let mp = ck_topo::mass::mass_props(&ck_ops::interference::extract_lump(b, l));
+            out.push(LumpOf { lump: l, volume: mp.volume, com: mp.com, name: b.face_id_str(g) });
+        }
+    }
+    out
+}
+
+fn same_lump(a: &LumpOf, b: &LumpOf) -> bool {
+    (a.volume - b.volume).abs() <= 1e-6 * b.volume.abs().max(1e-9) && a.com.dist(b.com) <= 1e-5 * (1.0 + b.volume.abs().cbrt())
+}
+
+/// A mirror that copied whole bodies: the plane (`n . p = c`) and the bodies it copied.
+struct BodyMirror {
+    n: Vec3,
+    c: f64,
+    sources: Vec<LumpOf>,
+}
+
+/// The mirror whose faces `own` are whole bodies of `b`: every such body is the image of another body of `b` in one plane
+/// (equal volumes, the centres of mass mirror images). `None` when the faces are not whole bodies or no one plane serves.
+fn body_mirror(b: &ck_topo::body::Body, own: &[FaceId]) -> Option<BodyMirror> {
+    let all = lumps_of(b);
+    let is_copy = |l: &LumpOf| b.face_ids().filter(|&g| b.face_lump(g) == l.lump).all(|g| own.contains(&g));
+    let (copies, rest): (Vec<&LumpOf>, Vec<&LumpOf>) = all.iter().partition(|l| is_copy(l));
+    if copies.is_empty() || own.iter().any(|&g| !copies.iter().any(|l| l.lump == b.face_lump(g))) {
+        return None;
+    }
+    let size = 1.0 + all.iter().map(|l| l.volume.abs().cbrt()).fold(0.0, f64::max);
+    for first in &rest {
+        if (first.volume - copies[0].volume).abs() > 1e-6 * first.volume.abs() {
+            continue;
+        }
+        let d = copies[0].com - first.com;
+        if d.len() < 1e-6 * size {
+            continue;
+        }
+        let mut n = d.normalize();
+        let mut c = (copies[0].com + first.com).dot(n) / 2.0;
+        if [n.x, n.y, n.z].into_iter().find(|v| v.abs() > 1e-9).unwrap_or(1.0) < 0.0 {
+            n = n * -1.0;
+            c = -c;
+        }
+        let image = |p: Vec3| p - n * (2.0 * (n.dot(p) - c));
+        let sources: Option<Vec<&LumpOf>> = copies.iter().map(|k| rest.iter().copied().find(|s| (s.volume - k.volume).abs() <= 1e-6 * k.volume.abs() && image(s.com).dist(k.com) <= 1e-5 * size)).collect();
+        if let Some(sources) = sources {
+            return Some(BodyMirror { n, c, sources: sources.into_iter().map(|s| LumpOf { lump: s.lump, volume: s.volume, com: s.com, name: s.name.clone() }).collect() });
+        }
+    }
+    None
+}
+
+/// A rigid motion: a turn by `angle` (radians) about `axis` through the origin, then the move `t`.
+struct Motion {
+    axis: Vec3,
+    angle: f64,
+    t: Vec3,
+    /// The turn as a pair of frames: the first carried onto the second.
+    from: [Vec3; 3],
+    to: [Vec3; 3],
+    /// Each face of the solid after the motion with the face of the solid before it that it is.
+    faces: Vec<(FaceId, FaceId)>,
+}
+
+impl Motion {
+    fn turn(&self, v: Vec3) -> Vec3 {
+        self.to[0] * self.from[0].dot(v) + self.to[1] * self.from[1].dot(v) + self.to[2] * self.from[2].dot(v)
+    }
+    fn still(&self, size: f64) -> bool {
+        self.angle == 0.0 && self.t.len() < 1e-7 * size
+    }
+}
+
+/// The rigid motion that carries the file's solid `a` onto `b`, a solid of the same faces under other ids (a body move
+/// gives the body and its faces new ids): the turn from two planar faces that are not parallel and the faces of `b` of
+/// their areas, the move from the centres of mass, taken when it carries every face of `a` onto a face of `b` (the same
+/// area, the middle of its edges in the same place). `None` when no such motion is found.
+fn motion(a: &oracle::StateBody, b: &oracle::StateBody) -> Option<Motion> {
+    struct Fact {
+        f: FaceId,
+        area: f64,
+        mid: Vec3,
+        n: Option<Vec3>,
+    }
+    let facts = |s: &oracle::StateBody| -> Vec<Fact> {
+        let m = Model::new(&s.body);
+        m.faces
+            .iter()
+            .map(|&f| {
+                let pts = crate::face_points(&m, f);
+                let mid = pts.iter().fold(Vec3::new(0.0, 0.0, 0.0), |x, &p| x + p) * (1.0 / pts.len().max(1) as f64);
+                Fact { f, area: m.area(f), mid, n: if let Kind::Plane { n, .. } = m.kind(f) { Some(*n) } else { None } }
+            })
+            .collect()
+    };
+    let (fa, fb) = (facts(a), facts(b));
+    if fa.len() != fb.len() {
+        return None;
+    }
+    let size = 1.0 + a.volume.abs().cbrt();
+    let same_area = |x: f64, y: f64| (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1e-9);
+    let by_area = |v: &[Fact], k: Option<Vec3>| -> Option<usize> { (0..v.len()).filter(|&i| v[i].n.is_some_and(|n| k.is_none_or(|k| n.dot(k).abs() < 0.9))).max_by(|&i, &j| v[i].area.total_cmp(&v[j].area)) };
+    let i1 = by_area(&fa, None)?;
+    let n1 = fa[i1].n?;
+    let i2 = by_area(&fa, Some(n1))?;
+    let n2 = fa[i2].n?;
+    let frame = |u: Vec3, v: Vec3| {
+        let w = u.cross(v).normalize();
+        [u, w, u.cross(w)]
+    };
+    for c1 in fb.iter().filter(|x| x.n.is_some() && same_area(x.area, fa[i1].area)) {
+        for c2 in fb.iter().filter(|x| x.n.is_some() && same_area(x.area, fa[i2].area)) {
+            let (m1, m2) = (c1.n?, c2.n?);
+            if (m1.dot(m2) - n1.dot(n2)).abs() > 1e-7 {
+                continue;
+            }
+            let mut mv = Motion { axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0, t: Vec3::new(0.0, 0.0, 0.0), from: frame(n1, n2), to: frame(m1, m2), faces: vec![] };
+            mv.t = b.com - mv.turn(a.com);
+            let mut free: Vec<&Fact> = fb.iter().collect();
+            let mut pairs = vec![];
+            for x in &fa {
+                let at = mv.turn(x.mid) + mv.t;
+                match free.iter().position(|y| same_area(x.area, y.area) && y.mid.dist(at) <= 1e-5 * size) {
+                    Some(k) => pairs.push((free.swap_remove(k).f, x.f)),
+                    None => break,
+                }
+            }
+            if pairs.len() != fa.len() {
+                continue;
+            }
+            mv.faces = pairs;
+            let (rx, ry, rz) = (mv.turn(Vec3::new(1.0, 0.0, 0.0)), mv.turn(Vec3::new(0.0, 1.0, 0.0)), mv.turn(Vec3::new(0.0, 0.0, 1.0)));
+            let angle = ((rx.x + ry.y + rz.z - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+            let raw = Vec3::new(ry.z - rz.y, rz.x - rx.z, rx.y - ry.x);
+            if angle >= 1e-9 {
+                mv.angle = angle;
+                mv.axis = if raw.len() > 1e-6 {
+                    raw.normalize()
+                } else {
+                    // (a half turn: the axis is the direction the turn leaves in place)
+                    let c = [rx + Vec3::new(1.0, 0.0, 0.0), ry + Vec3::new(0.0, 1.0, 0.0), rz + Vec3::new(0.0, 0.0, 1.0)];
+                    c.into_iter().max_by(|p, q| p.len().total_cmp(&q.len()))?.normalize()
+                };
+            }
+            return Some(mv);
+        }
+    }
+    None
+}
+
+/// One feature read on its own from the file's states: the file's solid before it is the start body (`importBody`), the
+/// feature is read from the solid after it, and the two are run (see [`one_step`]).
+#[derive(Debug, Clone)]
+pub struct OneStep {
+    pub note: String,
+    /// The features read for the step (after the start body `F1`).
+    pub feats: Vec<ck_json::Json>,
+    /// Volume and centre of mass: the file's solid before the feature, after it, and the start body with the step run.
+    pub before: (f64, Vec3),
+    pub file: (f64, Vec3),
+    pub ours: Option<(f64, Vec3)>,
+    /// Regen errors of the run.
+    pub errors: Vec<String>,
+    /// The run gives the file's solid after the feature (volume 1e-6 relative and centre of mass, `oracle::same_mass`).
+    pub same: bool,
+}
+
+/// Read the feature named `name` alone: from the file's solid after it, on the file's solid before it, whatever the
+/// steps before it give. For checking one reader on a part whose history stops earlier (a research tool: the result is
+/// no history of the part).
+pub fn one_step(t: &Tagged, name: &str) -> Result<OneStep, String> {
+    let f = t.features.iter().find(|f| f.name == name).ok_or_else(|| format!("no feature named {name}"))?;
+    let class = classify(f);
+    if matches!(class, Class::Skip | Class::Draft | Class::SheetRules) {
+        return Err(format!("{} ({}) is not read on its own", f.name, f.kind));
+    }
+    let b0 = oracle::before(t.body, f.id).filter(|s| s.faults == 0).ok_or("the file keeps no sound state before the feature")?;
+    let b1 = oracle::after(t.body, f.id).filter(|s| s.faults == 0).ok_or("the file keeps no sound state after the feature")?;
+    let start = std::rc::Rc::new(b0.body.clone());
+    let sess: std::cell::RefCell<session::Session> = std::cell::RefCell::new(session::Session::with_start(Some(start.clone())));
+    let mut tree = Tree::default();
+    let sid = tree.ids.next();
+    tree.push(crate::imported::start_feature(&sid, "start"));
+    // the start body's faces by their names in the rebuilt document (the body is put in place face for face)
+    let (rb, _) = sess.borrow_mut().rebuild(&tree.feats)?;
+    let rb = rb.ok_or("the start body does not build")?;
+    if rb.faces.len() != start.faces.len() {
+        return Err("the start body changed its faces when put in place".into());
+    }
+    let m0 = Model::new(&start);
+    let mut by_key: HashMap<Key, String> = HashMap::new();
+    for &g in &m0.faces {
+        if let Some(k) = b0.keys.get(g.idx()).copied().flatten() {
+            by_key.insert(k, rb.face_id_str(g));
+        }
+    }
+    let m = Model::new(&b1.body);
+    let mut names: HashMap<FaceId, String> = HashMap::new();
+    let mut groups: HashMap<i64, Vec<FaceId>> = HashMap::new();
+    for &g in &m.faces {
+        let tg: Vec<i64> = b1.tags.get(g.idx()).map(|v| v.iter().map(|x| x.0).collect()).unwrap_or_default();
+        for id in tg.iter().copied().collect::<std::collections::BTreeSet<_>>() {
+            groups.entry(id).or_default().push(g);
+        }
+        if tg.contains(&f.id) {
+            continue;
+        }
+        if let Some(n) = b1.keys.get(g.idx()).copied().flatten().and_then(|k| by_key.get(&k)) {
+            names.insert(g, n.clone());
+        }
+    }
+    let faces = groups.get(&f.id).cloned().unwrap_or_default();
+    if faces.is_empty() {
+        return Err("the feature has no faces on the file's solid after it".into());
+    }
+    let prev_all = crate::blend::all_edges(true);
+    let mut cx = Cx { m: &m, tags: &b1.tags, unit_mm: t.unit_mm, tree, names, notes: vec![], later: vec![], undrafted: None, sess, shift: HashMap::new(), regen_failed: false, start_names: HashMap::new() };
+    let mut holes = None;
+    let r = read_class(&mut cx, t.features, f, &class, &faces, &groups, &HashMap::new(), &mut holes, None);
+    crate::blend::all_edges(prev_all);
+    let note = r?;
+    let feats = cx.tree.feats.clone();
+    let (body, errors) = cx.sess.borrow_mut().rebuild(&feats)?;
+    let ours = body.as_ref().map(|b| {
+        let mp = ck_topo::mass::mass_props(b);
+        (mp.volume, mp.com)
+    });
+    let same = errors.is_empty() && body.as_ref().is_some_and(|b| oracle::same_mass(b, &b1));
+    let errors = if errors.is_empty() { errors } else { cx.sess.borrow().error_details() };
+    // (`SW_ONE_DEBUG`: the start body's edge at every pick point of the features read: length and the faces' angle)
+    if std::env::var("SW_ONE_DEBUG").is_ok() {
+        for j in &feats[1..] {
+            for e in j.get("edges").and_then(|a| a.as_arr()).map(|a| a.to_vec()).unwrap_or_default() {
+                let Some(at) = e.get("at").and_then(|a| a.as_arr()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<f64>>()) else { continue };
+                let p = Vec3::new(at[0], at[1], at[2]);
+                for ed in rb.edge_ids() {
+                    let x = rb.edge(ed);
+                    let d = ck_ops::boolean::imprint::dist_in_range(&x.curve, (x.t0, x.t1), p).1;
+                    if d < 1e-4 {
+                        let fs = rb.edge_faces(ed);
+                        eprintln!("  pick {:?}: start edge len {:.4} d {:.1e} faces {:?} curve {:?}", at, rb.edge_length(ed), d, fs.iter().map(|&g| rb.face_id_str(g)).collect::<Vec<_>>(), std::mem::discriminant(&x.curve));
+                    }
+                }
+            }
+        }
+    }
+    Ok(OneStep { note, feats: feats[1..].to_vec(), before: (b0.volume, b0.com), file: (b1.volume, b1.com), ours, errors, same })
+}

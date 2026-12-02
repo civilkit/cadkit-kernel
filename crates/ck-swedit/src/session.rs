@@ -37,6 +37,8 @@ struct Exec {
     last: Rc<RefCell<Option<BrepSnap>>>,
     /// The body an `importBody` feature puts in place (the read-back has no file data: `undo.rs`).
     start: Option<Rc<Body>>,
+    /// The id of the feature `exec` ran last (taken by the checkpoint recorder: which feature of the list left a body in `after`).
+    ran: Rc<RefCell<Option<String>>>,
 }
 
 impl FeatureExec for Exec {
@@ -80,19 +82,88 @@ impl FeatureExec for Exec {
         };
         *self.last.borrow_mut() = Some(self.brep.save(None));
         self.after.insert(f.id.clone(), self.brep.body.clone());
+        *self.ran.borrow_mut() = Some(f.id.clone());
         r
     }
 }
 
 /// Records the state after every feature, to start again from the longest prefix a later list shares.
 struct Rec {
-    cps: Rc<RefCell<Vec<(RegenResult, Option<BrepSnap>)>>>,
+    cps: Rc<RefCell<Vec<Cp>>>,
     last: Rc<RefCell<Option<BrepSnap>>>,
+    ran: Rc<RefCell<Option<String>>>,
 }
 
 impl regen::Checkpoint for Rec {
     fn after(&mut self, _index: usize, _ran: bool, state: &regen::RegenState, _exec: &mut dyn FeatureExec) {
-        self.cps.borrow_mut().push((state.result.clone(), self.last.borrow().clone()));
+        let ran = self.ran.borrow_mut().take();
+        self.cps.borrow_mut().push((state.result.clone(), self.last.borrow().clone(), ran));
+    }
+}
+
+/// The state after one feature of the list run: the regen result, the executor's state, and the feature's id when the
+/// executor ran it (its body is then in `Exec::after`).
+type Cp = (RegenResult, Option<BrepSnap>, Option<String>);
+
+/// A finished session's run, kept for the next sessions (`POOL`).
+struct Pooled {
+    start: Option<Rc<Body>>,
+    done: Vec<Json>,
+    cps: Vec<Cp>,
+}
+
+/// How many finished sessions are kept.
+const POOL_KEEP: usize = 2;
+
+thread_local! {
+    /// The runs of the last sessions that ended. A history is read several times over (with and without the file's
+    /// sketches, in the listed order and in the order of the file's states, from the final body and from the saved
+    /// states), and those reads emit the same features up to the point where they part; a new session starts from the
+    /// longest run of these that its list begins with instead of running those features again. The state after a feature
+    /// is the one a fresh regeneration of the list up to it makes (see the module doc), so this changes no result.
+    static POOL: RefCell<Vec<Pooled>> = const { RefCell::new(Vec::new()) };
+    /// Whether ending sessions go to the pool (inside [`pooled`] only).
+    static POOLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the sessions it ends kept for the sessions it starts after them (`POOL`); the pool is emptied after, so
+/// nothing is held on to between reads (or shared between parts).
+pub fn pooled<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = POOLING.try_with(|x| x.set(self.0));
+            if !self.0 {
+                let _ = POOL.try_with(|x| x.borrow_mut().clear());
+            }
+        }
+    }
+    let _g = Guard(POOLING.with(|x| x.replace(true)));
+    f()
+}
+
+/// Put a run in the pool: a run another one in it begins with adds nothing; past `POOL_KEEP` the shortest run goes (the
+/// many short sessions the reading runs on the side would otherwise push out the long ones of whole reads).
+fn keep(v: &mut Vec<Pooled>, p: Pooled) {
+    if v.iter().any(|q| q.start.as_ref().map(Rc::as_ptr) == p.start.as_ref().map(Rc::as_ptr) && q.done.len() >= p.done.len() && q.done[..p.done.len()] == p.done[..]) {
+        return;
+    }
+    v.retain(|q| !(q.start.as_ref().map(Rc::as_ptr) == p.start.as_ref().map(Rc::as_ptr) && p.done.len() >= q.done.len() && p.done[..q.done.len()] == q.done[..]));
+    v.insert(0, p);
+    while v.len() > POOL_KEEP {
+        let i = (0..v.len()).min_by_key(|&i| (v[i].done.len(), std::cmp::Reverse(i))).expect("not empty");
+        v.remove(i);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let cps = std::mem::take(&mut *self.cps.borrow_mut());
+        if self.done.is_empty() || cps.len() != self.done.len() || !POOLING.try_with(|x| x.get()).unwrap_or(false) {
+            return;
+        }
+        let p = Pooled { start: self.ex.start.clone(), done: std::mem::take(&mut self.done), cps };
+        let _ = POOL.try_with(|x| keep(&mut x.borrow_mut(), p));
     }
 }
 
@@ -102,7 +173,7 @@ pub struct Session {
     /// The features run so far.
     done: Vec<Json>,
     /// The result and executor state after each of them.
-    cps: Rc<RefCell<Vec<(RegenResult, Option<BrepSnap>)>>>,
+    cps: Rc<RefCell<Vec<Cp>>>,
 }
 
 impl Default for Session {
@@ -119,7 +190,7 @@ impl Session {
     /// A session in which an `importBody` feature puts `start` in place (the file's solid as the document's
     /// `importBody` reads it: `Tagged::start`).
     pub fn with_start(start: Option<Rc<Body>>) -> Session {
-        Session { ex: Exec { brep: Brep::new(), labels: Noop, after: HashMap::new(), last: Rc::default(), start }, result: RegenResult::default(), done: vec![], cps: Rc::default() }
+        Session { ex: Exec { brep: Brep::new(), labels: Noop, after: HashMap::new(), last: Rc::default(), start, ran: Rc::default() }, result: RegenResult::default(), done: vec![], cps: Rc::default() }
     }
 
     /// Run the features of `feats` not yet run (all of them when `feats` does not start with the ones run). With
@@ -135,7 +206,7 @@ impl Session {
             // start again from the state after feature `c - 1` (the later features are run again)
             let cp = if c > 0 { self.cps.borrow().get(c - 1).cloned() } else { None };
             match cp {
-                Some((result, snap)) => {
+                Some((result, snap, _)) => {
                     self.cps.borrow_mut().truncate(c);
                     self.done.truncate(c);
                     self.result = result;
@@ -148,22 +219,61 @@ impl Session {
                 None => *self = Session::with_start(self.ex.start.clone()),
             }
         }
+        self.from_pool(feats, c.min(self.done.len()));
         if self.done.len() == feats.len() {
             return Ok(());
         }
-        let part_json = Obj::new().put("format", "ck-part").put("version", 1.0).put("features", Json::Arr(feats.to_vec())).build();
+        let part_json = Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("features", Json::Arr(feats.to_vec())).build();
         let part = Part::from_json(&part_json)?;
         let resume = (!self.done.is_empty()).then(|| regen::Resume { next: self.done.len(), result: std::mem::take(&mut self.result), axes: vec![] });
-        let mut rec = Rec { cps: self.cps.clone(), last: self.ex.last.clone() };
+        let mut rec = Rec { cps: self.cps.clone(), last: self.ex.last.clone(), ran: self.ex.ran.clone() };
         self.result = regen::regen_from(&part, &RegenOpts::default(), &mut self.ex, resume, Some(&mut rec));
         self.done = feats.to_vec();
         Ok(())
+    }
+
+    /// Take the state after `feats[..n]` from a pooled run that begins with more of `feats` than the `c` features this
+    /// session stands after (it then stands after those).
+    fn from_pool(&mut self, feats: &[Json], c: usize) {
+        let start = self.ex.start.as_ref().map(Rc::as_ptr);
+        let Some((n, p)) = POOL.with(|x| {
+            let mut v = x.borrow_mut();
+            let (n, i) = v.iter().enumerate().filter(|(_, p)| p.start.as_ref().map(Rc::as_ptr) == start).map(|(i, p)| (p.done.iter().zip(feats).take_while(|(a, b)| a == b).count(), i)).filter(|x| x.0 > c).min_by_key(|x| (std::cmp::Reverse(x.0), x.1))?;
+            Some((n, v.remove(i)))
+        }) else {
+            return;
+        };
+        if self.done.len() > c {
+            self.cps.borrow_mut().truncate(c);
+            self.done.truncate(c);
+        }
+        // (the body a feature left is its checkpoint's: `Exec::exec` takes both from the executor at the same point)
+        for cp in &p.cps[c..n] {
+            if let (Some(id), Some(sn)) = (&cp.2, &cp.1) {
+                self.ex.after.insert(id.clone(), (*sn.body).clone());
+            }
+        }
+        self.cps.borrow_mut().extend(p.cps[c..n].iter().cloned());
+        self.done.extend(feats[c..n].iter().cloned());
+        let (result, snap, _) = &p.cps[n - 1];
+        self.result = result.clone();
+        match snap {
+            Some(sn) => self.ex.brep.load(sn),
+            None => self.ex.brep = Brep::new(),
+        }
+        *self.ex.last.borrow_mut() = snap.clone();
+        POOL.with(|x| keep(&mut x.borrow_mut(), p));
     }
 
     /// The body `feats` make, and the regen errors (`feature: code`), as `ck_recog::rebuild::rebuild(feats)`.
     pub fn rebuild(&mut self, feats: &[Json]) -> Result<(Option<Body>, Vec<String>), String> {
         self.run(feats, true)?;
         Ok((self.ex.brep.body.clone(), self.errors()))
+    }
+
+    /// The regen errors of the last run in full (`feature: description`).
+    pub fn error_details(&self) -> Vec<String> {
+        self.result.errors.iter().map(|e| format!("{}: {}", e.feature, e.error.describe())).collect()
     }
 
     fn errors(&self) -> Vec<String> {
@@ -209,6 +319,6 @@ impl Session {
 }
 
 /// The executor state to carry on from after a rewind: the last checkpoint's.
-fn snap_of(_brep: &Brep, cps: &Rc<RefCell<Vec<(RegenResult, Option<BrepSnap>)>>>) -> Option<BrepSnap> {
+fn snap_of(_brep: &Brep, cps: &Rc<RefCell<Vec<Cp>>>) -> Option<BrepSnap> {
     cps.borrow().last().and_then(|c| c.1.clone())
 }

@@ -7,7 +7,7 @@ import { existsSync, statSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodeRequest, type HostResponse, type KernelReply } from './protocol.js';
+import { encodeRequest, type HostResponse, type KernelReply, type RequestOptions } from './protocol.js';
 import { PendingCalls } from './pending.js';
 
 export type { KernelReply };
@@ -15,7 +15,8 @@ export type { KernelReply };
 export interface WorkerKernel {
   readonly wasmPath: string;
   readonly commit: string;
-  request(msg: Record<string, unknown>): Promise<KernelReply>;
+  /** One kernel call; `opts.onProgress` receives the call's progress events before the reply. */
+  request(msg: Record<string, unknown>, opts?: RequestOptions): Promise<KernelReply>;
   close(): Promise<void>;
 }
 
@@ -82,6 +83,7 @@ export async function createWorkerKernel(wasmPath = defaultWasmPath(), opts: Wor
       if (m.kind === 'ready') resolve({ commit: m.commit });
       else if (m.kind === 'fail') reject(new Error(m.error));
       else if (m.kind === 'done') pending.settle(m.id, m.reply);
+      else if (m.kind === 'progress') pending.progress(m.id, m.progress);
     });
     worker.postMessage({ kind: 'init', wasmPath });
   });
@@ -94,8 +96,8 @@ export async function createWorkerKernel(wasmPath = defaultWasmPath(), opts: Wor
   return {
     wasmPath,
     commit: ready.commit,
-    request(msg) {
-      const { id, reply } = pending.open();
+    request(msg, opts = {}) {
+      const { id, reply } = pending.open(opts.onProgress);
       if (pending.dead !== null) return reply;
       let timer: ReturnType<typeof setTimeout> | null = null;
       if (timeoutMs > 0) {

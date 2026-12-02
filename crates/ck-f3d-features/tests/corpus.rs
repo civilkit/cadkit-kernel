@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ck_f3d_features::{Status, Verdict, guard, timeline_to_features};
+use ck_f3d_features::{Status, Verdict, guard, timeline_to_features, timeline_to_features_checked};
 use serde_json::{Value, json};
 
 fn find_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -71,6 +71,10 @@ struct Totals {
     mapped: usize,
     placeholder: usize,
     fully_mapped: usize,
+    stored_items: usize,
+    designs_with_stored: usize,
+    verified_with_stored: usize,
+    verified_ending_parametric: usize,
     verified: usize,
     verified_fully_mapped: usize,
     comparable: usize,
@@ -117,6 +121,8 @@ fn the_whole_corpus_through_the_timeline_mapping() {
             }
         };
         let references = guard::measure_documents(&bytes);
+        // the stored-body fallback reads each design's own document (`CK_F3D_NO_STORED=1`: the mapping alone)
+        let docs = if std::env::var("CK_F3D_NO_STORED").is_ok() { Vec::new() } else { guard::documents(&bytes).unwrap_or_default() };
         for (di, design) in designs.into_iter().enumerate() {
             let reference = match references.get(di) {
                 Some(Ok(m)) => Some(*m),
@@ -138,7 +144,16 @@ fn the_whole_corpus_through_the_timeline_mapping() {
                 eprintln!("{label}: no timeline");
                 continue;
             }
-            let import = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| timeline_to_features(&dump))) {
+            let mapped_and_checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match docs.get(di) {
+                Some(doc) => {
+                    // each round maps the whole timeline again: many for small designs, few for the large ones
+                    let rounds = std::env::var("CK_F3D_ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(if dump.timeline_items().len() > 150 { 3 } else { 24 });
+                    let (i, c) = timeline_to_features_checked(&dump, doc, reference.as_ref(), rounds);
+                    (i, Some(c))
+                }
+                None => (timeline_to_features(&dump), None),
+            }));
+            let (import, checked) = match mapped_and_checked {
                 Ok(i) => i,
                 Err(_) => {
                     t.errored += 1;
@@ -161,9 +176,13 @@ fn the_whole_corpus_through_the_timeline_mapping() {
             }
             let full = placeholder == 0;
             t.fully_mapped += usize::from(full);
-            let check = guard::verify(&import, reference.as_ref());
+            let check = checked.unwrap_or_else(|| guard::verify(&import, reference.as_ref()));
             if reference.is_some() {
                 t.comparable += 1;
+            }
+            if let (Some(_), Ok(out)) = (&filter, std::env::var("CK_F3D_PART")) {
+                // the part as written (local reading of one design; it may hold the file's history blob)
+                let _ = std::fs::write(format!("{out}.{di}.json"), serde_json::to_string_pretty(&import.part()).unwrap_or_default());
             }
             if names && filter.is_some() {
                 for it in &import.items {
@@ -173,13 +192,24 @@ fn the_whole_corpus_through_the_timeline_mapping() {
             }
             let ok = check.verdict == Verdict::Verified;
             t.verified += usize::from(ok);
+            t.stored_items += import.stored.len();
+            t.designs_with_stored += usize::from(!import.stored.is_empty());
+            t.verified_with_stored += usize::from(ok && !import.stored.is_empty());
+            // the last feature that makes or changes the body is the file's stored body, or a parametric one
+            let last_body = import.features.iter().rev().find(|f| {
+                f.get("suppressed").and_then(|v| v.as_bool()) != Some(true)
+                    && !matches!(f.get("type").and_then(|v| v.as_str()), Some("sketch" | "plane" | "placeholder"))
+            });
+            let ends_stored = last_body.is_some_and(|f| f.get("type").and_then(|v| v.as_str()) == Some("importBody"));
+            t.verified_ending_parametric += usize::from(ok && !ends_stored);
             t.verified_fully_mapped += usize::from(ok && full);
             if !ok && let Some(r) = &check.reason {
                 *t.unverified_reasons.entry(generic(r)).or_default() += 1;
             }
             eprintln!(
-                "{label}#{di}: items {} mapped {mapped} placeholder {placeholder} verified {} volΔ {} boxΔ {}{}",
+                "{label}#{di}: items {} mapped {mapped} placeholder {placeholder} stored {} verified {} volΔ {} boxΔ {}{}",
                 import.items.len(),
+                import.stored.len(),
                 ok,
                 check.volume_delta.map_or("-".into(), |v| format!("{:+.4}", v)),
                 check.box_delta.map_or("-".into(), |v| format!("{v:.4}")),
@@ -205,6 +235,11 @@ fn the_whole_corpus_through_the_timeline_mapping() {
         "comparableDesigns": t.comparable,
         "verifiedDesigns": t.verified,
         "verifiedFullyMappedDesigns": t.verified_fully_mapped,
+        "storedItems": t.stored_items,
+        "designsWithStoredBodies": t.designs_with_stored,
+        "verifiedDesignsWithStoredBodies": t.verified_with_stored,
+        "verifiedDesignsWithoutStoredBodies": t.verified - t.verified_with_stored,
+        "verifiedDesignsEndingInAParametricFeature": t.verified_ending_parametric,
         "byType": by_type,
         "placeholderReasons": t.reasons,
         "unverifiedReasons": t.unverified_reasons,

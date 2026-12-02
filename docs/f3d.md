@@ -548,3 +548,94 @@ in the ASM state after the item: its boundary edges carry the file's own names, 
 arcs, splines of the cap's edges, in the sketch plane); (2) body names for Loft, Sweep, Split and Box items (about 130 items, and the
 circular patterns of bodies) need a feature that makes a body the table can name. BaseFeature (440 items in 7 designs) still needs
 the scope frame the decoder does not read; it is the lowest yield per effort of the three.
+
+Slice 9 (same corpus; branch `f3dnight`): bodies of threads and spindle tori, and the file's stored bodies where the timeline does
+not map (Phase C's fallback).
+
+**Bodies.** `ck-asm`'s builder now makes three more kinds of face (each with a unit test in `build::tests`), and the default
+import reads a body once where it was read twice (`tests/twins.rs`):
+
+- *Ruled surfaces and arc sweeps* between helices or B-splines (the flanks and roots of modelled threads): the B-spline surface whose
+  rows are the sections' B-splines, which share their knots (the reader makes the helices of one surface with the same range and
+  spans), so the surface is exact for them; a *helix edge* is its degree-7 B-spline (`Helix::bspline`, nanometres off the helix).
+- *Self-intersecting (spindle) tori* (minor radius not below the major one): the revolution of the tube circle about the axis
+  (exact), its normal turned to the torus's, with the torus's seams (`spindle_torus`).
+- *Faces that cross the seam of a closed B-spline surface*: built again, once, on the same surface with its seam moved to the widest
+  gap of the face's boundary parameters (`reseam_u`: the part after the new seam, then the part before it moved on by the period,
+  joined C0 at the old seam). Faces that wrap the surface (two loops round it) still need a seam edge and stay out.
+- *Closed (not periodic) B-spline faces, follow-up*: three more causes of the "crosses or wraps the seam" refusal were not the
+  face at all. (1) `pcurve_of` on such a surface: the warm start of a sample came from the previous, unwrapped parameter, a
+  period outside the domain, where the surface is evaluated at the domain's end, so a whole-turn edge ending on the seam
+  "converged" a span short (0.59 mm off its vertex); and the knot-midpoint samples were not unwrapped against the path.
+  (2) A loop whose first coedge runs along the closing isoline (at both ends of the domain) was placed a whole period beside
+  the domain: it is moved in as a whole. A vertex on the seam may project 1.5e-6 of the period past it (slack 1e-4 now).
+  (3) A loop that closes through the collapsed isoline of a revolved B-spline (an apex) jumps along it in the parameters:
+  no gap when that segment is one point in space. Corpus: design solids 1597 -> 1599, all 4863 -> 4871, history 5750 -> 5758;
+  one solid's exact volume moved from 47 % to 4.7 % off its own mesh (its face has an edge 1.2 mm off its surface in the file).
+  (4) A whole-turn face with its own seam edges away from the surface's seam (a wheel's tyre) crossed the seam whatever
+  the period shift: the surface's seam is moved to the loop's start (`reseam_u`, exact). (5) Edge splits for the seams of
+  periodic faces are made all at once per pass (one per edge), not one per pass: a 763-face body needed more than 64.
+  Corpus after (4) and (5): design solids 1601, all 4873, history 5760.
+  Left: faces whose edges lie 0.05 to 0.085 mm off their surfaces with no file tolerance (above the 0.05 mm heal cap).
+- *Bodies in two history blobs of one document* (a body made into a component of its own, `ComponentFromBodies`, stays in
+  the blob it came from and is in the new component's too, at the same place): read once (a top-level body with an identical
+  twin, counts and box to 1e-6, in another history blob of the document; a warning says so). 55 design bodies of 9 files were
+  read twice before.
+
+| | slice 8 | slice 9 |
+|---|---|---|
+| design bodies (app default) | 1733 | 1678 (55 read twice before) |
+| valid design solids / reader solids among the design bodies | 1629 / 1678 | 1597 / 1623 |
+| reader solids that do not come in as solids | 50 | 27 |
+| surface bodies | 94 | 71 |
+| faces built / total | 61 779 / 62 745 | 60 493 / 61 342 |
+| faces that do not tessellate | 6 | 5 |
+| closed display meshes matched by a solid of the same volume (1 %), of 520 | 472 | 478 |
+
+The display meshes (`OGS` scene, written by Fusion for every body it shows) are an oracle independent of the ASM reader:
+`crates/ck-f3d-features/tests/display_oracle.rs` matches them one to one by volume with the valid solids (35 of the 124 documents
+have a scene). The new solids' tessellated volume is 0.01 to 0.5 % under their exact volume, the usual chord loss.
+
+**History states.** A timeline item's result number (`_f3d.result_no`) is the number of the ASM delta state it made: 3152 of the
+3153 corpus items that have one are a state of a history blob (`tests/probe_states.rs`). `ck_asm::import::ImportOptions::state`
+reads the design's bodies right after a state (the history blob rolled back over the later states; bodies a later operation
+deleted are read from their copies); `importBody` takes `format: "f3d"` with `state` and the `.smbh` blob in the part's `blobs`.
+
+**Stored-body fallback.** `timeline_to_features_from(dump, doc)` / `timeline_to_features_checked(dump, doc, reference, rounds)`:
+an item that changes a body and does not map is followed by an `importBody` of the file's stored bodies at its state (`replace`),
+so the items after it map on the file's own geometry instead of waiting on it ("an earlier item did not map" was 711 items). The
+checked form also compares the regenerated history with the design's body and, when they differ, replaces the first mapped item
+whose result differs from its stored state (binary search over the items; or the feature that fails to regenerate) and maps the
+timeline again, at most `rounds` times. In a design whose bodies are in several components each component is linked to the history
+blob that holds its items' states; the item's component's bodies are deleted, its stored bodies read under its body names and moved
+to its occurrence. The import lists the items replaced (`stored`); `f3dFeatures` does it when the decoder's `f3dDump` sends the
+design's history blobs (`histories`), and reports those items with status `stored`. A design that verifies with stored bodies is
+counted apart from one that verifies without (`verifiedDesignsWithoutStoredBodies`, `verifiedDesignsEndingInAParametricFeature`).
+
+The guard's regenerations resume from the previous one when its features are the first features of the new one
+(`regen_cached`: Brep snapshot, regen result, axes): the mapping regenerates the history so far before every blend and face
+extrude, so this makes it about five times faster on a design of 60 items, with the same results.
+
+Checks of the stored states (`tests/probe_states.rs`, designs of at most 80 items with one history blob): the bodies read at the last
+item's state are the default import's in 61 of 61 designs (10 more have no closed solid either way). Mapped items against their own
+stored state, the mapping alone: 191 agree, 74 differ (almost all after an earlier item that did not map), 6 have no stored body. The
+same probe found that a symmetric extrude of one distance can be the whole length in the file (a 100 mm cube: the mapping gave twice
+its volume) with the flags of extrudes measured to each side, so the stored body now decides it (`settle_symmetric`).
+
+Replay over the corpus (the checked mapping with the designs' documents; 24 rounds for designs of at most 150 items, 3 above;
+`tests/corpus.rs`; the last 6 large designs run on their own with 3 rounds; 1 of them, unverified at slice 8, did not finish in
+the night and is counted with its slice 8 numbers):
+
+| | slice 8 (main) | slice 9 |
+|---|---|---|
+| items mapped (of 6766) | 3682 | 3933 |
+| items followed by the file's stored body | 0 | 928 (in 73 designs) |
+| designs whose history has the volume and box of the file's body (of 96 comparable) | 28 | 64 |
+| of them with no stored body | 28 | 25 (3 now take a stored body for a placeholder and still verify) |
+| fully mapped designs / verified | 15 / 15 | 15 / 15 |
+| designs verified before and not now | | 0 |
+
+A design that verifies with stored bodies is right as a whole but only partly parametric: the items before and between the stored
+bodies are the part's own features. What still does not verify is mostly designs with bodies in several components (component
+placement, a body name conflict after a stored body in one design) and 12 designs whose own body has no closed solid to compare
+with.

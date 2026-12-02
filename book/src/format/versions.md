@@ -118,6 +118,22 @@ A part that mixes known and unknown content therefore regenerates as far as it c
 Run result: errors `F3`: `unknownFeature` `{"type":"hoverTool"}`; 3 faces, volume 1570.7963 mm³. The unknown type fails alone; the unknown fields are ignored.
 
 
+## Body rules
+
+The top-level number `bodyRules` says which body naming rules a document was written under. The kernel writes **2**.
+
+| `bodyRules` | Rules |
+|---|---|
+| absent, not a number, or 1 | The rules of documents written before December 2026. A `combine` union of a tool that touches nothing leaves the tool a lump of its own under its own name (as `disjoint: "keep"`), and a one-lump `cut` or `intersect` gives the target's name to its first result piece only. |
+| 2 | A body is the set of lumps that carry its name. Such a union joins the tool to the result body (`disjoint: "join"` is the default), and every piece of a cut or an intersect keeps the target's name, so a later feature by that name reaches all of them. |
+
+The field exists so that an older document regenerates exactly as it did when it was written: a later `intersect`, `moveBody` or `deleteBody` by a body name would otherwise reach lumps it did not reach before. A document's own `disjoint` on a `combine` always wins over the default.
+
+- A writer that makes a **new** document (an empty part, an importer, a script) writes `"bodyRules": 2`. `emptyPart()` in `part-model` does.
+- A writer that saves an existing document keeps its `bodyRules` as it is, and never adds the field to a document that lacks it: that changes how the document regenerates.
+
+A `cut` or `intersect` that leaves nothing of one of its target's lumps warns `combineLumpDropped {op, lumps}` under either rule.
+
 ## What a writer should do
 
 - Write `"format": "ck-part"` and the version of the format being written.

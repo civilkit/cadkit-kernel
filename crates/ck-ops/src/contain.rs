@@ -16,7 +16,7 @@
 //! Nothing in the crate calls this yet (`boolean::classify` has its own
 //! winding-number classifier); it is checked against that one in the tests.
 
-use crate::boolean::classify::{face_loops_uv, Where};
+use crate::boolean::classify::{face_loops_uv_fine, rim_side, Where};
 use crate::boolean::imprint::dist_in_range;
 use crate::bvh::{face_bvh, Aabb, Bvh};
 use crate::intersect::cs;
@@ -93,7 +93,9 @@ impl<'a> Containment<'a> {
     fn cell(&self, i: usize) -> Option<&Cell> {
         self.cells[i]
             .get_or_init(|| {
-                let loops = face_loops_uv(self.body, self.faces[i]);
+                // (the fine sampling of the boolean classifier: 24 chords round a rim of radius 50 sag by 0.43, and a
+                // ray crossing an end face beside its rim was then counted on the wrong side of it)
+                let loops = face_loops_uv_fine(self.body, self.faces[i]);
                 if loops.iter().any(|l| l.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())) {
                     None
                 } else {
@@ -129,7 +131,8 @@ impl<'a> Containment<'a> {
                 return Where::On;
             }
         }
-        if self.contains_uv(i, u, v) {
+        // a point nearer a circle or ellipse rim than the polygon's sag: the side of the exact rim decides
+        if rim_side(self.body, f, p, u, v).unwrap_or_else(|| self.contains_uv(i, u, v)) {
             Where::In
         } else {
             Where::Out
@@ -347,6 +350,51 @@ mod tests {
         assert_eq!(at(Vec3::new(5., 0., -5.)), Where::In);
         assert_eq!(at(Vec3::new(0., 0., -5.)), Where::On);
         assert_eq!(at(Vec3::new(45., 0., -5.)), Where::Out);
+    }
+
+    /// A thin-walled tube (rim radius 50, bore 49, 10 long, along +Y): its end faces are annuli bounded by two large circles.
+    /// Points a few tolerances (and up to 0.43) outside the rim or inside the bore, and a few tolerances inside the wall,
+    /// round the tube and along it, and points just past an end face, are classified by the exact rims, not by the uv
+    /// polygon of the end faces (24 chords round a circle of 50 sag by 0.43: a ray that came in through the wall and left
+    /// through an end face beside the rim, or crossed an end face inside the bore beside its rim, was counted wrongly).
+    #[test]
+    fn thin_rim_points_just_outside_and_inside() {
+        use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+        let outer = ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::new(0.0, 0.0), 50.0)]);
+        let hole = ProfileLoop::new(vec![ProfileSeg::circle("e2", Vec2::new(0.0, 0.0), 49.0).reversed()]);
+        let prof = Profile::new(crate::boolean::tests::top(), vec![ProfileRegion { outer, holes: vec![hole] }]);
+        let b = extrude("F1", &prof, ExtrudeOpts { s0: 0.0, s1: 10.0, dir: None, draft: 0.0 }).unwrap();
+        let tol = 1e-6;
+        let c = Containment::new(&b, tol);
+        // (radius, angle, height along the axis) -> point; the tube's axis is +Y
+        let at = |r: f64, a: f64, h: f64| Vec3::new(r * a.cos(), h, r * a.sin());
+        let mut bad = vec![];
+        for d in [3.0 * tol, 10.0 * tol, 1e-3, 0.43] {
+            for i in 0..97 {
+                let a = std::f64::consts::TAU * (i as f64 + 0.31) / 97.0;
+                let mut cases = vec![];
+                for h in [0.4, 3.7, 9.6] {
+                    cases.extend([(at(50.0 + d, a, h), Loc::Out), (at(49.0 - d, a, h), Loc::Out)]);
+                    if d < 0.4 {
+                        cases.extend([(at(50.0 - d, a, h), Loc::In), (at(49.0 + d, a, h), Loc::In)]);
+                    }
+                }
+                // just past either end face over the wall, beside the rim and beside the bore
+                for r in [49.5, 50.0 - 2.0 * tol.max(d.min(0.1)), 49.0 + 2.0 * tol.max(d.min(0.1))] {
+                    cases.extend([(at(r, a, 10.0 + d), Loc::Out), (at(r, a, -d), Loc::Out)]);
+                    if d < 0.4 {
+                        cases.extend([(at(r, a, 10.0 - d), Loc::In), (at(r, a, d), Loc::In)]);
+                    }
+                }
+                for (q, want) in cases {
+                    let got = c.classify_point(q, tol);
+                    if got != want {
+                        bad.push(format!("{q:?} off {d:e}: {got:?} want {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} wrong, first: {:?}", bad.len(), &bad[..bad.len().min(6)]);
     }
 
     #[test]

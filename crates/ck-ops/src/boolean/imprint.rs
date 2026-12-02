@@ -81,6 +81,10 @@ struct CutSeg {
     t1: f64,
     /// faces (side index into `faces` of `Arrangement` via (side, FaceId))
     faces: Vec<(usize, FaceId)>,
+    /// ends at a tangent touch found as several roots, located only to within `win` (see `trim_touches`): they snap to an
+    /// exact point there
+    soft: [bool; 2],
+    win: f64,
 }
 
 /// Two edge pieces between the same two vertices that stay within `SLIVER * tol` of each other are one edge: the
@@ -557,7 +561,7 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                     for e in sb.face_edges(sf_id) {
                         let ed = sb.edge(e);
                         for (t0, t1) in trim(&ed.curve, (ed.t0, ed.t1), &[(bodies[dst], df_id)], &bx, tol, true, &mut loop_cache) {
-                            cuts.push(CutSeg { curve: ed.curve.clone(), t0, t1, faces: vec![(dst, df_id)] });
+                            cuts.push(CutSeg { curve: ed.curve.clone(), t0, t1, faces: vec![(dst, df_id)], soft: [false; 2], win: 0.0 });
                         }
                     }
                 }
@@ -573,7 +577,8 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                     extend_to_face_boundary(&mut c, &[(a, f), (b, g)], tol, max_gap);
                     let curve = c.curve().clone();
                     let r = curve.range();
-                    let kept = trim(&curve, r, &[(a, f), (b, g)], &bx, tol, false, &mut loop_cache);
+                    let mut touches = vec![];
+                    let kept = trim_touches(&curve, r, &[(a, f), (b, g)], &bx, tol, false, &mut loop_cache, Some(&mut touches));
                     super::bool_dbg!("ssi A{} x B{}: curve range {:?} p0 {:?} pm {:?} kept {:?}", f.idx(), g.idx(), r, curve.eval(r.0), curve.eval(0.5 * (r.0 + r.1)), kept);
                     // whole closed curve: kept pieces contiguous over one
                     // period (a relocated seam crossing splits the range)
@@ -640,7 +645,8 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                         } else {
                             (t0, t1)
                         };
-                        cuts.push(CutSeg { curve: curve.clone(), t0, t1, faces: vec![(0, f), (1, g)] });
+                        let touch = |t: f64| touches.iter().any(|&s: &f64| (s - t).abs() <= 1e-12);
+                        cuts.push(CutSeg { curve: curve.clone(), t0, t1, faces: vec![(0, f), (1, g)], soft: [touch(t0), touch(t1)], win: soft_window(tol, &bx) });
                     }
                 }
             }
@@ -664,6 +670,11 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
             }
         }
     }
+    // ---- 1c. a cut end at a tangent touch (located to ~sqrt(tol) only) moves onto the exact point within its window
+    // where the same touch is found another way: an original vertex, the exact end of another cut or a crossing. (The
+    // tube's line lying in a cap plane ends exactly on the cap's rim, where the fitted tube-boss curve touches that rim:
+    // left apart, the two leave a rim piece of 1e-6 to 1e-3 between them whose length depends on the math library.)
+    snap_touch_ends(&mut cuts, bodies, &extra, tol);
     // ---- 2. vertex pool: original vertices, then cut ends
     let mut pts: Vec<Vec3> = vec![];
     for body in bodies {
@@ -831,6 +842,63 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
     arr
 }
 
+/// See step 1c of [`imprint_hooked`]: each soft cut end goes to the nearest exact point within its window, at the
+/// curve's closest parameter, when the curve passes within `tol` of that point (so the end welds to it).
+fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol: f64) {
+    if !cuts.iter().any(|c| c.soft[0] || c.soft[1]) {
+        return;
+    }
+    let mut exact: Vec<Vec3> = vec![];
+    for body in bodies {
+        exact.extend(body.vertex_ids().map(|v| body.vertex(v).p));
+    }
+    for c in cuts.iter() {
+        for (k, t) in [c.t0, c.t1].into_iter().enumerate() {
+            if !c.soft[k] {
+                exact.push(c.curve.eval(t));
+            }
+        }
+    }
+    exact.extend(extra.iter().copied());
+    for c in cuts.iter_mut() {
+        for k in 0..2 {
+            if !c.soft[k] {
+                continue;
+            }
+            let t = if k == 0 { c.t0 } else { c.t1 };
+            let p = c.curve.eval(t);
+            // the nearest exact point within the window (ties: the first listed)
+            let mut best: Option<(f64, Vec3)> = None;
+            for &q in &exact {
+                let d = q.dist(p);
+                if d > tol && d < c.win && best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, q));
+                }
+            }
+            let Some((_, q)) = best else { continue };
+            // (the exact point may lie a little past the kept range: search the curve a range's length either side)
+            let span = c.t1 - c.t0;
+            let full = c.curve.range();
+            let rr = (full.0.max(c.t0 - span), full.1.min(c.t1 + span));
+            let rr = if rr.0.is_finite() && rr.1.is_finite() && rr.0 < rr.1 { rr } else { (c.t0, c.t1) };
+            let (t2, d2) = dist_in_range(&c.curve, rr, q);
+            if d2 > tol {
+                continue;
+            }
+            // (the end stays the end: the projection must not pass the other end)
+            let ok = if k == 0 { t2 < c.t1 } else { t2 > c.t0 };
+            if ok {
+                super::bool_dbg!("  touch end {t} moved to {t2} onto the exact point {q:?} ({:e} away)", p.dist(q));
+                if k == 0 {
+                    c.t0 = t2;
+                } else {
+                    c.t1 = t2;
+                }
+            }
+        }
+    }
+}
+
 /// Clip a free-form SSI curve to the trimmed face boundary: the face's edge
 /// meets the other face's surface at the point the curve should reach. If the
 /// march stopped short of it, the point is appended; if it overshot (the blade
@@ -961,6 +1029,22 @@ fn soft_window(tol: f64, bx: &Aabb) -> f64 {
 }
 
 fn trim(c: &Curve, r: (f64, f64), faces: &[(&Body, FaceId)], bx: &Aabb, tol: f64, allow_all_on: bool, cache: &mut LoopCache) -> Vec<(f64, f64)> {
+    trim_touches(c, r, faces, bx, tol, allow_all_on, cache, None)
+}
+
+/// [`trim`], also listing in `touches` the breakpoints kept for a tangent touch found as several roots (merged into
+/// one, located only to within [`soft_window`]).
+#[allow(clippy::too_many_arguments)]
+fn trim_touches(
+    c: &Curve,
+    r: (f64, f64),
+    faces: &[(&Body, FaceId)],
+    bx: &Aabb,
+    tol: f64,
+    allow_all_on: bool,
+    cache: &mut LoopCache,
+    mut touches: Option<&mut Vec<f64>>,
+) -> Vec<(f64, f64)> {
     let r = crate::intersect::finite_range(c, r, bx.min, bx.max);
     if !(r.0.is_finite() && r.1.is_finite()) || r.1 - r.0 <= 0.0 {
         return vec![];
@@ -1052,6 +1136,41 @@ fn trim(c: &Curve, r: (f64, f64), faces: &[(&Body, FaceId)], bx: &Aabb, tol: f64
             let wide = near(&soft_ov, t) && !verts.iter().any(|q| q.dist(p) <= 2.0 * tol) && anchors.iter().any(|q| q.dist(p) > tol && q.dist(p) < snap_ov);
             !wide && !hard.iter().any(|q| q.dist(p) > tol && q.dist(p) < snap)
         });
+        // one tangent touch, one breakpoint: a fitted curve touching a boundary edge (a cylinder-cylinder curve at the
+        // top of its saddle, tangent to a cap's rim) crosses it numerically 2 to 4 times within ~sqrt(tol) of the
+        // touch, and how many roots and where depends on the last bits of sin / cos (glibc vs the wasm's musl port).
+        // The pieces between them are micro-edges that a later boolean welds shut into an open edge. A run of soft
+        // breakpoints each within the soft window of the previous one is that one touch: keep its middle one.
+        let win = soft_window(tol, bx);
+        let mut k = 0;
+        while k < ts.len() {
+            if !is_soft(ts[k]) {
+                k += 1;
+                continue;
+            }
+            let p0 = c.eval(ts[k]);
+            let mut j = k;
+            // (chained: each within the window of the previous one, the whole run within two windows)
+            while j + 1 < ts.len()
+                && is_soft(ts[j + 1])
+                && c.eval(ts[j + 1]).dist(c.eval(ts[j])) < win
+                && c.eval(ts[j + 1]).dist(p0) < 2.0 * win
+                && c.eval(0.5 * (ts[j] + ts[j + 1])).dist(p0) < 2.0 * win
+            {
+                j += 1;
+            }
+            if j > k {
+                super::bool_dbg!("  soft touch: {} breakpoints within {win:e} merged", j - k + 1);
+                let mid = ts[(k + j) / 2];
+                ts.drain(k..=j);
+                ts.insert(k, mid);
+                // (only a touch found as several roots is that unsure: a single tangent root stays where it is)
+                if let Some(v) = touches.as_deref_mut() {
+                    v.push(mid);
+                }
+            }
+            k += 1;
+        }
     }
     let mut out: Vec<(f64, f64)> = vec![];
     super::bool_dbg!("  trim breakpoints {:?}", ts);
@@ -1092,7 +1211,7 @@ mod tests {
     /// two that cross at an angle are split at their crossing.
     #[test]
     fn cuts_side_by_side_have_no_crossing() {
-        let seg = |o: Vec3, d: Vec3| CutSeg { curve: Curve::line(o, d), t0: 0.0, t1: 10.0, faces: vec![(0, FaceId(0)), (1, FaceId(0))] };
+        let seg = |o: Vec3, d: Vec3| CutSeg { curve: Curve::line(o, d), t0: 0.0, t1: 10.0, faces: vec![(0, FaceId(0)), (1, FaceId(0))], soft: [false; 2], win: 0.0 };
         let along = seg(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
         let mut out = vec![];
         cut_crossings(&along, &seg(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)), 1e-6, &mut out);

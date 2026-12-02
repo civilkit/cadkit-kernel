@@ -100,26 +100,31 @@ fn free_edge(b: &Body, e: EdgeId) -> bool {
 }
 
 /// One concave vertex of three selected edges.
-struct Triple {
-    c: Vec3,
+pub(super) struct Triple {
+    pub(super) c: Vec3,
     /// Per edge: its direction away from the vertex at the ball centre (perpendicular to the strip's end plane).
-    u: [Vec3; 3],
+    pub(super) u: [Vec3; 3],
     /// Per edge `i`: the block's outer plane opposite to it.
-    outer: [(Vec3, Vec3); 3],
+    pub(super) outer: [(Vec3, Vec3); 3],
 }
 
 fn triples(b: &Body, eids: &[EdgeId], r: f64) -> Vec<Triple> {
-    let mut out = vec![];
-    for v in b.vertex_ids() {
+    b.vertex_ids().filter_map(|v| triple_at(b, eids, v, r, true)).collect()
+}
+
+/// The concave vertex `v` of three selected edges (`eids`) over plane / cylinder faces, if it is one; with `need_free` only
+/// when one of the three is a free-form edge.
+pub(super) fn triple_at(b: &Body, eids: &[EdgeId], v: VertexId, r: f64, need_free: bool) -> Option<Triple> {
+    {
         let inc: Vec<EdgeId> = b.edge_ids().filter(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v).collect();
         if inc.len() != 3 || inc.iter().any(|&e| b.edge(e).v0 == b.edge(e).v1) {
-            continue;
+            return None;
         }
-        if !inc.iter().all(|e| eids.contains(e)) || !inc.iter().any(|&e| free_edge(b, e)) {
-            continue;
+        if !inc.iter().all(|e| eids.contains(e)) || (need_free && !inc.iter().any(|&e| free_edge(b, e))) {
+            return None;
         }
         if !inc.iter().all(|&e| concave_at(b, e, v) == Some(true)) {
-            continue;
+            return None;
         }
         let mut faces: Vec<FaceId> = vec![];
         for &e in &inc {
@@ -130,10 +135,10 @@ fn triples(b: &Body, eids: &[EdgeId], r: f64) -> Vec<Triple> {
             }
         }
         if faces.len() != 3 {
-            continue;
+            return None;
         }
         let vp = b.vertex(v).p;
-        let Some(sups) = faces.iter().map(|&f| support(b, f, vp)).collect::<Option<Vec<Sup>>>() else { continue };
+        let sups = faces.iter().map(|&f| support(b, f, vp)).collect::<Option<Vec<Sup>>>()?;
         // the ball centre: r on the void side of all three faces, near the vertex
         let mut sum = Vec3::ZERO;
         for s in &sups {
@@ -156,7 +161,7 @@ fn triples(b: &Body, eids: &[EdgeId], r: f64) -> Vec<Triple> {
             }
         }
         if !ok {
-            continue;
+            return None;
         }
         // per edge i (faces other than face i): the strip's end plane and the block's planes
         let mut u = [Vec3::ZERO; 3];
@@ -195,11 +200,10 @@ fn triples(b: &Body, eids: &[EdgeId], r: f64) -> Vec<Triple> {
             outer[i] = (-g, a - g * (r + 1.0));
         }
         if !good {
-            continue;
+            return None;
         }
-        out.push(Triple { c, u, outer });
+        Some(Triple { c, u, outer })
     }
-    out
 }
 
 /// `Some(result)` when the selection holds a concave vertex of this kind and the staged build was tried.

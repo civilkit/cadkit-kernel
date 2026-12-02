@@ -392,12 +392,18 @@ fn a_name_that_selects_several_lumps() {
     let two_copies = format!(
         r#"{a},{{"type":"moveBody","id":"M","copy":true,"body":"Row","translate":[0,30,0]}}"#
     );
-    // one name on two lumps: copies made by the same feature share the name (select all), a combine target must be one
+    // one name on two lumps: copies made by the same feature share the name (select all), and so does a combine target
     let both = run(&format!("{two_copies},{{\"type\":\"moveBody\",\"id\":\"M4\",\"bodies\":[{{\"face\":\"F2.C1\"}},{{\"body\":\"Row\"}}],\"copy\":true,\"body\":\"Row2\",\"translate\":[0,0,30]}}"));
     both.clean();
     let row2 = both.names().iter().filter(|n| n.as_deref() == Some("Row2")).count();
     assert_eq!(row2, 2, "{:?}", both.names());
-    let amb = run(&format!("{two_copies},{{\"type\":\"moveBody\",\"id\":\"M4\",\"bodies\":[{{\"face\":\"F2.C1\"}},{{\"body\":\"Row\"}}],\"copy\":true,\"body\":\"Row2\",\"translate\":[0,0,30]}},{}", comb("union", r#"{"body":"Row2"}"#, A, "")));
+    // a combine target by that name is the whole body: both lumps take part, and the result (A joined in) is all Row2
+    let all = run(&format!("{two_copies},{{\"type\":\"moveBody\",\"id\":\"M4\",\"bodies\":[{{\"face\":\"F2.C1\"}},{{\"body\":\"Row\"}}],\"copy\":true,\"body\":\"Row2\",\"translate\":[0,0,30]}},{}", comb("union", r#"{"body":"Row2"}"#, A, "")));
+    all.clean();
+    let row2 = all.names().iter().filter(|n| n.as_deref() == Some("Row2")).count();
+    assert_eq!(row2, all.lumps() - 1, "{:?}", all.names());
+    // a split by plane still needs one lump: `ambiguousBody`
+    let amb = run(&format!("{two_copies},{{\"type\":\"moveBody\",\"id\":\"M4\",\"bodies\":[{{\"face\":\"F2.C1\"}},{{\"body\":\"Row\"}}],\"copy\":true,\"body\":\"Row2\",\"translate\":[0,0,30]}},{}", comb("split", r#"{"body":"Row2"}"#, A, "")));
     assert_eq!(amb.errors(), vec!["C:ambiguousBody"]);
     let p = amb.error_params("ambiguousBody");
     assert_eq!(p.get_str("name"), Some("Row2"));

@@ -156,3 +156,15 @@ fn shell_opened_at_a_dome_cap() {
     let cavity = pi * 169.0 * (y13 - 2.0) + cap(13.0, 18.0 - y13);
     passes(fixture!("dome_cap_opened"), body - cavity);
 }
+
+/// A hemispherical dome (height = radius) tangent to the cylinder wall, opened: the same shell as the shallow cap, the
+/// opened sphere stays as the top of the wall and the cavity (the r13 cylinder from y = 2) runs out through it.
+#[test]
+fn shell_opened_at_a_tangent_hemispherical_dome() {
+    let pi = std::f64::consts::PI;
+    let cap = |a: f64, h: f64| pi * h * (3.0 * a * a + h * h) / 6.0;
+    let y13 = 10.0 + (225.0f64 - 169.0).sqrt();
+    let body = pi * 225.0 * 10.0 + 2.0 / 3.0 * pi * 3375.0;
+    let cavity = pi * 169.0 * (y13 - 2.0) + cap(13.0, 25.0 - y13);
+    passes(fixture!("dome_hemisphere_opened"), body - cavity);
+}

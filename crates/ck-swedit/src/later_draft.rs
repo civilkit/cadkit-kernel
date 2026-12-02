@@ -53,11 +53,15 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
     // The faces a later draft tilted, as they were before it: a draft made earlier turned about a neutral plane that the later
     // draft may have tilted in its turn, so drafts are read latest first and an earlier one sees those faces straightened.
     let mut undone: HashMap<FaceId, Kind> = HashMap::new();
+    // faces whose plane before the draft the file's own solid of that time gave (see `oracle`)
+    let mut settled: std::collections::HashSet<FaceId> = Default::default();
     let drafts: Vec<(usize, &SwFeature)> = features.iter().enumerate().filter(|(_, f)| is_draft(f)).collect();
     for &(pd, d) in drafts.iter().rev() {
         let mut found = vec![];
         let Some(a) = angle(d) else { continue };
         let sin = a.abs().to_radians().sin();
+        // the file's solids before and after the draft, where the file keeps them and they show the draft at work
+        let known = crate::oracle::tilts(m, d.id);
         let later_only = |g: FaceId| tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| pos.get(&t.0).map_or(true, |&p| p > pd)));
         for &g in &m.faces {
             // (a face a later draft tilted is that draft's: an earlier draft of the same angle does not tilt it again)
@@ -116,6 +120,25 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
                         (h, Kind::Plane { n: nperp, d: (dn - sg * l) / c })
                     })
                     .collect();
+                // the file's own solid before the draft: a face that lay on the same plane then was not tilted by this draft
+                // (an earlier feature made it at that angle), and of the planes the face can have turned from, the one it
+                // lay on then is the one
+                let mut list = list;
+                if let Some(Some(was)) = if known { crate::oracle::plane_before(m, d.id, g) } else { None } {
+                    if crate::oracle::same_plane(was, (n, dn)) {
+                        break;
+                    }
+                    match list.iter().position(|(_, k)| matches!(k, Kind::Plane { n: nk, d: dk } if crate::oracle::same_plane(was, (*nk, *dk)))) {
+                        Some(k) => {
+                            let item = list.remove(k);
+                            list.insert(0, item);
+                        }
+                        // (no cap of the final body is the plane it turned about: the earlier features still see the face
+                        // as the file had it; the draft step then has no neutral face that gives it and stops the read)
+                        None => list.insert(0, (list[0].0, Kind::Plane { n: was.0, d: was.1 })),
+                    }
+                    settled.insert(g);
+                }
                 let l0 = Later { face: g, pos: pd, feat: d.id, angle: a, neutral: list[0].0, before: list[0].1.clone() };
                 found.push((l0, list));
                 break;
@@ -140,6 +163,9 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
             if let Some(&(best, count)) = levels.iter().max_by_key(|x| x.1) {
                 if count > 1 {
                     for (l, list) in found.iter_mut() {
+                        if settled.contains(&l.face) {
+                            continue;
+                        }
                         let at = |h: FaceId| match m.kind(h) {
                             Kind::Plane { n, d } => ((d * n.dot(Vec3::new(n.x.signum(), n.y.signum(), n.z.signum()))) - best).abs() < 1e-6,
                             _ => false,
@@ -288,4 +314,121 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
         }
     }
     Ok((note, Status::Rebuilt))
+}
+
+/// The plane `k` carried by `x` (a plane kind; other kinds as they are).
+fn plane_img(k: &Kind, x: &ck_core::xform::Xform) -> Kind {
+    match k {
+        Kind::Plane { n, d } => {
+            let n2 = x.apply_vec(*n).normalize();
+            Kind::Plane { n: n2, d: n2.dot(x.apply_point(*n * *d)) }
+        }
+        k => k.clone(),
+    }
+}
+
+/// A pattern or mirror made after a draft copies the faces the draft tilted, tilted: the copies carry the pattern's
+/// tag only, so no later draft step accounts for them, and our pattern repeats the seed features' tools (a draft has
+/// none), giving the copies straight. Right after the pattern, the copies are tilted again by a draft of their own
+/// about the image of the seed's neutral plane (faces found on the rebuilt body by geometry, as in [`rebuild`]). A
+/// copy the rebuilt body has already, or a draft that does not give the copies, adds nothing.
+pub fn after_pattern(cx: &mut Cx, pat_pos: usize, fp: &[FaceId], xs: &[ck_core::xform::Xform]) -> Option<String> {
+    use crate::fastverify::same_surface;
+    // (copy, draft feature, angle, image of the neutral plane, image of the plane the seed had before the draft)
+    let mut want: Vec<(FaceId, i64, f64, Kind, Kind)> = vec![];
+    for &p in fp {
+        let kp = cx.m.kind(p).clone();
+        if !matches!(kp, Kind::Plane { .. }) || cx.later.iter().any(|l| l.face == p) {
+            continue;
+        }
+        'seeds: for l in cx.later.iter().filter(|l| l.pos < pat_pos) {
+            let kl = cx.m.kind(l.face);
+            // the neutral as it stood when the draft ran (a later draft may tilt it in its turn)
+            let kn = cx.later.iter().find(|l2| l2.face == l.neutral && l2.pos > l.pos).map_or_else(|| cx.m.kind(l.neutral).clone(), |l2| l2.before.clone());
+            for x in xs {
+                if same_surface(&plane_img(kl, x), &kp, 1e-6) {
+                    want.push((p, l.feat, l.angle, plane_img(&kn, x), plane_img(&l.before, x)));
+                    break 'seeds;
+                }
+            }
+        }
+    }
+    if want.is_empty() {
+        return None;
+    }
+    let body = cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b)?;
+    let mb = Model::new(&body);
+    want.retain(|w| !mb.faces.iter().any(|&h| same_surface(cx.m.kind(w.0), mb.kind(h), 1e-6)));
+    // faces sharing a draft and a neutral plane go in one draft
+    let mut groups: Vec<(i64, f64, Kind, Vec<(FaceId, Kind)>)> = vec![];
+    for (p, feat, a, kn, kb) in want {
+        match groups.iter_mut().find(|g| g.0 == feat && same_surface(&g.2, &kn, 1e-6)) {
+            Some(g) => g.3.push((p, kb)),
+            None => groups.push((feat, a, kn, vec![(p, kb)])),
+        }
+    }
+    let mut done = 0;
+    for (_, a, kn, faces) in groups {
+        let body = cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b)?;
+        let mb = Model::new(&body);
+        let Some(&nh) = mb.faces.iter().find(|&&h| same_surface(&kn, mb.kind(h), 1e-6)) else { continue };
+        let nn = body.face_id_str(nh);
+        let mut names: Vec<ck_json::Json> = vec![];
+        let mut all = true;
+        for (p, before) in &faces {
+            let on = |q: Vec3| match before {
+                Kind::Plane { n, d } => q - *n * (n.dot(q) - *d),
+                _ => q,
+            };
+            let pts = crate::face_points(cx.m, *p);
+            let found: Vec<String> = mb
+                .faces
+                .iter()
+                .filter(|&&h| same_surface(before, mb.kind(h), 1e-6) && pts.iter().any(|&q| !matches!(ck_ops::boolean::classify::point_in_face(&body, h, on(q), 1e-6), ck_ops::boolean::classify::Where::Out)))
+                .map(|&h| body.face_id_str(h))
+                .collect();
+            if found.is_empty() {
+                all = false;
+                break;
+            }
+            names.extend(found.into_iter().map(ck_json::Json::Str));
+        }
+        if !all {
+            continue;
+        }
+        names.dedup();
+        let first = cx.tree.feats.len();
+        let ids = cx.tree.ids.0;
+        let mut ok = false;
+        for sign in [1.0, -1.0] {
+            cx.tree.feats.truncate(first);
+            cx.tree.ids.0 = ids;
+            let id = cx.tree.ids.next();
+            let o = ck_json::Obj::new()
+                .put("type", "draft")
+                .put("id", id.as_str())
+                .put("neutral", ck_json::Obj::new().put("kind", "face").put("id", nn.as_str()).build())
+                .put("faces", ck_json::Json::Arr(names.clone()))
+                .put("angle", ck_recog::emit::n(sign * a))
+                .build();
+            cx.tree.push(o);
+            ok = match cx.sess.borrow_mut().rebuild(&cx.tree.feats) {
+                Ok((Some(b), errs)) if errs.is_empty() => {
+                    let mb = Model::new(&b);
+                    faces.iter().all(|(g, _)| mb.faces.iter().any(|&h| same_surface(cx.m.kind(*g), mb.kind(h), 1e-6)))
+                }
+                _ => false,
+            };
+            if ok {
+                break;
+            }
+        }
+        if ok {
+            done += faces.len();
+        } else {
+            cx.tree.feats.truncate(first);
+            cx.tree.ids.0 = ids;
+        }
+    }
+    (done > 0).then(|| format!("{done} copied face(s) tilted as the draft before the pattern tilted their seeds"))
 }

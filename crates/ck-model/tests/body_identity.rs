@@ -1,4 +1,5 @@
-//! Body identity: `combine` union of tools that do not touch the target, `deleteBody` by a shared name, and the
+//! Body identity: `combine` union of tools that do not touch the target (joined by default, `disjoint: "keep"` for the older
+//! rule), `deleteBody` by a shared name, and the
 //! `faceBody` index (`ck_topo::mass::face_bodies`) that agrees with `massProps {bodies:true}`.
 
 use ck_model::features::Brep;
@@ -81,7 +82,7 @@ impl Run {
 }
 
 fn run(features: &str) -> Run {
-    let src = format!(r#"{{"format":"ck-part","version":1,"features":[{features}]}}"#);
+    let src = format!(r#"{{"format":"ck-part","version":1,"bodyRules":2,"features":[{features}]}}"#);
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     let result = regen::regen(&part, &RegenOpts::default(), &mut ex);
@@ -126,7 +127,7 @@ fn union(tools: &str, extra: &str) -> String {
     format!(r#"{{"type":"combine","id":"U","op":"union","target":{{"body":"A"}},"tools":[{tools}],"body":"Trio"{extra}}}"#)
 }
 
-/// The same with `disjoint: "join"`.
+/// The same with `disjoint: "join"` (the default since disjoint unions join).
 fn join(tools: &str, extra: &str) -> String {
     union(tools, &format!(r#","disjoint":"join"{extra}"#))
 }
@@ -146,8 +147,8 @@ fn mass_props_bodies_carry_name_and_index() {
 }
 
 #[test]
-fn union_of_disjoint_tools_without_join_keeps_them_named_and_warns() {
-    let r = run(&format!("{},{}", abc(), union(r#"{"body":"B"},{"body":"C"}"#, "")));
+fn union_of_disjoint_tools_with_keep_keeps_them_named_and_warns() {
+    let r = run(&format!("{},{}", abc(), union(r#"{"body":"B"},{"body":"C"}"#, r#","disjoint":"keep""#)));
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     assert_eq!(r.names(), vec![Some("Trio".into()), Some("B".into()), Some("C".into())]);
     assert!((r.volume() - 3000.0).abs() < 1e-6);
@@ -156,6 +157,9 @@ fn union_of_disjoint_tools_without_join_keeps_them_named_and_warns() {
 
 #[test]
 fn union_of_disjoint_tools_with_join_consumes_them_into_one_body() {
+    // joining is the default: the same without `disjoint`
+    let d = run(&format!("{},{}", abc(), union(r#"{"body":"B"},{"body":"C"}"#, "")));
+    assert_eq!(d.names(), vec![Some("Trio".into()); 3]);
     let r = run(&format!("{},{}", abc(), join(r#"{"body":"B"},{"body":"C"}"#, "")));
     assert!(r.errors().is_empty(), "{:?}", r.errors());
     assert_eq!(r.names(), vec![Some("Trio".into()); 3]);

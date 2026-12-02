@@ -20,6 +20,10 @@ pub const MAX_UP_BUILDS: usize = 16;
 /// Longest a search may keep starting builds, in ms of the host clock.
 pub const SEARCH_MS: f64 = 3000.0;
 
+/// A blend refusal that took longer than this (ms of the host clock) to come back is returned as it is, without the search
+/// for a size that builds: each probe would take as long again.
+pub const SLOW_REFUSAL_MS: f64 = 2500.0;
+
 static BLEND_SEARCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Most faces a body may have for a refused fillet to search for its largest size: each search rebuilds the blend up
@@ -64,6 +68,43 @@ impl BigBudget {
     }
 }
 
+/// Longest one trial build of a size search may run, in ms of the host clock: a size that is not refused quickly
+/// is counted as refused (a build near a limit of the blend can run for the whole 40 s cap of a blend).
+pub const TRIAL_MS: f64 = 1500.0;
+
+/// The share of the time left on the feature / regen limit that one size search may spend.
+pub const SEARCH_SHARE: f64 = 0.1;
+
+/// The clock of one size search on a refusal path: the whole search gets [`SEARCH_MS`] (at most [`SEARCH_SHARE`] of the time
+/// left on the running limits), and each trial build runs under its own limit of at most [`TRIAL_MS`], so one slow build
+/// cannot outlast the search and the refusal still comes back in time. Without a host clock nothing is timed (the build
+/// counts bound the search). The trial limit is a feature scope that ends with the trial: a trial that runs out is refused
+/// and does not mark the feature itself as out of time.
+pub struct SearchClock {
+    started: Option<f64>,
+    total: f64,
+}
+
+impl SearchClock {
+    pub fn new() -> SearchClock {
+        let total = ck_core::budget::remaining_ms().map_or(SEARCH_MS, |left| (SEARCH_SHARE * left).min(SEARCH_MS));
+        SearchClock { started: ck_core::budget::mark(), total }
+    }
+    /// Whether the search has used its time (or a limit already ran out).
+    pub fn spent(&self) -> bool {
+        ck_core::budget::expired() || ck_core::budget::since(self.started) >= self.total
+    }
+    /// The limit for one trial build: `None` when the search is out of time, else a scope to hold while the trial runs.
+    pub fn trial(&self) -> Option<ck_core::budget::Scope> {
+        if self.spent() {
+            return None;
+        }
+        let left = self.total - ck_core::budget::since(self.started);
+        let cap = TRIAL_MS.min(left).min(0.5 * ck_core::budget::remaining_ms().unwrap_or(f64::INFINITY));
+        Some(ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(cap.max(1.0))))
+    }
+}
+
 /// Whether a refused fillet searches for its largest size. On by default (bodies up to [`BLEND_SEARCH_MAX_FACES`]
 /// faces); a client that finds the extra builds too slow turns it off.
 pub fn blend_search_enabled() -> bool {
@@ -81,7 +122,7 @@ pub fn floor_nice(x: f64) -> f64 {
 }
 
 /// The largest size in (0, `asked`) for which `builds` succeeds. `known` is a size the operation itself named
-/// (tried first). Bisection from there stops within 3% (at least 0.02) of a size that failed, after at most
+/// (tried first). Bisection from there stops within 3% (2% under 1 mm values at least) of a size that failed, after at most
 /// [`MAX_BUILDS`] builds. Every value tried is already rounded with [`floor_nice`], so the answer is a value
 /// that was built. `None` when nothing tried builds.
 pub fn largest_that_builds(asked: f64, known: Option<f64>, mut builds: impl FnMut(f64) -> bool) -> Option<f64> {
@@ -102,7 +143,7 @@ pub fn largest_that_builds(asked: f64, known: Option<f64>, mut builds: impl FnMu
     // without a host clock the build count is the only bound)
     let started = ck_core::budget::mark();
     while n < MAX_BUILDS {
-        if lo > 0.0 && hi - lo <= (0.03 * lo).max(0.02) {
+        if lo > 0.0 && hi - lo <= (0.03 * lo).max(0.02 * lo.min(1.0)) {
             break;
         }
         if ck_core::budget::since(started) > SEARCH_MS {

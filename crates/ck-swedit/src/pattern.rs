@@ -150,7 +150,11 @@ fn run_faces(cx: &mut Cx, f: &SwFeature, fp: &[FaceId], env: &Env, kind: Pat) ->
             }
         }
     }
-    Ok(format!("{} of {} seed feature(s), {} pattern faces", found.note, chosen.len(), fp.len()))
+    let tilt = match env.features.iter().position(|g| g.id == f.id) {
+        Some(pos) if !cx.later.is_empty() => crate::later_draft::after_pattern(cx, pos, fp, &found.xs).map(|t| format!("; {t}")).unwrap_or_default(),
+        _ => String::new(),
+    };
+    Ok(format!("{} of {} seed feature(s), {} pattern faces{tilt}", found.note, chosen.len(), fp.len()))
 }
 
 // ---------- surface images ----------

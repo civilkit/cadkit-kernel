@@ -165,7 +165,12 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         };
         let mut fe = FeatureError::new(&e.code);
         let mut detail = None;
-        if let Some(d) = e.detail {
+        if let Some(mut d) = e.detail {
+            // the thickness the shell named in its own words is a bound it computed, not one it built; once a verified size is
+            // known, the sentence says that one (so "use at most" never disagrees with `maxSize`, nor offers a wall that fails)
+            if let Some(m) = max {
+                d = say_verified_limit(&d, m);
+            }
             fe = fe.with("detail", Json::Str(d.clone()));
             detail = Some(d);
         }
@@ -176,6 +181,12 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             fe = super::offset_limit_params(fe, l);
             if unverified || unbuilt || (slow && named.is_some()) {
                 fe.params.retain(|(k, _)| k != "maxThickness");
+            } else if let Some(m) = max {
+                for (k, v) in fe.params.iter_mut() {
+                    if k == "maxThickness" {
+                        *v = Json::Num(m);
+                    }
+                }
             }
         }
         if unverified {
@@ -204,6 +215,19 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         None => br.body = Some(out),
     }
     Ok(())
+}
+
+/// `detail` with the number after its last "use at most" replaced by `m` (a thickness that was built).
+fn say_verified_limit(detail: &str, m: f64) -> String {
+    const KEY: &str = "use at most ";
+    match detail.rfind(KEY) {
+        Some(i) => {
+            let rest = &detail[i + KEY.len()..];
+            let end = rest.find(" mm").unwrap_or(rest.len());
+            format!("{}{KEY}{m}{}", &detail[..i], &rest[end..])
+        }
+        None => detail.to_string(),
+    }
 }
 
 /// The largest value of the wall that is thickest (the default `thickness`, or the `faceThickness` row with the largest value;

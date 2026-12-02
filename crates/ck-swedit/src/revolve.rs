@@ -41,10 +41,13 @@ enum Gen {
     /// Counter-clockwise (s towards rho) arc about `c`: `p(chi) = c + r (cos chi, sin chi)`.
     Arc { c: P, r: f64, a0: f64, span: f64 },
     Circle { c: P, r: f64 },
+    /// A whole ellipse: centre, the end of its major semi-axis, minor semi-axis.
+    Ellipse { c: P, p: P, r: f64 },
     /// A spline generatrix (the profile of a surface of revolution), in (s, rho, 0).
     Spline(BSplineCurve),
 }
 
+#[derive(Clone)]
 struct Prim {
     g: Gen,
     /// The faces the generatrix belongs to (several where later features split one face of the revolve around the
@@ -52,6 +55,29 @@ struct Prim {
     faces: Vec<FaceId>,
     /// Outward normal of the face at the generatrix' middle, in (s, rho).
     nrm: P,
+}
+
+/// A profile that is one closed curve clear of the axis: a circle (`major` none, radius `r`) or an ellipse (the end of
+/// its major semi-axis, minor semi-axis `r`), and the face it sweeps.
+struct Whole {
+    c: P,
+    r: f64,
+    major: Option<P>,
+    face: FaceId,
+}
+
+impl Whole {
+    /// The extent along the axis.
+    fn extent(&self) -> (f64, f64) {
+        let h = match self.major {
+            None => self.r,
+            Some(p) => {
+                let (u, big) = (unit((p.0 - self.c.0, p.1 - self.c.1)), d2(p, self.c));
+                (big * big * u.0 * u.0 + self.r * self.r * u.1 * u.1).sqrt()
+            }
+        };
+        (self.c.0 - h, self.c.0 + h)
+    }
 }
 
 /// A profile segment in travel order.
@@ -319,6 +345,16 @@ fn generatrix(m: &Model, ax: &Ax, fs: &[FaceId], frac: f64, tol: f64) -> Result<
     }
     // a boundary point off the axis, for the sense of the normal
     let probe = pts.iter().zip(&owner).find(|((q, _), _)| q.1 > 10.0 * tol).map(|((_, p), g)| (*p, *g));
+    // (a face with no boundary on a stored surface of revolution, a whole ball: the point of its profile farthest from
+    // the axis)
+    let probe = probe.or_else(|| match &m.b.face(f).surface {
+        Surface::Revolution { profile, .. } if pts.is_empty() => {
+            let (u0, u1) = profile.range();
+            let far = (1..16).map(|i| profile.eval(u0 + (u1 - u0) * i as f64 / 16.0)).max_by(|x, y| ax.sr(*x).1.total_cmp(&ax.sr(*y).1))?;
+            (ax.sr(far).1 > 10.0 * tol).then_some((far, f))
+        }
+        _ => None,
+    });
     let sense = |mid: P, c: P| -> P {
         // normal at `mid` of an arc about `c`: radial in the generatrix plane, outward = the side the normal at a
         // boundary point faces
@@ -481,7 +517,7 @@ fn generatrix(m: &Model, ax: &Ax, fs: &[FaceId], frac: f64, tol: f64) -> Result<
                         let q = v2(c.eval((u0 + u1) / 2.0));
                         normal_sr(m, ax, g, ax.ao + ax.a * q.0 + dir * q.1)
                     }
-                    Gen::Circle { .. } => unreachable!(),
+                    Gen::Circle { .. } | Gen::Ellipse { .. } => normal_sr(m, ax, g, p),
                 };
                 Ok(Prim { g: gen, faces: fs.to_vec(), nrm })
             }
@@ -493,7 +529,39 @@ fn generatrix(m: &Model, ax: &Ax, fs: &[FaceId], frac: f64, tol: f64) -> Result<
 /// The generatrix of a face on a surface of revolution: the spun profile curve in its own half plane, cut down to the
 /// extent of the face's boundary points, and read as a line or an arc where it is one (a spline otherwise).
 fn spun(ax: &Ax, profile: &Curve, pts: &[(P, Vec3)], tol: f64) -> Result<Gen, String> {
-    let Curve::BSpline(c) = profile else { return Err("a surface of revolution with a non-spline profile".into()) };
+    let Curve::BSpline(c) = profile else {
+        // (a whole analytic profile, the half circle of a ball stored as a spun arc: read from its points)
+        if pts.is_empty() {
+            let (t0, t1) = profile.range();
+            let smp: Vec<P> = (0..=32).map(|i| profile.eval(t0 + (t1 - t0) * i as f64 / 32.0)).map(|p| (ax.sr(p).0, ax.sr(p).1)).collect();
+            if d2(smp[0], smp[32]) > tol {
+                if let Some(g) = line_or_arc(&smp, tol) {
+                    return Ok(g);
+                }
+            }
+            // a closed profile clear of the axis, in a plane through it (a ring of round or elliptic section)
+            let whole = (t1 - t0 - TAU).abs() < 1e-9 && smp.iter().all(|q| q.1 > tol);
+            let flat = |fr: &ck_geom::Frame| {
+                let z = fr.z.normalize();
+                z.dot(ax.a).abs() < 1e-9 && (fr.o - ax.ao).dot(z).abs() < tol
+            };
+            let sr = |q: Vec3| (ax.sr(q).0, ax.sr(q).1);
+            // (or about its own axis: a ball is the half circle; a spheroid is given as its whole ellipse, the sketch having
+            // no elliptic arc, for the revolve to take the half of)
+            let turn = (t1 - t0 - TAU).abs() < 1e-9;
+            let own = |fr: &ck_geom::Frame, dir: Vec3| turn && flat(fr) && ax.sr(fr.o).1 < tol && (dir.normalize().cross(ax.a).len() < 1e-9 || dir.normalize().dot(ax.a).abs() < 1e-9);
+            match profile {
+                Curve::Circle { frame, r } if whole && flat(frame) => return Ok(Gen::Circle { c: sr(frame.o), r: *r }),
+                Curve::Circle { frame, r } if own(frame, ax.a) => return Ok(Gen::Arc { c: (ax.sr(frame.o).0, 0.0), r: *r, a0: 0.0, span: PI }),
+                Curve::Ellipse { frame, a, b } if (whole && flat(frame)) || own(frame, frame.x) => {
+                    let (big, small, dir) = if a >= b { (*a, *b, frame.x) } else { (*b, *a, frame.y) };
+                    return Ok(Gen::Ellipse { c: sr(frame.o), p: sr(frame.o + dir.normalize() * big), r: small });
+                }
+                _ => {}
+            }
+        }
+        return Err("a surface of revolution with a non-spline profile".into());
+    };
     // the profile's half plane: through the axis and its control point farthest from it
     let off = |p: Vec3| {
         let v = p - ax.ao;
@@ -516,7 +584,8 @@ fn spun(ax: &Ax, profile: &Curve, pts: &[(P, Vec3)], tol: f64) -> Result<Gen, St
     }
     let c2 = BSplineCurve { degree: c.degree, knots: c.knots.clone(), ctrl, weights: c.weights.clone() };
     let (d0, d1) = c2.domain();
-    let (mut u0, mut u1) = (f64::INFINITY, f64::NEG_INFINITY);
+    // (no boundary: the whole profile)
+    let (mut u0, mut u1) = if pts.is_empty() { (d0, d1) } else { (f64::INFINITY, f64::NEG_INFINITY) };
     for (q, _) in pts {
         let u = c2.closest_param(v3(*q));
         if v2(c2.eval(u)).0.is_nan() || d2(v2(c2.eval(u)), *q) > 100.0 * tol {
@@ -535,10 +604,23 @@ fn spun(ax: &Ax, profile: &Curve, pts: &[(P, Vec3)], tol: f64) -> Result<Gen, St
     if d2(a, b) < tol {
         return Err("the profile piece is closed or has no length".into());
     }
+    if let Some(g) = line_or_arc(&smp, tol) {
+        return Ok(g);
+    }
+    if cut.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - 1.0).abs() > 1e-12)) {
+        return Err("a rational spline profile that is no line or arc".into());
+    }
+    Ok(Gen::Spline(cut))
+}
+
+/// The line or the arc that the samples of a profile piece (in order, an even count of intervals) all lie on.
+fn line_or_arc(smp: &[P], tol: f64) -> Option<Gen> {
+    let k = smp.len() - 1;
+    let (a, b, mid) = (smp[0], smp[k], smp[k / 2]);
     // a line?
     let t = unit((b.0 - a.0, b.1 - a.1));
     if smp.iter().all(|q| ((q.0 - a.0) * t.1 - (q.1 - a.1) * t.0).abs() < tol) {
-        return Ok(Gen::Line { a, b });
+        return Some(Gen::Line { a, b });
     }
     // an arc? (circumcircle of the ends and the middle)
     let (ax_, ay, bx, by, cx_, cy) = (a.0, a.1, mid.0, mid.1, b.0, b.1);
@@ -554,13 +636,10 @@ fn spun(ax: &Ax, profile: &Curve, pts: &[(P, Vec3)], tol: f64) -> Result<Gen, St
             let (ca, cm, cb) = (ang(a), ang(mid), ang(b));
             let ccw = wrap(cb - ca);
             let span = if wrap(cm - ca) < ccw { ccw } else { ccw - TAU };
-            return Ok(Gen::Arc { c: cc, r, a0: ca, span });
+            return Some(Gen::Arc { c: cc, r, a0: ca, span });
         }
     }
-    if cut.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - 1.0).abs() > 1e-12)) {
-        return Err("a rational spline profile that is no line or arc".into());
-    }
-    Ok(Gen::Spline(cut))
+    None
 }
 
 fn s_range(pts: &[(P, Vec3)]) -> Option<(f64, f64)> {
@@ -589,7 +668,7 @@ fn on_gen(g: &Gen, q: P, tol: f64) -> bool {
             rel <= span.abs() + 2.0 * slack
         }
         Gen::Spline(c) => d2(v2(c.eval(c.closest_param(v3(q)))), q) < tol,
-        Gen::Circle { .. } => false,
+        Gen::Circle { .. } | Gen::Ellipse { .. } => false,
     }
 }
 
@@ -617,7 +696,7 @@ fn join_split(m: &Model, ax: &Ax, prims: Vec<Prim>, frac: f64, tol: f64) -> Resu
         }
         i
     }
-    let pts: Vec<Vec<P>> = prims.iter().map(|p| if matches!(p.g, Gen::Circle { .. }) { vec![] } else { inner(p) }).collect();
+    let pts: Vec<Vec<P>> = prims.iter().map(|p| if matches!(p.g, Gen::Circle { .. } | Gen::Ellipse { .. }) { vec![] } else { inner(p) }).collect();
     let mut any = false;
     for i in 0..n {
         for j in i + 1..n {
@@ -664,6 +743,7 @@ fn ends_of(g: &Gen) -> (P, P) {
         Gen::Line { a, b } => (*a, *b),
         Gen::Arc { c, r, a0, span } => (arc_pt(*c, *r, *a0), arc_pt(*c, *r, a0 + span)),
         Gen::Circle { c, r } => ((c.0 + r, c.1), (c.0 + r, c.1)),
+        Gen::Ellipse { p, .. } => (*p, *p),
         Gen::Spline(c) => (v2(c.start()), v2(c.end())),
     }
 }
@@ -679,7 +759,7 @@ fn seg_of(p: &Prim, rev: bool) -> Seg {
             let (a, b) = ends_of(&p.g);
             Seg { a, b, arc: None, spl: Some(c.clone()), faces: p.faces.clone() }
         }
-        Gen::Circle { .. } => unreachable!(),
+        Gen::Circle { .. } | Gen::Ellipse { .. } => unreachable!(),
     };
     if rev {
         s.reversed()
@@ -738,7 +818,7 @@ fn tangent_out(g: &Gen, at_end: bool) -> P {
                 (-t.0, -t.1)
             }
         }
-        Gen::Circle { .. } => (0.0, 0.0),
+        Gen::Circle { .. } | Gen::Ellipse { .. } => (0.0, 0.0),
         Gen::Spline(c) => {
             let (u0, u1) = c.domain();
             let t = v2(c.tangent(if at_end { u1 } else { u0 }));
@@ -821,7 +901,7 @@ fn fill_gaps(prims: &mut Vec<Prim>, tol: f64) {
                 let span = if ccw { wrap(cj - ci) } else { -wrap(ci - cj) };
                 Gen::Arc { c: *c, r: *r, a0: ci, span }
             }
-            Gen::Circle { .. } | Gen::Spline(_) => continue,
+            Gen::Circle { .. } | Gen::Ellipse { .. } | Gen::Spline(_) => continue,
         };
         add.push(Prim { g, faces: vec![], nrm: (0.0, 0.0) });
     }
@@ -899,6 +979,69 @@ fn fill_gaps(prims: &mut Vec<Prim>, tol: f64) {
         }
     }
     prims.extend(add);
+    // 3: two ends on the axis and two off it, where a later feature took away or covered the stretch of the profile
+    // between the two off it (a hole through a shell's pole, a hex head standing on a turned collar): those two are
+    // joined by a line, and the chain then closes through the axis. Whether the joined profile is the file's is told
+    // by the checks of the step and the verification of the whole history.
+    let ends = ends_now(prims);
+    if ends.len() == 4 {
+        let off: Vec<&(usize, bool, P)> = ends.iter().filter(|e| e.2 .1 >= tol).collect();
+        if let [p, q] = off[..] {
+            // (two arcs about centres on the axis, such as the walls of a hollow ball holed at a pole, are run on round
+            // to the axis and joined along it: a straight join would make the hole part of the revolve)
+            let to_axis = |e: &(usize, bool, P)| match prims[e.0].g {
+                Gen::Arc { c, r, a0, span } if c.1.abs() < tol && span > 0.0 => {
+                    let (lo, hi) = (a0, a0 + span);
+                    let ext = if e.1 { Gen::Arc { c, r, a0: hi, span: std::f64::consts::PI - hi } } else { Gen::Arc { c, r, a0: 0.0, span: lo } };
+                    let ok = if e.1 { hi < std::f64::consts::PI } else { lo > 0.0 };
+                    ok.then(|| (ext, (c.0 + if e.1 { -r } else { r }, 0.0)))
+                }
+                _ => None,
+            };
+            match (to_axis(p), to_axis(q)) {
+                (Some((gp, ap)), Some((gq, aq))) => {
+                    prims.push(Prim { g: gp, faces: vec![], nrm: (0.0, 0.0) });
+                    prims.push(Prim { g: gq, faces: vec![], nrm: (0.0, 0.0) });
+                    if d2(ap, aq) > tol {
+                        prims.push(Prim { g: Gen::Line { a: ap, b: aq }, faces: vec![], nrm: (0.0, 0.0) });
+                    }
+                }
+                _ if d2(p.2, q.2) > tol => prims.push(Prim { g: Gen::Line { a: p.2, b: q.2 }, faces: vec![], nrm: (0.0, 0.0) }),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The generatrices grouped into the pieces that join end to end (indices into `prims`, each group in its first
+/// member's place).
+fn pieces(prims: &[Prim], tol: f64) -> Vec<Vec<usize>> {
+    let g = graph(prims, tol);
+    let mut of: Vec<usize> = (0..prims.len()).collect();
+    loop {
+        let mut moved = false;
+        for i in 0..prims.len() {
+            for j in 0..i {
+                let (a, b) = (g.links[i], g.links[j]);
+                if of[i] != of[j] && (a.0 == b.0 || a.0 == b.1 || a.1 == b.0 || a.1 == b.1) {
+                    let (lo, hi) = (of[i].min(of[j]), of[i].max(of[j]));
+                    of.iter_mut().filter(|x| **x == hi).for_each(|x| *x = lo);
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut out: Vec<Vec<usize>> = vec![];
+    for i in 0..prims.len() {
+        match out.iter_mut().find(|v| of[v[0]] == of[i]) {
+            Some(v) => v.push(i),
+            None => out.push(vec![i]),
+        }
+    }
+    out
 }
 
 /// Order the generatrices into one chain. Returns the segments in travel order and whether the chain is closed.
@@ -1119,6 +1262,11 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
     };
     let frac = sweep / TAU;
     let mut prims = vec![];
+    if std::env::var("REV_DEBUG").is_ok() {
+        for &g in &lateral {
+            eprintln!("REV_DEBUG {} face {} {:?} edges {} area {:.4}", f.name, m.b.face_id_str(g), m.kind(g), m.edges(g).len(), m.area(g));
+        }
+    }
     for &g in &lateral {
         prims.push(generatrix(m, &ax, &[g], frac, tol)?);
     }
@@ -1134,36 +1282,61 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
 
     // profile: the chain, closed
     let mut segs: Vec<Seg>;
-    let mut circle: Option<(P, f64, FaceId)> = None;
+    let mut circle: Option<Whole> = None;
+    let mut several = false;
     if let [Prim { g: Gen::Circle { c, r }, faces, .. }] = prims.as_slice() {
-        circle = Some((*c, *r, faces[0]));
+        circle = Some(Whole { c: *c, r: *r, major: None, face: faces[0] });
+        segs = vec![];
+    } else if let [Prim { g: Gen::Ellipse { c, p, r }, faces, .. }] = prims.as_slice() {
+        circle = Some(Whole { c: *c, r: *r, major: Some(*p), face: faces[0] });
         segs = vec![];
     } else {
-        if prims.iter().any(|p| matches!(p.g, Gen::Circle { .. })) {
+        if prims.iter().any(|p| matches!(p.g, Gen::Circle { .. } | Gen::Ellipse { .. })) {
             return Err("a full circle among several faces".into());
         }
         fill_gaps(&mut prims, tol);
-        let (cs, closed) = chain(&prims, tol)?;
-        segs = cs;
-        if !closed {
-            close_open(&mut segs, &prims, cut, l, tol)?;
+        if std::env::var("REV_DEBUG").is_ok() {
+            eprintln!("REV_DEBUG {} cut {cut} axis o {:?} a {:?}", f.name, ao, a);
+            for p in &prims {
+                eprintln!("REV_DEBUG   {:?} faces {:?} nrm {:?}", p.g, p.faces.iter().map(|g| m.b.face_id_str(*g)).collect::<Vec<_>>(), p.nrm);
+            }
         }
-    }
-    merge(&mut segs, tol);
-    snap(&mut segs, tol);
-    // the sketch: counter-clockwise in the sketch plane
-    if circle.is_none() {
-        let mut poly: Vec<P> = vec![];
-        for s in &segs {
-            poly.extend(s.samples().into_iter().map(sk_xy));
-        }
-        if area(&poly) < 0.0 {
-            segs = segs.iter().rev().map(|s| s.reversed()).collect();
+        // one loop: the chain, merged, its points shared, counter-clockwise in the sketch plane
+        let tidy = |mut cs: Vec<Seg>| -> Vec<Seg> {
+            merge(&mut cs, tol);
+            snap(&mut cs, tol);
+            let poly: Vec<P> = cs.iter().flat_map(|s| s.samples()).map(sk_xy).collect();
+            if area(&poly) < 0.0 {
+                cs = cs.iter().rev().map(|s| s.reversed()).collect();
+            }
+            cs
+        };
+        let parts = pieces(&prims, tol);
+        if cut && parts.len() > 1 {
+            // a cut whose faces make several chains that do not join (the rounds of the two ends of a head, turned in one
+            // feature): each is a region of its own, closed as a single chain would be
+            several = true;
+            segs = vec![];
+            for part in parts {
+                let sub: Vec<Prim> = part.iter().map(|&i| prims[i].clone()).collect();
+                let (mut cs, closed) = chain(&sub, tol)?;
+                if !closed {
+                    close_open(&mut cs, &sub, cut, l, tol)?;
+                }
+                segs.extend(tidy(cs));
+            }
+        } else {
+            let (cs, closed) = chain(&prims, tol)?;
+            segs = cs;
+            if !closed {
+                close_open(&mut segs, &prims, cut, l, tol)?;
+            }
+            segs = tidy(segs);
         }
     }
     // the file's own sketch, where it draws the profile the faces gave (same outline, one piece for one piece) and an axis line
     // lies on the revolve axis: the history carries it, with its dimensions and relations
-    let true_sk = if crate::sketch_profile::preferred() && !cx_has_spline(&segs) {
+    let true_sk = if crate::sketch_profile::preferred() && !cx_has_spline(&segs) && !several {
         let face_loops = segs_to_loops(&segs, circle.as_ref(), &sk_xy);
         crate::sketch_profile::build(cx, f.id, &fr, Some(&face_loops)).ok().filter(|b| {
             crate::sketch_profile::same_profile(&face_loops, &b.loops)
@@ -1179,9 +1352,9 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
         let axis = crate::sketch_profile::axis_entity(&mut w, a0q, a1q);
         // faces take the name of the entity under them
         let mut named: Vec<(FaceId, String)> = vec![];
-        if let Some((_, _, face)) = circle {
+        if let Some(w0) = &circle {
             if let Some((_, e)) = w.piece_ids.first() {
-                named.push((face, e.clone()));
+                named.push((w0.face, e.clone()));
             }
         }
         for s in &segs {
@@ -1224,12 +1397,19 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
     };
     let mut named: Vec<(FaceId, String)> = vec![];
     let (mut smin, mut smax) = (f64::INFINITY, f64::NEG_INFINITY);
-    if let Some((c, r, face)) = circle {
-        let pc = point(&mut sk, c);
-        let e = sk.circle(&pc, r);
-        named.push((face, e));
-        smin = c.0 - r;
-        smax = c.0 + r;
+    if let Some(w) = &circle {
+        let pc = point(&mut sk, w.c);
+        let e = match w.major {
+            None => sk.circle(&pc, w.r),
+            Some(p) => {
+                let pp = point(&mut sk, p);
+                let id = format!("el{}", sk.entities.len() + 1);
+                sk.entities.push(Obj::new().put("type", "ellipse").put("id", id.as_str()).put("c", pc.as_str()).put("p", pp.as_str()).put("r", n(w.r)).build());
+                id
+            }
+        };
+        named.push((w.face, e));
+        (smin, smax) = w.extent();
     }
     for s in &segs {
         for q in s.samples() {
@@ -1373,6 +1553,37 @@ fn close_open(segs: &mut Vec<Seg>, prims: &[Prim], cut: bool, l: f64, tol: f64) 
             return Ok(());
         }
     }
+    // a cut whose tool lies outside the chain, away from the axis (a groove turned into a rim from outside, the rounds
+    // of a head's corners): from the chain's ends out past the body and round. The ends are the chain's extremes along
+    // the axis; they go straight out, or first a little way along the axis, clear of the chain.
+    if cut {
+        let (a, b) = (a_pt, b_pt);
+        let (slo, shi) = (a.0.min(b.0), a.0.max(b.0));
+        let smp: Vec<P> = segs.iter().flat_map(|s| s.samples()).collect();
+        let rmax = smp.iter().map(|q| q.1).fold(0.0, f64::max);
+        let big = rmax + l + 1.0;
+        if shi - slo > tol && smp.iter().all(|q| q.0 > slo - tol && q.0 < shi + tol) {
+            let sg = if b.0 > a.0 { 1.0 } else { -1.0 };
+            for ext in [0.0, mg] {
+                let (b1, a1) = ((b.0 + sg * ext, b.1), (a.0 - sg * ext, a.1));
+                let mut all: Vec<Seg> = segs.clone();
+                if ext > 0.0 {
+                    all.push(Seg::line(b, b1, None));
+                }
+                all.push(Seg::line(b1, (b1.0, big), None));
+                all.push(Seg::line((b1.0, big), (a1.0, big), None));
+                all.push(Seg::line((a1.0, big), a1, None));
+                if ext > 0.0 {
+                    all.push(Seg::line(a1, a, None));
+                }
+                let poly: Vec<P> = all.iter().flat_map(|s| s.samples()).collect();
+                if area(&poly).abs() > 1e-9 && probes.iter().all(|(i, o)| inside(&poly, *i) && !inside(&poly, *o)) {
+                    *segs = all;
+                    return Ok(());
+                }
+            }
+        }
+    }
     Err("no closure of the profile puts the region on the faces' material side".into())
 }
 
@@ -1381,10 +1592,10 @@ fn cx_has_spline(segs: &[Seg]) -> bool {
 }
 
 /// The extent of the profile along the axis (the two ends of the axis line the sketch gets when it has none).
-fn smin_of(segs: &[Seg], circle: &Option<(P, f64, FaceId)>) -> f64 {
+fn smin_of(segs: &[Seg], circle: &Option<Whole>) -> f64 {
     let mut v = f64::INFINITY;
-    if let Some((c, r, _)) = circle {
-        v = v.min(c.0 - r);
+    if let Some(w) = circle {
+        v = v.min(w.extent().0);
     }
     for s in segs {
         for q in s.samples() {
@@ -1394,10 +1605,10 @@ fn smin_of(segs: &[Seg], circle: &Option<(P, f64, FaceId)>) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-fn smax_of(segs: &[Seg], circle: &Option<(P, f64, FaceId)>) -> f64 {
+fn smax_of(segs: &[Seg], circle: &Option<Whole>) -> f64 {
     let mut v = f64::NEG_INFINITY;
-    if let Some((c, r, _)) = circle {
-        v = v.max(c.0 + r);
+    if let Some(w) = circle {
+        v = v.max(w.extent().1);
     }
     for s in segs {
         for q in s.samples() {
@@ -1410,11 +1621,15 @@ fn smax_of(segs: &[Seg], circle: &Option<(P, f64, FaceId)>) -> f64 {
 }
 
 /// The profile of a revolve as loops of the sketch frame (lines, arcs and the one circle; splines are not handled).
-fn segs_to_loops(segs: &[Seg], circle: Option<&(P, f64, FaceId)>, sk_xy: &dyn Fn(P) -> P) -> Vec<crate::profile::Loop2> {
+fn segs_to_loops(segs: &[Seg], circle: Option<&Whole>, sk_xy: &dyn Fn(P) -> P) -> Vec<crate::profile::Loop2> {
     use crate::profile::{Loop2, Seg2};
     let mut out = vec![];
-    if let Some((c, r, _)) = circle {
-        out.push(Loop2 { segs: vec![(Seg2::Circle { c: sk_xy(*c), r: *r }, vec![])] });
+    if let Some(w) = circle {
+        let seg = match w.major {
+            None => Seg2::Circle { c: sk_xy(w.c), r: w.r },
+            Some(p) => Seg2::Ellipse { c: sk_xy(w.c), p: sk_xy(p), r: w.r },
+        };
+        out.push(Loop2 { segs: vec![(seg, vec![])] });
     }
     if !segs.is_empty() {
         let mut l = Loop2 { segs: vec![] };

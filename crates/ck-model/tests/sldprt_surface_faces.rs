@@ -50,3 +50,31 @@ fn apple_torus_faces_are_read_and_the_shells_close() {
     assert_eq!(imp.body.num_faces(), 488);
     assert!(!codes.contains(&"SHELL_OPEN"), "{codes:?}");
 }
+
+/// CTC 02 through our STEP export and back. Two of its faces are bands round a B-spline tube that is closed but not
+/// periodic (an extruded ellipse stored as one clamped patch), each one loop with a seam edge in the body. The export
+/// wrote each band as two bounds with no seam, the bounds' vertices away from the surface's seam, and the reader could
+/// not place them: the read-back volume was 1.9 % too large, two edges lay 239 mm off their faces, and the app's STEP
+/// import made a surface body of all 488 faces. The volume must survive within 1e-6 and the import must give a solid.
+#[test]
+fn ctc02_step_round_trip_keeps_the_volume_and_the_solid() {
+    let Some(b) = find("nist_ctc_02") else { return };
+    let imp = ck_sldprt::import_sldprt(&b).unwrap();
+    let v0 = ck_topo::mass::mass_props(&imp.body).volume;
+    let text = ck_io::step::write_step(&imp.body, "ctc02", &ck_io::step::StepOpts::default());
+    let r = ck_io::step::read_step(&text).unwrap();
+    assert!(r.parts.iter().all(|p| p.refused.is_empty() && p.error.is_none()));
+    assert_eq!(r.body.num_faces(), 488);
+    let v1 = ck_topo::mass::mass_props(&r.body).volume;
+    assert!((v1 - v0).abs() <= 1e-6 * v0, "volume {v0} -> {v1} (rel {:e})", (v1 - v0).abs() / v0);
+    let issues: Vec<_> = ck_check::validate(&r.body, 1e-6).into_iter().map(|i| i.code).collect();
+    assert!(!issues.contains(&"EDGE_OFF_SURFACE") && !issues.contains(&"FACE_REGION_UNDEFINED"), "{issues:?}");
+    for heal in [false, true] {
+        let ro = ck_model::features::import_step::read_parts("F1", &text, heal).unwrap();
+        let s = &ro.sorted;
+        assert!(s.surfaces.is_empty(), "heal {heal}: {} surface bodies", s.surfaces.len());
+        assert_eq!(s.solid.num_faces(), 488, "heal {heal}");
+        let v = ck_topo::mass::mass_props(&s.solid).volume;
+        assert!((v - v0).abs() <= 1e-6 * v0, "heal {heal}: volume {v0} -> {v}");
+    }
+}

@@ -26,8 +26,9 @@
 //!   patterns (so (-0,1,0) and (0,1,0) are distinct entities — that is the
 //!   only rule that reproduces the oracle's reuse pattern; both print
 //!   `0.`). CARTESIAN_POINTs and VECTORs are never shared.
-//! - seams (both coedges on one face) are never written; a loop is cut into
-//!   one EDGE_LOOP per run of non-seam coedges. Faces left with no boundary
+//! - seams (both coedges on one face) are not written; a loop is cut into
+//!   one EDGE_LOOP per run of non-seam coedges (except a ring on a closed,
+//!   non-periodic B-spline surface: see `face_pieces`). Faces left with no boundary
 //!   (full sphere / full torus) are split into two halves on one shared
 //!   surface entity (equator resp. meridians u=0 and u=π).
 //! - only planar faces get a FACE_OUTER_BOUND (the loop with the largest
@@ -759,8 +760,17 @@ fn split_chains(body: &Body, chains: Vec<Vec<EdgeId>>) -> Vec<Vec<EdgeId>> {
 /// twice in a planar loop is only dropped when the runs it leaves are closed
 /// (a hole bridged to the outer boundary would otherwise be cut into open
 /// chains no reader can close again, so those loops stay whole).
+///
+/// A B-spline surface is never periodic here (closed at most, first and last control row equal): dropping the seam of a
+/// ring on it (a band round a closed spline tube) leaves two bounds that a reader has to cut and join along the surface's
+/// seam itself, which it can only do if the bounds meet the seam where the surface's parameters end. Such a face keeps its
+/// seam, written twice in one loop (the conventional form for a closed surface). A cap closed at a pole (one bound once
+/// round) is written as before.
 fn face_pieces(body: &Body, f: FaceId) -> Vec<Vec<CoedgeId>> {
     let out = pieces_of(body, f, true);
+    if matches!(body.face(f).surface, Surface::BSpline(_)) && out.len() >= 2 {
+        return pieces_of(body, f, false);
+    }
     let planar = matches!(body.face(f).surface, Surface::Plane { .. });
     let closed = |run: &Vec<CoedgeId>| body.coedge_start(run[0]) == body.coedge_end(*run.last().unwrap());
     if planar && !out.iter().all(closed) {

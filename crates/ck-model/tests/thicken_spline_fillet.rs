@@ -57,7 +57,11 @@ fn base(shape_name: &str, t: f64, side: &str) -> String {
     format!(r#"{{"format":"ck-part","version":1,"features":[{},{{"type":"thicken","surface":"F2","thickness":{t},"side":"{side}","id":"F3"}}]}}"#, shape(shape_name))
 }
 
-const WALL_VOLUME: f64 = 13511.14;
+/// Volume of the untouched wall. Checked independently of `mass_props`: the profile's cap edges sampled as a polyline, offset by the
+/// thickness along the vertex normals, area between the two times the height, Richardson-extrapolated over 1024/512/256 points:
+/// 13513.63. The earlier constant (13511.14) came from a foot point on the extruded closed spline that was up to half a sample
+/// spacing off near the closing point; with that fixed the kernel gives 13513.51.
+const WALL_VOLUME: f64 = 13513.51;
 
 fn wall() -> ck_topo::body::Body {
     let (e, b) = run(&base("C", 4.0, "back"));

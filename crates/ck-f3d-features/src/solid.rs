@@ -599,7 +599,7 @@ fn find_faces(b: &mut Builder, refs: &[Reference]) -> Result<Vec<(String, Vec3)>
     if !b.builds {
         return Err("no earlier feature made a body".into());
     }
-    let part = json!({"format": "ck-part", "version": 1, "features": b.features});
+    let part = b.part_so_far();
     let body = crate::guard::regenerate_body(&part).ok_or("the history so far builds no body to find the face in")?;
     let mut out = Vec::new();
     for r in refs {
@@ -697,7 +697,7 @@ fn sliver_behind(b: &mut Builder, refs: &[Reference], signed: f64) -> Option<f64
     if signed.abs() <= PROBE {
         return None;
     }
-    let part = json!({"format": "ck-part", "version": 1, "features": b.features});
+    let part = b.part_so_far();
     let body = crate::guard::regenerate_body(&part)?;
     let inside = ck_ops::contain::Containment::new(&body, 1e-6);
     for r in refs {

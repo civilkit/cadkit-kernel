@@ -198,7 +198,21 @@ fn r10_on_the_vertical_edges_after_r5_builds_with_the_ball_sections() {
         assert_sound(&b.body, what);
         let want = 4.0 * PLATE * (if hub { hub_section(7.5, rad) } else { 0.0 } + if rim { rim_section(50.0, rad) } else { 0.0 });
         let got = volume(&b.body) - volume(&kept.body);
-        assert!((got - want).abs() < 2e-3 * want, "{what}: added {got}, rolling-ball sections give {want}");
+        // (the R10's round adds its ball sections below the plate top, and the R5 runs on over the corner fill it makes: that
+        // fill is the difference to the sections, and is the volume of the other order of the two rounds)
+        assert!(got > want * (1.0 - 2e-3), "{what}: added {got}, rolling-ball sections give {want}");
+        let swapped = build_doc(&doc(&[vertical(hub, rim, rad), r5(round5)]));
+        assert!(swapped.errors.is_empty(), "{what}, the other order: {:?}", swapped.errors);
+        // (R10: the round's end follows the R5 over the corner fill and the volumes agree. A small round (R3, R2 after R5 or
+        // R5 after R2) is cut off flush with the plate top where the R5 begins, as before (its tool does not assemble against
+        // the point the R5 meets the wall at): it builds, and the other order holds the few mm3 of R5 fill over the corner
+        // more (6.1 mm3 for the R3, 0.009% of the wheel).)
+        let gap = volume(&swapped.body) - volume(&b.body);
+        if rad >= 10.0 {
+            assert!(gap.abs() < 4e-4 * got, "{what}: {} against the other order {}", volume(&b.body), volume(&swapped.body));
+        } else {
+            assert!(gap > -4e-4 * got && gap < 10.0, "{what}: {} against the other order {}", volume(&b.body), volume(&swapped.body));
+        }
         // (nothing outside the rim: the round is thicker than the rim wall is)
         let (lo, hi) = b.body.bbox();
         assert!(hi.x.max(hi.z).max(-lo.x).max(-lo.z) < 55.0 + 1e-6, "{what}: material outside the rim: bbox {lo:?} {hi:?}");
@@ -271,4 +285,93 @@ fn r10_then_a_smaller_r5_builds_valid() {
         assert_sound(&b.body, &format!("r10 then r{rad}"));
         assert!(volume(&b.body) > volume(&r10.body) + 100.0, "R{rad}: the round added no material");
     }
+}
+
+// ---- the R5 runs on to the end of the cutout when the R10 comes after it
+
+/// Is the point inside the ideal wheel above the plate top (y > 5)? The R5's fill (between the plate-top plane, the ball and the
+/// rim wall, radius 45 to 50) over the first plate (x > 0, z < 0) and over the corner fill the R10 round adds next to the
+/// plate's side plane z = 0 (inside the strip from the plane to the round, outside the round's disc, centre (38.73, 10)).
+fn ideal_above_plate(x: f64, y: f64, z: f64) -> bool {
+    let rho = x.hypot(z);
+    if rho > 50.0 {
+        return true; // the rim wall
+    }
+    if rho < 45.0 || y < 5.0 {
+        return false;
+    }
+    let under_torus = y <= 10.0 - (25.0 - (rho - 45.0).powi(2)).sqrt();
+    let footprint = if z <= 0.0 { true } else { x >= 38.72983346207417 && (x - 38.72983346207417).hypot(z - 10.0) >= 10.0 };
+    under_torus && footprint
+}
+
+/// After the R5 and the R10 the R5 face runs on past the plate's end along the corner the R10 fills, to where the R10 round
+/// touches the rim wall (z = 12.5), as one face with the part over the plate, with no wall standing in the plane of the plate's
+/// side. Checked against the geometry at the plate end (a grid of points over the fill, compared with the ideal), the faces,
+/// and the volume against the R10's sections plus the R5's fill over the plate top and corners (a dense quadrature,
+/// `r5_fill_after_r10`). The old end stopped the round flush with the plate top and left the corner fill's R5 out:
+/// about 168 mm3 of the wheel's 71478 (0.24%), a sliver 5 mm wide at most along both ends of both plates.
+#[test]
+fn r5_then_r10_the_r5_runs_to_the_end_of_the_cutout() {
+    let base = base_volume();
+    let r10 = build_doc(&doc(&[vertical(true, true, 10.0)]));
+    let b = build_doc(&doc(&[r5(5.0), vertical(true, true, 10.0)]));
+    assert!(b.errors.is_empty(), "{:?}", b.errors);
+    assert_sound(&b.body, "r5 then r10");
+    // the faces: one torus face per R5 arc, reaching 12.5 past the plate's side plane; no planar wall left over the plate top
+    let body = &b.body;
+    let tori: Vec<_> = body.face_ids().filter(|&f| matches!(body.face(f).surface, ck_geom::surface::Surface::Torus { .. })).collect();
+    assert_eq!(tori.len(), 2, "one torus face per R5 arc: {:?}", tori.iter().map(|&f| body.face_id_str(f)).collect::<Vec<_>>());
+    for &f in &tori {
+        let (lo, hi) = body.bbox_of_faces(&[f]);
+        let name = body.face_id_str(f);
+        // (first arc: x 0..50, z -50..0 runs on to x -12.5 and z 12.5; the second the mirror image)
+        assert!((hi.z - 12.5).abs() < 0.05 && (lo.x + 12.5).abs() < 0.05 || (lo.z + 12.5).abs() < 0.05 && (hi.x - 12.5).abs() < 0.05, "{name}: the R5 face ends short: bbox {lo:?} {hi:?}");
+    }
+    for f in body.face_ids() {
+        let (lo, hi) = body.bbox_of_faces(&[f]);
+        let planar = matches!(body.face(f).surface, ck_geom::surface::Surface::Plane { .. });
+        assert!(!(planar && lo.y > 5.0 - 1e-6 && hi.y < 10.0 + 1e-6 && hi.y - lo.y > 1e-3), "{}: a wall standing over the plate top (bbox {lo:?} {hi:?})", body.face_id_str(f));
+    }
+    // the geometry at the plate end: points over the corner fill and the plate, y above the plate top
+    let cont = ck_ops::contain::Containment::new(body, 1e-7);
+    let (mut wrong, mut total, mut ideal_cells) = (0usize, 0usize, 0usize);
+    let h = 0.4;
+    let (mut x, mut z);
+    let mut i = 0;
+    while 44.0 + h * i as f64 <= 50.0 {
+        x = 44.0 + h * (i as f64 + 0.5);
+        let mut j = 0;
+        while -4.0 + h * (j as f64) <= 14.0 {
+            z = -4.0 + h * (j as f64 + 0.5);
+            let mut k = 0;
+            while 5.0 + h * (k as f64) <= 10.0 {
+                let y = 5.0 + h * (k as f64 + 0.5);
+                // (cells whose ideal state is within a cell of a boundary are skipped: the grid cannot tell them from rounding)
+                let near = [(-h, 0.0, 0.0), (h, 0.0, 0.0), (0.0, -h, 0.0), (0.0, h, 0.0), (0.0, 0.0, -h), (0.0, 0.0, h)].iter().any(|d| ideal_above_plate(x + d.0, y + d.1, z + d.2) != ideal_above_plate(x, y, z));
+                if !near {
+                    let ideal = ideal_above_plate(x, y, z);
+                    let got = matches!(cont.classify_point(ck_geom::Vec3::new(x, y, z), 1e-7), ck_ops::contain::Loc::In);
+                    total += 1;
+                    ideal_cells += ideal as usize;
+                    if ideal != got {
+                        wrong += 1;
+                    }
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(ideal_cells > 200, "the probe grid holds {ideal_cells} material cells");
+    assert!(wrong <= 2, "{wrong} of {total} probe points over the plate end are wrong ({ideal_cells} are material)");
+    // volume: the R10's round on the plain wheel plus the R5's fill, quadrature
+    let want = (volume(&r10.body) - base) + r5_fill_after_r10();
+    let got = volume(&b.body) - base;
+    assert!((got - want).abs() < 4e-4 * want, "added {got}, the R10 plus the R5's fill give {want}");
+    // and the order of the two rounds does not matter
+    let other = build_doc(&doc(&[vertical(true, true, 10.0), r5(5.0)]));
+    assert!(other.errors.is_empty(), "{:?}", other.errors);
+    assert!((volume(&b.body) - volume(&other.body)).abs() < 4e-4 * got, "R5 then R10 {} against R10 then R5 {}", volume(&b.body), volume(&other.body));
 }

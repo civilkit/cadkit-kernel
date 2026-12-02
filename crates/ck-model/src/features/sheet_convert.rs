@@ -24,6 +24,8 @@ struct Pf {
     ring: Vec<Vec3>,
     seg: Vec<EdgeId>,
     holes: Vec<Vec<Vec3>>,
+    /// The edge leaving each point of each hole.
+    hole_seg: Vec<Vec<EdgeId>>,
 }
 
 struct Cyl {
@@ -72,16 +74,18 @@ fn planar(body: &Body, f: FaceId) -> Option<Pf> {
     let outer = (0..rings.len()).max_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()))?;
     let d = n.dot(rings[outer].0[0]);
     let mut holes = vec![];
+    let mut hole_seg = vec![];
     let mut main = None;
     for (i, (p, s)) in rings.into_iter().enumerate() {
         if i == outer {
             main = Some((p, s));
         } else {
             holes.push(p);
+            hole_seg.push(s);
         }
     }
     let (ring, seg) = main?;
-    Some(Pf { id: f, n, d, ring, seg, holes })
+    Some(Pf { id: f, n, d, ring, seg, holes, hole_seg })
 }
 
 fn centroid(p: &[Vec3]) -> Vec3 {
@@ -157,13 +161,18 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
     }
     let plane_of: std::collections::HashMap<usize, usize> = planes.iter().enumerate().map(|(i, p)| (p.id.idx(), i)).collect();
     // bends: coaxial cylinder pairs t apart in radius
+    // A cylinder whose axis runs along the thickness (square to a panel face it meets) is a wall: a round hole, a slot end, a
+    // rounded corner of the outline. It is not a bend and has no partner.
+    let across = |x: FaceId, axis: Vec3| body.face_neighbors(x).into_iter().any(|nb| plane_of.get(&nb.idx()).is_some_and(|&pi| partner[pi].is_some() && planes[pi].n.cross(axis).len() < 1e-6));
     let cyls: Vec<Cyl> = faces
         .iter()
         .filter_map(|&x| match &body.face(x).surface {
             Surface::Cylinder { frame, r } => Some(Cyl { id: x, o: frame.o, axis: frame.z.normalize(), r: *r }),
             _ => None,
         })
+        .filter(|c| !across(c.id, c.axis))
         .collect();
+    let wall_cyl: std::collections::HashSet<usize> = faces.iter().filter(|&&x| matches!(body.face(x).surface, Surface::Cylinder { .. })).map(|x| x.idx()).filter(|i| !cyls.iter().any(|c| c.id.idx() == *i)).collect();
     let mut cpart: Vec<Option<usize>> = vec![None; cyls.len()];
     for i in 0..cyls.len() {
         for j in i + 1..cyls.len() {
@@ -240,22 +249,47 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
                 Some(ci) => children.push((ci, i, j - i + 1)),
                 None => {
                     wall_no += 1;
+                    // a rounded corner of the outline stays a true arc (`ra`: a run of samples of one arc)
+                    let round = others.iter().any(|x| wall_cyl.contains(&x.idx()));
                     for t_ in tags.iter_mut().take(j + 1).skip(i) {
-                        *t_ = format!("w{wall_no}");
+                        *t_ = if round { format!("ra{wall_no}") } else { format!("w{wall_no}") };
                     }
                 }
             }
             i = j + 1;
         }
-        // bends hanging on this panel
-        for (ci, first, count) in children {
+        // bends rooted on the edge of a window (a tab cut free inside a window and bent out of it): the hole rings are walked
+        // for bends as the outline is; their edges carry no tags (a window keeps no edge names)
+        let mut hole_children: Vec<(usize, usize, usize, usize)> = vec![]; // (bend cyl idx, hole, first point, count)
+        for (h, hs) in pf.hole_seg.iter().enumerate() {
+            let hn = hs.len();
+            let mut i = 0;
+            while i < hn {
+                let e = hs[i];
+                let mut j = i;
+                while j + 1 < hn && hs[j + 1] == e {
+                    j += 1;
+                }
+                let others: Vec<FaceId> = body.edge_faces(e).into_iter().filter(|x| *x != pf.id).collect();
+                if others.iter().any(|x| plane_of.get(&x.idx()).copied().is_some_and(|pi| partner[pi].is_some() && pi != item.p3.back)) {
+                    return Err(unsupported("two panels meet at a sharp corner (no bend radius between them)", "convert bodies whose panels are joined by cylindrical bends"));
+                }
+                if let Some(ci) = others.iter().find_map(|x| cyl_of.get(&x.idx()).copied()) {
+                    hole_children.push((ci, h, i, j - i + 1));
+                }
+                i = j + 1;
+            }
+        }
+        // bends hanging on this panel (on its outline, then on its windows)
+        let all: Vec<(usize, Option<usize>, usize, usize)> = children.into_iter().map(|(ci, first, count)| (ci, None, first, count)).chain(hole_children.into_iter().map(|(ci, h, first, count)| (ci, Some(h), first, count))).collect();
+        for (ci, hole, first, count) in all {
             let bend_cyl = ci.min(cpart[ci].unwrap_or(ci));
             let (cx, cy) = (cyls[ci].r, cyls[cpart[ci].unwrap_or(ci)].r);
             let already = seen_bend[bend_cyl];
             if already {
                 // the bend this panel hangs on: its side of the zone
                 if let Some((vc, vbi)) = item.via {
-                    if vc == bend_cyl {
+                    if vc == bend_cyl && hole.is_none() {
                         for t_ in tags.iter_mut().skip(first).take(count) {
                             *t_ = format!("z{vbi}b");
                         }
@@ -265,8 +299,12 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
             }
             seen_bend[bend_cyl] = true;
             let (inner, outer) = if cx < cy { (cx, cy) } else { (cy, cx) };
-            let a_pt = pf.ring[first];
-            let b_pt = pf.ring[(first + count) % n];
+            let ring = match hole {
+                Some(h) => &pf.holes[h],
+                None => &pf.ring,
+            };
+            let a_pt = ring[first];
+            let b_pt = ring[(first + count) % ring.len()];
             let axis = cyls[ci].axis;
             let a_dir = if (b_pt - a_pt).dot(axis) >= 0.0 { axis } else { -axis };
             // the child: the planar panel face next to this cylinder (the front side continues on this cylinder)
@@ -292,11 +330,21 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
             let dv = [fb[0] - fa[0], fb[1] - fa[1]];
             let dl = dv[0].hypot(dv[1]);
             let d = [dv[0] / dl, dv[1] / dl];
-            // away from the parent's polygon
-            let cen = (item.map)(centroid(&pf.ring));
+            // away from the parent's polygon (on a window's edge: into the window)
             let mut nu = [-d[1], d[0]];
-            if (cen[0] - fa[0]) * nu[0] + (cen[1] - fa[1]) * nu[1] > 0.0 {
-                nu = [-nu[0], -nu[1]];
+            match hole {
+                None => {
+                    let cen = (item.map)(centroid(&pf.ring));
+                    if (cen[0] - fa[0]) * nu[0] + (cen[1] - fa[1]) * nu[1] > 0.0 {
+                        nu = [-nu[0], -nu[1]];
+                    }
+                }
+                Some(_) => {
+                    let cen = (item.map)(centroid(ring));
+                    if (cen[0] - fa[0]) * nu[0] + (cen[1] - fa[1]) * nu[1] < 0.0 {
+                        nu = [-nu[0], -nu[1]];
+                    }
+                }
             }
             // the child's tangent line: its ring points on the cylinder face edge
             let cring = &child.ring;
@@ -341,8 +389,10 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
             });
             let _ = outer;
             first_radius.get_or_insert(inner);
-            for t_ in tags.iter_mut().skip(first).take(count) {
-                *t_ = format!("z{bi}a");
+            if hole.is_none() {
+                for t_ in tags.iter_mut().skip(first).take(count) {
+                    *t_ = format!("z{bi}a");
+                }
             }
             queue.push_back(Item { p3: Panel3 { front: cf, back: cb }, map: Box::new(map_child), index: cidx, via: Some((bend_cyl, bi)) });
         }

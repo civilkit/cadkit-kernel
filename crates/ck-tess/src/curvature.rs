@@ -47,6 +47,9 @@ pub const ANGLE: f64 = 0.3;
 pub const UV_DEPTH: u32 = 12;
 /// Maximum recursion depth of the normal-angle refinement (f3283: `depth >= 8` stops).
 pub const NORMAL_DEPTH: u32 = 8;
+/// Ellipses that would take more uniform segments than this are sampled adaptively (see [`curve_params`]).
+const ELLIPSE_UNIFORM_MAX: usize = 1000;
+
 /// Upper clamp on segments per curve (f3764: 100000).
 pub const MAX_SEGMENTS: f64 = 100000.0;
 
@@ -132,7 +135,23 @@ pub fn curve_params(curve: &Curve, t0: f64, t1: f64, tol: &Tol) -> Vec<f64> {
             let s_ang = tol.angle * min / maj;
             let s_chd = ((chord * 8.0) / (maj / (min * min))).sqrt() / maj;
             let step = nmin(s_chd, s_ang);
-            uniform_params(t0, t1, seg_count((t1 - t0).abs() / step))
+            let n = seg_count((t1 - t0).abs() / step);
+            // A nearly flat ellipse (a plane meeting a cylinder almost along a ruling: the spring line of a round on a
+            // face that leans a degree off the cylinder's axis) is sized by the curvature at the ends of its major axis,
+            // which the edge may never come near: 100 000 samples on a 13 mm edge, a face mesh of 470 000 triangles, half
+            // an hour in the blend guard. Past a thousand segments the edge is sampled by the chord and angle it really has
+            // (bisection, as a spline); ordinary ellipses keep the pinned uniform count.
+            if n > ELLIPSE_UNIFORM_MAX {
+                let mut out = vec![t0];
+                let k = 8;
+                for i in 0..k {
+                    let a0 = t0 + (t1 - t0) * i as f64 / k as f64;
+                    let a1 = if i + 1 == k { t1 } else { t0 + (t1 - t0) * (i + 1) as f64 / k as f64 };
+                    spline_refine(curve, a0, a1, tol, 0, &mut out);
+                }
+                return out;
+            }
+            uniform_params(t0, t1, n)
         }
         // GUESS: conic/sinusoid edges have no oracle samples; uniform in
         // arc length like the BSpline fallback.
@@ -411,6 +430,34 @@ pub fn periodic_cut(vals: &[f64], p: f64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A nearly flat ellipse (semi-axes 3 and 3 / cos(1 degree)'s excess: a round's spring line on a face a degree off its
+    /// axis, as a 13 mm edge near the end of the minor axis) is sampled by the chord and angle it has, not by the curvature
+    /// at the ends of its major axis: a few samples instead of 100 000, every chord within the tolerance. An ordinary
+    /// ellipse keeps the pinned uniform count.
+    #[test]
+    fn a_nearly_flat_ellipse_takes_the_samples_it_needs() {
+        use ck_geom::{Frame, Vec3};
+        let frame = Frame { o: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0), z: Vec3::new(0.0, 0.0, 1.0) };
+        let tol = Tol { chord: 0.1625, angle: 0.3 };
+        let (a, b) = (3.0 / (1f64.to_radians().sin()), 3.0);
+        let flat = Curve::Ellipse { frame, a, b };
+        // 13 mm along the major axis about the minor axis's end: x = a cos t, t near pi/2
+        let dt = 13.0 / a;
+        let (t0, t1) = (std::f64::consts::FRAC_PI_2 - dt / 2.0, std::f64::consts::FRAC_PI_2 + dt / 2.0);
+        let ps = curve_params(&flat, t0, t1, &tol);
+        assert!(ps.len() >= 2 && ps.len() < 100, "{} samples", ps.len());
+        for w in ps.windows(2) {
+            let (p, q, m) = (flat.eval(w[0]), flat.eval(w[1]), flat.eval(0.5 * (w[0] + w[1])));
+            assert!(point_line_dist(m, p, q) <= tol.chord);
+        }
+        // an ordinary ellipse: the uniform count of the original
+        let round = Curve::Ellipse { frame, a: 10.0, b: 6.0 };
+        let n = curve_params(&round, 0.0, 1.0, &tol).len();
+        let step = nmin(((tol.chord * 8.0) / (10.0 / 36.0)).sqrt() / 10.0, tol.angle * 6.0 / 10.0);
+        assert_eq!(n, seg_count(1.0 / step) + 1);
+    }
+
     use super::*;
     use std::f64::consts::TAU;
 

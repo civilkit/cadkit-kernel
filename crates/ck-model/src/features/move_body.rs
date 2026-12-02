@@ -14,8 +14,9 @@
 //!   `{body: "<name>"}` selects every lump with that body name (none: `missingReference {name, nearest}`),
 //!   `{face: "<face id>"}` (or the bare string) selects the lump holding that face,
 //!   `{feature: "<feature id>"}` (or a bare id that is not a face name) selects every
-//!   lump holding a face made by that feature (`F17.*`, instance and patterned copies
-//!   `F17.*@...` too; several entries add up, none found: `missingReference`),
+//!   lump holding a face made by that feature (`F17.*`, and the copies it made itself:
+//!   `...@F17.k`; a copy another feature made of its faces, `F17.*@F20.1`, belongs to
+//!   that feature; several entries add up, none found: `missingReference`),
 //!   `{surface: "<feature id>"}` a surface body. Missing or empty: every lump of the
 //!   solid body.
 //! * Motion: rotation first (about `rotate.axis` through `rotate.origin`, `angle` in
@@ -173,18 +174,20 @@ fn entries(raw: &Json) -> Vec<&Json> {
     vec![]
 }
 
-/// The feature that made a face name (`"F17.S.e1~1@F4.2"` -> `F17`): the id up to
-/// the first `.` (face ids always carry one; a bare feature id does not).
+/// The feature that made a face name: the feature of its outermost (last) instance level when it is a copy
+/// (`"F17.S.e1~1@F4.2"` -> `F4`), else the id up to the first `.` (`"F17.S.e1"` -> `F17`).
 fn owner_of(name: &str) -> &str {
-    name.split('.').next().unwrap_or(name)
+    let last = name.rsplit_once('@').map_or(name, |(_, l)| l);
+    last.split('.').next().unwrap_or(last)
 }
 
-/// Does this face belong to feature `fid`? Its own name's feature, any absorbed
-/// alias's, or an instance level (`@F17.1` = a pattern / insert copy of `F17`).
+/// Does this face belong to feature `fid`? The face (its own name or an absorbed alias) was made by `fid`, or is
+/// in a copy `fid` made (`@F17.1`: a pattern, moveBody copy or insert by `F17`). A copy that a later feature made of
+/// `fid`'s faces (`F17.*@F20.1`) belongs to that later feature, not to `fid`: otherwise copying the seed again picks
+/// up the earlier copies and the count doubles at every step.
 fn face_has_feature(b: &Body, f: FaceId, fid: &str) -> bool {
     let face = b.face(f);
-    let own = |n: &str| owner_of(n) == fid || n.split(|c| c == '.' || c == '@').any(|seg| seg == fid);
-    own(&face.name.id()) || face.absorbed.iter().any(|a| own(a))
+    owner_of(&face.name.id()) == fid || face.absorbed.iter().any(|a| owner_of(a) == fid)
 }
 
 /// Faces of the solid body made by `fid` (direct names and instance copies).
@@ -206,7 +209,7 @@ pub(super) fn select(br: &Brep, f: &Feature) -> Result<(Vec<FaceId>, Vec<usize>)
         if let Some(name) = r.get_str("body") {
             // `{body: "<name>"}`: every lump with that body name
             let b = br.body.as_ref();
-            let lumps = super::bodies::lumps_named(b, name)?;
+            let lumps = super::bodies::lumps_named_or_absorbed(b, &br.absorbed, name)?;
             let b = b.ok_or_else(missing)?;
             for l in lumps {
                 solid_faces.extend(ck_topo::mass::lump_faces(b, l));

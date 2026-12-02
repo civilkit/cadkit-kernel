@@ -118,6 +118,7 @@ There are 57 request types. "Tag" says what the request needs: **tag** means a r
 | `importStep` | sets tag | Read the solids of a STEP file (text) into a body. |
 | `importSat` | sets tag | Read an ACIS SAT file (text) into a body. |
 | `importSldprt` | sets tag | Read a SolidWorks part file (base64) into a body. |
+| `sldprtPreview` | none | The PNG thumbnail and the stored display mesh of a SolidWorks part file (base64), without reading its geometry: a preview in milliseconds. |
 | `importSkp` | sets tag | Read a SketchUp file (base64) into a surface body of planar faces. Needs a module built with the `skp` feature. |
 | `importF3d` | sets tag | Read a Fusion 360 `.f3d` / `.f3z` file, or one `.smb` body blob (base64): the valid solids as the body, every other ASM body as a surface body, with a plain-English report. |
 | `meshToSolid` | sets tag | Turn a triangle mesh (positions, optional indices) into a valid solid: planar faces merged, cylinders, cones and spheres refit. |

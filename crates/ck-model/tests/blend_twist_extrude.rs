@@ -292,6 +292,10 @@ fn corners_are_mitres_for_two_edges_and_rings() {
     }
 }
 
+/// Checks structure only (`ck_topo::check`), not `ck_check::validate`: the r 1 round of one end edge at a twist of 60 and of
+/// 90 degrees still fails `validate` with an edge about 7.2e-4 mm off the twisted (screw) face. The fillet feature keeps it
+/// with a `resultSuspect` warning: it refuses a blend only for edges (or vertices) off by more than
+/// `ck_ops::blend::guard::WELD_OFF` = 1e-2 mm.
 fn check_ok(twist: f64, r: f64, cap: &str, only: Option<usize>) {
     let (e, b) = blended(twist, "fillet", r, cap, only);
     assert!(e.is_empty(), "fillet r={r} twist={twist} on {cap}: {e:?}");

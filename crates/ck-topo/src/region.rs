@@ -27,6 +27,11 @@ pub fn winding_number(b: &Body, faces: &[FaceId], q: Vec3) -> f64 {
 
 /// [`winding_number`] and the quadrature resolution it stopped at (1 to 16).
 pub fn winding_number_res(b: &Body, faces: &[FaceId], q: Vec3) -> (f64, usize) {
+    winding_number_upto(b, faces, q, 16)
+}
+
+/// [`winding_number_res`] refining no further than resolution `max_res`.
+fn winding_number_upto(b: &Body, faces: &[FaceId], q: Vec3, max_res: usize) -> (f64, usize) {
     let at = |res: usize| -> f64 {
         faces
             .iter()
@@ -49,7 +54,7 @@ pub fn winding_number_res(b: &Body, faces: &[FaceId], q: Vec3) -> (f64, usize) {
     let mut res = 2;
     // each doubling costs four times the last (0.3 s at 16 on a 16 m tube in wasm): stop when the work budget runs out.
     // The estimate is then unreliable; callers that act on it check `ck_core::budget::expired()` afterwards.
-    while res <= 16 && !ck_core::budget::expired() {
+    while res <= max_res && !ck_core::budget::expired() {
         let w = at(res);
         if (w - prev).abs() < 1e-3 {
             return (w, res);
@@ -324,18 +329,6 @@ fn nearest_feature_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<(f64, f64)>
     Some((d, (q - p).dot(n)))
 }
 
-/// Is `q` inside the closed shell made of `faces`? The side of the nearest boundary feature
-/// decides (exact for a closed shell when the nearest feature is the true nearest, whatever
-/// the distance, and cheap); a point practically on the shell falls back to the winding number.
-fn inside_shell(b: &Body, faces: &[FaceId], q: Vec3) -> bool {
-    if let Some((d, side)) = nearest_feature_in(b, faces, q) {
-        if d > 1e-4 {
-            return side < 0.0;
-        }
-    }
-    winding_number(b, faces, q) > 0.5
-}
-
 /// Connected face components (faces linked through shared edges).
 pub fn components(b: &Body) -> Vec<Vec<FaceId>> {
     let mut seen = vec![false; b.faces.len()];
@@ -385,7 +378,155 @@ fn shell_volume(b: &Body, faces: &[FaceId]) -> f64 {
 }
 
 pub fn rebuild_lumps(b: &mut Body) {
+    rebuild_lumps_impl(b, Membership::None)
+}
+
+/// [`rebuild_lumps`] for a body whose lumps are already right (a session's bodies, written out whole): a void shell stays
+/// with the outer shell of its own lump when that shell contains it, and only a void with no such host (or one in no
+/// lump) goes to the smallest positive shell that contains it. Several bodies side by side can overlap, and a damaged
+/// one (a positive volume that does not match its faces) can contain another body's void by its winding number: the
+/// plain rule then hands the void to the wrong body, and both bodies' volumes change.
+pub fn rebuild_lumps_keeping_voids(b: &mut Body) {
+    rebuild_lumps_impl(b, Membership::Own)
+}
+
+/// [`rebuild_lumps`] for a body copied face by face from lumps that were already right: `lump_key[f]` names the lump
+/// face `f` came from. A void shell whose source lump has exactly one outer shell here goes back to it without a
+/// containment test (the copy did not change either shell); any other void is placed as [`rebuild_lumps`] places it.
+pub fn rebuild_lumps_with_membership(b: &mut Body, lump_key: &[Option<usize>]) {
+    rebuild_lumps_impl(b, Membership::Given(lump_key))
+}
+
+enum Membership<'a> {
+    /// search every void's host
+    None,
+    /// prefer the outer shell of the void's own lump in `b`, when it contains the void
+    Own,
+    /// the source lump of each face; trusted when it names a single outer shell
+    Given(&'a [Option<usize>]),
+}
+
+/// Distance beyond which the nearest-feature side of a point is trusted outright.
+const SIDE_CUTOFF: f64 = 1e-4;
+
+/// Points of a closed shell to judge its side of another shell by, after its first vertex: a point inside each face,
+/// the edge midpoints, then the other vertices (at most 16 of each). Two disjoint shells do not cross, so every one of
+/// them lies on the same side; the farther a point is from the other shell, the safer its side.
+fn shell_probes(b: &Body, faces: &[FaceId]) -> Vec<Vec3> {
+    const N: usize = 16;
+    let mut out = vec![];
+    for &f in faces.iter().take(N) {
+        let Some(poly) = face_uv_loops(b, f).into_iter().next().filter(|l| l.len() >= 3) else { continue };
+        let m = poly.iter().fold(Vec2::new(0.0, 0.0), |a, &p| Vec2::new(a.x + p.x, a.y + p.y));
+        let uv = Vec2::new(m.x / poly.len() as f64, m.y / poly.len() as f64);
+        if in_face(b, f, uv) {
+            out.push(b.face(f).surface.eval(uv.x, uv.y));
+        }
+    }
+    let mut edges: Vec<EdgeId> = faces.iter().flat_map(|&f| b.face_edges(f)).collect();
+    edges.sort();
+    edges.dedup();
+    let mut verts = vec![];
+    for &e in &edges {
+        let ed = b.edge(e);
+        if out.len() < 2 * N {
+            out.push(ed.curve.eval(0.5 * (ed.t0 + ed.t1)));
+        }
+        verts.extend([ed.v0, ed.v1]);
+    }
+    verts.sort();
+    verts.dedup();
+    out.extend(verts.into_iter().take(N).map(|v| b.vertex(v).p));
+    out
+}
+
+/// Box of a closed shell that certainly holds it: its boundary box (padded for the sampled edges) when every face is
+/// ruled (a plane, cylinder, cone or extrusion, which lies inside the hull of its boundary, a cone's apex counted in),
+/// else none.
+fn sure_box(b: &Body, faces: &[FaceId]) -> Option<(Vec3, Vec3)> {
+    use ck_geom::surface::Surface;
+    let ruled = faces
+        .iter()
+        .all(|&f| matches!(b.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Extrusion { .. }));
+    if !ruled {
+        return None;
+    }
+    let (mut lo, mut hi) = b.bbox_of_faces(faces);
+    // a cone face that closes at its apex need not carry a vertex there (an imported pointed cone): the apex, which the
+    // face may reach, joins the box
+    for &f in faces {
+        if let Surface::Cone { frame, r, semi_angle } = &b.face(f).surface {
+            let t = semi_angle.tan();
+            if t.abs() < 1e-9 {
+                continue;
+            }
+            let apex = frame.o - frame.z * (r / t);
+            if !apex.x.is_finite() {
+                return None;
+            }
+            lo = Vec3::new(lo.x.min(apex.x), lo.y.min(apex.y), lo.z.min(apex.z));
+            hi = Vec3::new(hi.x.max(apex.x), hi.y.max(apex.y), hi.z.max(apex.z));
+        }
+    }
+    let pad = 1e-3 * (hi - lo).len() + 1e-6;
+    (lo.x.is_finite() && hi.x.is_finite()).then(|| (lo - Vec3::new(pad, pad, pad), hi + Vec3::new(pad, pad, pad)))
+}
+
+fn in_box(p: Vec3, (lo, hi): (Vec3, Vec3)) -> bool {
+    p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z
+}
+
+/// Is the void shell `void` (first vertex `first`) inside the closed shell `host`? A point outside the host's sure box is
+/// outside. Otherwise the void's points are tried in turn (`first`, then [`shell_probes`], built once per void in
+/// `probes`) until one lies clearly (beyond [`SIDE_CUTOFF`]) off the host, whose nearest-feature side then decides; a
+/// void whose points all lie within the cutoff (a cavity a hair under the skin) is judged by its farthest point's side,
+/// and the winding number (at a capped resolution: on the surface it never converges) only when that point touches.
+fn void_inside(b: &Body, host: &[FaceId], host_box: Option<(Vec3, Vec3)>, void: &[FaceId], first: Vec3, probes: &mut Option<Vec<Vec3>>) -> bool {
+    if host_box.is_some_and(|bx| !in_box(first, bx)) {
+        return false;
+    }
+    let mut best: Option<(f64, f64, Vec3)> = None;
+    let mut judge = |q: Vec3| -> Option<bool> {
+        let (d, side) = nearest_feature_in(b, host, q)?;
+        if d > SIDE_CUTOFF {
+            return Some(side < 0.0);
+        }
+        if best.is_none_or(|(bd, _, _)| d > bd) {
+            best = Some((d, side, q));
+        }
+        None
+    };
+    if let Some(r) = judge(first) {
+        return r;
+    }
+    for &q in probes.get_or_insert_with(|| shell_probes(b, void)).iter() {
+        if let Some(r) = judge(q) {
+            return r;
+        }
+    }
+    match best {
+        Some((d, side, _)) if d > 1e-7 => side < 0.0,
+        Some((_, _, q)) => winding_number_upto(b, host, q, 4).0 > 0.5,
+        None => winding_number_upto(b, host, first, 4).0 > 0.5,
+    }
+}
+
+fn rebuild_lumps_impl(b: &mut Body, keep: Membership) {
     let comps = components(b);
+    // each component's lump before the rebuild: the lump of its first face's shell, when that is alive (`Own`), or the
+    // source lump the caller gives (`Given`)
+    let old_lump: Vec<Option<usize>> = comps
+        .iter()
+        .map(|c| match keep {
+            Membership::None => None,
+            Membership::Own => {
+                let s = b.face(c[0]).shell;
+                (s.idx() < b.shells.len() && b.shell(s).alive).then(|| b.shell(s).lump).filter(|l| l.idx() < b.lumps.len() && b.lump(*l).alive).map(|l| l.idx())
+            }
+            Membership::Given(k) => k.get(c[0].idx()).copied().flatten(),
+        })
+        .collect();
+    let trust = matches!(keep, Membership::Given(_));
     for s in &mut b.shells {
         s.alive = false;
         s.faces.clear();
@@ -411,16 +552,25 @@ pub fn rebuild_lumps(b: &mut Body) {
             lump_of_shell.push((s, l, vols[i], i));
         }
     }
+    let mut boxes: Vec<Option<Option<(Vec3, Vec3)>>> = vec![None; comps.len()];
     for (i, c) in comps.iter().enumerate() {
         if vols[i] >= 0.0 {
             continue;
         }
-        let probe = b.vertex(b.coedge_start(b.lp(b.face(c[0]).loops[0]).coedges[0])).p;
-        let host = lump_of_shell
-            .iter()
-            .filter(|(_, _, _, j)| inside_shell(b, &comps[*j], probe))
-            .min_by(|a, b2| a.2.total_cmp(&b2.2))
-            .map(|x| x.1);
+        let first = b.vertex(b.coedge_start(b.lp(b.face(c[0]).loops[0]).coedges[0])).p;
+        let mut probes = None;
+        let mut inside = |b: &Body, j: usize| {
+            let bx = *boxes[j].get_or_insert_with(|| sure_box(b, &comps[j]));
+            void_inside(b, &comps[j], bx, c, first, &mut probes)
+        };
+        let own = old_lump[i].and_then(|ol| {
+            let same: Vec<&(ShellId, LumpId, f64, usize)> = lump_of_shell.iter().filter(|(_, _, _, j)| old_lump[*j] == Some(ol)).collect();
+            if trust && same.len() == 1 {
+                return Some(same[0].1);
+            }
+            same.into_iter().filter(|(_, _, _, j)| inside(b, *j)).min_by(|a, b2| a.2.total_cmp(&b2.2)).map(|x| x.1)
+        });
+        let host = own.or_else(|| lump_of_shell.iter().filter(|(_, _, _, j)| inside(b, *j)).min_by(|a, b2| a.2.total_cmp(&b2.2)).map(|x| x.1));
         let l = host.unwrap_or_else(|| b.add_lump());
         let s = b.add_shell(l);
         for &f in c {
@@ -550,5 +700,151 @@ mod tests {
         rebuild_lumps(&mut b);
         assert_eq!(b.num_lumps(), 2);
         assert_eq!(b.lump_index(b.face_lump(FaceId(7))), 1);
+    }
+
+    /// Two bodies written out together: a block with a cubic void, and a small block overlapping the void. The plain
+    /// rule gives the void to the smallest positive shell around it (the small block); the session's own lumps keep it in
+    /// the big block, so neither body's volume changes.
+    #[test]
+    fn a_void_stays_in_its_own_body_when_another_body_overlaps_it() {
+        let cube = |a: f64, s: f64| {
+            let fr = Frame { o: Vec3::new(0.0, 0.0, a), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+            let p = Profile::new(fr, vec![ProfileRegion { outer: rect(["e0", "e1", "e2", "e3"], a, a, a + s, a + s), holes: vec![] }]);
+            extrude("F1", &p, ExtrudeOpts::blind(s)).unwrap()
+        };
+        let mut block = cube(0.0, 10.0);
+        let mut void = cube(4.0, 2.0);
+        for f in void.face_ids().collect::<Vec<_>>() {
+            crate::orient::flip_face(&mut void, f);
+        }
+        block.append(&void);
+        rebuild_lumps(&mut block);
+        assert_eq!(block.num_lumps(), 1);
+        let lump_volumes = |b: &Body| -> Vec<f64> { b.lump_ids().map(|l| signed_volume(b, &crate::mass::lump_faces(b, l)).abs()).collect() };
+        let v_block = lump_volumes(&block)[0];
+        assert!((v_block - 992.0).abs() < 1e-6, "{v_block}");
+        let mut two = block.clone();
+        two.append(&cube(3.5, 3.0));
+        let mut plain = two.clone();
+        rebuild_lumps(&mut plain);
+        let mut kept = two.clone();
+        rebuild_lumps_keeping_voids(&mut kept);
+        let (vp, vk) = (lump_volumes(&plain), lump_volumes(&kept));
+        // the plain rule moves the void into the small block (so the test exercises the case)
+        assert!(vp.iter().any(|v| (v - 1000.0).abs() < 1e-6), "{vp:?}");
+        assert_eq!(vk.len(), 2);
+        assert!(vk.iter().any(|v| (v - 992.0).abs() < 1e-6) && vk.iter().any(|v| (v - 27.0).abs() < 1e-6), "{vk:?}");
+    }
+
+    /// A block (x 0..40, y 0..20, z 0..10) with a sealed cavity of `size` at `at`, built as the two bodies' faces (the
+    /// cavity's faces flipped) in one shell; the lumps are not built yet.
+    fn block_with_cavity(at: Vec3, size: Vec3) -> Body {
+        let cuboid = |o: Vec3, s: Vec3| {
+            let fr = Frame { o: Vec3::new(0.0, 0.0, o.z), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+            let p = Profile::new(fr, vec![ProfileRegion { outer: rect(["e0", "e1", "e2", "e3"], o.x, o.y, o.x + s.x, o.y + s.y), holes: vec![] }]);
+            extrude("F1", &p, ExtrudeOpts::blind(s.z)).unwrap()
+        };
+        let mut block = cuboid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0));
+        let mut void = cuboid(at, size);
+        for f in void.face_ids().collect::<Vec<_>>() {
+            crate::orient::flip_face(&mut void, f);
+        }
+        block.append(&void);
+        block
+    }
+
+    fn lump_volumes(b: &Body) -> Vec<f64> {
+        b.lump_ids().map(|l| signed_volume(b, &crate::mass::lump_faces(b, l))).collect()
+    }
+
+    /// A cavity sealed by walls 2e-5 thick (every vertex of it a hair under the skin, closer than the cut-off of the
+    /// nearest-feature test) stays in its block: a point inside one of its faces is far enough off the skin to decide,
+    /// without the winding number, which never converges on the surface.
+    #[test]
+    fn a_cavity_a_hair_under_the_skin_stays_in_its_block_and_is_placed_fast() {
+        let t = 2e-5;
+        for (at, size, inner) in [
+            // thin top and bottom walls: the side faces' interior points decide
+            (Vec3::new(10.0, 5.0, t), Vec3::new(20.0, 10.0, 10.0 - 2.0 * t), 20.0 * 10.0 * (10.0 - 2.0 * t)),
+            // thin walls on every side: no point of the cavity is beyond the cut-off from the skin
+            (Vec3::new(t, t, t), Vec3::new(40.0 - 2.0 * t, 20.0 - 2.0 * t, 10.0 - 2.0 * t), (40.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - 2.0 * t)),
+            // an ordinary cavity
+            (Vec3::new(10.0, 5.0, 2.0), Vec3::new(20.0, 10.0, 6.0), 1200.0),
+        ] {
+            let mut b = block_with_cavity(at, size);
+            let clock = std::time::Instant::now();
+            rebuild_lumps(&mut b);
+            let dt = clock.elapsed().as_secs_f64();
+            assert_eq!(b.num_lumps(), 1, "{size:?}");
+            let v = lump_volumes(&b)[0];
+            assert!((v - (8000.0 - inner)).abs() < 1e-6 * 8000.0, "{size:?}: {v}");
+            assert!(dt < 0.5, "{size:?}: {dt} s");
+            let mut kept = b.clone();
+            rebuild_lumps_keeping_voids(&mut kept);
+            assert_eq!(lump_volumes(&kept), lump_volumes(&b));
+        }
+    }
+
+    /// A body copied from lumps that were right keeps its void with its own block even where the plain rule would hand
+    /// it to a smaller body that overlaps it, and a void whose source lump has no outer shell is still placed.
+    #[test]
+    fn given_membership_keeps_a_void_with_its_own_lump() {
+        let mut two = block_with_cavity(Vec3::new(10.0, 5.0, 2.0), Vec3::new(20.0, 10.0, 6.0));
+        let n_block = two.num_faces();
+        let fr = Frame { o: Vec3::new(0.0, 0.0, 1.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let p = Profile::new(fr, vec![ProfileRegion { outer: rect(["e0", "e1", "e2", "e3"], 8.0, 3.0, 32.0, 17.0), holes: vec![] }]);
+        two.append(&extrude("F2", &p, ExtrudeOpts::blind(8.0)).unwrap());
+        let mut plain = two.clone();
+        rebuild_lumps(&mut plain);
+        assert!(lump_volumes(&plain).iter().any(|v| (v - (24.0 * 14.0 * 8.0 - 1200.0)).abs() < 1e-6), "{:?}", lump_volumes(&plain));
+        let key: Vec<Option<usize>> = (0..two.faces.len()).map(|i| Some(usize::from(i >= n_block))).collect();
+        let mut given = two.clone();
+        rebuild_lumps_with_membership(&mut given, &key);
+        let v = lump_volumes(&given);
+        assert!(v.len() == 2 && (v[0] - 6800.0).abs() < 1e-6 && (v[1] - 2688.0).abs() < 1e-6, "{v:?}");
+        // the void's source lump has no outer shell here: it goes to the smallest shell around it, as before
+        let key: Vec<Option<usize>> = (0..two.faces.len()).map(|i| Some(if i < 6 { 0 } else if i < n_block { 2 } else { 1 })).collect();
+        let mut odd = two.clone();
+        rebuild_lumps_with_membership(&mut odd, &key);
+        assert_eq!(lump_volumes(&odd), lump_volumes(&plain));
+    }
+
+    /// An imported pointed cone whose side face closes at the apex without a vertex there (its one loop is the base
+    /// circle): the face's boundary box is the base disc's, flat, yet the face reaches the apex. The sure box must hold
+    /// the apex, or a void up in the cone (whose first point lies above the base) is rejected from its host unseen.
+    #[test]
+    fn sure_box_of_a_cone_face_without_an_apex_vertex_holds_the_apex() {
+        use ck_geom::surface::Surface;
+        use crate::body::FaceName;
+        // base circle radius 10 in the plane y = 0, apex at y = 30 (the frame's z points down the axis, as a revolve
+        // about +y makes it)
+        let fr = Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Z, z: -Vec3::Y };
+        let mut b = Body::new();
+        let l = b.add_lump();
+        let sh = b.add_shell(l);
+        let v = b.add_vertex(Vec3::new(10.0, 0.0, 0.0));
+        let circle = b.add_edge(Curve::Circle { frame: fr, r: 10.0 }, 0.0, std::f64::consts::TAU, v, v);
+        let base = b.add_face(sh, Surface::Plane { frame: fr }, true, FaceName::cap("F", 0, None));
+        let lb = b.add_loop(base);
+        b.add_coedge(lb, circle, false, None);
+        let side = b.add_face(sh, Surface::Cone { frame: fr, r: 10.0, semi_angle: (10.0f64 / 30.0).atan() }, true, FaceName::side("F", "s"));
+        let ls = b.add_loop(side);
+        b.add_coedge(ls, circle, true, None);
+        let faces = vec![base, side];
+        let bx = sure_box(&b, &faces).expect("a ruled shell has a sure box");
+        for p in [Vec3::new(0.0, 29.0, 0.0), Vec3::new(0.0, 30.0, 0.0), Vec3::new(1.0, 20.0, -1.0)] {
+            assert!(in_box(p, bx), "{p:?} outside the sure box {bx:?}");
+        }
+        // a cylinder face keeps its plain boundary box
+        let mut c = Body::new();
+        let l = c.add_lump();
+        let sh = c.add_shell(l);
+        let v = c.add_vertex(Vec3::new(10.0, 0.0, 0.0));
+        let e = c.add_edge(Curve::Circle { frame: fr, r: 10.0 }, 0.0, std::f64::consts::TAU, v, v);
+        let f = c.add_face(sh, Surface::Cylinder { frame: fr, r: 10.0 }, true, FaceName::side("F", "c"));
+        let lp = c.add_loop(f);
+        c.add_coedge(lp, e, false, None);
+        let (lo, hi) = sure_box(&c, &[f]).unwrap();
+        assert!(hi.y - lo.y < 1.0, "{lo:?} {hi:?}");
     }
 }

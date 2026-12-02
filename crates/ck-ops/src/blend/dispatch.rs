@@ -17,6 +17,8 @@ pub enum BlendPath {
     SplineRim,
     /// `freeform::procedural_to_bspline`: a procedural face re-expressed as a B-spline, then the whole dispatch again.
     ProceduralRetry,
+    /// `junction.rs`: a concave round along one face (a boss) across the faces of a rib that runs into it.
+    Junction,
     /// `concave_vertex.rs`: three equal fillets at a concave vertex with a free-form edge.
     ConcaveVertex,
     /// `freeform.rs`: the general rolling-ball path (a boolean with a tool).
@@ -37,6 +39,7 @@ impl BlendPath {
             BlendPath::Inplace => "inplace",
             BlendPath::SplineRim => "spline_rim",
             BlendPath::ProceduralRetry => "procedural_retry",
+            BlendPath::Junction => "junction",
             BlendPath::ConcaveVertex => "concave_vertex",
             BlendPath::Freeform => "freeform",
             BlendPath::Analytic => "analytic",
@@ -75,6 +78,9 @@ impl PathTrace {
 }
 
 thread_local! {
+    /// Host-clock mark of the outermost `blend_edges` call in progress, and how long the last one took (ms; 0 without a clock).
+    static STARTED: RefCell<Option<f64>> = const { RefCell::new(None) };
+    static LAST_MS: RefCell<f64> = const { RefCell::new(0.0) };
     static DEPTH: RefCell<u32> = const { RefCell::new(0) };
     static CUR: RefCell<PathTrace> = RefCell::new(PathTrace::default());
     static LOG: RefCell<Vec<PathTrace>> = const { RefCell::new(Vec::new()) };
@@ -90,6 +96,7 @@ pub(super) fn begin() -> Scope {
         let mut d = d.borrow_mut();
         if *d == 0 {
             CUR.with(|c| *c.borrow_mut() = PathTrace::default());
+            STARTED.with(|s| *s.borrow_mut() = ck_core::budget::mark());
         }
         *d += 1;
     });
@@ -104,6 +111,8 @@ impl Drop for Scope {
             *d == 0
         });
         if outer {
+            let started = STARTED.with(|s| s.borrow_mut().take());
+            LAST_MS.with(|l| *l.borrow_mut() = ck_core::budget::since(started));
             let t = CUR.with(|c| std::mem::take(&mut *c.borrow_mut()));
             if super::diag::on() {
                 eprintln!("blend path: {}", t.summary());
@@ -117,6 +126,11 @@ impl Drop for Scope {
             });
         }
     }
+}
+
+/// Is the call being recorded the outermost one (the procedural retry nests another inside it)?
+pub(super) fn outermost() -> bool {
+    DEPTH.with(|d| *d.borrow() <= 1)
 }
 
 /// `path` declined the selection because `reason` did not hold.
@@ -139,6 +153,18 @@ pub(super) fn chosen(path: BlendPath) {
 /// The outcome of the call: refused or built.
 pub(super) fn finish(ok: bool) {
     CUR.with(|c| c.borrow_mut().refused = !ok);
+}
+
+/// Wall time in ms of the last outermost `blend_edges` call on this thread (0 where the host installed no clock). A caller
+/// that is about to repeat a refused blend at other sizes (the largest-radius search) reads it: when one build took seconds,
+/// the repeats would take as long each, so the refusal is returned at once instead.
+pub fn last_blend_ms() -> f64 {
+    LAST_MS.with(|l| *l.borrow())
+}
+
+/// Forget the recorded time (call before the build whose time [`last_blend_ms`] should report).
+pub fn reset_last_blend_ms() {
+    LAST_MS.with(|l| *l.borrow_mut() = 0.0);
 }
 
 /// Forget the log (call before the operation whose paths are of interest).

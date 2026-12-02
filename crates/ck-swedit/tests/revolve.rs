@@ -70,6 +70,26 @@ fn run(src: &str) -> Res {
     run_with(src, &[])
 }
 
+/// As [`run`], with the tag of some faces replaced: `retag` gives the feature id for a face (its surface, the id of
+/// the feature that made it), or `None` to keep that id.
+fn run_retagged(src: &str, retag: &dyn Fn(&ck_geom::surface::Surface, i64) -> Option<i64>) -> Res {
+    let fs = feats(src);
+    let (body, errs) = rebuild::rebuild(&fs).unwrap();
+    assert!(errs.is_empty(), "original regen errors {errs:?}");
+    let body = body.expect("body");
+    let mut tags = vec![vec![]; body.faces.len()];
+    for fid in body.face_ids() {
+        if let Ok(t) = body.face(fid).name.feature[1..].parse::<i64>() {
+            tags[fid.idx()] = vec![(retag(&body.face(fid).surface, t).unwrap_or(t), 0)];
+        }
+    }
+    let sw = sw_features(&fs);
+    let t = Tagged { body: &body, tags, features: &sw, unit_mm: 1.0, start: None };
+    let out = rebuild_history(&t);
+    let types = out.features.iter().map(|f| f.get_str("type").unwrap().to_string()).collect();
+    Res { out, types }
+}
+
 fn assert_exact(r: &Res) {
     let o = &r.out;
     let steps: Vec<String> = o.steps.iter().map(|s| format!("{} {:?} {}", s.name, s.status, s.note)).collect();
@@ -243,4 +263,57 @@ fn revolve_faces_split_by_a_later_cut() {
     let rev = r.out.steps.iter().find(|s| s.name == "Revolve2").expect("revolve step");
     assert_eq!(rev.status, Status::Rebuilt, "{}", rev.note);
     assert!(rev.note.contains("pieces on"), "{}", rev.note);
+}
+
+/// A tube r 8 to 20 (y 0..50) about y.
+const BAR: &str = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"p1","x":8,"y":0},{"id":"p2","x":20,"y":0},{"id":"p3","x":20,"y":50},{"id":"p4","x":8,"y":50},{"id":"a1","x":0,"y":0},{"id":"a2","x":0,"y":50}],
+"entities":[{"id":"e1","type":"line","p1":"p1","p2":"p2"},{"id":"e2","type":"line","p1":"p2","p2":"p3"},{"id":"e3","type":"line","p1":"p3","p2":"p4"},{"id":"e4","type":"line","p1":"p4","p2":"p1"},{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}],"constraints":[]},
+{"type":"revolve","id":"F2","op":"add","sketch":"F1","axis":"ax","angle":360}"#;
+
+/// A groove turned into the tube's rim from outside, its sketch running along the rim on both sides of the groove out
+/// to the bar's ends: SolidWorks gives the rim on either side to the cut, so the chain of the cut's faces ends on the
+/// rim and the boss has no outer face of its own. The profile closes outside the body, not through the axis.
+#[test]
+fn revolve_cut_closed_outside_the_rim() {
+    let src = format!(
+        r#"[{BAR},
+        {{"type":"sketch","id":"F3","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"q1","x":20,"y":0}},{{"id":"q2","x":20,"y":10}},{{"id":"q3","x":16,"y":20}},{{"id":"q4","x":16,"y":30}},{{"id":"q5","x":20,"y":40}},{{"id":"q6","x":20,"y":50}},{{"id":"q7","x":26,"y":50}},{{"id":"q8","x":26,"y":0}},{{"id":"a1","x":0,"y":0}},{{"id":"a2","x":0,"y":50}}],
+        "entities":[{{"id":"e1","type":"line","p1":"q1","p2":"q2"}},{{"id":"e2","type":"line","p1":"q2","p2":"q3"}},{{"id":"e3","type":"line","p1":"q3","p2":"q4"}},{{"id":"e4","type":"line","p1":"q4","p2":"q5"}},{{"id":"e5","type":"line","p1":"q5","p2":"q6"}},{{"id":"e6","type":"line","p1":"q6","p2":"q7"}},{{"id":"e7","type":"line","p1":"q7","p2":"q8"}},{{"id":"e8","type":"line","p1":"q8","p2":"q1"}},{{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}}],"constraints":[]}},
+        {{"type":"revolve","id":"F4","op":"cut","sketch":"F3","axis":"ax","angle":360}}]"#
+    );
+    // (the bar's cylinder, what is left of it beside the groove, carries the cut's tag)
+    let r = run_retagged(&src, &|sf, _| matches!(sf, ck_geom::surface::Surface::Cylinder { r, .. } if (*r - 20.0).abs() < 1e-9).then_some(4));
+    assert_exact(&r);
+    assert_eq!(r.types.iter().filter(|t| *t == "revolve").count(), 2, "{:?}", r.types);
+}
+
+/// The rounds of both outer end edges of the tube, turned in one cut: two chains that do not join (one arc each), each
+/// closed outside the body as a region of its own.
+#[test]
+fn revolve_cut_in_two_pieces() {
+    let src = format!(
+        r#"[{BAR},
+        {{"type":"sketch","id":"F3","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"b1","x":17,"y":0}},{{"id":"b2","x":20,"y":0}},{{"id":"b3","x":20,"y":3}},{{"id":"bc","x":17,"y":3}},{{"id":"t1","x":17,"y":50}},{{"id":"t2","x":20,"y":50}},{{"id":"t3","x":20,"y":47}},{{"id":"tc","x":17,"y":47}},{{"id":"a1","x":0,"y":0}},{{"id":"a2","x":0,"y":50}}],
+        "entities":[{{"id":"e1","type":"line","p1":"b1","p2":"b2"}},{{"id":"e2","type":"line","p1":"b2","p2":"b3"}},{{"id":"e3","type":"arc","c":"bc","p1":"b1","p2":"b3"}},
+        {{"id":"e4","type":"line","p1":"t1","p2":"t2"}},{{"id":"e5","type":"line","p1":"t2","p2":"t3"}},{{"id":"e6","type":"arc","c":"tc","p1":"t3","p2":"t1"}},{{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}}],"constraints":[]}},
+        {{"type":"revolve","id":"F4","op":"cut","sketch":"F3","axis":"ax","angle":360}}]"#
+    );
+    let r = run(&src);
+    let o = &r.out;
+    let steps: Vec<String> = o.steps.iter().map(|s| format!("{} {:?} {}", s.name, s.status, s.note)).collect();
+    assert!(o.fallback.is_none(), "fallback: {:?}\nsteps: {steps:#?}\nfeatures: {}", o.fallback, ck_json::to_string(&Json::Arr(o.features.clone())));
+    assert!(o.verify.as_ref().unwrap().close, "{steps:#?}");
+    assert_eq!(r.types.iter().filter(|t| *t == "revolve").count(), 2, "{:?}", r.types);
+}
+
+/// A ring of elliptic section: one face without edges on a surface of revolution whose profile is the whole ellipse.
+#[test]
+fn revolve_ring_of_elliptic_section() {
+    let src = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"c","x":25,"y":0},{"id":"m","x":25,"y":9},{"id":"a1","x":0,"y":-10},{"id":"a2","x":0,"y":10}],
+    "entities":[{"id":"e1","type":"ellipse","c":"c","p":"m","r":5},{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}],"constraints":[]},
+    {"type":"revolve","id":"F2","op":"add","sketch":"F1","axis":"ax","angle":360}]"#;
+    let r = run(src);
+    assert_exact(&r);
+    let feats = ck_json::to_string(&Json::Arr(r.out.features.clone()));
+    assert!(feats.contains("ellipse"), "{feats}");
 }

@@ -107,7 +107,7 @@ fn picks(b: &mut Builder, refs: &[Reference]) -> Result<(Vec<Value>, Vec<([f64; 
     if !b.builds {
         return Err("no earlier feature made a body".into());
     }
-    let part = json!({"format": "ck-part", "version": 1, "features": b.features});
+    let part = b.part_so_far();
     let body = guard::regenerate_body(&part).ok_or("the history so far builds no body to find the edges in")?;
     let file = file_edges(refs)?;
     let mut taken = std::collections::BTreeSet::new();
@@ -127,7 +127,7 @@ pub(crate) fn pick_rotated(
     dir: [f64; 3],
     count: u32,
 ) -> Result<Vec<Value>, String> {
-    let part = json!({"format": "ck-part", "version": 1, "features": b.features});
+    let part = b.part_so_far();
     let body = guard::regenerate_body(&part).ok_or("the history so far builds no body to find the edges in")?;
     let step = std::f64::consts::TAU / f64::from(count);
     let mut taken = std::collections::BTreeSet::new();

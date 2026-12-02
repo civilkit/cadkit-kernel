@@ -163,6 +163,27 @@ fn dtheta(p: &Xf, p0: &Xf, d: Vec3) -> f64 {
     d.dot(e.cross(re)).atan2(e.dot(re))
 }
 
+/// Angle of the driving component `drv` about its coupling axis, continuous over turns: [`dtheta`] is wrapped to `(-π, π]`, so
+/// the turn count comes from the hinge that drives `drv` (its drive value is not wrapped; the target of that hinge is taken to
+/// hold still about the axis). Without such a hinge the wrapped angle stands.
+fn driver_angle(mates: &[MateRec], drv: usize, pd: &Xf, cr: &Creation) -> f64 {
+    let w = dtheta(pd, &cr.pt0, cr.ax_t.1);
+    for h in mates {
+        if h.kind != K::Hinge || h.mover != drv {
+            continue;
+        }
+        let Some(he) = h.ext.as_deref() else { continue };
+        let (Some(d), Some(hc)) = (he.drive, he.creation) else { continue };
+        let s = hc.ax_t.1.dot(cr.ax_t.1);
+        if s.abs() < 0.99 {
+            continue;
+        }
+        let hint = sgn(s) * d;
+        return w + std::f64::consts::TAU * ((hint - w) / std::f64::consts::TAU).round();
+    }
+    w
+}
+
 /// Displacement of the point `o` along `d` caused by `p ∘ p0⁻¹`.
 fn dz(p: &Xf, p0: &Xf, o: Vec3, d: Vec3) -> f64 {
     let dd = p.compose(&inv(p0));
@@ -613,6 +634,7 @@ fn exec_connector_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Re
         target: conn_t.id.clone(),
         distance,
         flip: *flip,
+        range: (None, None),
         ext: Some(Box::new(ext)),
     };
     // validate records
@@ -776,7 +798,7 @@ pub fn exec_ext(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
             ext.creation = Some(Creation { pm0: br.asm.components[mover].place, pt0: br.asm.components[tc].place, ax_m: axis(gm), ax_t: axis(gt) });
         }
     }
-    let m = MateRec { id: f.id.clone(), kind: *kind, mover, moving, target, distance, flip: *flip, ext: Some(Box::new(ext)) };
+    let m = MateRec { id: f.id.clone(), kind: *kind, mover, moving, target, distance, flip: *flip, range: (None, None), ext: Some(Box::new(ext)) };
     // validate the geometry before keeping it
     recs_ext(&br.asm, body, &m)?;
     // snapshot for a clean rollback on conflict
@@ -863,7 +885,10 @@ pub fn apply_posts(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
             K::Gear | K::RackPinion | K::Screw => couple(br, &m)?,
             K::Limits => limit(br, &m)?,
             K::Hinge | K::Slot => drive_post(br, &m)?,
-            K::Revolute | K::Slider => connector_limit(br, &m)?,
+            K::Revolute | K::Slider => {
+                let moved = connector_drive(br, &m)?;
+                connector_limit(br, &m)? || moved
+            }
             _ => false,
         };
     }
@@ -873,6 +898,9 @@ pub fn apply_posts(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
 /// Current drive value of a hinge (rotation in radians) or slot (slide in mm), measured from the creation pose relative to the
 /// target component; `None` for other mates (or one without a creation pose).
 pub fn drive_value(br: &Brep, m: &MateRec) -> Option<f64> {
+    if matches!(m.kind, K::Revolute | K::Slider) {
+        return conn_value(&br.asm, m);
+    }
     let e = m.ext.as_deref()?;
     let cr = e.creation?;
     let (pm, pt) = (br.asm.components[m.mover].place, br.asm.components[e.tc].place);
@@ -885,6 +913,44 @@ pub fn drive_value(br: &Brep, m: &MateRec) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+/// Current value of a connector `revolute` (radians, signed, target frame x to mover frame x about the target z) or `slider` (mm
+/// along the target z), measured from the connector frames themselves.
+fn conn_value(asm: &super::mate::Assembly, m: &MateRec) -> Option<f64> {
+    let e = m.ext.as_deref()?;
+    let ft = target_conn_frame(asm, m, e)?;
+    let fm = conn_world_frame(asm, e.conn_m.as_ref()?);
+    match m.kind {
+        K::Revolute => Some(ft.z.dot(ft.x.cross(fm.x)).atan2(ft.x.dot(fm.x))),
+        K::Slider => Some(ft.z.dot(fm.o - ft.o)),
+        _ => None,
+    }
+}
+
+/// Motion drive of a connector `revolute` / `slider`: the mover is turned about (slid along) the target connector's z until its value
+/// is the drive (the zero is the connector frames aligned).
+fn connector_drive(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
+    let e = m.ext.as_deref().unwrap();
+    let Some(want) = e.drive else { return Ok(false) };
+    let (Some(cur), Some(ft)) = (conn_value(&br.asm, m), target_conn_frame(&br.asm, m, e)) else { return Ok(false) };
+    let step = match m.kind {
+        K::Revolute => {
+            let d = wrap_pi(want - cur);
+            if d.abs() < 1e-10 {
+                return Ok(false);
+            }
+            axis_rot(ft.o, ft.z, d)
+        }
+        _ => {
+            if (want - cur).abs() < 1e-9 {
+                return Ok(false);
+            }
+            Xf::translation(ft.z.scale(want - cur))
+        }
+    };
+    move_comp(br, m.mover, &step);
+    Ok(true)
 }
 
 /// Motion drive of a hinge (turn about its axis) or a slot (slide along it): the mover is placed completely, riding on its target
@@ -946,7 +1012,7 @@ fn couple(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
                     target_f = phi;
                 }
             } else {
-                target_f = k * dtheta(&pd, &cr.pt0, cr.ax_t.1);
+                target_f = k * driver_angle(&br.asm.mates, drv, &pd, &cr);
             }
             let cur = dtheta(&br.asm.components[fol].place, &cr.pm0, cr.ax_m.1);
             let diff = wrap_pi(target_f - cur);
@@ -974,7 +1040,7 @@ fn couple(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
                 }
                 phi
             } else {
-                dtheta(&pd, &cr.pt0, cr.ax_t.1)
+                driver_angle(&br.asm.mates, drv, &pd, &cr)
             };
             let want = k * theta;
             let cur = dz(&br.asm.components[fol].place, &cr.pm0, cr.ax_m.0, u);
@@ -1169,7 +1235,7 @@ fn residual(asm: &super::mate::Assembly, b: &Body, m: &MateRec, tm: &Tm, dm: &Xf
                 K::Gear => {
                     let ds = sgn(cr.ax_t.1.dot(cr.ax_m.1));
                     let k = if m.flip { 1.0 } else { -1.0 } * ds / e.ratio;
-                    out.push((dtheta(&pf, &cr.pm0, cr.ax_m.1) - k * dtheta(&pd, &cr.pt0, cr.ax_t.1)) * l);
+                    out.push(wrap_pi(dtheta(&pf, &cr.pm0, cr.ax_m.1) - k * driver_angle(&asm.mates, drv, &pd, &cr)) * l);
                     if let (Some(phi), false) = (e.angle, e.swapped) {
                         out.push(wrap_pi(dtheta(&pd, &cr.pt0, cr.ax_t.1) - phi) * l);
                     }
@@ -1177,7 +1243,7 @@ fn residual(asm: &super::mate::Assembly, b: &Body, m: &MateRec, tm: &Tm, dm: &Xf
                 K::RackPinion => {
                     let u = geo_dir_body(b, &m.moving, e).unwrap_or(Vec3::new(1.0, 0.0, 0.0));
                     let k = if m.flip { -1.0 } else { 1.0 } * e.radius;
-                    out.push(dz(&pf, &cr.pm0, cr.ax_m.0, u) - k * dtheta(&pd, &cr.pt0, cr.ax_t.1));
+                    out.push(dz(&pf, &cr.pm0, cr.ax_m.0, u) - k * driver_angle(&asm.mates, drv, &pd, &cr));
                     if let Some(phi) = e.angle {
                         out.push(wrap_pi(dtheta(&pd, &cr.pt0, cr.ax_t.1) - phi) * l);
                     }
@@ -1536,10 +1602,131 @@ pub struct LimitHit {
     pub of_angle: bool,
 }
 
+/// `couple`: a relation between two existing drivers, `{leader, follower, ratio, offset}`. It places nothing itself; motion studies
+/// (`solvePoses`, `sweepDriver`) set the follower to `ratio` x leader + `offset` whenever the leader is driven.
+pub fn exec_couple(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    let name = |key: &str| f.raw.get(key).and_then(Json::as_str).map(str::to_string);
+    let (Some(leader), Some(follower)) = (name("leader"), name("follower")) else {
+        return Err(FeatureError::new(regen::codes::MISSING_REFERENCE).with("detail", Json::Str("couple: give leader and follower (mate ids)".into())));
+    };
+    for id in [&leader, &follower] {
+        let Some(m) = br.asm.mates.iter().find(|m| m.id == *id) else {
+            return Err(FeatureError::new(regen::codes::MISSING_REFERENCE).with("detail", Json::Str(format!("couple: no mate {id}"))));
+        };
+        if super::motion::driver_kind(m.kind).is_none() {
+            return Err(gerr(&format!("couple: mate {id} is not a driver")));
+        }
+    }
+    if leader == follower {
+        return Err(gerr("couple: a mate cannot follow itself"));
+    }
+    let ratio = state.num(f, "ratio", 1.0)?;
+    let offset = state.num(f, "offset", 0.0)?;
+    if !ratio.is_finite() || !offset.is_finite() {
+        return Err(FeatureError::new(regen::codes::INVALID_VALUE));
+    }
+    if br.asm.couples.iter().any(|c| c.follower == follower) {
+        return Err(gerr(&format!("couple: {follower} already follows another mate")));
+    }
+    // a cycle: walking from the leader up through the mates it follows reaches the follower
+    let mut at = leader.clone();
+    for _ in 0..=br.asm.couples.len() {
+        if at == follower {
+            return Err(gerr("couple: leader and follower form a cycle"));
+        }
+        match br.asm.couples.iter().find(|c| c.follower == at) {
+            Some(c) => at = c.leader.clone(),
+            None => break,
+        }
+    }
+    br.asm.couples.push(super::mate::CoupleRec { id: f.id.clone(), leader, follower, ratio, offset });
+    Ok(())
+}
+
+/// Range of a driver's value, in the driver's own unit (degrees for a hinge, mm for a slot or a driven distance); `None` when the
+/// mate has no range.
+pub fn drive_range(m: &MateRec) -> Option<(Option<f64>, Option<f64>)> {
+    let r = match m.kind {
+        K::Hinge | K::Slot | K::Revolute | K::Slider => m.ext.as_deref().map(|e| (e.min, e.max))?,
+        K::Distance => m.range,
+        _ => return None,
+    };
+    (r.0.is_some() || r.1.is_some()).then_some(r)
+}
+
+/// The bound a drive value is beyond, as a [`LimitHit`] (tolerance 1e-6 in the driver's unit).
+pub fn range_hit(m: &MateRec, v: f64) -> Option<LimitHit> {
+    let (lo, hi) = drive_range(m)?;
+    let of_angle = matches!(m.kind, K::Hinge | K::Revolute);
+    match (lo, hi) {
+        (Some(l), _) if v < l - 1e-6 => Some(LimitHit { mate: m.id.clone(), bound: "min", value: l, of_angle }),
+        (_, Some(h)) if v > h + 1e-6 => Some(LimitHit { mate: m.id.clone(), bound: "max", value: h, of_angle }),
+        _ => None,
+    }
+}
+
+/// A rack and pinion driven from the slide side: `slide` is a slot or distance mate whose mover is the rack of a `rackPinion`,
+/// asked to take the value `v` (mm). Returns the hinge that drives the pinion and the angle (degrees) it must take so that the
+/// pinion, the rack and the slide agree (the rack then moves by what the slide asks, from where it is now). `None` when `slide`
+/// is not a slide of a rack, or the pinion has no hinge of its own.
+pub fn pinion_drive_for_slide(br: &Brep, slide: usize, v: f64) -> Option<(usize, f64)> {
+    let sm = br.asm.mates.get(slide)?;
+    let b = br.body.as_ref()?;
+    let rp = br.asm.mates.iter().find(|m| m.kind == K::RackPinion && m.mover == sm.mover && m.ext.as_deref().is_some_and(|e| !e.swapped && e.angle.is_none()))?;
+    let e = rp.ext.as_deref()?;
+    let cr = e.creation?;
+    let u = geo_dir(br, &rp.moving, e)?;
+    let delta = match sm.kind {
+        K::Slot => {
+            let se = sm.ext.as_deref()?;
+            let sc = se.creation?;
+            let (pt, pt0) = (br.asm.components[se.tc].place, sc.pt0);
+            let us = pt.compose(&inv(&pt0)).vec(sc.ax_m.1.cross(sc.ax_t.1)).try_normalize()?;
+            let s = us.dot(u);
+            if s.abs() < 1e-9 {
+                return None;
+            }
+            (v - drive_value(br, sm)?) / s
+        }
+        K::Distance => {
+            let (_, n, _, _) = measure(b, sm, &Ext { of_angle: false, ..Ext::default() })?;
+            let (G::Plane { o: p, .. }, G::Plane { o: q, .. }) = (geo(b, &sm.moving)?, geo(b, &sm.target)?) else { return None };
+            let c = n.dot(u);
+            if c.abs() < 1e-9 {
+                return None;
+            }
+            (v - n.dot(p - q)) / c
+        }
+        _ => return None,
+    };
+    let k = if rp.flip { -1.0 } else { 1.0 } * e.radius;
+    let dz_now = dz(&br.asm.components[rp.mover].place, &cr.pm0, cr.ax_m.0, u);
+    let theta = (dz_now + delta) / k;
+    let h = br.asm.mates.iter().position(|h| {
+        h.kind == K::Hinge && h.mover == rp.ext.as_deref().map_or(usize::MAX, |e| e.tc) && h.ext.as_deref().is_some_and(|he| he.creation.is_some_and(|hc| hc.ax_t.1.dot(cr.ax_t.1).abs() > 0.99))
+    })?;
+    let hc = br.asm.mates[h].ext.as_deref()?.creation?;
+    // the hinge turns its component by `drive`; the coupling reads the turn `theta` (relative to the rackPinion's creation pose),
+    // which differs from the hinge's by what the pinion had turned when the two were created, so measure that now
+    let now = driver_angle(&br.asm.mates, rp.ext.as_deref()?.tc, &br.asm.components[rp.ext.as_deref()?.tc].place, &cr);
+    let hnow = match br.asm.mates[h].ext.as_deref()?.drive {
+        Some(d) => d,
+        None => drive_value(br, &br.asm.mates[h])?,
+    };
+    let s = sgn(hc.ax_t.1.dot(cr.ax_t.1));
+    let off = now - s * hnow;
+    Some((h, (s * (theta - off)).to_degrees()))
+}
+
 /// The first `limits` mate the current pose violates (by more than 1e-6).
 pub fn limit_violation(br: &Brep) -> Option<LimitHit> {
     let b = br.body.as_ref()?;
     for m in &br.asm.mates {
+        if let Some(v) = drive_value(br, m).map(|v| if matches!(m.kind, K::Hinge | K::Revolute) { v.to_degrees() } else { v }).or((m.kind == K::Distance).then_some(m.distance)) {
+            if let Some(h) = range_hit(m, v) {
+                return Some(h);
+            }
+        }
         let (K::Limits, Some(e)) = (m.kind, m.ext.as_deref()) else { continue };
         let Some((v, ..)) = measure(b, m, e) else { continue };
         let (lo, hi) = if e.of_angle { (e.min.map(f64::to_radians), e.max.map(f64::to_radians)) } else { (e.min, e.max) };

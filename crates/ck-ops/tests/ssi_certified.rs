@@ -127,11 +127,14 @@ fn villarceau_circles() {
     let th = (1.0f64 / 3.0).asin();
     let pl = Surface::Plane { frame: fr(Vec3::ZERO, Vec3::new(0.0, -th.sin(), th.cos()), Vec3::X) };
     let res = intersect(&pl, &tor, Some(bx(6.0)), 1e-6);
-    let cs = fitted(&res);
-    assert_eq!(cs.len(), 2);
-    for (_, closed, len) in cs {
-        assert!(closed);
-        assert!((len - TAU * 3.0).abs() < 2e-3 * TAU * 3.0, "length {len}");
+    // The bitangent plane is recognised: both curves are exact circles of the major radius
+    // (not marched splines).
+    assert_eq!(res.curves().len(), 2);
+    for c in res.curves() {
+        let SsCurve::Exact(ck_geom::curve::Curve::Circle { r, .. }) = c else { panic!("expected an exact circle: {c:?}") };
+        assert!((r - 3.0).abs() < 1e-9, "radius {r}");
+        let (t0, t1) = c.curve().range();
+        assert!(((t1 - t0) - TAU).abs() < 1e-9, "not a full circle");
     }
     check_on_both(&pl, &tor, &res, 1e-6);
 }

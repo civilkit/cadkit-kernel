@@ -139,6 +139,13 @@ pub fn since(mark: Option<f64>) -> f64 {
     }
 }
 
+/// Ms left before the nearest running limit (regen or feature) passes; `None` when no limit is running (no clock, or
+/// no limit set). Never negative.
+pub fn remaining_ms() -> Option<f64> {
+    let t = now()?;
+    [REGEN.with(|c| c.get()), FEATURE.with(|c| c.get())].into_iter().flatten().map(|(deadline, _, _)| (deadline - t).max(0.0)).reduce(f64::min)
+}
+
 /// Which limit ran out (the regen's wins), with its limit and the time spent since its start, in ms:
 /// `(which, limit, elapsed)`.
 pub fn report() -> Option<(Which, f64, f64)> {
@@ -151,6 +158,97 @@ pub fn report() -> Option<(Which, f64, f64)> {
     };
     let (_, start, limit) = cell(which).0.with(|c| c.get())?;
     Some((which, limit, (now().unwrap_or(start) - start).max(0.0)))
+}
+
+/// One progress post of a long regen (docs/regen-progress.md): `index` of `total` features are done (features
+/// resumed from a cache or suppressed count as done), `reused` came from the cache, and `id`/`name`/`type_name` are
+/// the feature about to run (the last one in the final post, where `index == total`). `elapsed_ms` is the time since
+/// the regen started (0 without a clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Progress<'a> {
+    pub index: usize,
+    pub total: usize,
+    pub reused: usize,
+    pub id: &'a str,
+    pub name: &'a str,
+    pub type_name: &'a str,
+    pub elapsed_ms: f64,
+    pub phase: &'a str,
+}
+
+/// The host's progress hook; the returned `bool` is reserved for "stop" and ignored for now.
+pub type ProgressHook = fn(&Progress) -> bool;
+
+/// Least time between two progress posts (ms), apart from the forced first and last ones.
+pub const PROGRESS_EVERY_MS: f64 = 250.0;
+
+thread_local! {
+    static PROGRESS: Cell<Option<ProgressHook>> = const { Cell::new(None) };
+    /// How many [`ProgressRun`]s are live on this thread: only the outermost (depth 0 at its start) reports.
+    static PROGRESS_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Install (or with `None` remove) the progress hook. Native hosts install none, so they never pay for it.
+pub fn set_progress(f: Option<ProgressHook>) {
+    PROGRESS.with(|c| c.set(f));
+}
+
+/// The progress reporter of one regen run. Created at the top of the run and dropped at its end; a run started
+/// while another is live on the thread (a nested regen of an inserted part or a mate) stays quiet.
+///
+/// Posts are throttled by the kernel clock to one per [`PROGRESS_EVERY_MS`]; the first feature, the last feature and
+/// the final post (`index == total`) always go out. Without a hook it does nothing; without a clock only the forced
+/// posts go out.
+pub struct ProgressRun {
+    hook: Option<ProgressHook>,
+    total: usize,
+    reused: usize,
+    start: Option<f64>,
+    last: Option<f64>,
+    posted: bool,
+}
+
+impl ProgressRun {
+    pub fn start(total: usize, reused: usize) -> ProgressRun {
+        let depth = PROGRESS_DEPTH.with(|d| d.replace(d.get() + 1));
+        let hook = if depth == 0 { PROGRESS.with(|c| c.get()) } else { None };
+        let start = if hook.is_some() { now() } else { None };
+        ProgressRun { hook, total, reused, start, last: start, posted: false }
+    }
+
+    /// Feature `index` (in the whole program) is about to run; `last` marks the last feature of the run.
+    pub fn feature(&mut self, index: usize, id: &str, name: &str, type_name: &str, last: bool) {
+        let Some(hook) = self.hook else { return };
+        let t = now();
+        let due = !self.posted || last || matches!((t, self.last), (Some(t), Some(l)) if t - l >= PROGRESS_EVERY_MS);
+        if due {
+            self.post(hook, t, index, id, name, type_name);
+        }
+    }
+
+    /// The run is over: the final post, `index == total` (`id`/`name`/`type_name`: the last feature, or empty).
+    pub fn finish(&mut self, id: &str, name: &str, type_name: &str) {
+        let Some(hook) = self.hook else { return };
+        self.post(hook, now(), self.total, id, name, type_name);
+    }
+
+    fn post(&mut self, hook: ProgressHook, t: Option<f64>, index: usize, id: &str, name: &str, type_name: &str) {
+        self.posted = true;
+        if t.is_some() {
+            self.last = t;
+        }
+        let elapsed_ms = match (self.start, t) {
+            (Some(a), Some(b)) => (b - a).max(0.0),
+            _ => 0.0,
+        };
+        let _stop = hook(&Progress { index, total: self.total, reused: self.reused, id, name, type_name, elapsed_ms, phase: "regen" });
+    }
+}
+
+impl Drop for ProgressRun {
+    fn drop(&mut self) {
+        PROGRESS_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +293,101 @@ mod tests {
         }
         assert!(expired());
         CLOCK.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn remaining_is_the_nearest_limit() {
+        set_clock(fake);
+        T.with(|t| t.set(0.0));
+        assert_eq!(remaining_ms(), None);
+        let _r = Scope::start(Which::Regen, Some(1000.0));
+        assert_eq!(remaining_ms(), Some(1000.0));
+        let _f = Scope::start(Which::Feature, Some(300.0));
+        T.with(|t| t.set(100.0));
+        assert_eq!(remaining_ms(), Some(200.0));
+        T.with(|t| t.set(5000.0));
+        assert_eq!(remaining_ms(), Some(0.0));
+        CLOCK.with(|c| c.set(None));
+    }
+
+    thread_local! { static POSTS: std::cell::RefCell<Vec<(usize, usize, usize, String, f64)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    fn record(p: &Progress) -> bool {
+        POSTS.with(|v| v.borrow_mut().push((p.index, p.total, p.reused, p.id.to_string(), p.elapsed_ms)));
+        false
+    }
+    fn posts() -> Vec<(usize, usize, usize, String, f64)> {
+        POSTS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
+
+    /// Features at 100 ms each, resumed at 2 of 10: the first feature, every 250 ms after the last post, the last
+    /// feature and the final `index == total` post.
+    #[test]
+    fn progress_is_throttled_by_the_clock_and_forces_first_and_last() {
+        set_clock(fake);
+        set_progress(Some(record));
+        T.with(|t| t.set(1000.0));
+        {
+            let mut run = ProgressRun::start(10, 2);
+            for i in 2..10 {
+                run.feature(i, &format!("F{i}"), "", "x", i == 9);
+                T.with(|t| t.set(t.get() + 100.0));
+            }
+            run.finish("F9", "", "x");
+        }
+        let got: Vec<(usize, f64)> = posts().iter().map(|p| (p.0, p.4)).collect();
+        // posts at t=0 (first), 300 (>=250 since 0), 600, 700 (last feature), 800 (final)
+        assert_eq!(got, vec![(2, 0.0), (5, 300.0), (8, 600.0), (9, 700.0), (10, 800.0)]);
+        set_progress(None);
+        CLOCK.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn progress_reports_from_the_outermost_run_only() {
+        set_clock(fake);
+        set_progress(Some(record));
+        T.with(|t| t.set(0.0));
+        {
+            let mut outer = ProgressRun::start(3, 0);
+            outer.feature(0, "A", "", "x", false);
+            {
+                // a nested regen (an inserted part) inside feature 0, even a slow one
+                let mut inner = ProgressRun::start(5, 0);
+                for i in 0..5 {
+                    T.with(|t| t.set(t.get() + 1000.0));
+                    inner.feature(i, "inner", "", "x", i == 4);
+                }
+                inner.finish("inner", "", "x");
+            }
+            outer.feature(1, "B", "", "x", false);
+            outer.feature(2, "C", "", "x", true);
+            outer.finish("C", "", "x");
+        }
+        let ids: Vec<(usize, String)> = posts().into_iter().map(|p| (p.0, p.3)).collect();
+        assert_eq!(ids, vec![(0, "A".into()), (1, "B".into()), (2, "C".into()), (3, "C".into())]);
+        // the depth is back to 0: the next run reports again
+        {
+            let mut again = ProgressRun::start(1, 1);
+            again.finish("", "", "");
+        }
+        assert_eq!(posts(), vec![(1, 1, 1, String::new(), 0.0)]);
+        set_progress(None);
+        CLOCK.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn progress_without_a_clock_posts_first_and_last_only() {
+        CLOCK.with(|c| c.set(None));
+        set_progress(Some(record));
+        {
+            let mut run = ProgressRun::start(4, 0);
+            for i in 0..4 {
+                run.feature(i, "F", "", "x", i == 3);
+            }
+            run.finish("F", "", "x");
+        }
+        let idx: Vec<usize> = posts().into_iter().map(|p| p.0).collect();
+        assert_eq!(idx, vec![0, 3, 4]);
+        set_progress(None);
     }
 
     #[test]

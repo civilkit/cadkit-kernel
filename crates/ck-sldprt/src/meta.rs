@@ -12,7 +12,7 @@
 use crate::container::Container;
 use crate::error::Limits;
 
-/// The mass properties SolidWorks stored in the file (property `SW-MassProp-Config-0`), in the SI units as stored: centre of
+/// The mass properties SolidWorks stored in the file (property `SW-MassProp-Config-N` of the saved configuration `N`), in the SI units as stored: centre of
 /// mass (m), volume (m^3, six decimals), surface area (m^2, six decimals, i.e. 1 mm^2 resolution) and mass (kg). An
 /// independent check of the imported body.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,6 +86,8 @@ pub struct SwMeta {
     pub config_properties: Vec<(String, String)>,
     pub units: Option<SwUnits>,
     pub mass: Option<SwMassProps>,
+    /// The number `N` of the configuration the file was saved in (its streams are `Config-N-...`), see [`active_config`].
+    pub active_config: Option<u32>,
     /// The `_MO_VERSION_<n>` number of the file (4700 = SolidWorks 2011, 9000 = 2016, 15000 = 2022).
     pub sw_version: Option<u32>,
     pub thumbnail: Option<SwThumbnail>,
@@ -108,11 +110,14 @@ impl SwMeta {
 /// Read the metadata of an opened container.
 pub fn read(c: &Container, limits: &Limits) -> SwMeta {
     let text = |name: &str| c.data(name, limits).map(|d| String::from_utf8_lossy(&d).into_owned());
+    // the configuration the file was saved in: its properties and its mass properties are the ones of the body read
+    let active = active_config(c, limits);
+    let n = active.unwrap_or(0);
     // file properties: XML in the modern container, OLE property sets in OLE2
     let (info, custom, config, users) = if c.stream("docProps/ISolidWorksInformation.xml").is_some() || c.stream("docProps/custom.xml").is_some() {
         let info = text("docProps/ISolidWorksInformation.xml").map(|t| xml_props(&t, "")).unwrap_or_default();
         let custom = text("docProps/custom.xml").map(|t| xml_props(&t, "UserDefinedProperties")).unwrap_or_default();
-        let config = text("docProps/Config-0-Properties.xml").map(|t| xml_props(&t, "UserDefinedProperties")).unwrap_or_default();
+        let config = text(&format!("docProps/Config-{n}-Properties.xml")).map(|t| xml_props(&t, "UserDefinedProperties")).unwrap_or_default();
         let mut users: Vec<String> = vec![];
         if let Some(core) = text("docProps/core.xml") {
             users.extend(["dc:creator", "cp:lastModifiedBy"].iter().filter_map(|t| xml_element(&core, t)));
@@ -124,7 +129,7 @@ pub fn read(c: &Container, limits: &Limits) -> SwMeta {
         let summary = ps("SummaryInformation", &FMTID_SUMMARY);
         // author (4) and last saved by (8)
         let users: Vec<String> = summary.into_iter().filter(|p| p.0 == 4 || p.0 == 8).map(|p| p.2).collect();
-        (named(ps("ISolidWorksInformation", &FMTID_USER)), named(ps("DocumentSummaryInformation", &FMTID_USER)), named(ps("Config-0-Properties", &FMTID_USER)), users)
+        (named(ps("ISolidWorksInformation", &FMTID_USER)), named(ps("DocumentSummaryInformation", &FMTID_USER)), named(ps(&format!("Config-{n}-Properties"), &FMTID_USER)), users)
     };
     let prop = |name: &str| info.iter().find(|p| p.0 == name).map(|p| p.1.as_str());
     let mut scrub = Scrub::new(users.into_iter().chain(["SW-Author", "SW-Last Saved By"].iter().filter_map(|n| prop(n).map(str::to_string))));
@@ -176,12 +181,70 @@ pub fn read(c: &Container, limits: &Limits) -> SwMeta {
     if units.system.is_some() || units.length.is_some() || units.angle.is_some() {
         m.units = Some(units);
     }
-    m.mass = prop("SW-MassProp-Config-0").and_then(mass_props);
+    m.active_config = active;
+    m.mass = mass_of(&info, active);
 
     m.sw_version = c.streams.iter().filter_map(|s| s.name.strip_prefix("_MO_VERSION_")).filter_map(|r| r.split('/').next()?.parse::<u32>().ok()).max();
     m.thumbnail = c.stream("PreviewPNG").and_then(|s| png(&s.data));
     m.omitted = scrub.omitted;
     m
+}
+
+/// The mass properties of configuration `active` among the file properties `info`: `SW-MassProp-Config-<active>`. The file
+/// keeps one such property per configuration it computed them for, and not for every configuration (properties of
+/// configurations since deleted stay, and a configuration never weighed has none). Where the saved configuration has none,
+/// the file states nothing about the body read: the property of another configuration is another body's, so it is not taken
+/// (a file with one property and no configuration named is read as before).
+fn mass_of(info: &[(String, String)], active: Option<u32>) -> Option<SwMassProps> {
+    let prop = |n: u32| info.iter().find(|p| p.0 == format!("SW-MassProp-Config-{n}")).and_then(|p| mass_props(&p.1));
+    match active {
+        Some(n) => prop(n),
+        None => prop(0),
+    }
+}
+
+/// `Config-<n>-` in a stream name (`Contents/Config-6-Partition` gives 6).
+pub fn config_of(stream: &str) -> Option<u32> {
+    let at = stream.find("Config-")?;
+    let rest = &stream[at + 7..];
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || !rest[digits..].starts_with('-') {
+        return None;
+    }
+    rest[..digits].parse().ok()
+}
+
+/// The number `N` of the configuration the file was saved in: the streams of that configuration are `Config-N-...`
+/// (`Config-N-Partition` is its body, `Config-N-ResolvedFeatures` its features, `SW-MassProp-Config-N` its mass
+/// properties). The file's manifest (`swXmlContents/Features`) lists the configurations as `swConfiguration` rows, each with
+/// its stream number `swID`, and marks the saved one `swMostRecentConfiguration="YES"`. `None` when the file has no manifest
+/// or marks no row (old files): a part with one configuration then has one partition anyway.
+pub fn active_config(c: &Container, limits: &Limits) -> Option<u32> {
+    let d = c.data("swXmlContents/Features", limits)?;
+    most_recent_config(&utf16_or_8(&d))
+}
+
+/// The `swID` of the `swConfiguration` row of a manifest marked as the most recent one (the only one marked; else `None`).
+pub(crate) fn most_recent_config(t: &str) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    let mut i = 0usize;
+    while let Some(k) = t[i..].find("<swConfiguration") {
+        let at = i + k;
+        let Some((tag, attrs, _, end)) = element(t, at) else { break };
+        i = end;
+        if tag != "swConfiguration" {
+            continue;
+        }
+        let get = |k: &str| attrs.iter().find(|a| a.0 == k).map(|a| a.1.as_str());
+        if get("swMostRecentConfiguration").map_or(false, |v| v.eq_ignore_ascii_case("YES")) {
+            let id = get("swID").and_then(|v| v.trim().parse::<u32>().ok())?;
+            if found.is_some_and(|f| f != id) {
+                return None;
+            }
+            found = Some(id);
+        }
+    }
+    found
 }
 
 fn mass_props(v: &str) -> Option<SwMassProps> {
@@ -432,7 +495,7 @@ fn first_number(s: &str) -> Option<f64> {
 
 // ------------------------------------------------------------------ material
 
-pub(crate) fn utf16_or_8(d: &[u8]) -> String {
+pub fn utf16_or_8(d: &[u8]) -> String {
     if d.len() >= 2 && d[..2] == [0xFF, 0xFE] {
         let u: Vec<u16> = d[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
@@ -576,6 +639,40 @@ fn ole_props(d: &[u8], fmtid: &[u8; 16]) -> Vec<(u32, Option<String>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_configuration_is_the_manifest_row_marked_most_recent() {
+        let row = |id: u32, sw: u32, recent: &str| format!(r#"<swConfiguration id="{id}" swID="{sw}" swName="c{sw}" swMostRecentConfiguration="{recent}" swModelRef="{}"/>"#, id + 1);
+        let doc = |rows: &[String]| format!(r#"<?xml version="1.0"?><swSolidWorks><swModelList/><swConfigurationList>{}</swConfigurationList></swSolidWorks>"#, rows.concat());
+        // the stream number is `swID`, not the row's `id` nor its place in the list
+        assert_eq!(most_recent_config(&doc(&[row(1, 0, "NO"), row(4, 1, "NO"), row(6, 10, "NO"), row(8, 11, "YES")])), Some(11));
+        assert_eq!(most_recent_config(&doc(&[row(1, 0, "YES"), row(35, 7, "NO")])), Some(0));
+        // one configuration whose number is not 0
+        assert_eq!(most_recent_config(&doc(&[row(1, 557, "YES")])), Some(557));
+        // no row marked, two rows marked, no manifest: not known
+        assert_eq!(most_recent_config(&doc(&[row(1, 0, "NO"), row(4, 1, "NO")])), None);
+        assert_eq!(most_recent_config(&doc(&[row(1, 0, "YES"), row(4, 1, "YES")])), None);
+        assert_eq!(most_recent_config(""), None);
+        assert_eq!(most_recent_config("<swConfiguration swMostRecentConfiguration=\"YES\""), None);
+        // the configuration of a stream name
+        assert_eq!(config_of("Contents/Config-6-Partition"), Some(6));
+        assert_eq!(config_of("Config-12-FeatureBodies/LocalBodies"), Some(12));
+        assert_eq!(config_of("Contents/Config-0-ResolvedFeatures__ZLB"), Some(0));
+        assert_eq!(config_of("Contents/Config-Partition"), None);
+        assert_eq!(config_of("Contents/CnfgObjs"), None);
+    }
+
+    #[test]
+    fn the_mass_properties_are_those_of_the_saved_configuration() {
+        let p = |n: u32, vol: f64| (format!("SW-MassProp-Config-{n}"), format!("0.001000, 0.002000, 0.003000, {vol:.6}, 0.060000, 2.700000, 0, 0, 0, 0, 0, 0, 0, 0"));
+        let info = vec![p(0, 0.000100), p(3, 0.000250), ("SW-Author".to_string(), "x".to_string())];
+        assert_eq!(mass_of(&info, Some(3)).unwrap().volume_m3, 0.000250);
+        assert_eq!(mass_of(&info, Some(0)).unwrap().volume_m3, 0.000100);
+        // a file that names no saved configuration: the first one's, as before
+        assert_eq!(mass_of(&info, None).unwrap().volume_m3, 0.000100);
+        // the saved configuration was never weighed: another configuration's numbers are not this body's
+        assert!(mass_of(&info, Some(5)).is_none());
+    }
 
     #[test]
     fn keywords_features_and_dimensions() {

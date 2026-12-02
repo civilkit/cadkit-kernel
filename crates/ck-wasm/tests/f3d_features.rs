@@ -54,3 +54,25 @@ fn a_reference_that_differs_is_unverified_with_the_reason() {
     let check = r.get("designs").and_then(|d| d.as_arr()).unwrap()[0].get("check").unwrap().clone();
     assert_eq!(check.get_str("verdict"), Some("unverified"));
 }
+
+/// With the design's history blob (`history`, base64), an item that does not map is followed by the file's stored body at its
+/// state (here a base feature whose state 3 is the synthetic 10 mm cube of ck-asm's testdata): the part carries the blob and the
+/// history verifies against the reference.
+#[test]
+fn an_item_that_does_not_map_is_followed_by_its_stored_body() {
+    let dump = r#"{"schema":"mitcad-f3d-dump","schema_version":2,"timeline":{"available":true,"items":[
+ {"index":0,"name":"Base1","objectType":"BaseFeature","component":"Root","_f3d":{"result_no":3,"flags":"000000"}}]}}"#;
+    let dump: String = dump.split_whitespace().collect::<Vec<_>>().join(" ");
+    let history = ck_text::base64_encode(&ck_asm::testdata::cube_with_history_blob());
+    ck_wasm::engine::install();
+    let msg = format!(
+        "{{\"type\":\"f3dFeatures\",\"designs\":[{{\"label\":\"d\",\"dump\":{dump},\"history\":\"{history}\",\"reference\":{{\"volume\":1000,\"min\":[0,0,0],\"max\":[10,10,10],\"solids\":1}}}}]}}"
+    );
+    let r = kernel(&msg);
+    let d = &r.get("designs").and_then(|d| d.as_arr()).unwrap()[0];
+    assert_eq!(d.get("stored").and_then(|s| s.as_arr()).map(|a| a.len()), Some(1), "{d:?}");
+    let items = d.get("items").and_then(|i| i.as_arr()).unwrap();
+    assert_eq!(items[0].get_str("status"), Some("stored"));
+    assert!(d.get("part").and_then(|p| p.get("blobs")).is_some(), "the part carries the blob");
+    assert_eq!(d.get("check").and_then(|c| c.get_str("verdict")), Some("verified"), "{:?}", d.get("check"));
+}

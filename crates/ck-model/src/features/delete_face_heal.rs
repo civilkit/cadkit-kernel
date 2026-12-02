@@ -15,7 +15,10 @@
 //!   at each end): the two blended faces are glued along their runs and the end runs collapse to corners. With four runs
 //!   either opposite pair can be the blended faces, so both are tried and the valid result with the smaller volume change wins.
 //!
-//! The faces keep their surfaces. The topology is then re-solved with the existing offset machinery at distance 0 (corners are
+//! When every gap is a hole dropped from its faces (through-hole walls, a whole boss or pocket) nothing moved and nothing is
+//! re-solved: the body is only checked, so faces elsewhere on the part (free-form, tolerant) are left exactly as they were.
+//!
+//! The faces keep their surfaces. Otherwise the topology is re-solved with the existing offset machinery at distance 0 (corners are
 //! re-solved on the incident surfaces, edges follow), which is what extends the neighbours to their mutual intersection:
 //! plane / plane, plane / cylinder, cylinder / cone and so on. The result is checked (valid, closed when meshed, positive volume,
 //! same number of lumps); any group that cannot be closed is refused with `healGap`, naming the neighbours that do not meet.
@@ -410,12 +413,16 @@ pub fn heal_faces(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
     let mut best: Option<(f64, Body)> = None;
     let mut first_err: Option<HealError> = None;
     let cap = candidate_cap(src.face_ids().count());
-    for mask in 0..(1usize << choosers.len()) {
+    let total = 1usize << choosers.len();
+    let mut tried = 0usize;
+    let mut best_mask = 0usize;
+    for mask in reading_order(choosers.len()) {
         // each candidate is an offset, a validation and a tessellation: a count (never a clock, so a result does not depend on the
         // machine) and the host's feature budget bound them; one candidate always runs
-        if mask >= cap || (mask > 0 && ck_core::budget::expired()) {
+        if tried >= cap || (tried > 0 && ck_core::budget::expired()) {
             break;
         }
+        tried += 1;
         let mut cand = b.clone();
         let mut res = Ok(());
         for (i, g) in plans.iter().enumerate() {
@@ -429,8 +436,10 @@ pub fn heal_faces(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
         match r {
             Ok(out) => {
                 let dv = (move_face::volume(&out) - v0).abs();
-                if best.as_ref().map_or(true, |(d, _)| dv < *d) {
+                // equal change of volume: the lower reading number wins, as when they ran in that order
+                if best.as_ref().map_or(true, |(d, _)| dv < *d || (dv == *d && mask < best_mask)) {
                     best = Some((dv, out));
+                    best_mask = mask;
                 }
             }
             Err(e) => {
@@ -442,8 +451,23 @@ pub fn heal_faces(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
     }
     match best {
         Some((_, out)) => Ok(out),
-        None => Err(first_err.unwrap()),
+        None => {
+            let mut e = first_err.unwrap();
+            if tried < total {
+                e.detail = format!("{} (stopped after {tried} of {total} readings)", e.detail);
+            }
+            Err(e)
+        }
     }
+}
+
+/// The order the pairing readings of `n` gaps are tried in: the first reading, then the ones that differ from it in the fewest gaps
+/// (one gap read the other way, then two, ...), lowest numbers first. When a big body or the budget stops the search early, the
+/// readings tried are the likeliest ones.
+fn reading_order(n: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..1usize << n).collect();
+    v.sort_by_key(|m| (m.count_ones(), *m));
+    v
 }
 
 /// Most pairing candidates (each a full offset, validation and tessellation) built for a body of `faces` faces: all 16 readings of
@@ -479,6 +503,12 @@ fn neighbour_names(b: &Body, plans: &[Group]) -> Vec<String> {
 fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Body, HealError> {
     let blockers = neighbour_names(src, plans);
     let gap = |detail: String| HealError::gap(detail, blockers.clone());
+    // only holes dropped from the faces round them (through-hole walls, whole bosses, pockets): no corner or edge moved, so
+    // the body is complete as it is and nothing is re-solved. Re-solving would run every face of the part through the offset
+    // machinery, which a part with faces it cannot take (tolerant or free-form ones far from the holes) then refuses.
+    if plans.iter().all(|g| matches!(g.plan[0], Plan::DropLoops)) {
+        return check_healed(cand.clone(), src, &gap);
+    }
     let unrolled = ck_ops::offset::single_lap_body(cand);
     let mut out = ck_ops::offset::offset_body(&unrolled, &|_| 0.0).map_err(|e| {
         gap(format!(
@@ -486,6 +516,14 @@ fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Bo
             e.detail.clone().unwrap_or_else(|| e.code.to_string())
         ))
     })?;
+    // the old pcurves only pick the lap on a periodic face (a seam's second side sits one period over)
+    move_face::restore_pcurves(&mut out, &unrolled);
+    check_healed(out, src, &gap)
+}
+
+/// The checks every healed body passes: edges that did not collapse, two faces at every edge, valid, closed when meshed, a
+/// positive volume and as many lumps as before.
+fn check_healed(out: Body, src: &Body, gap: &dyn Fn(String) -> HealError) -> Result<Body, HealError> {
     for e in out.edge_ids() {
         let ed = out.edge(e);
         let p = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
@@ -493,8 +531,6 @@ fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Bo
             return Err(gap("an edge of the healed body collapsed".into()));
         }
     }
-    // the old pcurves only pick the lap on a periodic face (a seam's second side sits one period over)
-    move_face::restore_pcurves(&mut out, &unrolled);
     for e in out.edge_ids().collect::<Vec<EdgeId>>() {
         if out.edge_coedges(e).len() != 2 {
             return Err(gap("the healed faces do not all meet along shared edges".into()));
@@ -527,6 +563,18 @@ pub fn heal(body: &Body, ids: &[FaceId]) -> Result<Body, FeatureError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readings_are_tried_fewest_flips_first() {
+        assert_eq!(reading_order(0), vec![0]);
+        assert_eq!(reading_order(2), vec![0, 1, 2, 3]);
+        let o = reading_order(4);
+        assert_eq!(&o[..5], &[0, 1, 2, 4, 8]);
+        assert_eq!(o.len(), 16);
+        assert!(o.windows(2).all(|w| w[0].count_ones() <= w[1].count_ones()));
+        // the first four cover three of the four gaps, not just two as the plain counting order does
+        assert_eq!(o[..4].iter().fold(0, |a, m| a | m), 0b0111);
+    }
 
     #[test]
     fn a_big_body_gets_a_smaller_candidate_budget_and_an_ordinary_one_all_sixteen() {
