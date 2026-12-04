@@ -6,7 +6,10 @@
 //!
 //! * a regular quad (four smooth corners of valence 4, no sharp edge on its 3 x 3 neighbourhood of quads) gets the
 //!   uniform bicubic B-spline of its 16 one-ring points: the Catmull-Clark limit surface there, exactly;
-//! * every other quad (next to an extraordinary vertex, a crease, a corner or an open boundary) gets an
+//! * a quad regular for its tags next to creases or the open boundary (boundary points with two faces, crease points
+//!   with the crease running straight through, tagged corners of the boundary with one face; full creases only) gets the same exact bicubic from reflected control points
+//!   ([`Mesh::phantom_grid`]);
+//! * every other quad (next to an extraordinary vertex, a semi-sharp edge or an irregular corner) gets an
 //!   approximation: each edge curve is shared by the two quads that meet there (exact when a regular quad owns
 //!   the edge, otherwise fitted to limit points with the exact limit end points), and the four inner control
 //!   points are fitted by least squares to limit points. The patches meet with position continuity (G0) by
@@ -600,6 +603,185 @@ impl Mesh {
         Some(g)
     }
 
+    /// A crease point whose two crease edges are opposite (no face round it holds both): the crease runs straight through.
+    fn crease_straight(&self, v: u32) -> bool {
+        self.vslots(v).iter().all(|&sl| {
+            let f = self.slot_face[sl as usize] as usize;
+            let k = (sl - self.fstart[f]) as usize;
+            let n = self.face(f).len();
+            let fe = self.face_edges(f);
+            // the face's two edges at v: out of v (slot k) and into v (slot k - 1)
+            !(self.es[fe[k] as usize] > 0.0 && self.es[fe[(k + n - 1) % n] as usize] > 0.0)
+        })
+    }
+
+    /// The 16 control points of a quad that is regular for its tags but touches creases or the open boundary (a quad that
+    /// [`Mesh::regular_grid`] refuses for that reason only, including one whose 3 x 3 block only has creases on its outer
+    /// lines): its 3 x 3 block is walked without crossing sharp edges, and
+    /// each row or column of the 4 x 4 grid that lies across a crease is the reflection of the row inside it,
+    /// `2 P_edge - P_inner` (corners: reflected twice). With infinite creases the two sides of a crease subdivide
+    /// independently, and on each side the crease is a uniform cubic B-spline boundary, so the bicubic of these 16 points is
+    /// the limit surface there exactly. Allowed corners: smooth with 4 edges and 4 faces; a crease point (two crease edges)
+    /// with 2 faces and 3 edges (open boundary) or 4 and 4 with the crease running straight through it (no face holds
+    /// both crease edges: where a crease turns, as at the corner of an L, the crease rule rounds the turn and no
+    /// reflection reproduces it); a tagged corner of the open boundary (1 face, 2 edges). A semi-sharp edge on the quad's
+    /// own lines refuses it (it stays fitted).
+    pub fn phantom_grid(&self, f: usize) -> Option<[[Vec3; 4]; 4]> {
+        let c = self.face(f);
+        if c.len() != 4 {
+            return None;
+        }
+        for &v in c {
+            let (nf, ne) = (self.vslots(v).len(), self.vedges(v).len());
+            let ok = match self.tag(v) {
+                Tag::Smooth => nf == 4 && ne == 4 && self.mask_holds(v),
+                Tag::Crease(s) => s == CREASE && self.mask_holds(v) && ((nf == 2 && ne == 3) || (nf == 4 && ne == 4 && self.crease_straight(v))),
+                Tag::Corner(_) => nf == 1 && ne == 2 && self.vedges(v).iter().all(|&e| self.es[e as usize] == CREASE),
+            };
+            if !ok {
+                return None;
+            }
+        }
+        let mut coord: Vec<(u32, (i32, i32))> = vec![(c[0], (1, 1)), (c[1], (2, 1)), (c[2], (2, 2)), (c[3], (1, 2))];
+        let get = |coord: &Vec<(u32, (i32, i32))>, x: u32| coord.iter().find(|p| p.0 == x).map(|p| p.1);
+        let mut done = vec![f as u32];
+        let mut frontier = vec![f as u32];
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for &g in &frontier {
+                let q = self.face(g as usize);
+                let qe = self.face_edges(g as usize);
+                if q.len() != 4 {
+                    return None;
+                }
+                for k in 0..4 {
+                    let (a, b) = (q[k], q[(k + 1) % 4]);
+                    // do not cross a sharp (or open) edge: the far side is reflected instead
+                    if self.es[qe[k] as usize] > 0.0 {
+                        continue;
+                    }
+                    let h = self.across(g as usize, qe[k]);
+                    if h == NONE || done.contains(&h) || !self.face(h as usize).iter().any(|x| c.contains(x)) {
+                        continue;
+                    }
+                    let (Some(ca), Some(cb)) = (get(&coord, a), get(&coord, b)) else { continue };
+                    let r = self.face(h as usize);
+                    if r.len() != 4 {
+                        return None;
+                    }
+                    let j = r.iter().position(|&x| x == b)?;
+                    let (p, qq) = (r[(j + 2) % 4], r[(j + 3) % 4]);
+                    let (cc, cd) = (get(&coord, q[(k + 2) % 4])?, get(&coord, q[(k + 3) % 4])?);
+                    for (x, cx) in [(p, (2 * ca.0 - cd.0, 2 * ca.1 - cd.1)), (qq, (2 * cb.0 - cc.0, 2 * cb.1 - cc.1))] {
+                        match get(&coord, x) {
+                            Some(old) if old != cx => return None,
+                            Some(_) => {}
+                            None => coord.push((x, cx)),
+                        }
+                    }
+                    done.push(h);
+                    next.push(h);
+                }
+            }
+            frontier = next;
+        }
+        let mut g = [[NONE; 4]; 4];
+        for &(x, (i, j)) in &coord {
+            if (0..4).contains(&i) && (0..4).contains(&j) {
+                let slot = &mut g[i as usize][j as usize];
+                if *slot != NONE && *slot != x {
+                    return None;
+                }
+                *slot = x;
+            }
+        }
+        // which outer rows / columns are missing: all or nothing, and only across a crease line
+        let row_missing = |g: &[[u32; 4]; 4], side: usize| -> Option<bool> {
+            let cells: Vec<u32> = (0..4).map(|t| match side { 0 => g[t][0], 1 => g[3][t], 2 => g[t][3], _ => g[0][t] }).collect();
+            let inner: Vec<u32> = (1..3).map(|t| match side { 0 => g[t][0], 1 => g[3][t], 2 => g[t][3], _ => g[0][t] }).collect();
+            if inner.iter().all(|&x| x == NONE) {
+                Some(true)
+            } else if cells.iter().all(|&x| x != NONE) || (inner.iter().all(|&x| x != NONE)) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let miss: Vec<bool> = (0..4).map(|k| row_missing(&g, k)).collect::<Option<Vec<_>>>()?;
+        // every edge of the 4 x 4 grid between two present points: semi-sharp anywhere refuses; a crease on the line next
+        // to a missing side (the reflection line), or on the grid's outermost lines (a crease there changes the rules of
+        // points outside the quad's own one ring at every later step, not the surface over the quad)
+        let line_ok = |i: usize, j: usize, dj: usize, sharp: f64| -> bool {
+            if sharp == 0.0 {
+                return true;
+            }
+            if sharp != CREASE {
+                return false;
+            }
+            // the edge (i, j)-(i + di, j + dj) lies on line j (along i) or line i (along j)
+            if dj == 0 {
+                j == 0 || j == 3 || (j == 1 && miss[0]) || (j == 2 && miss[2])
+            } else {
+                i == 0 || i == 3 || (i == 1 && miss[3]) || (i == 2 && miss[1])
+            }
+        };
+        for i in 0..4 {
+            for j in 0..4 {
+                for (di, dj) in [(1, 0), (0, 1)] {
+                    if i + di < 4 && j + dj < 4 && g[i][j] != NONE && g[i + di][j + dj] != NONE {
+                        let e = self.edge_index(g[i][j], g[i + di][j + dj])?;
+                        if !line_ok(i, j, dj, self.es[e as usize]) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        let mut pos = [[Vec3::ZERO; 4]; 4];
+        let mut have = [[false; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                if g[i][j] != NONE {
+                    pos[i][j] = self.v[g[i][j] as usize];
+                    have[i][j] = true;
+                }
+            }
+        }
+        // rows first (sides 0 and 2: j = 0 and j = 3), then columns (sides 3 and 1: i = 0 and i = 3) over the filled rows
+        for i in 0..4 {
+            if miss[0] && !have[i][0] && have[i][1] && have[i][2] {
+                pos[i][0] = pos[i][1] * 2.0 - pos[i][2];
+                have[i][0] = true;
+            }
+            if miss[2] && !have[i][3] && have[i][2] && have[i][1] {
+                pos[i][3] = pos[i][2] * 2.0 - pos[i][1];
+                have[i][3] = true;
+            }
+        }
+        for j in 0..4 {
+            if miss[3] && !have[0][j] && have[1][j] && have[2][j] {
+                pos[0][j] = pos[1][j] * 2.0 - pos[2][j];
+                have[0][j] = true;
+            }
+            if miss[1] && !have[3][j] && have[2][j] && have[1][j] {
+                pos[3][j] = pos[2][j] * 2.0 - pos[1][j];
+                have[3][j] = true;
+            }
+        }
+        // a corner slot still empty (both its row and column were missing): reflect along the row
+        for (i, j, i1, i2) in [(0usize, 0usize, 1usize, 2usize), (3, 0, 2, 1), (0, 3, 1, 2), (3, 3, 2, 1)] {
+            if !have[i][j] && have[i1][j] && have[i2][j] {
+                pos[i][j] = pos[i1][j] * 2.0 - pos[i2][j];
+                have[i][j] = true;
+            }
+        }
+        if have.iter().flatten().all(|&h| h) {
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
     /// The faces of `want` plus every face sharing a vertex with one of them, as a separate mesh; returns
     /// it with, for each of its faces, the face it came from.
     fn submesh(&self, want: &[bool]) -> (Mesh, Vec<u32>) {
@@ -695,6 +877,8 @@ pub struct Patches {
     pub sharpness_left: bool,
     /// measured deviation of each patch (0 where exact)
     pub dev: Vec<f64>,
+    /// the part of that deviation along the patch normal, per patch (see [`Leaves::max_normal_deviation`])
+    pub dev_n: Vec<f64>,
 }
 
 const BS2BZ: [[f64; 4]; 4] = [[1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0], [0.0, 4.0 / 6.0, 2.0 / 6.0, 0.0], [0.0, 2.0 / 6.0, 4.0 / 6.0, 0.0], [0.0, 1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0]];
@@ -904,7 +1088,7 @@ pub fn to_patches(cage: &Cage, opt: Options) -> Result<Patches, String> {
     }
     let sharpness_left = m.es.iter().any(|&s| s > 0.0 && s != CREASE);
     let edge_curves: Vec<[Vec3; 4]> = l.ecurve.into_iter().map(|c| c.expect("every edge has a curve")).collect();
-    Ok(Patches { mesh: m, patches: l.patches, exact: l.exact, edge_curves, corners: l.corners, max_deviation: max_dev, worst_patch: worst, max_normal_jump_deg, sharpness_left, dev: l.dev })
+    Ok(Patches { mesh: m, patches: l.patches, exact: l.exact, edge_curves, corners: l.corners, max_deviation: max_dev, worst_patch: worst, max_normal_jump_deg, sharpness_left, dev: l.dev, dev_n: l.dev_n })
 }
 
 /// Patches of one level for the faces `want` of `m` (others are left zero): exact where regular, fitted elsewhere.
@@ -913,6 +1097,8 @@ struct Level {
     exact: Vec<bool>,
     /// measured deviation per face (0 for exact and unwanted faces)
     dev: Vec<f64>,
+    /// its component along the patch normal
+    dev_n: Vec<f64>,
     ecurve: Vec<Option<[Vec3; 4]>>,
     corners: Vec<Vec3>,
 }
@@ -923,9 +1109,12 @@ fn level_patches(m: &Mesh, want: &[usize], opt: Options) -> Level {
     let mut patches = vec![[[Vec3::ZERO; 4]; 4]; nq];
     let mut exact = vec![false; nq];
     let mut dev = vec![0.0f64; nq];
+    let mut dev_n = vec![0.0f64; nq];
     let mut ecurve: Vec<Option<[Vec3; 4]>> = vec![None; m.edges.len()];
     for &f in want {
-        if let Some(g) = m.regular_grid(f) {
+        // a regular quad, or one regular for its tags next to creases or the open boundary (reflected control points)
+        let grid = m.regular_grid(f).map(|g| g.map(|r| r.map(|x| m.v[x as usize]))).or_else(|| m.phantom_grid(f));
+        if let Some(g) = grid {
             let mut p = [[Vec3::ZERO; 4]; 4];
             for a in 0..4 {
                 for b in 0..4 {
@@ -934,7 +1123,7 @@ fn level_patches(m: &Mesh, want: &[usize], opt: Options) -> Level {
                         for j in 0..4 {
                             let w = BS2BZ[a][i] * BS2BZ[b][j];
                             if w != 0.0 {
-                                s = s + m.v[g[i][j] as usize] * w;
+                                s = s + g[i][j] * w;
                             }
                         }
                     }
@@ -942,10 +1131,11 @@ fn level_patches(m: &Mesh, want: &[usize], opt: Options) -> Level {
                 }
             }
             // the exact corners are the limit points: use the very same numbers so shared vertices agree
-            p[0][0] = corners[g[1][1] as usize];
-            p[3][0] = corners[g[2][1] as usize];
-            p[3][3] = corners[g[2][2] as usize];
-            p[0][3] = corners[g[1][2] as usize];
+            let q = m.face(f);
+            p[0][0] = corners[q[0] as usize];
+            p[3][0] = corners[q[1] as usize];
+            p[3][3] = corners[q[2] as usize];
+            p[0][3] = corners[q[3] as usize];
             patches[f] = p;
             exact[f] = true;
             let c = m.face(f);
@@ -1102,12 +1292,17 @@ fn level_patches(m: &Mesh, want: &[usize], opt: Options) -> Level {
         let g = &grids[gi];
         for i in 0..=n {
             for j in 0..=n {
-                let d = eval(&patches[f], i as f64 / n as f64, j as f64 / n as f64).dist(at(g, i, j));
+                let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
+                let diff = eval(&patches[f], u, v) - at(g, i, j);
+                let d = diff.len();
                 dev[f] = dev[f].max(d);
+                // along the normal; where the patch normal vanishes, the whole distance (never less)
+                let dn = normal(&patches[f], u, v).try_normalize().map_or(d, |nn| diff.dot(nn).abs());
+                dev_n[f] = dev_n[f].max(dn);
             }
         }
     }
-    Level { patches, exact, dev, ecurve, corners }
+    Level { patches, exact, dev, dev_n, ecurve, corners }
 }
 
 /// One face of a conversion with refinement round extraordinary points: a patch on the cell of base face `base` whose
@@ -1120,6 +1315,8 @@ pub struct Leaf {
     pub uv: [(u32, u32); 4],
     /// measured deviation (0 where exact)
     pub dev: f64,
+    /// its component along the patch normal (0 where exact)
+    pub dev_n: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1130,6 +1327,10 @@ pub struct Leaves {
     pub res: u32,
     pub leaves: Vec<Leaf>,
     pub max_deviation: f64,
+    /// Largest deviation along the patch normal: at each check point the component of patch(u,v) - limit(u,v) along
+    /// the patch normal there. `max_deviation` also counts the sideways slide of the parametrisation, which does not
+    /// change the shape; this is a first-order estimate of the closest-point (shape) error, not a proven bound.
+    pub max_normal_deviation: f64,
     pub worst_leaf: Option<usize>,
     pub max_normal_jump_deg: f64,
     pub sharpness_left: bool,
@@ -1184,7 +1385,7 @@ pub fn to_leaves(cage: &Cage, opt: Options, refine: u32) -> Result<Leaves, Strin
     let mut leaves = Vec::new();
     let keep: Vec<usize> = (0..nq).filter(|&f| !r[f]).collect();
     for &f in &keep {
-        leaves.push(Leaf { bez: p.patches[f], exact: p.exact[f], base: f as u32, uv: full, dev: p.dev[f] });
+        leaves.push(Leaf { bez: p.patches[f], exact: p.exact[f], base: f as u32, uv: full, dev: p.dev[f], dev_n: p.dev_n[f] });
     }
     let mut jump = normal_jump(m, &p.patches, &p.exact, &keep);
     let mut track: Vec<(u32, u32, [(u32, u32); 4])> = (0..nq).filter(|&f| r[f]).map(|f| (f as u32, f as u32, full)).collect();
@@ -1220,7 +1421,7 @@ pub fn to_leaves(cage: &Cage, opt: Options, refine: u32) -> Result<Leaves, Strin
         for (c, base, uv) in kids {
             let ci = c as usize;
             if l.exact[ci] || last {
-                leaves.push(Leaf { bez: l.patches[ci], exact: l.exact[ci], base, uv, dev: l.dev[ci] });
+                leaves.push(Leaf { bez: l.patches[ci], exact: l.exact[ci], base, uv, dev: l.dev[ci], dev_n: l.dev_n[ci] });
             } else {
                 track.push((c, base, uv));
             }
@@ -1236,7 +1437,8 @@ pub fn to_leaves(cage: &Cage, opt: Options, refine: u32) -> Result<Leaves, Strin
             worst = Some(i);
         }
     }
-    Ok(Leaves { base: p.mesh.clone(), res, leaves, max_deviation: max_dev, worst_leaf: worst, max_normal_jump_deg: jump, sharpness_left: p.sharpness_left })
+    let max_dev_n = leaves.iter().map(|lf| lf.dev_n).fold(0.0f64, f64::max);
+    Ok(Leaves { base: p.mesh.clone(), res, leaves, max_deviation: max_dev, max_normal_deviation: max_dev_n, worst_leaf: worst, max_normal_jump_deg: jump, sharpness_left: p.sharpness_left })
 }
 
 /// The part of a cubic between parameters `s0` < `s1`, as a cubic on [0, 1].
@@ -1362,6 +1564,298 @@ pub fn limit_volume_estimate(m: &Mesh, steps: u32) -> f64 {
     v1 + (v1 - v0) / 3.0
 }
 
+/// A cage made whole by [`mirror_cage`].
+#[derive(Debug, Clone)]
+pub struct Mirrored {
+    pub cage: Cage,
+    /// faces `0..half_faces` are the given half; the rest are their mirror images, in the same order
+    pub half_faces: usize,
+    /// the points on the plane (snapped onto it, shared by both halves)
+    pub seam: Vec<u32>,
+}
+
+/// Make a symmetric cage whole: `half` holds one side of the plane through `origin` with normal `normal`. Points
+/// within `tol` of the plane are seam points: they are moved onto the plane and shared by both halves. Every other
+/// point gets a mirror image (numbered `half.v.len()` onwards, in order, seam points skipped); every face a mirror
+/// face with its corners reversed (so both halves face the same side of the surface); creases and corners are
+/// mirrored too (a crease along the seam, or a corner on it, is kept once).
+///
+/// Refused, naming the points: a half that has points on both sides of the plane; a seam point that is not on an open
+/// edge of the half (it would end up inside a closed sheet twice); a seam point whose open edges all leave the plane
+/// (the half touches the plane at that point only: mirrored, the two halves would meet at one point); an edge between
+/// two seam points with two faces in the half; a face lying in the plane.
+pub fn mirror_cage(half: &Cage, origin: Vec3, normal: Vec3, tol: f64) -> Result<Mirrored, String> {
+    let n = normal.try_normalize().ok_or("the symmetry plane has no normal")?;
+    if !(tol >= 0.0 && tol.is_finite()) {
+        return Err(format!("symmetry tolerance {tol} (0 or more needed)"));
+    }
+    let nv = half.v.len();
+    let d: Vec<f64> = half.v.iter().map(|&p| (p - origin).dot(n)).collect();
+    let seam: Vec<bool> = d.iter().map(|x| x.abs() <= tol).collect();
+    let list = |v: &[u32]| -> String {
+        let s: Vec<String> = v.iter().take(12).map(|x| x.to_string()).collect();
+        if v.len() > 12 {
+            format!("{} and {} more", s.join(", "), v.len() - 12)
+        } else {
+            s.join(", ")
+        }
+    };
+    let pos: Vec<u32> = (0..nv as u32).filter(|&i| d[i as usize] > tol).collect();
+    let neg: Vec<u32> = (0..nv as u32).filter(|&i| d[i as usize] < -tol).collect();
+    if !pos.is_empty() && !neg.is_empty() {
+        let few = if pos.len() <= neg.len() { &pos } else { &neg };
+        return Err(format!("the half cage crosses the symmetry plane: points {} lie on the other side of it", list(few)));
+    }
+    // faces per edge of the half (checked as a mesh first: bad point numbers, faces running the same way)
+    Mesh::from_cage(half)?;
+    let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+    for f in &half.f {
+        for k in 0..f.len() {
+            *count.entry(ek(f[k], f[(k + 1) % f.len()])).or_insert(0) += 1;
+        }
+    }
+    for (i, f) in half.f.iter().enumerate() {
+        if f.iter().all(|&x| seam[x as usize]) {
+            return Err(format!("face {i} lies in the symmetry plane"));
+        }
+    }
+    let (mut used, mut on_open, mut on_open_in_plane) = (vec![false; nv], vec![false; nv], vec![false; nv]);
+    for (&(a, b), &c) in &count {
+        let in_plane = seam[a as usize] && seam[b as usize];
+        for x in [a, b] {
+            used[x as usize] = true;
+            on_open[x as usize] |= c == 1;
+            on_open_in_plane[x as usize] |= c == 1 && in_plane;
+        }
+    }
+    let inner: Vec<u32> = (0..nv as u32).filter(|&i| seam[i as usize] && used[i as usize] && !on_open[i as usize]).collect();
+    if !inner.is_empty() {
+        return Err(format!("points {} lie on the symmetry plane but not on an open edge of the half cage (the points on the plane must be on its open edge)", list(&inner)));
+    }
+    let touch: Vec<u32> = (0..nv as u32).filter(|&i| seam[i as usize] && used[i as usize] && !on_open_in_plane[i as usize]).collect();
+    if !touch.is_empty() {
+        return Err(format!("points {} lie on the symmetry plane, but no open edge along the plane leads to them: the half touches the plane there only, and the two halves would meet at a single point", list(&touch)));
+    }
+    let mut doubled: Vec<(u32, u32)> = count.iter().filter(|(e, c)| **c == 2 && seam[e.0 as usize] && seam[e.1 as usize]).map(|(e, _)| *e).collect();
+    if !doubled.is_empty() {
+        doubled.sort_unstable();
+        let s: Vec<String> = doubled.iter().take(12).map(|(a, b)| format!("{a}-{b}")).collect();
+        return Err(format!("edges {} lie in the symmetry plane with a face on each side already", s.join(", ")));
+    }
+    let mut v = half.v.clone();
+    let mut map: Vec<u32> = (0..nv as u32).collect();
+    for i in 0..nv {
+        if seam[i] {
+            v[i] = half.v[i] - n * d[i];
+        } else {
+            map[i] = v.len() as u32;
+            v.push(half.v[i] - n * (2.0 * d[i]));
+        }
+    }
+    let mut f = half.f.clone();
+    for face in &half.f {
+        f.push(face.iter().rev().map(|&x| map[x as usize]).collect());
+    }
+    let mut sharp = half.sharp.clone();
+    let mut seen: std::collections::HashSet<(u32, u32)> = half.sharp.iter().map(|&(a, b, _)| ek(a, b)).collect();
+    for &(a, b, s) in &half.sharp {
+        let (ma, mb) = (map[a as usize], map[b as usize]);
+        if seen.insert(ek(ma, mb)) {
+            sharp.push((ma, mb, s));
+        }
+    }
+    let mut corners = half.corners.clone();
+    for &c in &half.corners {
+        let m = map[c as usize];
+        if !corners.contains(&m) {
+            corners.push(m);
+        }
+    }
+    let seam_pts = (0..nv as u32).filter(|&i| seam[i as usize]).collect();
+    Ok(Mirrored { cage: Cage { v, f, sharp, corners }, half_faces: half.f.len(), seam: seam_pts })
+}
+
+/// Limit points and unit normals of every point of `m` after `steps` Catmull-Clark steps (a point keeps its number
+/// through subdivision, so the first `m.v.len()` are the cage points' own). Normals are averaged from the limit quads
+/// round each point, oriented like the faces.
+pub fn limit_frames(m: &Mesh, steps: u32) -> (Mesh, Vec<Vec3>, Vec<Vec3>) {
+    let mut fine = m.clone();
+    for _ in 0..steps {
+        fine = fine.subdivide();
+    }
+    let pts = fine.limit_points();
+    let mut nrm = vec![Vec3::ZERO; pts.len()];
+    for f in 0..fine.num_faces() {
+        let c = fine.face(f);
+        let n = if c.len() == 4 {
+            (pts[c[2] as usize] - pts[c[0] as usize]).cross(pts[c[3] as usize] - pts[c[1] as usize])
+        } else {
+            (pts[c[1] as usize] - pts[c[0] as usize]).cross(pts[c[2] as usize] - pts[c[0] as usize])
+        };
+        for &x in c {
+            nrm[x as usize] = nrm[x as usize] + n;
+        }
+    }
+    let nrm = nrm.into_iter().map(|n| n.try_normalize().unwrap_or(Vec3::ZERO)).collect();
+    (fine, pts, nrm)
+}
+
+/// A sheet cage made into a closed cage of thickness `t` by [`thicken_cage`].
+#[derive(Debug, Clone)]
+pub struct Thick {
+    /// faces: the given (outer) skin, then the inner skin (reversed), then the wall quads along the open boundary
+    pub cage: Cage,
+    pub skin_faces: usize,
+    /// largest |inner limit point - target| at the cage points after the fit, mm
+    pub residual: f64,
+    pub iterations: u32,
+    /// measured thickness range, mm (see [`thicken_cage`])
+    pub min: f64,
+    pub max: f64,
+    pub samples: usize,
+    /// the sheet's limit points where the thickness is smallest and largest
+    pub thinnest: Vec3,
+    pub thickest: Vec3,
+}
+
+/// Steps of subdivision for the thickness normals and measurement: (2^4 + 1)^2 samples per cage quad, fewer steps (down
+/// to 2) for large cages so that one subdivided copy stays within [`THICK_MAX_QUADS`].
+pub const THICK_STEPS: u32 = 4;
+/// Most quads of one subdivided copy of the sheet [`thicken_cage`] builds (two copies are alive at once).
+pub const THICK_MAX_QUADS: usize = 600_000;
+
+/// Thicken an open sheet cage into a closed cage: the inner skin is a copy of the cage whose points are fitted
+/// (P += target - limit(P), repeated) so that its limit points lie `t` from the sheet's limit points along the limit
+/// normal, on the back of the faces (`back`) or the front; a wall of quads joins the two open boundaries, and both
+/// boundary loops (and the wall edges at outline corners) are creased, so the closed cage converts with the ordinary closed-cage path. Creases and corners of
+/// the sheet are copied to the inner skin.
+///
+/// The thickness is measured, not assumed: after [`THICK_STEPS`] steps (fewer for large cages) the inner and outer limit surfaces have points
+/// at the same parameters (same numbering); the thickness at each is the inner point's distance from the outer point
+/// along the outer limit normal there, which is the distance to the outer limit surface up to the square of the small
+/// sideways slide. `min` and `max` are over all those points, the boundary included. Refused: a closed or empty cage,
+/// `t` not above 0, a fit that does not settle, an inner skin that folds or shrinks below a fifth of the sheet's area
+/// anywhere (the sheet bends tighter than `t` on the side of the thickness), and a measured thickness outside
+/// 0.5 t .. 1.5 t, with the numbers; and a cage with more than about [`THICK_MAX_QUADS`] / 16 faces. Not detected: two
+/// parts of the sheet closer than `t` to each other (a spiral, a clip whose arms nearly touch): the checks are local, so
+/// the skins can overlap there.
+pub fn thicken_cage(sheet: &Cage, t: f64, back: bool) -> Result<Thick, String> {
+    if !(t > 0.0 && t.is_finite()) {
+        return Err(format!("thickness {t} (above 0 needed)"));
+    }
+    let m = Mesh::from_cage(sheet)?;
+    if !m.is_open() {
+        return Err("a closed cage has no open edge to build the thickness wall on".into());
+    }
+    // size: quads after `k` steps; refuse before building anything large
+    let quads_at = |k: u32| -> usize { sheet.f.iter().map(|f| if f.len() == 4 { 4usize.pow(k) } else { f.len() * 4usize.pow(k - 1) }).sum() };
+    let Some(steps) = (2..=THICK_STEPS).rev().find(|&k| quads_at(k) <= THICK_MAX_QUADS) else {
+        return Err(format!("the cage has too many faces for a thickness: {} faces, at most about {}", sheet.f.len(), THICK_MAX_QUADS / 16));
+    };
+    let nv = sheet.v.len();
+    // the sheet's limit frames: the normals for the targets, and (same numbering) the outer side of the measurement
+    let (fo, op, on) = limit_frames(&m, steps);
+    let (lp, ln) = (&op, &on);
+    let s = if back { -t } else { t };
+    let target: Vec<Vec3> = (0..nv).map(|v| lp[v] + ln[v] * s).collect();
+    if (0..nv).any(|v| ln[v] == Vec3::ZERO && m.vedges(v as u32).len() > 0) {
+        return Err("the sheet has a point with no limit normal (a degenerate face)".into());
+    }
+    // the inner skin: the same faces, creases and corners; its open boundary is a crease as in the closed cage, so its
+    // limit points are the same as they will be there
+    let mut mi = m.clone();
+    for v in 0..nv {
+        mi.v[v] = m.v[v] + ln[v] * s;
+    }
+    let (mut residual, mut iterations) = (f64::INFINITY, 0u32);
+    let tol = 1e-7 * t.max(1.0);
+    for it in 0..=2000u32 {
+        let l = mi.limit_points();
+        residual = (0..nv).filter(|&v| m.vedges(v as u32).len() > 0).map(|v| target[v].dist(l[v])).fold(0.0, f64::max);
+        iterations = it;
+        if residual <= tol || !residual.is_finite() {
+            break;
+        }
+        for v in 0..nv {
+            mi.v[v] = mi.v[v] + (target[v] - l[v]);
+        }
+    }
+    if !(residual <= 1e-4 * t.max(1.0)) {
+        return Err(format!("the inner skin did not settle: {residual:.3e} mm off after {iterations} steps"));
+    }
+    // measure: same-numbered limit points of the two skins
+    let (_, ip, _) = limit_frames(&mi, steps);
+    // folding: the same-numbered points can sit t apart while the inner skin turns inside out (an offset beyond the
+    // radius of curvature); the inner limit quad's area, signed by the outer normal, over the outer quad's shows it
+    // (it is (1 - t k1)(1 - t k2) for an exact offset on the concave side, 1 for a flat sheet)
+    let mut shrink = f64::INFINITY;
+    for q in 0..fo.num_faces() {
+        let c = fo.face(q);
+        if c.len() != 4 {
+            continue;
+        }
+        let cross = |p: &[Vec3]| (p[c[2] as usize] - p[c[0] as usize]).cross(p[c[3] as usize] - p[c[1] as usize]);
+        let (no, ni) = (cross(&op), cross(&ip));
+        let a = no.len();
+        if a > 0.0 {
+            shrink = shrink.min(ni.dot(no) / (a * a));
+        }
+    }
+    if !(shrink >= 0.2) {
+        return Err(format!("the sheet bends tighter than the thickness: the inner skin shrinks to {:.0} % of the sheet's area at one place (offset beyond the radius of curvature)", (shrink * 100.0).max(-999.0)));
+    }
+    let (mut min, mut max) = (f64::INFINITY, 0.0f64);
+    let (mut thinnest, mut thickest) = (Vec3::ZERO, Vec3::ZERO);
+    for k in 0..op.len() {
+        if on[k] == Vec3::ZERO {
+            continue;
+        }
+        let d = (ip[k] - op[k]).dot(on[k]) * if back { -1.0 } else { 1.0 };
+        if d < min {
+            min = d;
+            thinnest = op[k];
+        }
+        if d > max {
+            max = d;
+            thickest = op[k];
+        }
+    }
+    if !(min >= 0.5 * t && max <= 1.5 * t) {
+        return Err(format!("measured thickness {min:.4}..{max:.4} mm for {t} mm: the sheet bends tighter than the thickness, or folds"));
+    }
+    // the closed cage
+    let mut v = sheet.v.clone();
+    v.extend_from_slice(&mi.v[..nv]);
+    let off = nv as u32;
+    let mut f = sheet.f.clone();
+    for face in &sheet.f {
+        f.push(face.iter().rev().map(|&x| x + off).collect());
+    }
+    let mut sharp = sheet.sharp.clone();
+    sharp.extend(sheet.sharp.iter().map(|&(a, b, x)| (a + off, b + off, x)));
+    for face in &sheet.f {
+        for k in 0..face.len() {
+            let (a, b) = (face[k], face[(k + 1) % face.len()]);
+            let e = m.edge_index(a, b).expect("an edge of the cage");
+            if m.ef[e as usize][1] == NONE {
+                f.push(vec![b, a, a + off, b + off]);
+                sharp.push((a, b, CREASE));
+                sharp.push((a + off, b + off, CREASE));
+            }
+        }
+    }
+    // the wall's edge across a corner of the outline is a crease too: smooth, it rounds the wall off inside the corner
+    // (a column of about 0.04 h^2 x t lost per corner, h the cage spacing: measured 0.7 % of a 6 x 4 panel's volume)
+    for a in 0..nv as u32 {
+        if matches!(m.tag(a), Tag::Corner(_)) && m.vedges(a).iter().any(|&e| m.ef[e as usize][1] == NONE) {
+            sharp.push((a, a + off, CREASE));
+        }
+    }
+    let mut corners = sheet.corners.clone();
+    corners.extend(sheet.corners.iter().map(|&c| c + off));
+    Ok(Thick { cage: Cage { v, f, sharp, corners }, skin_faces: sheet.f.len(), residual, iterations, min, max, samples: op.len(), thinnest, thickest })
+}
+
 /// Cages for tests and examples.
 pub mod cages {
     use super::*;
@@ -1378,6 +1872,26 @@ pub mod cages {
         }
         let f = vec![vec![0, 2, 3, 1], vec![4, 5, 7, 6], vec![0, 1, 5, 4], vec![2, 6, 7, 3], vec![0, 4, 6, 2], vec![1, 3, 7, 5]];
         Cage { v, f, sharp: vec![], corners: vec![] }
+    }
+
+    /// An open sheet: a grid of `nx` x `ny` quads over [x0, x0 + sx] x [y0, y0 + sy] at height `z(x, y)`, faces
+    /// counter-clockwise seen from +z, the four outline corners tagged. Point `i * (ny + 1) + j` is at column i, row j.
+    pub fn grid_sheet(nx: usize, ny: usize, (x0, y0): (f64, f64), (sx, sy): (f64, f64), z: impl Fn(f64, f64) -> f64) -> Cage {
+        let mut v = Vec::new();
+        for i in 0..=nx {
+            for j in 0..=ny {
+                let (x, y) = (x0 + sx * i as f64 / nx as f64, y0 + sy * j as f64 / ny as f64);
+                v.push(Vec3::new(x, y, z(x, y)));
+            }
+        }
+        let id = |i: usize, j: usize| (i * (ny + 1) + j) as u32;
+        let mut f = Vec::new();
+        for i in 0..nx {
+            for j in 0..ny {
+                f.push(vec![id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)]);
+            }
+        }
+        Cage { v, f, sharp: vec![], corners: vec![id(0, 0), id(nx, 0), id(nx, ny), id(0, ny)] }
     }
 
     /// A box cage of `n` x `n` x `n` quads per side (6 n^2 faces), each point pushed by `bump`.
@@ -1631,5 +2145,291 @@ mod tests {
         let mut c = cages::cube(10.0);
         c.f[1][0] = 99;
         assert!(to_patches(&c, Options::default()).is_err());
+    }
+
+    // a crowned panel, symmetric in y: 1000 x 600 mm, crown 40 mm across and 25 mm along
+    fn crown(x: f64, y: f64) -> f64 {
+        400.0 - 40.0 * (y / 300.0).powi(2) - 25.0 * ((x - 500.0) / 500.0).powi(2)
+    }
+
+    /// The half grid (y >= 0) mirrored in y = 0 is the full grid: the same points, and after subdivision the same limit
+    /// points; along the seam the patch normals lie in the plane.
+    #[test]
+    fn mirror_cage_makes_the_full_grid() {
+        let full = cages::grid_sheet(6, 4, (0.0, -300.0), (1000.0, 600.0), crown);
+        let mut half = cages::grid_sheet(6, 2, (0.0, 0.0), (1000.0, 300.0), crown);
+        // the outline corners of the whole panel: the half's corners off the seam
+        half.corners = vec![2, 6 * 3 + 2];
+        // a seam point a little off the plane is snapped onto it
+        half.v[3 * 3].y = 4e-4;
+        let m = mirror_cage(&half, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), 1e-3).unwrap();
+        assert_eq!(m.seam.len(), 7);
+        assert_eq!(m.half_faces, 12);
+        assert_eq!(m.cage.f.len(), 24);
+        assert_eq!(m.cage.v.len(), full.v.len());
+        assert_eq!(m.cage.corners.len(), 4);
+        assert!(m.cage.v.iter().all(|p| full.v.iter().any(|q| p.dist(*q) < 1e-12)));
+        let mut ma = Mesh::from_cage(&m.cage).unwrap();
+        let mut mb = Mesh::from_cage(&full).unwrap();
+        assert!(ma.is_open());
+        for _ in 0..2 {
+            ma = ma.subdivide();
+            mb = mb.subdivide();
+        }
+        let (a, b) = (ma.limit_points(), mb.limit_points());
+        assert_eq!(a.len(), b.len());
+        // every limit point of one has a twin in the other (nearest point; the numbering differs)
+        let near = |p: &Vec3, set: &[Vec3]| set.iter().map(|q| p.dist(*q)).fold(f64::INFINITY, f64::min);
+        let worst = a.iter().map(|p| near(p, &b)).chain(b.iter().map(|p| near(p, &a))).fold(0.0, f64::max);
+        assert!(worst < 1e-9, "limit points differ by {worst}");
+        // patch normals along the seam stay in the plane (the seam quads are exact, the outline ones by reflected control
+        // points; before that they were fitted, and the tangent fit measured 1.2e-3 mm and a 2.3e-4 deg tilt there)
+        let p = to_patches(&m.cage, Options { level: 1, tangent_weight: 0.0, ..Options::default() }).unwrap();
+        let mut tilt = 0.0f64;
+        let mut seen = 0;
+        for (f, q) in p.patches.iter().enumerate() {
+            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.0), (0.0, 0.5), (1.0, 0.5), (0.5, 1.0)] {
+                if eval(q, u, v).y.abs() < 1e-9 {
+                    let nn = normal(q, u, v).normalize();
+                    tilt = tilt.max(nn.y.abs().asin().to_degrees());
+                    seen += 1;
+                    let _ = f;
+                }
+            }
+        }
+        assert!(seen > 0);
+        eprintln!("mirrored panel: seam tilt out of the plane {tilt:.2e} deg, {} of {} patches exact, dev {:.2e} normal dev {:.2e}", p.exact.iter().filter(|&&e| e).count(), p.exact.len(), p.max_deviation, p.dev_n.iter().fold(0.0f64, |a, &b| a.max(b)));
+        assert!(tilt < 1e-9, "{tilt}");
+    }
+
+    #[test]
+    fn mirror_cage_refusals() {
+        let half = cages::grid_sheet(3, 2, (0.0, 0.0), (300.0, 200.0), |_, _| 0.0);
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        // a plane through the middle of the half: points on both sides
+        let e = mirror_cage(&half, Vec3::new(0.0, 150.0, 0.0), n, 1e-3).unwrap_err();
+        assert!(e.contains("crosses"), "{e}");
+        // the half touches the plane at one point only (a corner pulled onto it): the halves would meet at that point
+        let mut h = half.clone();
+        // the bottom row (points 0, 3, 6, 9) lifted off the plane except its first point
+        for i in [3usize, 6, 9] {
+            h.v[i].y = 10.0;
+        }
+        let e = mirror_cage(&h, Vec3::ZERO, n, 1e-3).unwrap_err();
+        assert!(e.contains("points 0 lie on the symmetry plane, but no open edge"), "{e}");
+        // an inner point pulled onto the plane: not on an open edge
+        let mut h = half.clone();
+        h.v[3 + 1].y = 0.0;
+        let e = mirror_cage(&h, Vec3::ZERO, n, 1e-3).unwrap_err();
+        assert!(e.contains("points 4 lie on the symmetry plane"), "{e}");
+        // a face in the plane
+        let e = mirror_cage(&half, Vec3::ZERO, Vec3::Z, 1e-3).unwrap_err();
+        assert!(e.contains("lies in the symmetry plane"), "{e}");
+        assert!(mirror_cage(&half, Vec3::ZERO, Vec3::ZERO, 1e-3).is_err());
+        // a half with nothing on the plane mirrors into two separate sheets
+        let m = mirror_cage(&half, Vec3::new(0.0, -50.0, 0.0), n, 1e-3).unwrap();
+        assert!(m.seam.is_empty());
+        assert_eq!(m.cage.v.len(), 2 * half.v.len());
+    }
+
+    /// An open all-quad grid converts: the open boundary is a crease, and with the outline corners tagged every quad is
+    /// exact (the boundary quads by reflected control points).
+    #[test]
+    fn open_grid_converts_with_every_face_exact() {
+        let c = cages::grid_sheet(6, 4, (0.0, -300.0), (1000.0, 600.0), crown);
+        for level in 1..=2u32 {
+            let l = to_leaves(&c, Options { level, tangent_weight: 0.0, ..Options::default() }, 2).unwrap();
+            assert!(l.base.is_open());
+            assert_eq!(l.leaves.len(), 24 * 4usize.pow(level));
+            let exact = l.leaves.iter().filter(|x| x.exact).count();
+            eprintln!("open 6 x 4 grid level {level}: {} faces, {exact} exact, dev {:.2e}, normal dev {:.2e}, jump {:.2e} deg", l.leaves.len(), l.max_deviation, l.max_normal_deviation, l.max_normal_jump_deg);
+            assert!(l.max_deviation < 1e-9 && l.max_normal_deviation <= l.max_deviation + 1e-15, "{} {}", l.max_deviation, l.max_normal_deviation);
+            // the boundary quads are built exactly (reflected control points), so every face is exact
+            assert_eq!(exact, l.leaves.len());
+        }
+    }
+
+    /// Quads next to creases and the open boundary get the exact bicubic from reflected control points when their corners
+    /// are regular for their tags: checked against limit points sampled independently (9 x 9 per patch).
+    #[test]
+    fn exact_boundary_and_crease_quads() {
+        let count = |c: &Cage, level: u32| {
+            let p = to_patches(c, Options { level, ..Options::default() }).unwrap();
+            let regular = (0..p.mesh.num_faces()).filter(|&f| p.mesh.regular_grid(f).is_some()).count();
+            (p.exact.iter().filter(|&&e| e).count(), regular, p.exact.len())
+        };
+        // an open grid with tagged corners: every quad exact at levels 1..3
+        let c = cages::grid_sheet(6, 4, (0.0, -300.0), (1000.0, 600.0), crown);
+        for level in 1..=3u32 {
+            let (exact, regular, n) = count(&c, level);
+            let (de, da) = all_samples_dev(&c, level);
+            eprintln!("open grid, corners tagged, level {level}: {exact} of {n} exact ({regular} by the interior rule); exact patches off the limit by {de:.1e} mm");
+            assert_eq!(exact, n);
+            assert!(de < 1e-9 && da == 0.0, "{de} {da}");
+        }
+        // untagged outline corners: the quads at the corners stay fitted (the boundary rounds there)
+        let mut u = c.clone();
+        u.corners.clear();
+        let (exact, _, n) = count(&u, 1);
+        let (de, _) = all_samples_dev(&u, 1);
+        assert!(exact < n && exact >= n - 4 * 3, "{exact} {n}");
+        assert!(de < 1e-9, "{de}");
+        // a crease loop round the top of a prism: the quads along it become exact
+        let mut pr = cages::prism(5, 15.0, 16.0);
+        for i in 0..5u32 {
+            pr.sharp.push((5 + i, 5 + (i + 1) % 5, CREASE));
+        }
+        let (exact, regular, n) = count(&pr, 2);
+        let (de, da) = all_samples_dev(&pr, 2);
+        eprintln!("creased prism level 2: {exact} of {n} exact ({regular} by the interior rule); exact off the limit by {de:.1e}, fitted {da:.1e}");
+        assert!(exact > regular, "{exact} {regular}");
+        assert!(de < 1e-9, "{de}");
+        // the thickened panel (closed cage, creased loops and corner walls)
+        let th = thicken_cage(&c, 2.0, true).unwrap();
+        let (exact, regular, n) = count(&th.cage, 1);
+        let (de, da) = all_samples_dev(&th.cage, 1);
+        eprintln!("thickened panel level 1: {exact} of {n} exact ({regular} by the interior rule); exact off the limit by {de:.1e}, fitted {da:.1e}");
+        assert!(de < 1e-9, "{de}");
+        assert_eq!((exact, n), (248, 272));
+        // creases inside a sheet that turn (an L, a U, a loop round a face): the quads at a turn must not be called
+        // exact (the crease rule rounds the turn); every exact patch must lie on the limit
+        let flat = |x: f64, y: f64| 0.002 * (x - 150.0) * (y - 150.0) + 0.001 * x * x;
+        let g = cages::grid_sheet(3, 3, (0.0, 0.0), (300.0, 300.0), flat);
+        // the centre face is (1,1)-(2,1)-(2,2)-(1,2): points 5, 9, 10, 6
+        for (name, edges) in [("loop", vec![(5u32, 9u32), (9, 10), (10, 6), (6, 5)]), ("L", vec![(5, 9), (5, 6)]), ("U", vec![(6, 5), (5, 9), (9, 10)]), ("straight", vec![(4, 5), (5, 6), (6, 7)])] {
+            let mut cc = g.clone();
+            cc.sharp = edges.iter().map(|&(a, b)| (a, b, CREASE)).collect();
+            for level in 1..=2u32 {
+                let (exact, regular, n) = count(&cc, level);
+                let (de, da) = all_samples_dev(&cc, level);
+                eprintln!("crease {name} level {level}: {exact} of {n} exact ({regular} by the interior rule); exact off the limit by {de:.1e}, fitted {da:.1e}");
+                assert!(de < 1e-9, "crease {name} level {level}: an exact patch is off the limit by {de}");
+                if level == 2 {
+                    // the straight stretches of the creases are exact at level 2
+                    assert!(exact > regular, "crease {name}: {exact} exact, {regular} by the interior rule");
+                }
+            }
+        }
+        // a semi-sharp edge inside a sheet: at level 1 its children are still sharp (0.5), so the quads round them stay
+        // fitted; at level 2 the sharpness is spent and every quad is exact again
+        let mut ss = c.clone();
+        ss.sharp.push((17, 22, 1.5)); // the edge (3, 2)-(4, 2) of the 6 x 4 grid
+        let (e1, _, n1) = count(&ss, 1);
+        let (e2, _, n2) = count(&ss, 2);
+        let (de1, _) = all_samples_dev(&ss, 1);
+        let (de2, _) = all_samples_dev(&ss, 2);
+        eprintln!("semi-sharp 1.5 inside the grid: level 1 {e1} of {n1} exact, level 2 {e2} of {n2}");
+        assert!(e1 < n1, "{e1} {n1}");
+        assert_eq!(e2, n2);
+        assert!(de1 < 1e-9 && de2 < 1e-9, "{de1} {de2}");
+    }
+
+    /// A crowned panel thickened in the cage: a closed cage, the inner skin fitted, the thickness measured near t.
+    #[test]
+    fn thicken_cage_measures_a_near_constant_thickness() {
+        let c = cages::grid_sheet(6, 4, (0.0, -300.0), (1000.0, 600.0), crown);
+        for (t, back) in [(1.0, true), (3.0, true), (2.0, false)] {
+            let th = thicken_cage(&c, t, back).unwrap();
+            let m = Mesh::from_cage(&th.cage).unwrap();
+            assert!(!m.is_open());
+            assert_eq!(th.cage.f.len(), 24 + 24 + 20);
+            eprintln!("thicken t {t} back {back}: {} fit steps, residual {:.1e} mm, thickness {:.5}..{:.5} mm over {} samples", th.iterations, th.residual, th.min, th.max, th.samples);
+            assert!(th.min > t * 0.999 && th.max < t * 1.001, "{} {}", th.min, th.max);
+        }
+        // refusals: a closed cage, a thickness of 0, a sheet bent tighter than t
+        assert!(thicken_cage(&cages::cube(10.0), 1.0, true).unwrap_err().contains("closed"));
+        assert!(thicken_cage(&c, 0.0, true).is_err());
+        let tight = cages::grid_sheet(4, 4, (0.0, 0.0), (20.0, 20.0), |x, y| 0.2 * ((x - 10.0).powi(2) + (y - 10.0).powi(2)));
+        let e = thicken_cage(&tight, 15.0, false).unwrap_err();
+        assert!(e.contains("bends tighter"), "{e}");
+        // on the other (convex) side the same bowl thickens
+        assert!(thicken_cage(&tight, 1.0, true).is_ok());
+    }
+
+    /// A flat sheet thickened is a box: the limit volume is the outline area x t (the wall corners stay sharp).
+    #[test]
+    fn a_flat_sheet_thickens_into_a_box() {
+        for (nx, ny) in [(3usize, 2usize), (6, 4)] {
+            let flat = cages::grid_sheet(nx, ny, (0.0, 0.0), (1000.0, 600.0), |_, _| 0.0);
+            let tf = thicken_cage(&flat, 1.0, true).unwrap();
+            let est = limit_volume_estimate(&Mesh::from_cage(&tf.cage).unwrap(), 4).abs();
+            eprintln!("flat {nx} x {ny} thickened 1 mm: limit volume {est:.3} vs 600000 ({:+.1e})", est / 600000.0 - 1.0);
+            assert!((est / 600000.0 - 1.0).abs() < 1e-6, "{est}");
+        }
+    }
+
+    /// An open box (a cube cage without its top face): its bottom corners are extraordinary points (valence 3) next to
+    /// the open rim, a case the regular-grid tests do not cover. The inner skin settles and the thickness is measured.
+    #[test]
+    fn thicken_cage_with_extraordinary_points() {
+        for n in [2usize, 4, 8] {
+            let mut c = cages::grid_box(n, 100.0, |p| p);
+            // drop the faces of the top (all points at z = +50)
+            c.f.retain(|f| !f.iter().all(|&x| c.v[x as usize].z > 49.0));
+            for (t, back) in [(1.0, true), (2.0, false)] {
+                let th = thicken_cage(&c, t, back).unwrap();
+                eprintln!("open box {n} x {n} per side, t {t} back {back}: {} fit steps, residual {:.1e} mm, thickness {:.5}..{:.5} mm over {} samples, thinnest at {:?}, thickest at {:?}", th.iterations, th.residual, th.min, th.max, th.samples, th.thinnest, th.thickest);
+                assert!(!Mesh::from_cage(&th.cage).unwrap().is_open());
+                assert!(th.residual < 1e-6);
+                // measured: the skin is up to about 8 % thin next to the valence-3 corners at every cage density
+                // (0.919 t at 2 x 2, 0.932 t at 8 x 8; a closest-point check agrees), since only the cage points'
+                // limit points are fitted; recorded here so a change shows
+                assert!(th.min > 0.9 * t && th.max < 1.05 * t, "{} {}", th.min, th.max);
+                if n == 2 && back {
+                    // closest-point check round the thinnest place: inner limit points (6 steps) to the nearest outer
+                    // limit point (6 steps, ~0.8 mm apart here), projected on its normal
+                    let nv = c.v.len();
+                    let inner = Cage { v: th.cage.v[nv..2 * nv].to_vec(), f: c.f.iter().map(|f| f.iter().rev().copied().collect()).collect(), sharp: vec![], corners: c.corners.clone() };
+                    let (_, ip, _) = limit_frames(&Mesh::from_cage(&inner).unwrap(), 6);
+                    let (_, op, on) = limit_frames(&Mesh::from_cage(&c).unwrap(), 6);
+                    let mut cp = f64::INFINITY;
+                    for p in ip.iter().filter(|p| p.dist(th.thinnest) < 12.0) {
+                        let (k, _) = op.iter().enumerate().map(|(k, q)| (k, p.dist(*q))).fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+                        cp = cp.min((*p - op[k]).dot(on[k]).abs());
+                    }
+                    eprintln!("  closest-point thickness near the thinnest place: {cp:.4} mm (same-parameter measure {:.4})", th.min);
+                assert!((cp - th.min).abs() < 0.01, "{cp} {}", th.min);
+                }
+            }
+        }
+    }
+
+    /// The limit of the local checks: a spiral sheet whose last turn lies 2 mm outside its first, thickened 3 mm
+    /// outwards, passes although the skins overlap (two parts of the sheet closer than t are not detected). This test
+    /// records that limit; if a global check is added it should start refusing this case.
+    #[test]
+    fn thicken_cage_does_not_see_parts_closer_than_t() {
+        let n = 22usize;
+        let ang = |k: usize| k as f64 * (std::f64::consts::TAU + 1.2) / (n - 1) as f64;
+        let r = |a: f64| 50.0 + 2.0 * a / std::f64::consts::TAU;
+        let mut v = Vec::new();
+        for k in 0..n {
+            for y in [0.0, 20.0, 40.0] {
+                let a = ang(k);
+                v.push(Vec3::new(r(a) * a.cos(), y, r(a) * a.sin()));
+            }
+        }
+        let mut f = Vec::new();
+        for k in 0..n - 1 {
+            for j in 0..2u32 {
+                let (a, b) = ((k * 3) as u32 + j, ((k + 1) * 3) as u32 + j);
+                f.push(vec![a, a + 1, b + 1, b]);
+            }
+        }
+        let c = Cage { v, f, sharp: vec![], corners: vec![0, 2, ((n - 1) * 3) as u32, ((n - 1) * 3 + 2) as u32] };
+        // which side is outwards: the face normal at the first face against the radius
+        let m = Mesh::from_cage(&c).unwrap();
+        let (_, lp, ln) = limit_frames(&m, 2);
+        let out = ln[4].dot(Vec3::new(lp[4].x, 0.0, lp[4].z)) > 0.0;
+        let th = thicken_cage(&c, 3.0, !out);
+        eprintln!("spiral, turns 2 mm apart, thickened 3 mm outwards: {:?}", th.as_ref().map(|t| (t.min, t.max)));
+        assert!(th.is_ok(), "the local checks pass it (the known limit)");
+    }
+
+    #[test]
+    fn thicken_cage_refuses_a_cage_too_large() {
+        let c = cages::grid_sheet(200, 200, (0.0, 0.0), (1000.0, 1000.0), |_, _| 0.0);
+        let e = thicken_cage(&c, 1.0, true).unwrap_err();
+        assert!(e.contains("too many faces"), "{e}");
     }
 }

@@ -1092,7 +1092,8 @@ export interface SubdFeature {
   type: 'subd';
   id: string;
   name?: string;
-  op?: 'add' | 'cut' | 'newBody';
+  /** `surface`: a sheet (in `surfaces`), from an open cage (a panel) or a closed one; the others need a closed cage */
+  op?: 'add' | 'cut' | 'newBody' | 'surface';
   body?: string;
   cage: {
     /** control points */
@@ -1110,6 +1111,27 @@ export interface SubdFeature {
   fit?: 'auto' | 'tangent' | 'closest';
   /** extra steps inside the approximated faces round extraordinary points, 0..4 (default 2) */
   evRefine?: number;
+  /**
+   * The cage holds one half; the kernel mirrors it before converting. `plane` defaults to Y = 0 (`{kind:'std',
+   * id:'xz'}`); or give `origin` and `normal`. Points within `tolerance` (default 0.001 mm) are the seam, on the half's
+   * open edges. `mirrorCage` in subd.ts does the same expansion.
+   */
+  symmetry?: { plane?: { kind: string; id?: string }; origin?: [number, number, number]; normal?: [number, number, number]; tolerance?: number };
+  /**
+   * A solid panel from an open cage: an inner skin fitted `t` from the sheet along its normal, on the back of the faces
+   * (default) or the front, joined by a creased wall; `op` add, cut or newBody. The report gives the measured range
+   * (`thicknessMin`, `thicknessMax`). Faces: the sheet's, then the inner skin's, then the wall's.
+   */
+  thickness?: { t: number; side?: 'back' | 'front' };
+  /** Where the cage came from (not read by the kernel): the app's "Rebuild from sections", which overwrites hand edits. */
+  source?: {
+    kind: 'sections' | 'points';
+    sections?: { sketch: string }[];
+    pointsPerSection?: number;
+    /** the surface passes through the section points (interpolateCage) rather than using them as cage points */
+    interpolate?: boolean;
+    spacing?: 'arcLength' | 'parameter';
+  };
   [key: string]: unknown;
 }
 

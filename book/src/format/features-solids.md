@@ -439,26 +439,38 @@ Run result: no errors; 1 face, volume 4188.7902 mm³. One spherical face, `F1.S.
 
 ## subd
 
-A SubD (Catmull-Clark subdivision) solid. The cage, a control net of points and faces, is what you edit and what
-the document stores. The kernel makes the B-rep from the cage at every regeneration, as B-spline faces.
+A SubD (Catmull-Clark subdivision) solid, or with `op: "surface"` a sheet. The cage, a control net of points and
+faces, is what you edit and what the document stores. The kernel makes the B-rep from the cage at every regeneration, as B-spline faces.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `cage` | `{points, faces}` | required | `points`: `[[x, y, z], ...]`. `faces`: lists of 3 or more point numbers, counter-clockwise seen from outside. The faces must close into a manifold: every edge has exactly two faces, and they run opposite ways along it. |
+| `cage` | `{points, faces}` | required | `points`: `[[x, y, z], ...]`. `faces`: lists of 3 or more point numbers, counter-clockwise seen from outside. Two faces on an edge run opposite ways along it. A solid needs a closed cage (every edge on two faces); a sheet (`op: "surface"`) also takes an open one, whose edges with one face are its boundary and stay sharp (a crease). |
 | `creases` | `[[a, b], [a, b, s], ...]` | none | `[a, b]` is a crease: the edge stays sharp. `[a, b, s]` is semi-sharp with sharpness `s` above 0: sharp for `s` subdivision steps, then smooth (fractions blend). |
 | `corners` | `[i, ...]` | none | Points that stay where they are. |
 | `level` | whole number 1..4 | `1` | Catmull-Clark steps before conversion. Each quad of that level becomes one face: a quad of the cage gives 4^level faces, an n-sided face gives n * 4^(level-1). |
 | `fit` | string | `"auto"` | How the approximated faces are fitted: `tangent` (edge curves end in the limit tangent plane at smooth points, inner points also follow the limit tangent across edges: usually smaller normal jumps, larger deviation), `closest` (positions only: smaller deviation) or `auto` (both are made; tangent is kept when its normal jump is smaller and its deviation at most twice closest's). The result's `fit` says which was used. |
-| `op` | string | `"add"` | `add`, `cut` or `newBody`. |
+| `op` | string | `"add"` | `add`, `cut` or `newBody`; or `surface`: the result is a sheet in `surfaces` (named by the feature id), not combined with the body. Like other sheets (a surface loft), it is not put through the solid check after regeneration. |
 | `body` | string | none | Name of the body, with `newBody`. |
+| `symmetry` | object | none | The cage holds one half; the kernel mirrors it before converting. `{plane, tolerance}` with a `std` plane, a plane feature or a planar face of the solid (faces of sheets in `surfaces` are not found) (default the Y = 0 plane, also taken for `symmetry: true`, `{"kind": "std", "id": "xz"}`: car axes, X along the length, Z up), or `{origin: [x, y, z], normal: [x, y, z], tolerance}`. Points within `tolerance` (default 0.001 mm) of the plane are the seam: moved onto it and shared by both halves. They must lie along the half's open edge: a half that touches the plane at one point only is refused. Every other point gets a mirror image, every face a mirrored face, and creases and corners are mirrored. |
+| `thickness` | object | none | `{t, side}`: a solid panel from an open cage (the sheet). An inner skin is fitted so that its limit surface lies `t` from the sheet's along the limit normal, on the back of the faces (`side: "back"`, default) or the front; a wall joins the two boundaries; the boundary loops and the wall edges at outline corners are creased. `op` is then `add`, `cut` or `newBody` (`surface` is refused). The report carries the measured range `thicknessMin` .. `thicknessMax` (inner limit points against the outer limit surface along its normal, (2^4 + 1)^2 samples per cage quad), `thicknessSamples`, `innerFitResidual` and `skinFaces`. Refused with the numbers: a closed cage, `t` not above 0, a cage of more than about 37 000 faces, and a sheet that bends tighter than `t` on the thickness side (the inner skin folds or shrinks below a fifth of the sheet's area somewhere). Only the cage points' limit points are fitted, so the thickness is near-constant where the cage has no extraordinary points; next to one it can thin: on an open box (valence-3 corners) the skin measured 0.92 t to 0.93 t there at every cage density (a closest-point check agrees), which the reported range shows. Not detected: two parts of the sheet closer than `t` to each other (a spiral, a clip whose arms nearly touch): the skins overlap there. Faces are numbered sheet first, then the inner skin, then the wall; the report's `cage` is the sheet, its `faces` count the solid's. |
+| `source` | object | none | Not read by the kernel: where the cage came from, for the app's "Rebuild from sections" (`{kind: "sections", sections: [{sketch}], pointsPerSection, interpolate, spacing}`). Rebuilding replaces the cage, hand edits included. |
 
 How the faces are made:
 
 - **Regular quads.** A quad whose four corners are smooth points with four edges each, with no sharp edge in its
   3 x 3 neighbourhood, gets the bicubic B-spline patch of its 16 surrounding points. That patch is the
   Catmull-Clark limit surface there, exactly.
-- **All other quads.** These are the quads next to a point with other than four edges, a crease, a semi-sharp
-  edge or a corner. They get a bicubic patch fitted by least squares to limit points:
+- **Quads at creases and the open boundary.** A quad whose corners are regular for their kind (smooth with four
+  edges; a point of the open boundary with two faces; a point of a crease inside, with the crease running straight
+  through it; a tagged corner of the open boundary with one face) also gets the exact bicubic: the control points
+  across the crease are reflected (`2 P_edge - P_inner`). Creases must be full creases; a semi-sharp edge keeps its
+  quads fitted, and so does the turn of a crease (the corner of an L), which the crease rule rounds.
+- **Face numbers.** Because more faces are exact, `evRefine` can refine a different set of faces next to creases and
+  the open boundary than earlier versions did, so the `<id>.S<n>` numbers of such a cage (one with extraordinary
+  points near a crease or the boundary) can change. No shipped example refers to SubD faces by name.
+- **All other quads.** These are the quads next to a point with other than four edges, a semi-sharp edge, an
+  untagged corner of the boundary or a corner with more faces. They get a bicubic patch fitted by least squares to
+  limit points:
   - Each edge curve is shared with the neighbouring face, so the faces meet without gaps (G0).
   - With the tangent fit, the curves at a smooth point end in its limit tangent plane, and across smooth edges the
     fit also follows the limit surface's tangent. The normals stay close there, but they are not equal.
@@ -467,26 +479,49 @@ How the faces are made:
 
 Raising `level` makes the approximated regions smaller.
 
-Faces are named `<id>.S<n>`. The regen result carries one entry per `subd` feature in `subd`:
-`{id, level, fit, faces, exactFaces, maxDeviation, normalJumpDeg, worstFace, cage}`.
+Faces are named `<id>.S<n>`; with `symmetry` the mirrored half's faces follow the given half's. The regen result
+carries one entry per `subd` feature in `subd`: `{id, level, fit, faces, exactFaces, maxDeviation, normalDeviation,
+normalJumpDeg, worstFace, cage}`, plus `open: true` for an open cage and `halfFaces` and `seamPoints` with
+`symmetry` (`cage` is then the whole, mirrored cage).
 - `maxDeviation` is in mm: the largest distance between a patch and the limit surface at the same parameters, which
-  is an upper bound of the distance to the surface.
+  is an upper bound of the distance to the surface. It also counts the parametrisation sliding sideways along the
+  surface, which does not change the shape, so it can be many times the shape error.
+- `normalDeviation` is in mm: the part of that distance along the patch normal, the shape error to first order. It is
+  an estimate, not a bound.
 - `normalJumpDeg` is the largest angle between the normals of two faces along a smooth edge.
 
 Errors: `subdInvalid` with a `detail` and a `hint`, for any of:
-- a malformed cage, an open cage or an edge with more than two faces;
+- a malformed cage, an edge with more than two faces, or an open cage with `add`, `cut` or `newBody` (the hint
+  points to `op: "surface"`);
+- with `symmetry`: a half with points on both sides of the plane, a seam point that is not on an open edge of the
+  half, an edge in the plane that already has two faces, a face in the plane, or a plane that cannot be found (the
+  detail names the points);
 - faces that run the same way along an edge;
 - a level outside 1..4;
 - more than 400 000 faces.
 
-Open cages, which would make surface bodies, are not supported yet.
+An open all-quad grid (a body panel) with its outline corners tagged converts with every face exact: on a crowned
+1000 x 600 mm panel cage of 6 x 4 quads (`crates/ck-model/tests/subd.rs`) `exactFaces` equals `faces` at levels 1
+to 3, the exact patches lie within 5e-13 mm of independently sampled limit points, and the sheet's area equals the
+limit surface's (extrapolated) to 1e-10. With the corners left untagged they round off (crease points), and the corner quads measured
+`maxDeviation` 0.14 mm, `normalDeviation` 0.00047 mm, normal jump 0.0077 deg. The tangent fit is worse on a regular
+boundary than `closest` (1.2e-3 mm on the same panel's fitted corner quads). A thickened panel (closed cage) has
+its quads at the creased boundary loops exact too; 248 of 272 faces on that panel at level 1, the rest are next to
+the outline corners, where three faces meet. A thickened open cage can be up to about 8 % thinner than the set thickness next to a point of the cage where three
+faces meet (such as the corner of a box-like panel), whatever the cage density; the reported thickness range shows it.
+With `thickness` the same panel measured 0.99970 .. 1.00026 mm at `t: 1`, 2.99909 .. 3.00077 mm at `t: 3` (back) and
+1.99939 .. 2.00052 mm at `t: 2` (front); every converted face was within 1e-12 mm of the limit surface, and the
+volume was area x t to within the curvature term (-4.1e-4 x t per mm on the back of this crown, +4.1e-4 on the
+front). A flat sheet thickens into a box of exactly area x t. The panel helpers in `packages/part-model/src/subd.ts` (`sectionCage`, `interpolateCage`,
+`mirrorCage`, `checkCage(c, {open: true})`) make such cages from section curves.
 
 `evRefine` (whole number 0..4, default 2) makes that many extra subdivision steps, but only inside the approximated
 faces round extraordinary points, and only where every neighbour is exact or refined too. Each step makes three of
 the four new quads exact and halves the approximated region. Coarse faces meet the finer ones along split edges, and
 the solid stays one valid shell. The reply's `faces` and `exactFaces` count the faces after refinement.
 
-A stateless request draws a cage without making a B-rep: `{type:"subdMesh", cage, creases?, corners?, steps?}`. It
+A stateless request draws a cage without making a B-rep: `{type:"subdMesh", cage, creases?, corners?, symmetry?,
+steps?}` (`symmetry` with a `std` plane or `origin` and `normal`, mirrored as in the feature). It
 returns the limit surface as a triangle mesh: `steps` (1..6, default 3) Catmull-Clark steps with every point moved to
 its limit position. The reply is `{positions, normals, indices, triangles, points}`, flat number arrays. Normals are
 averaged from the triangles.

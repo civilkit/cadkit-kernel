@@ -794,7 +794,18 @@
       {"cause":"A constraint names the same curve twice.","action":"Pick two different curves."}
     ]},
     "subdInvalid": {"severity": "error", "rows": [
-      {"cause":"The subdivision cage can't be turned into a solid.","action":"Check that the cage is closed and every edge has two faces running opposite ways."}
+      {"when":"thickness makes a solid","cause":"Thickness makes a solid, but the operation is set to surface.","action":"Set the operation to add, cut or new body, or remove the thickness."},
+      {"when":"bends tighter than the thickness","cause":"The panel bends tighter than the thickness.","action":"Use a smaller thickness or the other side."},
+      {"when":"thickness wall","cause":"The cage is closed, so there is no open edge for the thickness wall.","action":"Remove the thickness, or open the cage."},
+      {"when":"too many faces for a thickness","cause":"The cage has too many faces for a thickness.","action":"Use a cage with fewer faces."},
+      {"when":"inner skin did not settle","cause":"The inner side of the thickness didn't settle on the panel.","action":"Use a smaller thickness or a smoother cage."},
+      {"when":"thickness","cause":"The thickness setting doesn't fit this cage.","action":"Use a thickness above 0 on an open cage."},
+      {"when":"the cage is open","cause":"The cage is open, so it makes a sheet, not a solid.","action":"Set the operation to surface, or close the cage."},
+      {"when":"crosses the symmetry plane","cause":"Points of the half cage lie on both sides of the symmetry plane.","action":"Move those points to one side of the plane."},
+      {"when":"but not on an open edge","cause":"Points on the symmetry plane lie inside the half cage.","action":"Keep the points on the plane along the open edge of the half."},
+      {"when":"no open edge along the plane","cause":"The half cage touches the symmetry plane at a single point.","action":"Add an edge along the plane, or move the point off it."},
+      {"when":"symmetry","cause":"The symmetry setting doesn't fit this cage.","action":"Check the symmetry plane and its tolerance."},
+      {"cause":"The subdivision cage can't be converted.","action":"Check that every edge has one or two faces running opposite ways."}
     ]},
     "suppressedSkipped": {"severity": "warning", "rows": [
       {"cause":"Suppressed features were left out.","action":"Unsuppress them if you want them included."}

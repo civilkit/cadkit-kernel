@@ -18,18 +18,36 @@
 //!   points and the inner points also follow the limit surface's tangent across edges (usually smaller normal jumps).
 //!   `closest`: positions only (smaller deviation). `auto` (default): both, keeping tangent when its normal jump is
 //!   smaller and its deviation at most twice closest's. The fit used is reported; both are measured.
-//! * `op`: `add` (default), `cut`, `newBody` (`body` names the lump) as for the other solid features.
+//! * `op`: `add` (default), `cut`, `newBody` (`body` names the lump) as for the other solid features, or `surface`:
+//!   the result is a sheet (in `surfaces`, named by the feature id), not a solid. An open cage (edges with one face:
+//!   a panel) makes a sheet only; its open boundary is a crease. A solid op with an open cage is `subdInvalid`.
+//! * `symmetry` (optional): `{plane, tolerance}` or `{origin: [x,y,z], normal: [x,y,z], tolerance}`. The cage holds
+//!   one half; the kernel mirrors it (`ck_geom::subd::mirror_cage`) before converting. `plane` is any plane reference
+//!   (`std`, a plane feature, a planar face), default the Y = 0 plane (`{"kind":"std","id":"xz"}`: car axes, X along
+//!   the length, Z up). Points within `tolerance` (default 0.001 mm) of the plane are the seam: moved onto it and
+//!   shared by both halves; they must be on open edges of the half. Creases and corners are mirrored.
+//! * `thickness` (optional): `{t, side}` makes a solid panel from an open cage (the sheet): an inner skin fitted
+//!   `t` from the sheet's limit surface along its normal, on the back of the faces (`side: "back"`, default) or the
+//!   front, joined by a creased wall (`ck_geom::subd::thicken_cage`). `op` is then `add`, `cut` or `newBody`. The
+//!   report gives the measured thickness range (`thicknessMin`, `thicknessMax`), not just `t`.
+//! * `source` (optional, not read): where the cage came from, for the app's "Rebuild from sections"
+//!   (`{kind: "sections", sections: [{sketch}], pointsPerSection, interpolate, spacing}`).
 //!
 //! Conversion (`ck_geom::subd::to_patches`): a quad whose four corners are regular smooth points gets the
-//! exact limit surface (a bicubic B-spline patch); the quads next to an extraordinary point, a crease, a
-//! semi-sharp edge or a corner are approximated (least squares to limit points, G0 to their neighbours). The
+//! exact limit surface (a bicubic B-spline patch), and so does one next to full creases or the open boundary whose
+//! corners are regular for their tags (reflected control points); the quads next to an extraordinary point, a
+//! semi-sharp edge or an irregular corner are approximated (least squares to limit points, G0 to their neighbours). The
 //! result reports the measured deviation; it is never called exact unless every patch is.
 //!
 //! The payload is plain data (no references to other features), so a script or another front end can emit it as is: the
 //! cage helpers in packages/part-model/src/subd.ts make and edit cages of this shape.
 //!
-//! Faces are named `<id>.S<n>` (`n` = quad of the converted level, in cage face order). The regen result
-//! carries `subd: [{id, faces, exactFaces, maxDeviation, normalJumpDeg, level, cage}]`.
+//! Faces are named `<id>.S<n>` (`n` = quad of the converted level, in cage face order; with `symmetry` the mirrored
+//! half's faces come after the given half's). The regen result carries `subd: [{id, faces, exactFaces, maxDeviation,
+//! normalDeviation, normalJumpDeg, level, cage}]` (`cage` is the whole cage, mirrored half included; with symmetry
+//! also `halfFaces` and `seamPoints`). `maxDeviation` is the parametric distance patch(u,v) to limit(u,v), which also
+//! counts a sideways slide of the parametrisation; `normalDeviation` is its component along the patch normal, a
+//! first-order estimate of the shape error.
 //! Errors: `subdInvalid {detail, hint}`.
 
 use super::extrude::{Combine, Tool};
@@ -41,6 +59,8 @@ use ck_geom::curve2::Curve2;
 use ck_geom::nurbs::bspline::BSplineCurve;
 use ck_geom::nurbs::bsurf::BSplineSurface;
 use ck_geom::subd::{self, Cage, Options, CREASE};
+use crate::GeomRef;
+use ck_core::linalg::Frame;
 use ck_geom::surface::Surface;
 use ck_geom::Vec2;
 use ck_json::Json;
@@ -122,8 +142,9 @@ pub fn leaves_for(cage: &Cage, opt: Options, refine: u32) -> Result<subd::Leaves
     }
     let hint = "every edge of the cage needs two faces running opposite ways along it";
     let mut l = subd::to_leaves(cage, opt, refine).map_err(|e| invalid(e, hint))?;
-    // faces that all point inwards (consistently): convert the reversed cage (the same surface, turned outwards)
-    if leaves_volume(&l) < 0.0 {
+    // faces that all point inwards (consistently): convert the reversed cage (the same surface, turned outwards).
+    // An open cage (a sheet) keeps the side its faces give: it has no inside.
+    if !l.base.is_open() && leaves_volume(&l) < 0.0 {
         let mut c = cage.clone();
         for f in &mut c.f {
             f.reverse();
@@ -193,13 +214,12 @@ fn key_of(m: &subd::Mesh, res: u32, f: u32, (u, v): (u32, u32)) -> Key {
     }
 }
 
-/// The closed B-rep of the leaves: one B-spline face per leaf. Where a coarse leaf meets two finer ones, its side is
-/// split into two edges (the halves of the same exact cubic).
+/// The B-rep of the leaves: one B-spline face per leaf. Where a coarse leaf meets two finer ones, its side is split
+/// into two edges (the halves of the same exact cubic). A closed cage gives a closed shell (checked: positive volume);
+/// an open cage a sheet whose boundary edges have one coedge each, oriented as the cage faces.
 pub fn body_from(id: &str, l: &subd::Leaves) -> Result<Body, FeatureError> {
     let m = &l.base;
-    if m.is_open() {
-        return Err(invalid("the cage is open (an edge has one face)", "close the cage; open SubD surfaces are not supported yet"));
-    }
+    let open = m.is_open();
     let mut body = Body::new();
     let lump = body.add_lump();
     let shell = body.add_shell(lump);
@@ -257,6 +277,9 @@ pub fn body_from(id: &str, l: &subd::Leaves) -> Result<Body, FeatureError> {
             }
         }
     }
+    if open {
+        return Ok(body);
+    }
     // the faces follow the cage's orientation, which is consistent (checked) and outwards (above)
     let vol = leaves_volume(l);
     if !(vol > 0.0) {
@@ -265,15 +288,98 @@ pub fn body_from(id: &str, l: &subd::Leaves) -> Result<Body, FeatureError> {
     Ok(body)
 }
 
-pub fn exec_subd(state: &mut RegenState, f: &Feature, has_body: bool) -> Result<Tool, FeatureError> {
-    let cage = parse_cage(&f.raw)?;
+/// Whether a `subd` payload asks for a sheet (`op: "surface"`).
+pub fn is_surface(f: &Feature) -> bool {
+    f.raw.get_str("op") == Some("surface")
+}
+
+/// Default tolerance of the symmetry seam, mm.
+pub const SEAM_TOL: f64 = 1e-3;
+
+/// The symmetry plane of a payload, `(origin, normal, tolerance)`; None without `symmetry`. `plane` references are
+/// turned into frames by `frame_of` (the regen state's planes and faces; None in stateless requests, where only `std`
+/// planes and `origin` / `normal` are read).
+pub fn symmetry_of(j: &Json, frame_of: &dyn Fn(&GeomRef) -> Option<Frame>) -> Result<Option<(Vec3, Vec3, f64)>, FeatureError> {
+    let hint = "symmetry: {plane: {kind: std, id: xz}, tolerance: 0.001} or {origin: [x,y,z], normal: [x,y,z]}";
+    let s = match j.get("symmetry") {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => return Ok(None),
+        Some(s) => s,
+    };
+    let tol = match s.get("tolerance") {
+        None | Some(Json::Null) => SEAM_TOL,
+        Some(t) => t.as_f64().filter(|t| t.is_finite() && *t >= 0.0).ok_or_else(|| invalid("symmetry.tolerance is not a number of 0 or more", hint))?,
+    };
+    let v3 = |k: &str| s.get(k).and_then(|x| x.as_vec3()).filter(|a| a.iter().all(|x| x.is_finite())).map(Vec3::from_array);
+    let (o, n) = if s.get("origin").is_some() || s.get("normal").is_some() {
+        let (Some(o), Some(n)) = (v3("origin"), v3("normal")) else { return Err(invalid("symmetry.origin and symmetry.normal must both be [x,y,z]", hint)) };
+        (o, n)
+    } else {
+        let fr = match s.get("plane") {
+            None | Some(Json::Null) => crate::StdPlane::Xz.frame(),
+            Some(p) => {
+                let r = GeomRef::from_json(p).ok_or_else(|| invalid("symmetry.plane is not a plane reference", hint))?;
+                match &r {
+                    GeomRef::Std(sp) => sp.frame(),
+                    _ => frame_of(&r).ok_or_else(|| invalid(format!("symmetry.plane {} was not found (a std plane, a plane feature or a planar face)", ck_json::to_string(p)), hint))?,
+                }
+            }
+        };
+        (fr.o, fr.z)
+    };
+    let n = n.try_normalize().ok_or_else(|| invalid("the symmetry normal is zero", hint))?;
+    Ok(Some((o, n, tol)))
+}
+
+/// `thickness: {t, side}` (`side` `back`, the default, or `front`): `(t, back)`; None without it.
+pub fn thickness_of(j: &Json) -> Result<Option<(f64, bool)>, FeatureError> {
+    let hint = "thickness: {t: 1.5, side: back | front}";
+    let th = match j.get("thickness") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(x) => x,
+    };
+    let t = th.get_f64("t").filter(|t| t.is_finite() && *t > 0.0).ok_or_else(|| invalid("thickness.t is not a number above 0", hint))?;
+    let back = match th.get_str("side").unwrap_or("back") {
+        "back" => true,
+        "front" => false,
+        s => return Err(invalid(format!("thickness.side {s:?}"), hint)),
+    };
+    Ok(Some((t, back)))
+}
+
+/// The whole cage: the payload's cage, mirrored when it has `symmetry`. Returns it with the mirror data.
+pub fn whole_cage(j: &Json, frame_of: &dyn Fn(&GeomRef) -> Option<Frame>) -> Result<(Cage, Option<subd::Mirrored>), FeatureError> {
+    let cage = parse_cage(j)?;
+    match symmetry_of(j, frame_of)? {
+        None => Ok((cage, None)),
+        Some((o, n, tol)) => {
+            let m = subd::mirror_cage(&cage, o, n, tol).map_err(|e| invalid(e, "the cage holds one half: every point on one side of the plane or on it, the points on the plane along its open edge"))?;
+            Ok((m.cage.clone(), Some(m)))
+        }
+    }
+}
+
+/// Convert the payload's (whole) cage; returns the leaves and the report for the regen result (put there by the caller
+/// once the feature has succeeded). `solid`: an open cage without `thickness` is refused before any conversion.
+fn convert(br: &super::Brep, state: &RegenState, f: &Feature, solid: bool) -> Result<(subd::Leaves, Json), FeatureError> {
+    let (sheet, mirrored) = whole_cage(&f.raw, &|r| super::pattern::plane_frame(br, state, r))?;
+    let thick = thickness_of(&f.raw)?;
+    if thick.is_some() && is_surface(f) {
+        return Err(invalid("thickness makes a solid, and op surface makes a sheet", "use op add, cut or newBody with thickness, or leave thickness out for a sheet"));
+    }
+    if solid && thick.is_none() && subd::Mesh::from_cage(&sheet).map_err(|e| invalid(e, "every edge of the cage needs one or two faces running opposite ways along it"))?.is_open() {
+        return Err(invalid(
+            "the cage is open (an edge has one face): for a solid, check that the cage is closed and every edge has two faces running opposite ways",
+            "an open cage makes a sheet: op surface, or set thickness (a solid needs a closed cage)",
+        ));
+    }
+    let thick = match thick {
+        None => None,
+        Some((t, back)) => Some(subd::thicken_cage(&sheet, t, back).map_err(|e| invalid(e, "thickness needs an open cage (a sheet) that bends more gently than the thickness"))?),
+    };
+    let cage = thick.as_ref().map_or_else(|| sheet.clone(), |th| th.cage.clone());
     let level = f.raw.get("level").map(|l| l.as_f64().unwrap_or(f64::NAN)).unwrap_or(1.0);
     if !(level.fract() == 0.0 && (1.0..=4.0).contains(&level)) {
         return Err(invalid("level is a whole number from 1 to 4", "1 is usually enough; 2 halves the approximated regions"));
-    }
-    let combine = Combine::of(super::op(&f.raw));
-    if combine == Combine::Cut && !has_body {
-        return Err(crate::messages::no_body());
     }
     let refine = f.raw.get("evRefine").map(|l| l.as_f64().unwrap_or(f64::NAN)).unwrap_or(DEFAULT_REFINE as f64);
     if !(refine.fract() == 0.0 && (0.0..=4.0).contains(&refine)) {
@@ -287,7 +393,6 @@ pub fn exec_subd(state: &mut RegenState, f: &Feature, has_body: bool) -> Result<
         "closest" => (leaves_for(&cage, Options { level: level as u32, tangent_weight: 0.0, ..Options::default() }, refine)?, "closest"),
         _ => return Err(invalid(format!("fit {asked:?}"), "fit is auto (default), tangent (smaller normal jumps) or closest (positions only: smaller deviation)")),
     };
-    let body = body_from(&f.id, &p)?;
     let n = p.leaves.len();
     let exact = p.leaves.iter().filter(|x| x.exact).count();
     let mut rep = vec![
@@ -298,28 +403,66 @@ pub fn exec_subd(state: &mut RegenState, f: &Feature, has_body: bool) -> Result<
         ("faces".into(), Json::Num(n as f64)),
         ("exactFaces".into(), Json::Num(exact as f64)),
         ("maxDeviation".into(), Json::Num(p.max_deviation)),
+        ("normalDeviation".into(), Json::Num(p.max_normal_deviation)),
         ("normalJumpDeg".into(), Json::Num(p.max_normal_jump_deg)),
     ];
+    if p.base.is_open() {
+        rep.push(("open".into(), Json::Bool(true)));
+    }
+    if let Some(m) = &mirrored {
+        rep.push(("halfFaces".into(), Json::Num(m.half_faces as f64)));
+        rep.push(("seamPoints".into(), Json::Arr(m.seam.iter().map(|&x| Json::Num(x as f64)).collect())));
+    }
     if let Some(w) = p.worst_leaf {
         rep.push(("worstFace".into(), Json::Str(format!("{}.S{w}", f.id))));
     }
     if p.sharpness_left {
         rep.push(("note".into(), Json::Str("semi-sharp edges are still sharp at this level; their faces are approximated (raise the level)".into())));
     }
-    rep.push(("cage".into(), cage_json(&cage)));
-    state.result.put_subd(&f.id, Json::Obj(rep));
+    if let Some(th) = &thick {
+        rep.push(("thickness".into(), Json::Num(thickness_of(&f.raw)?.map_or(0.0, |x| x.0))));
+        rep.push(("thicknessMin".into(), Json::Num(th.min)));
+        rep.push(("thicknessMax".into(), Json::Num(th.max)));
+        rep.push(("thicknessSamples".into(), Json::Num(th.samples as f64)));
+        rep.push(("innerFitResidual".into(), Json::Num(th.residual)));
+        rep.push(("skinFaces".into(), Json::Num(th.skin_faces as f64)));
+    }
+    // the sheet's cage (mirrored when symmetric): what is edited; the thickened closed cage is derived from it
+    rep.push(("cage".into(), cage_json(&sheet)));
+    Ok((p, Json::Obj(rep)))
+}
+
+pub fn exec_subd(br: &super::Brep, state: &mut RegenState, f: &Feature) -> Result<Tool, FeatureError> {
+    let combine = Combine::of(super::op(&f.raw));
+    if combine == Combine::Cut && br.body.is_none() {
+        return Err(crate::messages::no_body());
+    }
+    let (p, rep) = convert(br, state, f, true)?;
+    let body = body_from(&f.id, &p)?;
+    state.result.put_subd(&f.id, rep);
     Ok(Tool { body, combine, recipe: None })
+}
+
+/// `op: "surface"`: the converted cage as a sheet in `surfaces` (open or closed), not combined with the body.
+pub fn exec_subd_surface(br: &mut super::Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    let (p, rep) = convert(br, state, f, false)?;
+    let body = body_from(&f.id, &p)?;
+    state.result.put_subd(&f.id, rep);
+    br.surfs.retain(|(id, _)| id != &f.id);
+    br.surfs.push((f.id.clone(), body));
+    Ok(())
 }
 
 /// Most triangles a `subdMesh` reply may hold.
 pub const MAX_MESH_TRIANGLES: usize = 4_000_000;
 
-/// `{type:"subdMesh", cage, creases?, corners?, steps?}` (stateless): the limit surface of a cage as a plain triangle
+/// `{type:"subdMesh", cage, creases?, corners?, symmetry?, steps?}` (stateless; `symmetry` as in the feature, with a
+/// `std` plane or `origin` / `normal`): the limit surface of a cage as a plain triangle
 /// mesh, straight from subdivision, with no B-rep: `steps` (default 3, 1..6) Catmull-Clark steps, every point moved to
 /// its limit position, normals averaged from the triangles round each point. For drawing a cage while it is edited; the
 /// `subd` feature makes the B-rep. Reply `{positions:[x,y,z,..], normals:[..], indices:[a,b,c,..], triangles, points}`.
 pub fn mesh_reply(msg: &Json) -> Result<Json, String> {
-    let cage = parse_cage(msg).map_err(|e| e.describe())?;
+    let (cage, _) = whole_cage(msg, &|_| None).map_err(|e| e.describe())?;
     let steps = msg.get_f64("steps").unwrap_or(3.0);
     if !(steps.fract() == 0.0 && (1.0..=6.0).contains(&steps)) {
         return Err("subdMesh: steps is a whole number from 1 to 6".into());
