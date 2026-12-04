@@ -351,18 +351,24 @@ fn a_plane_above_the_sheet_or_across_it_is_refused() {
     let two = [flange("E1", &[(0.0, 30.0, 2.0)], r#""height":15"#), flange("E2", &[(100.0, 30.0, 2.0)], r#""height":15"#)];
     let base = part(&two);
     ok(&base);
-    // the tip of the second flange is parallel to the plate, above it: the image lies over the sheet, not along an edge
+    // a plane parallel to the plate, above the whole sheet: the image lies over the sheet, not along an edge
+    let above = r#"{"type":"plane","id":"Q1","mode":"offset","base":{"kind":"std","id":"front"},"offset":40}"#.to_string();
+    let o = part(&[two.to_vec(), vec![above, mirror("M1", r#"{"kind":"feature","id":"Q1"}"#, false)]].concat());
+    assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+    assert_eq!(o.errors[0].1, "sheetMetalUnsupported");
+    assert!(detail(&o).contains("parallel"), "{}", detail(&o));
+    // the tips of both flanges lie in one plane: joined at one, the other flange would meet its image too
     let tip = role_face(&base, "P2.tip");
     let o = part(&with(two.to_vec(), mirror("M1", &face_plane(&tip), false)));
     assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
     assert_eq!(o.errors[0].1, "sheetMetalUnsupported");
-    assert!(detail(&o).contains("parallel"), "{}", detail(&o));
-    // the end face of the plate that carries a flange is not a free seam either
+    assert!(detail(&o).contains("more than"), "{}", detail(&o));
+    // the outer face of the first flange is not a free seam either: the sheet has material on both sides of it (the bend)
     let end = role_face(&base, "P1.back");
     let o = part(&with(two.to_vec(), mirror("M1", &face_plane(&end), false)));
     assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
     assert_eq!(o.errors[0].1, "sheetMetalUnsupported");
-    assert!(detail(&o).contains("cannot be joined"), "{}", detail(&o));
+    assert!(detail(&o).contains("cuts through"), "{}", detail(&o));
 }
 
 #[test]
@@ -398,4 +404,71 @@ fn replace_on_a_plain_solid_moves_the_body_to_the_other_side() {
     let (lo0, hi0) = ck_model::features::body_box(plain.body());
     close(lo.x, -hi0.x, "x min");
     close(hi.x, -lo0.x, "x max");
+}
+
+/// A plate with a flange on the edge x = 0 and a second flange on the free end of the first (a Z or a C, by the direction of
+/// the second): the end of the second flange is the only part of the sheet a plane can meet with an edge.
+fn flange_on_flange(second: &str) -> Vec<String> {
+    vec![flange("E1", &[(0.0, 30.0, 2.0)], r#""height":40"#), format!(r#"{{"type":"edgeFlange","id":"E2","edges":["P1.tip"],"height":30{second}}}"#)]
+}
+
+#[test]
+fn joined_mirror_at_the_end_of_a_flange_turns_the_image_round_onto_that_flange() {
+    // the plane through the free end of the L-bracket's flange: the image hangs on the flange, plate and all (a C channel)
+    let base = part(&l_bracket());
+    ok(&base);
+    let v0 = valid_one_lump(&base);
+    let tip = role_face(&base, "P1.tip");
+    let o = part(&with(l_bracket(), mirror("M1", &face_plane(&tip), false)));
+    ok(&o);
+    let tree = o.brep.sheet.model.as_ref().unwrap().tree.as_ref().unwrap();
+    assert_eq!(tree.panels.iter().filter(|p| p.via.is_none()).count(), 1, "one base");
+    assert_eq!(tree.panels.len(), 3, "the flange and its image are one panel between the plate and the image of the plate");
+    rel(valid_one_lump(&o), 2.0 * v0, 1e-9, "joined volume");
+    assert_eq!(bends(&o).len(), 2, "one bend each side");
+    assert_eq!(loops(&o).len(), 1, "one outline");
+    // the box: the image of the plate lies over the plate, mirrored across the tip
+    let ((a, b), (a2, b2)) = (fbox(&base), fbox(&o));
+    close(a2[0], a[0], "x min");
+    close(b2[0], b[0], "x max");
+    close(a2[2], a[2], "z min");
+    close(b2[2], 2.0 * b[2] - a[2], "z max: the image of the plate");
+    // unfolds as a whole into one strip: plate, two bends, the doubled flange, the image plate
+    let un = part(&with(with(l_bracket(), mirror("M1", &face_plane(&tip), false)), unfold()));
+    ok(&un);
+    rel(valid_one_lump(&un), flat_area(&un) * 2.0, 1e-6, "unfolded volume = area x t");
+    let (w0, h0) = size(&base);
+    let (w, h) = size(&un);
+    close(h, h0, "flat height");
+    close(w, 2.0 * w0, "flat width is twice the half");
+}
+
+#[test]
+fn joined_mirror_at_the_end_of_a_flange_on_a_flange() {
+    // two bends between the base plate and the panel the image is joined at: both turn round in the image
+    let mut joined = 0;
+    for second in ["", r#","flip":true"#] {
+        let fs = flange_on_flange(second);
+        let base = part(&fs);
+        if !base.errors.is_empty() {
+            continue;
+        }
+        let v0 = valid_one_lump(&base);
+        let tip = role_face(&base, "P2.tip");
+        let o = part(&with(fs.clone(), mirror("M1", &face_plane(&tip), false)));
+        if detail(&o).contains("cuts through") || detail(&o).contains("more than") {
+            // the second flange runs back over the plate: the image would overlap the sheet
+            continue;
+        }
+        ok(&o);
+        rel(valid_one_lump(&o), 2.0 * v0, 1e-9, &format!("{second}: joined volume"));
+        assert_eq!(bends(&o).len(), 4, "{second}: two bends each side");
+        let tree = o.brep.sheet.model.as_ref().unwrap().tree.as_ref().unwrap();
+        assert_eq!(tree.panels.len(), 5, "{second}: the second flange and its image are one panel");
+        let un = part(&with(with(fs.clone(), mirror("M1", &face_plane(&tip), false)), unfold()));
+        ok(&un);
+        rel(valid_one_lump(&un), flat_area(&un) * 2.0, 1e-6, &format!("{second}: unfolded volume = area x t"));
+        joined += 1;
+    }
+    assert!(joined >= 1, "the second flange pointing away from the plate is joined");
 }

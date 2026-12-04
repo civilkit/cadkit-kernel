@@ -2517,7 +2517,8 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     let (level, down, c0, c1): (f64, bool, Vec<FaceId>, Vec<FaceId>) = if !cut {
         (lo, false, cap_lo.clone(), cap_hi.clone())
     } else if !cap_lo.is_empty() {
-        (hi, true, vec![], cap_lo.clone())
+        // (a cut runs against its sketch's normal: from the sketch at the mouth down to the floor, which is its first cap)
+        (hi, true, cap_lo.clone(), vec![])
     } else if !cap_hi.is_empty() {
         (lo, false, vec![], cap_hi.clone())
     } else {

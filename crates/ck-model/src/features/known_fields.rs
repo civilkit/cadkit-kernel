@@ -35,6 +35,7 @@ pub const TABLE: &[(&str, &[&str])] = &[
         &["radius", "edges", "profile", "propagate", "filletType", "radii", "radiusLaw", "points", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback", "cornerStyle", "distance", "distance2"],
     ),
     ("cellGrid", &["face", "shape", "size", "web", "pitch", "stagger", "margin", "angle", "rows", "columns", "area", "sketch", "profiles", "depth", "keepPartial", "target", "body"]),
+    ("subd", &["op", "body", "target", "cage", "creases", "corners", "level", "fit", "evRefine"]),
     ("torus", &["op", "body", "target", "center", "axis", "majorRadius", "minorRadius", "radius", "tubeRadius"]),
     ("pipe", &["op", "body", "target", "path", "radius", "wall"]),
     ("coil", &["op", "body", "target", "center", "axis", "radius", "wireRadius", "pitch", "revolutions", "height", "leftHand"]),

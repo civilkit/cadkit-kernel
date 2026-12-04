@@ -257,6 +257,7 @@ fn result_bytes(r: &RegenResult) -> usize {
         + r.planes.len() * 160
         + r.components.iter().chain(&r.markers).chain(&r.curves).chain(&r.surfaces).map(json_bytes).sum::<usize>()
         + r.sketches3.iter().map(|(_, j)| 64 + json_bytes(j)).sum::<usize>()
+        + r.subd.iter().map(|(_, j)| 64 + json_bytes(j)).sum::<usize>()
         + r.body.as_ref().map_or(0, json_bytes)
         + size_of_val(r)
 }

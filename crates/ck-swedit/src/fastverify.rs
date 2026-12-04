@@ -137,12 +137,71 @@ fn same_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &HashMap<F
     let mut free: Vec<(ck_topo::body::FaceId, f64)> = mn.faces.iter().map(|&f| (f, an.get(&f).copied().unwrap_or_else(|| mn.area(f)))).collect();
     for &f in &mo.faces {
         let a = ao.get(&f).copied().unwrap_or_else(|| mo.area(f));
-        let Some(i) = free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g))) else {
+        let Some(i) = free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g) || same_revolution(orig, f, new, g))) else {
             return false
         };
         free.swap_remove(i);
     }
     true
+}
+
+/// The faces pair one to one: an analytic face with one of the same surface, a free-form face with a free-form face whose box
+/// is the same (to 1e-6 of the body's size), the areas within `tol` (relative).
+fn paired_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &HashMap<FaceId, f64>, tol: f64) -> bool {
+    if orig.num_faces() != new.num_faces() {
+        return false;
+    }
+    let (mo, mn) = (model(orig), model(new));
+    let (b0, b1) = orig.bbox();
+    let size = 1.0 + (b1 - b0).len();
+    let boxed = |b: &Body, f: FaceId| b.bbox_of_faces(&[f]);
+    let mut free: Vec<(FaceId, f64)> = mn.faces.iter().map(|&f| (f, an.get(&f).copied().unwrap_or_else(|| mn.area(f)))).collect();
+    for &f in &mo.faces {
+        let a = ao.get(&f).copied().unwrap_or_else(|| mo.area(f));
+        let other = matches!(mo.kind(f), Kind::Other(_));
+        let Some(i) = free.iter().position(|&(g, ga)| {
+            close(a, ga, tol)
+                && if other {
+                    matches!(mn.kind(g), Kind::Other(_)) && {
+                        let (p, q) = (boxed(orig, f), boxed(new, g));
+                        (p.0 - q.0).len().max((p.1 - q.1).len()) < 1e-6 * size
+                    }
+                } else {
+                    same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g) || same_revolution(orig, f, new, g)
+                }
+        }) else {
+            return false;
+        };
+        free.swap_remove(i);
+    }
+    true
+}
+
+/// Faces `f` of the import and `g` of the rebuild both lie on surfaces of revolution (a spun ellipse, a spline profile:
+/// no surface parameters to compare) and they are the same surface: the axes agree, and points of either profile,
+/// turned about the axis, lie on the other surface to 1e-6.
+fn same_revolution(orig: &Body, f: FaceId, new: &Body, g: FaceId) -> bool {
+    use ck_geom::surface::Surface;
+    let (Surface::Revolution { axis_o: o1, axis: a1, .. }, Surface::Revolution { axis_o: o2, axis: a2, .. }) = (&orig.face(f).surface, &new.face(g).surface) else { return false };
+    let (a1, a2) = (a1.normalize(), a2.normalize());
+    if a1.cross(a2).len() > 1e-7 || (*o2 - *o1).cross(a1).len() > 1e-6 * (1.0 + (*o2 - *o1).len()) {
+        return false;
+    }
+    let on = |s: &Surface, t: &Surface| -> bool {
+        let Surface::Revolution { profile, axis_o, axis } = s else { return false };
+        let a = axis.normalize();
+        let (t0, t1) = profile.range();
+        (0..=8).all(|i| {
+            let p = profile.eval(t0 + (t1 - t0) * i as f64 / 8.0);
+            [0.0f64, 2.1, 4.2].iter().all(|&phi| {
+                let v = p - *axis_o;
+                let q = *axis_o + v * phi.cos() + a.cross(v) * phi.sin() + a * (a.dot(v) * (1.0 - phi.cos()));
+                (t.closest_point(q).2 - q).len() <= 1e-6 * (1.0 + v.len())
+            })
+        })
+    };
+    let (s, t) = (&orig.face(f).surface, &new.face(g).surface);
+    on(s, t) && on(t, s)
 }
 
 /// Face `f` of the import lies on a stored surface of revolution (a profile curve spun about an axis: how a file keeps
@@ -186,15 +245,49 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
     if sf {
         return v(true, true);
     }
+    // The same face count, volume and area to 1e-6: first the deviation on the trimmed faces only, bounded in work. The plain
+    // measure below also takes quadrature points that lie off a non-convex trimmed face, on neither boundary, fails its
+    // limit and leaves the verdict to the boolean difference at the end: minutes on NIST CTC 05's 156 faces, whose rounds
+    // pair with the file's to 2.5e-6 in area.
+    if dv < 1e-6 && area_rel < 1e-6 && orig.num_faces() == new.num_faces() {
+        let lim = 0.05 * vo.abs() / (ao + an).max(1e-12);
+        if let Some((_, gap)) = deviation(orig, new, lim, true) {
+            if gap.abs() / vo.abs().max(1e-12) < 1e-6 && bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len()) {
+                return v(true, true);
+            }
+        }
+    }
     // the same face count, volume and area to 1e-6, yet a face or two do not pair up by area to 1e-6 (a blend's
     // contact line a few micrometres along its support): the boolean difference of two bodies that coincide on every
     // face does not finish (minutes on a part of 150 faces). The volume between the two boundaries decides instead,
     // as it does for `close` below
+    // (a quadrature point of a non-convex trimmed face can fall off the face, on neither boundary, and count past `lim`
+    // in `shell_deviation`. Where the faces pair one to one, surface for surface with areas within 1e-5, only the samples
+    // on their own faces count, as for `close` below: NIST FTC 10, whose four floor planes and one spline face are 2.5e-6
+    // off in area against the file's approximated spline edges, 6e-8 of the volume between the boundaries)
     if dv < 1e-6 && area_rel < 1e-6 && orig.num_faces() == new.num_faces() {
         let lim = 0.05 * vo.abs() / (ao + an).max(1e-12);
-        if let Some((_, gap)) = shell_deviation(orig, new, lim) {
-            if gap / vo.abs().max(1e-12) < 1e-6 && bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len()) {
+        let gap = shell_deviation(orig, new, lim).map(|x| x.1).or_else(|| paired_faces(orig, new, &mo.areas, &mn.areas, 1e-5).then(|| deviation(orig, new, lim, true)).flatten().map(|x| x.1));
+        if let Some(gap) = gap {
+            if gap.abs() / vo.abs().max(1e-12) < 1e-6 && bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len()) {
                 return v(true, true);
+            }
+        }
+    }
+    // Volume and area to 1e-6 with ANOTHER face count: the same solid with its faces cut otherwise (a fillet built as
+    // fitted patches and pieces where the file has one cylinder or torus per round: NIST CTC 05 Fillet1, 3.4e-8 off in
+    // volume, 180 faces against 156). It cannot be exact, and the boolean difference below refuses any face count
+    // mismatch, while a body a thousand times farther off is accepted as close by the test after this one. The same
+    // measure decides here, with hard limits held tighter since the faces do not pair: every sample of either boundary
+    // within `lim` of the other, the volume between the two boundaries (`gap`, reported as the symmetric difference it
+    // stands for) under 1e-6 of the volume, the boxes together. The largest distance is taken over samples on the
+    // trimmed faces only (the quadrature of a non-convex trimmed face also places points off the face, on neither
+    // boundary: up to 2.9 mm off on CTC 05's rib rounds). At most `close`, never `exact`.
+    if dv < 1e-6 && area_rel < 1e-6 && orig.num_faces() != new.num_faces() {
+        let lim = 0.05 * vo.abs() / (ao + an).max(1e-12);
+        if let Some((_, gap)) = deviation(orig, new, lim, true) {
+            if gap.abs() / vo.abs().max(1e-12) < 1e-6 && bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len()) {
+                return Verify { sym_diff: Some(gap), ..v(false, true) };
             }
         }
     }
@@ -239,8 +332,41 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
     if orig.num_faces() != new.num_faces() {
         return v(false, false);
     }
+    // Several bodies: the boolean difference is taken body by body. Bodies of one part may overlap (a ball kept apart
+    // from the wheel it sits in), and the boolean of two such multi-body solids does not finish.
+    if orig.num_lumps() > 1 || new.num_lumps() > 1 {
+        return match by_lump(orig, new) {
+            Some((exact, close)) => v(exact, close && bbox_dev < 1e-3 * (1.0 + (b0.1 - b0.0).len())),
+            None => v(false, false),
+        };
+    }
     let r = ck_recog::rebuild::verify(orig, new);
     r
+}
+
+/// [`verify`] lump by lump: the lumps of the two bodies paired by volume (to 1e-3) and centre of mass (to 1e-3 of the
+/// body's size), each pair verified on its own. None when they do not pair up.
+fn by_lump(orig: &Body, new: &Body) -> Option<(bool, bool)> {
+    if orig.num_lumps() != new.num_lumps() {
+        return None;
+    }
+    let props = |b: &Body| -> Vec<(ck_topo::body::LumpId, f64, Vec3)> {
+        let ms = ck_topo::mass::lump_moments(b);
+        b.lump_ids().zip(ms).map(|(l, m)| (l, m.volume, m.r + m.first * (1.0 / m.volume.abs().max(1e-300)))).collect()
+    };
+    let (po, mut pn) = (props(orig), props(new));
+    let (b0, b1) = orig.bbox();
+    let size = 1.0 + (b1 - b0).len();
+    let (mut exact, mut close_all) = (true, true);
+    for (lo, vo, co) in po {
+        let i = pn.iter().position(|&(_, vn, cn)| close(vo, vn, 1e-3) && (cn - co).len() < 1e-3 * size)?;
+        let (ln, _, _) = pn.swap_remove(i);
+        let (a, b) = (ck_ops::interference::extract_lump(orig, lo), ck_ops::interference::extract_lump(new, ln));
+        let r = verify(&a, &b);
+        exact &= r.exact;
+        close_all &= r.close;
+    }
+    Some((exact, close_all))
 }
 
 /// As [`verify`] for an import with `split` faces more than the rebuild can have: pieces a split line cut out of a
@@ -373,7 +499,7 @@ fn same_surface_areas(orig: &Body, new: &Body) -> bool {
     }
     let mut left = gn;
     for (f, a) in go {
-        match left.iter().position(|&(g, ga)| (a - ga).abs() <= 5e-4 * a.abs() + 1e-9 && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g))) {
+        match left.iter().position(|&(g, ga)| (a - ga).abs() <= 5e-4 * a.abs() + 1e-9 && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g) || same_revolution(orig, f, new, g))) {
             Some(i) => {
                 left.swap_remove(i);
             }
@@ -425,10 +551,57 @@ fn quadric_dist(sf: &ck_geom::surface::Surface, p: Vec3) -> Option<f64> {
 
 /// [`shell_deviation`] whatever the face counts.
 fn shell_deviation_any(a: &Body, b: &Body, lim: f64) -> Option<(f64, f64)> {
-    use std::cell::{Cell, RefCell};
+    deviation(a, b, lim, false)
+}
+
+/// The most work one [`deviation`] with `on_face` may do, per face of the two bodies (work: closest-point searches on
+/// faces that are not quadrics, plus point-in-face tests), before it gives up and leaves the verdict to the tests after
+/// it (a `None`, as for bodies too far apart). A count, not a time: the same bodies always give the same answer. A
+/// modelled thread (pend_bolt: 14 faces against 19, long helical faces) did not finish this measure in tens of
+/// minutes, a few microseconds per search; NIST CTC 05 (156 faces against 180, fitted blend patches) needs 2.13
+/// million in all, 6.3 thousand per face, and stays `close`.
+pub const DEVIATION_WORK_PER_FACE: usize = 15_000;
+
+/// [`DEVIATION_WORK_PER_FACE`] for bodies `a` and `b`.
+pub fn deviation_work_limit(a: &Body, b: &Body) -> usize {
+    DEVIATION_WORK_PER_FACE * (a.num_faces() + b.num_faces())
+}
+
+thread_local! {
+    static LAST_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The work done by the last [`deviation`] with `on_face` on this thread (stopped within a sample past [`deviation_work_limit`]):
+/// for tests.
+pub fn last_deviation_work() -> usize {
+    LAST_WORK.with(|w| w.get())
+}
+
+/// [`shell_deviation_any`]; with `on_face`, a quadrature point that is not on its own trimmed face does not count
+/// towards the largest distance, and the work is bounded by [`deviation_work_limit`] (`None` past it).
+fn deviation(a: &Body, b: &Body, lim: f64, on_face: bool) -> Option<(f64, f64)> {
+    use std::cell::Cell;
     if !(lim > 0.0) {
         return None;
     }
+    let work = Cell::new(0usize);
+    let limit = deviation_work_limit(a, b);
+    let over = || on_face && work.get() > limit;
+    let r = deviation_in(a, b, lim, on_face, &work, &over);
+    if on_face {
+        LAST_WORK.with(|w| w.set(work.get()));
+    }
+    if over() {
+        return None;
+    }
+    r
+}
+
+fn deviation_in(a: &Body, b: &Body, lim: f64, on_face: bool, work: &std::cell::Cell<usize>, over: &dyn Fn() -> bool) -> Option<(f64, f64)> {
+    use std::cell::{Cell, RefCell};
+    // (the uv polygons of a face for the point-in-face tests, made once per face: on a long helical face they cost
+    // thousands of closest-point searches each)
+    let loops: RefCell<ck_ops::boolean::classify::LoopCache> = RefCell::new(Default::default());
     let (mut worst, mut gap) = (0.0f64, 0.0f64);
     for (x, y) in [(a, b), (b, a)] {
         let ys: Vec<(FaceId, (Vec3, Vec3))> = y.face_ids().map(|g| (g, y.bbox_of_faces(&[g]))).collect();
@@ -436,6 +609,9 @@ fn shell_deviation_any(a: &Body, b: &Body, lim: f64) -> Option<(f64, f64)> {
         let dist = |p: Vec3| -> f64 {
             // Newton from the previous foot on each face; a point that is not close to the other boundary this way
             // (a stale foot may have run to a far local minimum) gets the exact closest point on every face
+            if over() {
+                return 0.0; // (given up: the caller returns None)
+            }
             for exact in [false, true] {
                 let mut best = f64::INFINITY;
                 for (i, (g, (lo, hi))) in ys.iter().enumerate() {
@@ -453,6 +629,7 @@ fn shell_deviation_any(a: &Body, b: &Body, lim: f64) -> Option<(f64, f64)> {
                         continue;
                     }
                     let h = if exact { None } else { hints.borrow()[i] };
+                    work.set(work.get() + 1);
                     let (d, uv) = y.face(*g).surface.dist_hinted_fp(p, h, None, f64::INFINITY);
                     hints.borrow_mut()[i] = Some(uv);
                     best = best.min(d);
@@ -470,15 +647,26 @@ fn shell_deviation_any(a: &Body, b: &Body, lim: f64) -> Option<(f64, f64)> {
             gap += ck_topo::mass::face_integral::<1>(x, f, 1, &|p, n| {
                 // (the quadrature walks the face in order: the distance is smooth, so one in STRIDE points is measured)
                 np.set(np.get() + 1);
-                if np.get() % STRIDE == 1 {
+                // (once a sample is past the limit the answer is None: the rest of the face is not measured)
+                if np.get() % STRIDE == 1 && far.get() <= lim {
+                    // (a point off its own face still enters the integral, where its weight cancels against the
+                    // quadrature's other passes over that spot, but not the largest distance)
                     let d = dist(p);
                     last.set(d);
-                    far.set(far.get().max(d));
+                    // (only a point past the limit is tested: the largest distance counts only against `lim`, and the
+                    // test is a closest-point search on the face; the largest distance reported may then take in a
+                    // point off its face within the limit)
+                    if d > far.get() && !(on_face && d > lim && !over() && {
+                        work.set(work.get() + 1);
+                        ck_ops::boolean::classify::point_in_face_cached(x, f, p, 1e-6, &mut loops.borrow_mut()) == ck_ops::boolean::classify::Where::Out
+                    }) {
+                        far.set(d);
+                    }
                 }
                 let d = last.get();
                 [d * n.len()]
             })[0];
-            if far.get() > lim {
+            if far.get() > lim || over() {
                 return None;
             }
         }

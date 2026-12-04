@@ -123,7 +123,8 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
     let mut rule = rule_of(br, f)?;
     let faces: Vec<FaceId> = body.face_ids().collect();
     let planes: Vec<Pf> = faces.iter().filter_map(|&x| planar(&body, x)).collect();
-    // thickness: given, or the smallest gap between facing planar faces
+    // thickness: given, or the smallest gap between facing planar faces. With outward normals the two faces of a panel give
+    // d_a + d_b = +t (material between them); two walls facing each other across a gap (a slot round a tab) give -gap.
     let given = f.raw.get_f64("thickness").filter(|t| *t > 0.0);
     let t = match given {
         Some(t) => t,
@@ -132,7 +133,7 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
             for (i, a) in planes.iter().enumerate() {
                 for b in planes.iter().skip(i + 1) {
                     if a.n.dot(b.n) < -1.0 + 1e-9 {
-                        let dist = (a.d + b.d).abs();
+                        let dist = a.d + b.d;
                         if dist > 1e-6 && dist < best && overlap(a, b) {
                             best = dist;
                         }
@@ -149,11 +150,11 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
     if f.raw.get("rule").is_none() {
         rule.name = "Converted".into();
     }
-    // panels: pairs of facing faces t apart
+    // panels: pairs of facing faces t apart with material between them (d_a + d_b = +t, not across air)
     let mut partner: Vec<Option<usize>> = vec![None; planes.len()];
     for i in 0..planes.len() {
         for j in i + 1..planes.len() {
-            if partner[i].is_none() && partner[j].is_none() && planes[i].n.dot(planes[j].n) < -1.0 + 1e-9 && ((planes[i].d + planes[j].d).abs() - t).abs() < 1e-4 * t.max(1.0) && overlap(&planes[i], &planes[j]) {
+            if partner[i].is_none() && partner[j].is_none() && planes[i].n.dot(planes[j].n) < -1.0 + 1e-9 && ((planes[i].d + planes[j].d) - t).abs() < 1e-4 * t.max(1.0) && overlap(&planes[i], &planes[j]) {
                 partner[i] = Some(j);
                 partner[j] = Some(i);
             }
@@ -406,6 +407,16 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
         return Err(unsupported("the body has panels that no bend connects to the first one", hint));
     }
     tree.refresh();
+    // A bend is as wide as its cylinder between the bend's side walls. Its root edge on the parent can be longer (a tab bent out
+    // of a window, with small transitions where the bend's sides meet the window's edge): the strip takes the extent both sides
+    // share, not the root's, or it would stand out past the child's side walls.
+    for b in tree.bends.iter_mut() {
+        let (lo, hi) = (b.v0[0].max(b.v1[0]), b.v0[1].min(b.v1[1]));
+        if hi > lo {
+            b.v0 = [lo, hi];
+            b.v1 = [lo, hi];
+        }
+    }
     let radius = first_radius.unwrap_or(t);
     rule.bend_radius = radius;
     if rule.relief_width < t {

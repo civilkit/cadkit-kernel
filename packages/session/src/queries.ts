@@ -325,7 +325,18 @@ export async function section(
 // ---- motion studies (docs/spec-motion-studies.md) --------------------------------------------------------------------------------------
 
 /** A mate a slider can drive: angles in degrees, distances in mm; `value` is the assembled value. */
-export interface MotionDriver { mate: string; kind: 'angle' | 'distance'; unit: 'deg' | 'mm'; value: number }
+export interface MotionDriver {
+  mate: string;
+  kind: 'angle' | 'distance';
+  unit: 'deg' | 'mm';
+  value: number;
+  /** Gear, screw, rackPinion: the drivers that move the parts of refs `a` and `b` (in that order); absent when a side has none. */
+  couples?: [string, string];
+  /** With `couples`: change of the second driver's value per unit change of the first's (deg/deg, mm/deg, ...), signed. */
+  ratio?: number;
+  /** Screw: signed lead, mm per turn (left hand negative). */
+  pitch?: number;
+}
 /** The first thing a pose touches: `contact` when two components' surfaces cross, `near` when closer than the clearance. */
 export interface MotionContact { a: string; b: string; kind: 'contact' | 'near'; distance: number; at: number[] }
 export interface MotionPose {

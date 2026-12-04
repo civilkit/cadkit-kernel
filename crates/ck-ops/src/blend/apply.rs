@@ -110,6 +110,16 @@ pub(super) fn apply_tool_once(
     if let Some(t) = dbg_t {
         eprintln!("apply_tool: select {:.1}s", t.elapsed().as_secs_f64());
     }
+    if super::diag::on_level(2) {
+        for f in tool.face_ids() {
+            let mp = ck_topo::mass::faces_moments(tool, &[f], ck_geom::Vec3::ZERO);
+            let (lo, hi) = tool.bbox_of_faces(&[f]);
+            eprintln!("  tool face {} {} area={:.4} box={:?}..{:?}", tool.face_id_str(f), tool.face(f).surface.kind(), mp.area, lo, hi);
+        }
+        for f in faces_out.iter().filter(|f| f.group != 0 && f.group != 2) {
+            eprintln!("  out face {} group {} loops {}", f.name.id(), f.group, f.loops.len());
+        }
+    }
     for f in &mut faces_out {
         if f.group == 1 {
             let mut base = f.name.clone();
@@ -161,10 +171,10 @@ pub(super) fn apply_tool_once(
             eprintln!("  in : {:?}", b.face_ids().map(|f| b.face_id_str(f)).collect::<Vec<_>>());
             eprintln!("  out: {:?}", body.face_ids().map(|f| body.face_id_str(f)).collect::<Vec<_>>());
             for i in ck_topo::check::check(&body, tol) {
-                if let ck_topo::check::Issue::OpenEdge(e) = i {
+                if let ck_topo::check::Issue::OpenEdge(e) | ck_topo::check::Issue::NonManifoldEdge(e, _) = i {
                     let ed = body.edge(e);
                     eprintln!(
-                        "  open {:?} {} t=({:.6},{:.6}) a={:?} b={:?} faces={:?}",
+                        "  open/non-manifold {:?} {} t=({:.6},{:.6}) a={:?} b={:?} faces={:?}",
                         e, ed.curve.kind(), ed.t0, ed.t1, body.vertex(ed.v0).p, body.vertex(ed.v1).p,
                         body.edge_faces(e).iter().map(|&f| body.face_id_str(f)).collect::<Vec<_>>()
                     );

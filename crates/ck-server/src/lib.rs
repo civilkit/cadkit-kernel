@@ -137,6 +137,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     // Extension: sheet metal flat pattern export, DXF text and bend table (stateless: the flatPattern of a regen result in, text out).
     ("sheetDxf", agent::sheet_dxf),
     ("sheetBendTable", agent::sheet_bend_table),
+    // Extension: the limit surface of a SubD cage as a triangle mesh (stateless, for drawing a cage while it is edited).
+    ("subdMesh", agent::subd_mesh),
     // Extension: lettering (ck-text), stateless.
     ("textMetrics", agent::text_metrics),
     ("textOutline", agent::text_outline),

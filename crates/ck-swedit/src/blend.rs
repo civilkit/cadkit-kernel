@@ -16,6 +16,21 @@ use ck_topo::body::{EdgeId, FaceId};
 use std::collections::HashSet;
 
 /// The two faces lie on one surface (kind and parameters).
+/// Support `g` of the file's body is the rebuilt face `h`: the same analytic surface, or for free-form faces (a drafted
+/// extruded ellipse: the file and the kernel each approximate it, about 3e-3 mm apart) the points of `g` within 1e-4 of
+/// the part's size from `h`'s surface.
+fn same_support(m: &Model, g: FaceId, pm: &Model, h: FaceId) -> bool {
+    match (m.kind(g), pm.kind(h)) {
+        (Kind::Other(_), Kind::Other(_)) => {
+            let pts = crate::face_points(m, g);
+            let size = 1.0 + pts.iter().map(|p| p.len()).fold(0.0, f64::max);
+            let sf = &pm.b.face(h).surface;
+            !pts.is_empty() && pts.iter().all(|&p| sf.distance(p) < 1e-4 * size)
+        }
+        (a, b) => same_surface(a, b),
+    }
+}
+
 pub(crate) fn same_surface(x: &Kind, y: &Kind) -> bool {
     let c = |a: f64, b: f64| (a - b).abs() < 1e-6 * (1.0 + a.abs());
     match (x, y) {
@@ -113,6 +128,16 @@ fn plane_cyl_corner(m: &Model, a: FaceId, b: FaceId, g: Vec3) -> Option<Vec3> {
 
 thread_local! {
     static ALL_EDGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    static FROM_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The feature is read from the file's own solid after it (`staged.rs`), so that solid's volume is the step's target
+/// ([`under_boss`] is tried only then). Returns the previous setting.
+pub fn from_state(on: bool) -> bool {
+    FROM_STATE.with(|x| x.replace(on))
 }
 
 /// Whether a blend takes every edge of the rebuilt body that lies under one of its strips, not only the one at the strip's
@@ -240,7 +265,7 @@ fn var_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, dims: &[f64]) -> Result<P
 /// The pick of a spline strip tangent to two plane / cylinder supports that are not strips of this feature (a fillet
 /// along the groin of two cylinders): the radius is that of the round strips and corner spheres next to it; `None`
 /// when the patch is a corner of the strips beside it.
-fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>, String> {
+fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -> Result<Option<Pick>, String> {
     let m = cx.m;
     let tangent = |e: EdgeId, g: FaceId| {
         let p = m.mid(e);
@@ -250,7 +275,10 @@ fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
     };
     let sup = supports(cx, f, own, |e, g| if tangent(e, g) { m.b.edge_length(e) } else { 0.0 });
     let round = |g: FaceId| matches!(m.kind(g), Kind::Plane { .. } | Kind::Cyl { .. });
-    if sup.len() != 2 || !sup.iter().all(|x| round(x.0)) {
+    // a strip that touches nothing but its two supports (a round right round the foot of a drafted boss: a cone or a
+    // drafted elliptical wall on a drafted wall) is an edge of its own whatever the supports are, at the listed radius
+    let alone = sup.len() == 2 && m.edges(f).into_iter().filter_map(|e| m.across(e, f)).all(|g| sup.iter().any(|x| x.0 == g));
+    if sup.len() != 2 || !(sup.iter().all(|x| round(x.0)) || (alone && listed.is_some())) {
         return Ok(None);
     }
     let r = m.edges(f).into_iter().filter_map(|e| m.across(e, f)).filter(|g| own.contains(g)).find_map(|g| match m.kind(g) {
@@ -258,7 +286,7 @@ fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
         Kind::Torus { minor, .. } => Some(*minor),
         _ => None,
     });
-    let Some(r) = r else { return Ok(None) };
+    let Some(r) = r.or(listed.filter(|_| alone)) else { return Ok(None) };
     let (a, b) = (sup[0].0, sup[1].0);
     // the ball centre off a rail point, then the nearest point of both supports (alternating projections)
     let pa = m.mid(sup[0].1);
@@ -316,7 +344,7 @@ fn spun_torus(sf: &ck_geom::surface::Surface) -> Option<(Vec3, Vec3, f64, f64)> 
     Some((*axis_o + a * us, a, ur, r))
 }
 
-fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>, String> {
+fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -> Result<Option<Pick>, String> {
     let m = cx.m;
     // (a torus the file keeps as a spun arc reads as the torus it is)
     let spun = if matches!(m.kind(f), Kind::Other(_)) { spun_torus(&m.b.face(f).surface) } else { None };
@@ -342,7 +370,7 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
         Kind::Sphere { .. } => return Ok(None),
         // a blend between two non-coaxial rounds is a spline patch: a corner of the strips next to it. A spline strip
         // that rests on two supports of its own (the groin where two round rods meet) is a fillet edge itself
-        Kind::Other(_) if matches!(m.b.face(f).surface, ck_geom::surface::Surface::BSpline(_)) => return spline_pick(cx, f, own),
+        Kind::Other(_) if matches!(m.b.face(f).surface, ck_geom::surface::Surface::BSpline(_)) => return spline_pick(cx, f, own, listed),
         k => return Err(format!("fillet face is a {}", k.name())),
     };
     // supports: the neighbours the strip is tangent to along their shared edge
@@ -355,9 +383,9 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>) -> Result<Option<Pick>
             0.0
         }
     });
-    // (a spun arc only as the round of a plane / cylinder edge, the case the kernel's fillet builds: between other
-    // supports, a drafted cone, it stays unread as before, since the kernel refuses that fillet after a long search)
-    if spun.is_some() && !(sup.len() >= 2 && sup.iter().take(2).all(|x| matches!(m.kind(x.0), Kind::Plane { .. } | Kind::Cyl { .. }))) {
+    // (a spun arc only as the round of a plane / cylinder / cone edge, the cases the kernel's fillet builds: a round about
+    // the drafted corner of a pocket, a cone on its floor, is a torus whose tube is wider than its ring)
+    if spun.is_some() && !(sup.len() >= 2 && sup.iter().take(2).all(|x| matches!(m.kind(x.0), Kind::Plane { .. } | Kind::Cyl { .. } | Kind::Cone { .. }))) {
         return Err("fillet face is a revolution".into());
     }
     if sup.len() >= 2 && is_torus && sup.iter().take(2).any(|x| !cx.lookup(x.0).is_some()) {
@@ -580,7 +608,7 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
             }
             Some(p)
         } else {
-            fillet_pick(cx, g, &own)?
+            fillet_pick(cx, g, &own, crate::dim(cx, f, "D1"))?
         };
         match p {
             Some(p) => {
@@ -628,7 +656,9 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     let pm = prefix.as_ref().map(Model::new);
     let rebuilt_names = |p: &Pick| -> Option<(String, String)> {
         let (pb, pm) = (prefix.as_ref()?, pm.as_ref()?);
-        let tol = 1e-6 * (1.0 + p.at.len());
+        // (a free-form support of the file and the rebuilt one are two approximations of one surface, some 3e-3 apart:
+        // the pick point lies that far off the rebuilt edge)
+        let tol = if matches!(cx.m.kind(p.a), Kind::Other(_)) || matches!(cx.m.kind(p.b), Kind::Other(_)) { 1e-4 } else { 1e-6 } * (1.0 + p.at.len());
         for e in pb.edge_ids() {
             let fs = pb.edge_faces(e);
             if fs.len() != 2 {
@@ -638,8 +668,8 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
             if ck_ops::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p.at).1 > tol {
                 continue;
             }
-            let (sa, sb) = (same_surface(cx.m.kind(p.a), pm.kind(fs[0])), same_surface(cx.m.kind(p.b), pm.kind(fs[1])));
-            let (ta, tb) = (same_surface(cx.m.kind(p.a), pm.kind(fs[1])), same_surface(cx.m.kind(p.b), pm.kind(fs[0])));
+            let (sa, sb) = (same_support(cx.m, p.a, pm, fs[0]), same_support(cx.m, p.b, pm, fs[1]));
+            let (ta, tb) = (same_support(cx.m, p.a, pm, fs[1]), same_support(cx.m, p.b, pm, fs[0]));
             if sa && sb {
                 return Some((pb.face_id_str(fs[0]), pb.face_id_str(fs[1])));
             }
@@ -661,7 +691,7 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
                 if p.law.is_some() {
                     continue;
                 }
-                let tol = 1e-6 * (1.0 + p.at.len());
+                let tol = if matches!(cx.m.kind(p.a), Kind::Other(_)) || matches!(cx.m.kind(p.b), Kind::Other(_)) { 1e-4 } else { 1e-6 } * (1.0 + p.at.len());
                 for e in pb.edge_ids() {
                     let fs = pb.edge_faces(e);
                     if fs.len() != 2 || taken.contains(&e) {
@@ -669,8 +699,8 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
                     }
                     let ed = pb.edge(e);
                     let on = ck_ops::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p.at).1 <= tol;
-                    let (sa, sb) = (same_surface(cx.m.kind(p.a), pm.kind(fs[0])), same_surface(cx.m.kind(p.b), pm.kind(fs[1])));
-                    let (ta, tb) = (same_surface(cx.m.kind(p.a), pm.kind(fs[1])), same_surface(cx.m.kind(p.b), pm.kind(fs[0])));
+                    let (sa, sb) = (same_support(cx.m, p.a, pm, fs[0]), same_support(cx.m, p.b, pm, fs[1]));
+                    let (ta, tb) = (same_support(cx.m, p.a, pm, fs[1]), same_support(cx.m, p.b, pm, fs[0]));
                     if !((sa && sb) || (ta && tb)) {
                         continue;
                     }
@@ -733,6 +763,7 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     for &g in faces {
         cx.names.entry(g).or_insert_with(|| format!("{}.B0", ids[0]));
     }
+    let walls = if chamfer || var { 0 } else { under_boss(cx, &picks, &strip, &own) };
     let what = if chamfer { "distance" } else { "radius" };
     let mut note = match groups[0].2 {
         Some(law) => format!("variable radius {:.4} to {:.4}, {law} law (file lists {})", groups[0].0, groups[0].1, { let mut t: Vec<&str> = f.dims.iter().map(|d| d.text.as_str()).collect(); t.dedup(); t.sort(); t.dedup(); t.join(", ") }),
@@ -748,7 +779,91 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     if corners > 0 {
         note.push_str(&format!(", {corners} corner patch(es)"));
     }
+    if walls > 0 {
+        note.push_str(&format!("; the walls of {walls} boss(es) carried on down to the round"));
+    }
     Ok(note)
+}
+
+/// A convex round whose contact line on a support plane runs under a boss standing on that plane: SolidWorks carries
+/// the boss's walls on down to the round (the material under the boss's footprint stays), where the kernel's round cuts
+/// the whole wedge and leaves the boss overhanging. Seen as a wall of the boss in the file that is square to the
+/// support plane, borders the strip and reaches below the plane. The footprint is put back by the boss's own sketch
+/// extruded the other way, the round's radius deep, kept only when it adds material that lies inside the file's solid.
+/// Returns the number of bosses so carried down.
+fn under_boss(cx: &mut Cx, picks: &[Pick], strip: &[FaceId], own: &HashSet<FaceId>) -> usize {
+    let m = cx.m;
+    let mut cands: Vec<(String, f64)> = vec![];
+    for (p, &g) in picks.iter().zip(strip) {
+        if p.law.is_some() {
+            continue;
+        }
+        let planes: Vec<(Vec3, f64)> = [p.a, p.b].iter().filter_map(|&s| if let Kind::Plane { n, d } = m.kind(s) { Some((*n, *d)) } else { None }).collect();
+        if planes.len() != 2 {
+            continue;
+        }
+        for e in m.edges(g) {
+            for h in m.b.edge_faces(e) {
+                if h == g || h == p.a || h == p.b || own.contains(&h) {
+                    continue;
+                }
+                let Kind::Plane { n: nh, .. } = m.kind(h) else { continue };
+                let pts = crate::face_points(m, h);
+                let below = planes.iter().any(|&(np, dp)| nh.dot(np).abs() < 1e-7 && pts.iter().any(|q| q.dot(np) - dp < -1e-6 * (1.0 + dp.abs())));
+                if !below {
+                    continue;
+                }
+                let Some(name) = cx.names.get(&h) else { continue };
+                let eid = name.split('.').next().unwrap_or("").to_string();
+                if !cands.iter().any(|c| c.0 == eid) {
+                    cands.push((eid, p.param));
+                }
+            }
+        }
+    }
+    if cands.is_empty() || !FROM_STATE.with(|x| x.get()) {
+        return 0;
+    }
+    // (read from the file's solid after this feature: the patch must bring the step's volume nearer to that solid's)
+    let target = ck_topo::mass::mass_props(m.b).volume;
+    let Ok((Some(before), _)) = cx.sess.borrow_mut().rebuild(&cx.tree.feats) else { return 0 };
+    let mut done = 0;
+    let mut base = before;
+    for (eid, r) in cands {
+        let Some(boss) = cx.tree.feats.iter().find(|j| j.get_str("id") == Some(eid.as_str()) && j.get_str("type") == Some("extrude") && j.get_str("op") == Some("add") && j.get_str("end") == Some("blind")).cloned() else { continue };
+        let Some(sketch) = boss.get_str("sketch").map(str::to_string) else { continue };
+        let flip = !boss.get_bool("flip").unwrap_or(false);
+        let patch = |id: &str| {
+            let o = Obj::new().put("type", "extrude").put("id", id).put("op", "add").put("sketch", sketch.as_str()).put("end", "blind").put("depth", n(r));
+            if flip { o.put("flip", true).build() } else { o.build() }
+        };
+        let mut trial = cx.tree.feats.clone();
+        trial.push(patch("Fpatch"));
+        let Ok((Some(after), errs)) = cx.sess.borrow_mut().rebuild(&trial) else { continue };
+        if !errs.is_empty() {
+            continue;
+        }
+        let (v0, v1) = (ck_topo::mass::mass_props(&base).volume, ck_topo::mass::mass_props(&after).volume);
+        if v1 <= v0 + 1e-9 * (1.0 + v0.abs()) || (v1 - target).abs() >= (v0 - target).abs() {
+            continue;
+        }
+        // (the material the patch adds lies inside the file's solid)
+        let Ok(diff) = ck_ops::boolean::boolean(&after, &base, ck_ops::boolean::Op::Cut, 1e-6) else { continue };
+        if diff.body.num_faces() == 0 {
+            continue;
+        }
+        let c = ck_topo::mass::mass_props(&diff.body).com;
+        if !matches!(ck_ops::boolean::classify::classify_point(m.b, c, Vec3::Z, 1e-6), ck_ops::boolean::classify::Class::In) {
+            continue;
+        }
+        let id = cx.tree.ids.next();
+        cx.tree.push(patch(id.as_str()));
+        base = after;
+        done += 1;
+    }
+    // (the session runs the tree as it now stands again: the trial list is not the document)
+    let _ = cx.sess.borrow_mut().rebuild(&cx.tree.feats);
+    done
 }
 
 #[cfg(test)]

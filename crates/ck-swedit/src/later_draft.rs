@@ -203,7 +203,7 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
     let mine: Vec<Later> = match cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b) {
         Some(b) => {
             let mb = Model::new(&b);
-            mine.into_iter().filter(|l| !mb.faces.iter().any(|&h| crate::fastverify::same_surface(cx.m.kind(l.face), mb.kind(h), 1e-6))).collect()
+            mine.into_iter().filter(|l| !mb.faces.iter().any(|&h| same_face(cx.m, l.face, &mb, h))).collect()
         }
         None => mine,
     };
@@ -232,7 +232,7 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
         // to add for them
         if let Some(b) = &body {
             let mb = Model::new(b);
-            if faces.iter().all(|&g| mb.faces.iter().any(|&h| crate::fastverify::same_surface(cx.m.kind(g), mb.kind(h), 1e-6))) {
+            if faces.iter().all(|&g| mb.faces.iter().any(|&h| same_face(cx.m, g, &mb, h))) {
                 if note.is_empty() {
                     note = format!("{} face(s) stand tilted already (the draft is part of their extrude)", faces.len());
                 }
@@ -260,6 +260,16 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
                 // (the file's face is tilted: its points are moved back onto the plane it had)
                 let on = |p: Vec3| match &before {
                     Kind::Plane { n, d } => p - *n * (n.dot(p) - *d),
+                    // (a cone that was a cylinder: radially back onto the cylinder)
+                    Kind::Cyl { o, a, r, .. } => {
+                        let q = *o + *a * (p - *o).dot(*a);
+                        let v = p - q;
+                        if v.len() > 1e-12 {
+                            q + v * (*r / v.len())
+                        } else {
+                            p
+                        }
+                    }
                     _ => p,
                 };
                 for &h in &mb.faces {
@@ -298,7 +308,7 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
             let ok = match cx.sess.borrow_mut().rebuild(&cx.tree.feats) {
                 Ok((Some(b), errs)) if errs.is_empty() => {
                     let mb = Model::new(&b);
-                    faces.iter().all(|&g| mb.faces.iter().any(|&h| crate::fastverify::same_surface(cx.m.kind(g), mb.kind(h), 1e-6)))
+                    faces.iter().all(|&g| mb.faces.iter().any(|&h| same_face(cx.m, g, &mb, h)))
                 }
                 _ => false,
             };
@@ -314,6 +324,21 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
         }
     }
     Ok((note, Status::Rebuilt))
+}
+
+/// Face `g` of the file's body lies on rebuilt face `h`'s surface: the same analytic surface, or for free-form faces (a
+/// drafted extruded ellipse or spline, which both sides only approximate) every point of `g` within 1e-5 of the size of
+/// the part from `h`'s surface.
+fn same_face(m: &Model, g: FaceId, mb: &Model, h: FaceId) -> bool {
+    match (m.kind(g), mb.kind(h)) {
+        (Kind::Other(_), Kind::Other(_)) => {
+            let pts = crate::face_points(m, g);
+            let size = 1.0 + pts.iter().map(|p| p.len()).fold(0.0, f64::max);
+            let s = &mb.b.face(h).surface;
+            !pts.is_empty() && pts.iter().all(|&p| s.distance(p) < 1e-5 * size)
+        }
+        (a, b) => crate::fastverify::same_surface(a, b, 1e-6),
+    }
 }
 
 /// The plane `k` carried by `x` (a plane kind; other kinds as they are).

@@ -470,9 +470,16 @@ fn keep(op: Op, side: usize, c: Class) -> Option<bool> {
 thread_local! {
     /// While set, fragments on one torus count as coincident (merged when they share an edge).
     pub(crate) static MERGE_TORI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While set, fragments on one and the same free-form surface (equal values: the pieces of one face, or a blend tool's
+    /// face that took that face's surface) count as coincident (merged when they share an edge): a free-form blend whose
+    /// tool was cut back to a curved face of the body (blend::freeform `trim_tool_face`).
+    pub(crate) static MERGE_SAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn coincident(a: &Surface, b: &Surface, tol: f64) -> bool {
+    if MERGE_SAME.with(|c| c.get()) && matches!(a, Surface::Extrusion { .. } | Surface::BSpline(_)) && a == b {
+        return true;
+    }
     match (a, b) {
         (Surface::Plane { frame: f }, Surface::Plane { frame: g }) => {
             f.z.cross(g.z).len() < 1e-9 && (g.o - f.o).dot(f.z).abs() <= tol
@@ -1024,11 +1031,31 @@ fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<Out
             if f == e || dead[f] {
                 break;
             }
-            let (Some((o, d)), Some((_, d2))) = (line(&arr.edges[e].curve), line(&arr.edges[f].curve)) else { break };
             let mut ue = users[e].clone();
             let mut uf = users[f].clone();
             ue.sort();
             uf.sort();
+            // (while `MERGE_SAME` is set: two pieces of one edge of an operand, on one curve, that a merge of the faces on
+            // both sides left meeting at a 2-valent vertex: one edge again)
+            if MERGE_SAME.with(|c| c.get()) && !matches!(arr.edges[e].curve, Curve::Line { .. }) && ue == uf && arr.edges[e].src.is_some() && arr.edges[e].src == arr.edges[f].src && arr.edges[e].curve == arr.edges[f].curve {
+                let (ef, ff) = (&arr.edges[e], &arr.edges[f]);
+                let (at_v, far, far_t) = if ff.v0 == v { (ff.t0, ff.v1, ff.t1) } else { (ff.t1, ff.v0, ff.t0) };
+                if (at_v - ef.t1).abs() <= 1e-9 * (1.0 + ef.t1.abs()) && far_t > ef.t1 && far != ef.v0 {
+                    arr.edges[e].t1 = far_t;
+                    arr.edges[e].v1 = far;
+                    dead[f] = true;
+                    joined.push((e, f));
+                    let list = inc.get_mut(&far).unwrap();
+                    for x in list.iter_mut() {
+                        if *x == f {
+                            *x = e;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            let (Some((o, d)), Some((_, d2))) = (line(&arr.edges[e].curve), line(&arr.edges[f].curve)) else { break };
             if ue != uf || d.cross(d2).len() > 1e-12 || (arr.verts[arr.edges[f].v0] - o).cross(d).len() > arr.tol {
                 break;
             }

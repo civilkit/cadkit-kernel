@@ -155,6 +155,9 @@ pub fn intersect(s1: &Surface, s2: &Surface, bounds: Option<Bounds>, tol: f64) -
 }
 
 fn intersect_uncached(s1: &Surface, s2: &Surface, bounds: Option<Bounds>, tol: f64) -> SsResult {
+    if let Some(r) = near_coincident_planes(s1, s2, bounds, tol) {
+        return r;
+    }
     if let Some(r) = analytic(s1, s2, tol) {
         return r;
     }
@@ -388,6 +391,25 @@ fn cylinder_extrusion_parallel(cf: &Frame, r: f64, profile: &Curve, dir: Vec3, t
         }
     }
     Some(curves(lines.into_iter().map(|o| Curve::Line { o, d }).collect()))
+}
+
+/// Two planes whose normals differ by more than the exact-parallel test of [`plane_plane`] (1e-12) but by less than 1e-11, and
+/// that stay within `tol` / 2 of each other over the whole of `bounds`, are coincident there. A blend tool's face built on a
+/// wall from the edge direction and the wall's normal turns about the edge's end line by about 1e-12 against the wall (a
+/// drafted wall whose edge runs 3e-10 off square over 184 mm): read as a pair of planes crossing in that end line, the wall
+/// was never imprinted with the tool's face and the round's strip of it stayed (a concave round of a drafted pocket wall,
+/// NIST CTC 02 Fillet2). (Up to 1e-9 broke NIST FTC 07 Fillet1: planes 1e-10 to 1e-9 apart there are imprinted as
+/// crossing, and read as one they leave an edge shared by three faces.)
+fn near_coincident_planes(s1: &Surface, s2: &Surface, bounds: Option<Bounds>, tol: f64) -> Option<SsResult> {
+    let (Surface::Plane { frame: a }, Surface::Plane { frame: b }, Some(bd)) = (s1, s2, bounds) else { return None };
+    let s = a.z.cross(b.z).len();
+    if !(s >= 1e-12 && s < 1e-11) {
+        return None;
+    }
+    let (pa, pb) = (a.plane(), b.plane());
+    let ext = (bd.hi - bd.lo).len();
+    let c = pb.project((bd.lo + bd.hi) * 0.5);
+    (pa.dist(c) + s * ext <= 0.5 * tol).then_some(SsResult::Coincident)
 }
 
 fn plane_plane(a: &Frame, b: &Frame, tol: f64) -> SsResult {
@@ -1712,6 +1734,29 @@ mod tests {
 
     use ck_geom::Frame;
     use std::f64::consts::TAU;
+
+    /// A wall and a blend tool's face on it that turn about their shared end line by 1.6e-12 rad (NIST CTC 02 Fillet2) are
+    /// one plane over the faces' box; turned by 1e-6 rad they cross in that line as before, and so do planes 1e-12 apart.
+    #[test]
+    fn planes_a_hair_off_parallel_are_coincident_over_their_box() {
+        let wall = Surface::Plane { frame: frame_from(Vec3::new(-88.4, 168.0, -330.0), Vec3::new(-0.9986295347545738, 0.0, 0.05233595624294383), Vec3::Y) };
+        let turned = |a: f64| {
+            // (turned about the line through the frame origin along the wall's x axis: the end line at y = 168)
+            let Surface::Plane { frame } = &wall else { unreachable!() };
+            let n = frame.z * a.cos() + frame.y * a.sin();
+            Surface::Plane { frame: frame_from(frame.o, n, frame.x) }
+        };
+        let bd = Some(Bounds { lo: Vec3::new(-95.0, 160.0, -340.0), hi: Vec3::new(-80.0, 360.0, -325.0) });
+        assert!(matches!(intersect(&wall, &turned(1.6e-12), bd, 1e-6), SsResult::Coincident));
+        assert!(matches!(intersect(&wall, &turned(1e-6), bd, 1e-6), SsResult::Curves(_)));
+        // (a box that is too big for the turn: the planes part by more than the tolerance in it)
+        let far = Some(Bounds { lo: Vec3::new(-1e6, -1e6, -1e6), hi: Vec3::new(1e6, 1e6, 1e6) });
+        assert!(matches!(intersect(&wall, &turned(5e-12), far, 1e-6), SsResult::Curves(_)));
+        // (and planes 1e-10 apart are not taken as one, whatever the box)
+        assert!(matches!(intersect(&wall, &turned(1e-10), bd, 1e-6), SsResult::Curves(_)));
+        // no box: the exact test only
+        assert!(matches!(intersect(&wall, &turned(1.6e-12), None, 1e-6), SsResult::Curves(_)));
+    }
 
     fn bounds(c: f64) -> Bounds {
         Bounds { lo: Vec3::new(-c, -c, -c), hi: Vec3::new(c, c, c) }

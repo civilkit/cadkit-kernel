@@ -42,12 +42,16 @@ fn size_refusal(
     let big = faces > super::max_size::big_body_faces();
     // a refusal that took seconds to reach is not searched at other sizes: every probe would take as long (a rim round that
     // ran 9 s to a refusal spent four times that, 37 s, looking for a size to name)
-    let search_on = super::max_size::blend_search_enabled() && ck_ops::blend::dispatch::last_blend_ms() <= super::max_size::SLOW_REFUSAL_MS;
+    // (judged by the deterministic work of that build too, so the search is skipped alike on every machine and with no host
+    // clock: a native read of a part file has none, and a refused round there spent minutes on its search)
+    let search_on = super::max_size::blend_search_enabled()
+        && ck_ops::blend::dispatch::last_blend_ms() <= super::max_size::SLOW_REFUSAL_MS
+        && ck_ops::blend::dispatch::last_blend_work() <= super::max_size::slow_refusal_work();
     let mut budget = super::max_size::BigBudget::new();
     let clock = super::max_size::SearchClock::new();
     let near_ok = near.is_some_and(|c| search_on && (!big || budget.allow()) && builds_clean(&mut build, c, before, &clock));
     // (a refusal that names a corner the builder does not take is not about the size: no size is offered)
-    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius"));
+    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
     // a round the kernel's tolerance cannot tell from the sharp edge: its result holds no blend face. The size is too SMALL,
     // so "the largest radius that builds" would send the user the wrong way: name a size that builds above the asked one.
     // Only for a size under 1 % of the body (`scale` = its bounding box diagonal): the same symptom of a normal-sized round
@@ -890,7 +894,26 @@ pub(crate) fn select_edges_in(body: &ck_topo::body::Body, edges: &[crate::EdgeRe
 /// for one, takes no part in it (a fillet beside an overlapping lump fails with `blendFailed`). The other lumps are put back
 /// unchanged after the blended lump. With one lump, or picks spread over several, `run` sees the whole body.
 pub fn on_lump_of_picks(br: &mut Brep, edges: &[crate::EdgeRef], run: impl FnOnce(&mut Brep) -> Result<(), FeatureError>) -> Result<(), FeatureError> {
-    let names: Vec<&String> = edges.iter().flat_map(|e| e.faces.iter()).collect();
+    // the picks as the blend resolves them: a name that a later split made stale (`F2.C1` now `F2.C1~1` on one body and
+    // `F2.C1~2` on the other, as a `split` leaves the faces the plane crosses) is found by its pick point, so the blend still
+    // works on the one body it touches (otherwise the whole part was blended and the touching halves of a split became one)
+    let resolved: Option<Vec<String>> = br
+        .body
+        .as_ref()
+        .filter(|b| b.lump_ids().count() > 1 && !edges.is_empty())
+        .and_then(|b| {
+            let sel = select_edges_in(b, edges).ok()?;
+            let mut v = vec![];
+            for (fa, fb, at) in sel {
+                let e = ck_ops::blend::build::find_edge(b, &fa, &fb, at)?;
+                v.extend(b.edge_faces(e).into_iter().map(|x| b.face_id_str(x)));
+            }
+            Some(v)
+        });
+    let names: Vec<&String> = match &resolved {
+        Some(v) => v.iter().collect(),
+        None => edges.iter().flat_map(|e| e.faces.iter()).collect(),
+    };
     match lump_split(br, edges.is_empty(), &names) {
         Some(split) => run_on_split(br, split, run),
         None => run(br),
@@ -920,6 +943,15 @@ fn lump_split(br: &Brep, none: bool, names: &[&String]) -> Option<Split> {
     ck_topo::region::rebuild_lumps(&mut sub);
     let mut others = ck_ops::boolean::assemble::rebuild_in_order(body, &rest);
     ck_topo::region::rebuild_lumps(&mut others);
+    // the copy has lumps without names: each takes the name of the lump its faces came from (left to the names' restore
+    // after the feature, a lump an earlier pass of the same feature had changed lost its name)
+    let by_face: std::collections::HashMap<String, String> = rest.iter().filter_map(|&f| Some((body.face_id_str(f), body.lump(body.face_lump(f)).name.clone()?))).collect();
+    for l in others.lump_ids().collect::<Vec<_>>() {
+        let n = ck_topo::mass::lump_faces(&others, l).into_iter().find_map(|f| by_face.get(&others.face_id_str(f)).cloned());
+        if others.lump(l).name.is_none() {
+            others.lumps[l.idx()].name = n;
+        }
+    }
     let name = body.lump(lumps[0]).name.clone();
     Some((sub, others, name))
 }

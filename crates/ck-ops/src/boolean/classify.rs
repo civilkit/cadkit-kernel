@@ -36,6 +36,10 @@ pub fn samples_for(c: &Curve) -> usize {
     match c {
         Curve::Line { .. } => 1,
         Curve::Circle { .. } | Curve::Ellipse { .. } => 24,
+        // (at least 4 per knot span of a spline of over LONG_SPLINE control points: a narrow dip of a profile of
+        // thousands of spans lies between 128 even samples, and the uv polygon cut it off the face; shorter splines
+        // keep 128, as before)
+        Curve::BSpline(b) if b.ctrl.len() > crate::intersect::cc::LONG_SPLINE => (b.ctrl.len() * 4).min(16384),
         Curve::BSpline(b) => (b.ctrl.len() * 4).clamp(8, 128),
         _ => 32,
     }

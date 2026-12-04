@@ -837,16 +837,47 @@ impl Tree {
         Tree { flat, panels, bends, folds: self.folds, reliefs: self.reliefs, cuts: self.cuts.iter().map(&ring).collect() }
     }
 
+    /// The same sheet with panel `new_root` as its base: the bends on the way from the old base to it change sides (parent and
+    /// child swap and the zone is read from the other side, so the line, the normal and the extents turn round; the angle, the
+    /// radius and the side the bend turns to stay, as a fold looks the same from either leg). Every panel keeps its flat place;
+    /// folded from the same layout frame, the solid is the old one moved by the inverse of the new base's fold.
+    pub fn rerooted(&self, new_root: usize) -> Tree {
+        let mut t = self.clone();
+        t.panels[new_root].via = None;
+        for k in self.path(new_root) {
+            let b = &self.bends[k];
+            t.panels[b.parent].via = Some(k);
+            t.bends[k] = TBend {
+                parent: b.child,
+                child: b.parent,
+                d: mul(b.d, -1.0),
+                nu: mul(b.nu, -1.0),
+                z: [-b.z[1], -b.z[0]],
+                v0: [-b.v1[1], -b.v1[0]],
+                v1: [-b.v0[1], -b.v0[0]],
+                // a flange reads its extent from the parent's edge; turned round, each side keeps its own
+                kind: BendKind::Fold,
+                attach: b.attach_child.clone(),
+                attach_child: b.attach.clone(),
+                ..b.clone()
+            };
+        }
+        t
+    }
+
     /// The tree and its mirror image `other` (the same tree reflected across the flat line through `c` with unit normal `m`, in
-    /// the same layout) as one sheet: the two base plates meet along an edge of the base that lies on the line, and that edge must
-    /// not carry a bend. The plates become one panel and every other panel and bend of the image hangs on it.
-    pub fn joined_mirror(&self, other: &Tree, c: P, m: P) -> Result<Tree, String> {
+    /// the same layout, and rerooted at panel `s`) as one sheet: panel `s` and its image meet along an edge of `s` that lies on
+    /// the line, and that edge must not carry a bend. `s` is the base plate, or a flange when the plane meets the sheet there.
+    /// The two become one panel and every other panel and bend of the image hangs on it.
+    pub fn joined_mirror(&self, other: &Tree, s: usize, c: P, m: P) -> Result<Tree, String> {
         const TOL: f64 = ck_core::linalg::EPS_LINEAR;
         let roots = |t: &Tree| t.panels.iter().enumerate().filter(|(_, p)| p.via.is_none()).map(|(i, _)| i).collect::<Vec<_>>();
-        let (r, r2) = match (roots(self).as_slice(), roots(other).as_slice()) {
-            ([a], [b]) => (*a, *b),
+        match (roots(self).as_slice(), roots(other).as_slice()) {
+            ([_], [b]) if *b == s => {}
             _ => return Err("the sheet has more than one base panel".into()),
         };
+        let (r, r2) = (s, s);
+        let what = if self.panels[s].via.is_none() { "base plate" } else { "flange" };
         let dist = |p: P| dot(sub(p, c), m);
         let (pn, pn2) = (&self.panels[r], &other.panels[r2]);
         let n = pn.poly.len();
@@ -854,22 +885,23 @@ impl Tree {
         let e = match on.as_slice() {
             [a, b] if (*a + 1) % n == *b => *a,
             [a, b] if (*b + 1) % n == *a => *b,
-            [] => return Err("the base plate does not reach the mirror plane with an edge".into()),
-            _ => return Err("the base plate touches the mirror plane at more than one straight edge".into()),
+            [] => return Err(format!("the {what} does not reach the mirror plane with an edge")),
+            _ => return Err(format!("the {what} touches the mirror plane at more than one straight edge")),
         };
         let side = pn.poly.iter().map(|(q, _)| dist(*q)).find(|d| d.abs() > TOL).unwrap_or(0.0).signum();
         if side == 0.0 || pn.poly.iter().any(|(q, _)| dist(*q) * side < -TOL) {
-            return Err("the base plate lies across the mirror plane".into());
+            return Err(format!("the {what} lies across the mirror plane"));
         }
         let tag = pn.poly[e].1.clone();
-        if pn.poly.iter().filter(|v| v.1 == tag).count() != 1 || self.bends.iter().any(|b| b.parent == r && b.attach == tag) {
-            return Err("the edge of the base plate on the mirror plane carries a bend".into());
+        let hangs_on = pn.via.is_some_and(|k| self.bends[k].attach_child == tag);
+        if pn.poly.iter().filter(|v| v.1 == tag).count() != 1 || hangs_on || self.bends.iter().any(|b| b.parent == r && b.attach == tag) {
+            return Err(format!("the edge of the {what} on the mirror plane carries a bend"));
         }
         let (a, b) = (pn.poly[e].0, pn.poly[(e + 1) % n].0);
         let n2 = pn2.poly.len();
         let j = (0..n2)
             .find(|&j| len(sub(pn2.poly[j].0, b)) <= TOL && len(sub(pn2.poly[(j + 1) % n2].0, a)) <= TOL)
-            .ok_or_else(|| "the mirror image of the base plate does not meet the plate along its edge".to_string())?;
+            .ok_or_else(|| format!("the mirror image of the {what} does not meet it along its edge"))?;
         // B .. A of the plate, then the image from A round to B
         let mut ring: Poly = (1..=n).map(|k| pn.poly[(e + k) % n].clone()).collect();
         ring.last_mut().map(|l| l.1 = pn2.poly[(j + 1) % n2].1.clone());
@@ -889,7 +921,7 @@ impl Tree {
         let mut holes = pn.holes.clone();
         holes.extend(pn2.holes.iter().cloned());
         let mut panels = self.panels.clone();
-        panels[r] = Panel { poly: ring, holes, via: None };
+        panels[r] = Panel { poly: ring, holes, via: pn.via };
         let (off, boff) = (self.panels.len(), self.bends.len());
         let map = |i: usize| if i == r2 { r } else { off + i - usize::from(i > r2) };
         for (i, p) in other.panels.iter().enumerate().filter(|(i, _)| *i != r2) {

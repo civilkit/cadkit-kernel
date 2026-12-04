@@ -27,9 +27,11 @@ fn chamfer_fillet_and_shell_work_on_the_recognised_box() {
     let plain = read_step_plain(&text).unwrap().body;
     let rec = read_step(&text).unwrap().body;
     let edge = |b: &Body| pick(b, Vec3::new(0.0, 0.0, 6.0), Vec3::new(20.0, 0.0, 6.0));
-    // the spline version refuses the chamfer; the recognised one gives the closed-form volume
-    let e = ck_ops::blend::build::chamfer(&plain, &[edge(&plain)], 1.0, "F9", 1e-6).err().expect("a chamfer on a spline edge was refused");
-    assert_eq!(e.code, "blendUnsupported");
+    // both versions give the closed-form volume: the recognised one by the analytic chamfer, the spline one by the
+    // free-form chamfer (the rolling-ball build with a flat section, its faces meeting at one angle along the edge)
+    let p = ck_ops::blend::build::chamfer(&plain, &[edge(&plain)], 1.0, "F9", 1e-6).unwrap_or_else(|e| panic!("chamfer on the spline edge: {} {:?}", e.code, e.detail));
+    assert!((vol(&p) - (1200.0 - 0.5 * 20.0)).abs() < 1e-9 * 1200.0, "{}", vol(&p));
+    assert!(ck_check::validate(&p, 1e-6).is_empty(), "{:?}", ck_check::validate(&p, 1e-6).iter().map(|i| format!("{} {}", i.code, i.detail)).collect::<Vec<_>>());
     let c = ck_ops::blend::build::chamfer(&rec, &[edge(&rec)], 1.0, "F9", 1e-6).unwrap();
     assert!((vol(&c) - (1200.0 - 0.5 * 20.0)).abs() < 1e-9 * 1200.0, "{}", vol(&c));
     assert!(ck_check::validate(&c, 1e-6).is_empty());

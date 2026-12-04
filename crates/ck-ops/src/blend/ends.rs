@@ -454,6 +454,25 @@ pub(super) fn oblique_end_plane(b: &Body, v: ck_topo::body::VertexId, faces: &[F
     (n.dot(out) > 1e-6 && n.cross(out).len() > 1e-6).then(|| (b.vertex(v).p, n))
 }
 
+/// The planar face an edge stands on at vertex `v` (the edge runs on in direction `out` past it, into the material behind
+/// that face), when it is the only other face there and its plane is not perpendicular to the edge: (a point on the plane,
+/// outward normal).
+pub(super) fn oblique_floor_plane(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], out: Vec3) -> Option<(Vec3, Vec3)> {
+    let mut ends: Vec<FaceId> = vec![];
+    for x in b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v) {
+        for f in b.edge_faces(x) {
+            if !faces.contains(&f) && !ends.contains(&f) {
+                ends.push(f);
+            }
+        }
+    }
+    if ends.len() != 1 || !matches!(b.face(ends[0]).surface, Surface::Plane { .. }) {
+        return None;
+    }
+    let n = b.planar_normal(ends[0]).normalize();
+    (n.dot(out) < -0.5 && n.cross(out).len() > 1e-6).then(|| (b.vertex(v).p, n))
+}
+
 /// As [`oblique_end_plane`] for an end face on a cylinder or cone (a round pocket breaking out through the outer wall
 /// of a disc): the only other face at `v`, the body ends at it (its outward normal at `v` points along `out`). The tool
 /// is run on past the end and trimmed to the material side of that surface: the solid of revolution inside the surface
@@ -1004,6 +1023,52 @@ fn same_plane(b: &Body, f: FaceId, g: FaceId) -> bool {
     }
 }
 
+/// The end `v` (the edge leaving it along `-od`) of a straight edge between the planes `faces`, when one of the two
+/// planes goes on tangentially into a cylinder across a straight edge through `v` (the spring line of an earlier round) that
+/// is not square to the edge. Returns the normal of the plane through that spring line
+/// square to the plane it leaves, pointing back along the edge (the side the round keeps).
+pub(super) fn spring_line_end(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], od: Vec3) -> Option<Vec3> {
+    let at: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v).collect();
+    let mut ends: Vec<FaceId> = vec![];
+    for &x in &at {
+        for f in b.edge_faces(x) {
+            if !faces.contains(&f) && !ends.contains(&f) {
+                ends.push(f);
+            }
+        }
+    }
+    if !faces.iter().all(|&f| matches!(b.face(f).surface, Surface::Plane { .. })) {
+        return None;
+    }
+    let pv = b.vertex(v).p;
+    let od = od.normalize();
+    for &x in &at {
+        let fs = b.edge_faces(x);
+        let Some(&ft) = fs.iter().find(|f| faces.contains(f)) else { continue };
+        let Some(&t) = fs.iter().find(|f| ends.contains(f)) else { continue };
+        if fs.len() != 2 || !matches!(b.face(t).surface, Surface::Cylinder { .. }) || !matches!(b.edge(x).curve, Curve::Line { .. }) {
+            continue;
+        }
+        let nt = b.planar_normal(ft).normalize();
+        if nrm_at(b, t, pv).dot(nt) < 1.0 - 1e-9 {
+            continue;
+        }
+        let ex = b.edge(x);
+        let s = (b.vertex(ex.v1).p - b.vertex(ex.v0).p).normalize();
+        let n = s.cross(nt);
+        if n.len() < 1e-9 {
+            continue;
+        }
+        let n = n.normalize();
+        // (nearly along the edge: not an end of this kind; square to it is left to the caller, over the section's reach)
+        if n.dot(od).abs() < 0.5 {
+            return None;
+        }
+        return Some(if n.dot(od) < 0.0 { n } else { -n });
+    }
+    None
+}
+
 /// The end of a concave straight blend at vertex `v` (the edge runs on in direction `od` past it) where the face that ends the
 /// edge goes on tangentially into a cylinder over the round's footprint: a plate's top, square to the edge, that rolls up into
 /// a bend (a sheet's leg beside a rolled wall). The two end faces are a plane `P` square to the edge and a cylinder `C` whose
@@ -1012,6 +1077,11 @@ fn same_plane(b: &Body, f: FaceId, g: FaceId) -> bool {
 /// by the cylinder carried on along its axis, not by `P`'s plane: the tool runs on past `v` and the air beyond the chain `P`,
 /// `C` is cut from it. Returns (run-on past `v`, the solid to cut), or `None` when the end is not such a chain or the section
 /// stays over `P` (the flush end is then exact) or reaches past the part of `C` that exists.
+///
+/// The joint may also be set back from `v` inside the round's section (a leg's cap that runs on as a short flat strip past the
+/// edge before it rolls into the bend, the support face going on coplanar beside it): `P` is then the only end face at `v`, and
+/// the joint is an edge of `P` with `C`, parallel to the axis at a distance `w_j` from `v` square to it, with `v` at or inside the
+/// joint's extent along the axis. Between the edge and the joint the round is bounded by `P`'s plane, beyond it by `C`.
 pub(super) fn tangent_chain_end(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], od: Vec3, section: &[Vec3], tol: f64) -> Option<(f64, Body)> {
     let at: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v).collect();
     let mut ends: Vec<FaceId> = vec![];
@@ -1022,43 +1092,37 @@ pub(super) fn tangent_chain_end(b: &Body, v: ck_topo::body::VertexId, faces: &[F
             }
         }
     }
-    if ends.len() != 2 {
-        return None;
-    }
     let od = od.normalize();
-    let pi = ends.iter().position(|&f| matches!(b.face(f).surface, Surface::Plane { .. }))?;
-    let (p, c) = (ends[pi], ends[1 - pi]);
-    let Surface::Cylinder { frame, r: rho } = b.face(c).surface.clone() else { return None };
-    // P is square to the edge and the body ends at it
-    if b.planar_normal(p).normalize().dot(od) < 1.0 - 1e-9 || !(rho > 0.0) {
-        return None;
-    }
-    // their common edge: a line through v square to the blended edge, along the cylinder's axis, smooth (G1)
     let pv = b.vertex(v).p;
+    // (P, C, the joint's offset from v square to the axis: zero when the joint runs through v)
+    let (p, c, wj_vec) = match through_v_joint(b, &at, &ends, od, pv) {
+        Some((p, c)) => (p, c, Vec3::ZERO),
+        None => set_back_joint(b, &ends, od, pv, section, tol)?,
+    };
+    let Surface::Cylinder { frame, r: rho } = b.face(c).surface.clone() else { return None };
     let ax = frame.z.normalize();
-    let joint = at.iter().copied().find(|&x| {
-        let fs = b.edge_faces(x);
-        fs.len() == 2 && fs.contains(&p) && fs.contains(&c) && matches!(b.edge(x).curve, Curve::Line { .. })
-    })?;
-    let je = b.edge(joint);
-    let jd = (b.vertex(je.v1).p - b.vertex(je.v0).p).normalize();
-    if jd.cross(ax).len() > 1e-9 || ax.dot(od).abs() > 1e-9 || nrm_at(b, c, pv).dot(od) < 1.0 - 1e-9 {
-        return None;
-    }
+    // `o3`: the point of the joint's line in the section plane through v
+    let o3 = pv + wj_vec;
+    let wj = wj_vec.len();
     // section coordinates: w in P square to the joint, toward the cylinder's side; s along od (the air side of P)
-    let rel = pv - frame.o;
+    let rel = o3 - frame.o;
     let s_c = -(rel - ax * rel.dot(ax)).dot(od);
-    if ((s_c.abs() - rho).abs()) > 1e-7 * (1.0 + rho) {
+    if ((s_c.abs() - rho).abs()) > 1e-7 * (1.0 + rho) || (rel - ax * rel.dot(ax) + od * s_c).len() > 1e-7 * (1.0 + rho) {
         return None;
     }
-    let w0 = od.cross(ax).normalize();
     let pts: Vec<Vec3> = b.face_edges(c).into_iter().flat_map(|x| b.sample_edge(x, 0.05)).collect();
-    let side = pts.iter().map(|q| (*q - pv).dot(w0)).fold(0.0f64, |m, d| if d.abs() > m.abs() { d } else { m });
-    if side.abs() < 1e-9 {
-        return None;
-    }
-    let w = if side > 0.0 { w0 } else { -w0 };
-    let maxw = section.iter().map(|q| q.dot(w)).fold(0.0f64, f64::max);
+    let w = if wj > 0.0 {
+        wj_vec / wj
+    } else {
+        let w0 = od.cross(ax).normalize();
+        let side = pts.iter().map(|q| (*q - pv).dot(w0)).fold(0.0f64, |m, d| if d.abs() > m.abs() { d } else { m });
+        if side.abs() < 1e-9 {
+            return None;
+        }
+        if side > 0.0 { w0 } else { -w0 }
+    };
+    // (the section's reach past the joint)
+    let maxw = section.iter().map(|q| q.dot(w)).fold(0.0f64, f64::max) - wj;
     if maxw <= 10.0 * tol || maxw >= rho * (1.0 - 1e-6) {
         return None;
     }
@@ -1066,14 +1130,15 @@ pub(super) fn tangent_chain_end(b: &Body, v: ck_topo::body::VertexId, faces: &[F
     // side of v along it)
     let along = pts.iter().map(|q| (*q - pv).dot(ax)).fold(0.0f64, |m, d| if d.abs() > m.abs() { d } else { m });
     let s_far = s_c - s_c.signum() * (rho * rho - maxw * maxw).sqrt();
-    let probe = pv + w * maxw + od * s_far + ax * (along.signum() * 1e-3 * rho.min(along.abs()));
+    let probe = o3 + w * maxw + od * s_far + ax * (along.signum() * 1e-3 * rho.min(along.abs()));
     if crate::boolean::classify::point_in_face(b, c, probe, tol) == crate::boolean::classify::Where::Out {
         return None;
     }
-    // the air beyond the chain, as a section (w, s) extruded along the axis
+    // the air beyond the chain, as a section (w, s) extruded along the axis (over P's side of the joint: the air beyond P's
+    // plane, so a set-back joint keeps the round flush with P between the edge and the joint)
     let (lo, hi) = b.bbox();
     let big = 4.0 * (hi - lo).len() + 4.0 * rho + 10.0;
-    let fr = ck_geom::Frame { o: pv, x: w, y: od, z: w.cross(od) };
+    let fr = ck_geom::Frame { o: o3, x: w, y: od, z: w.cross(od) };
     let (o, cen) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, s_c));
     let (run_on, segs) = if s_c > 0.0 {
         // a concave cylinder (the inside of the bend): the air is inside the circle on its side
@@ -1106,4 +1171,82 @@ pub(super) fn tangent_chain_end(b: &Body, v: ck_topo::body::VertexId, faces: &[F
     let prof = Profile::new(fr, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
     let solid = extrude("clip", &prof, ExtrudeOpts { s0: -big, s1: big, dir: None, draft: 0.0 }).ok()?;
     Some((run_on, solid))
+}
+
+/// [`tangent_chain_end`] with the joint through `v`: the end faces are exactly a plane `P` square to the edge and a cylinder
+/// `C`, whose common straight edge runs through `v` along the cylinder's axis, smooth (G1). Returns (P, C).
+fn through_v_joint(b: &Body, at: &[EdgeId], ends: &[FaceId], od: Vec3, pv: Vec3) -> Option<(FaceId, FaceId)> {
+    if ends.len() != 2 {
+        return None;
+    }
+    let pi = ends.iter().position(|&f| matches!(b.face(f).surface, Surface::Plane { .. }))?;
+    let (p, c) = (ends[pi], ends[1 - pi]);
+    let Surface::Cylinder { frame, r: rho } = &b.face(c).surface else { return None };
+    // P is square to the edge and the body ends at it
+    if b.planar_normal(p).normalize().dot(od) < 1.0 - 1e-9 || !(*rho > 0.0) {
+        return None;
+    }
+    let ax = frame.z.normalize();
+    let joint = at.iter().copied().find(|&x| {
+        let fs = b.edge_faces(x);
+        fs.len() == 2 && fs.contains(&p) && fs.contains(&c) && matches!(b.edge(x).curve, Curve::Line { .. })
+    })?;
+    let je = b.edge(joint);
+    let jd = (b.vertex(je.v1).p - b.vertex(je.v0).p).normalize();
+    if jd.cross(ax).len() > 1e-9 || ax.dot(od).abs() > 1e-9 || nrm_at(b, c, pv).dot(od) < 1.0 - 1e-9 {
+        return None;
+    }
+    Some((p, c))
+}
+
+/// [`tangent_chain_end`] with the joint set back from `v`: the end face `P` at `v` is a plane square to the edge, and one of
+/// its straight edges is a smooth joint with a cylinder `C` along `C`'s axis, square to the edge, at a distance `w_j` from `v`
+/// inside the round's section (the section reaches past it), with `v` at or inside the joint's extent along the axis. The
+/// nearest such joint. Returns (P, C, the offset from `v` to the joint's line square to the axis).
+fn set_back_joint(b: &Body, ends: &[FaceId], od: Vec3, pv: Vec3, section: &[Vec3], tol: f64) -> Option<(FaceId, FaceId, Vec3)> {
+    let p = ends.iter().copied().find(|&f| matches!(b.face(f).surface, Surface::Plane { .. }) && b.planar_normal(f).normalize().dot(od) >= 1.0 - 1e-9)?;
+    let reach = |w: Vec3| section.iter().map(|q| q.dot(w)).fold(0.0f64, f64::max);
+    let mut best: Option<(FaceId, FaceId, Vec3)> = None;
+    for x in b.face_edges(p) {
+        let ed = b.edge(x);
+        if !matches!(ed.curve, Curve::Line { .. }) {
+            continue;
+        }
+        let fs = b.edge_faces(x);
+        if fs.len() != 2 {
+            continue;
+        }
+        let Some(c) = fs.iter().copied().find(|&g| g != p) else { continue };
+        let Surface::Cylinder { frame, r: rho } = &b.face(c).surface else { continue };
+        if !(*rho > 0.0) {
+            continue;
+        }
+        let ax = frame.z.normalize();
+        let (j0, j1) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
+        let len = j0.dist(j1);
+        if len <= 10.0 * tol {
+            continue;
+        }
+        let jd = (j1 - j0) / len;
+        if jd.cross(ax).len() > 1e-9 || ax.dot(od).abs() > 1e-9 {
+            continue;
+        }
+        let t = (pv - j0).dot(jd);
+        let eps = 1e-6 * (1.0 + len);
+        if t < -eps || t > len + eps {
+            continue;
+        }
+        let wv = j0 + jd * t - pv;
+        let wj = wv.len();
+        if wj <= 10.0 * tol || wv.dot(od).abs() > 1e-7 * (1.0 + wj) || reach(wv / wj) <= wj + 10.0 * tol {
+            continue;
+        }
+        if nrm_at(b, c, j0 + jd * t.clamp(0.0, len)).dot(od) < 1.0 - 1e-9 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|x| wj < x.2.len()) {
+            best = Some((p, c, wv));
+        }
+    }
+    best
 }

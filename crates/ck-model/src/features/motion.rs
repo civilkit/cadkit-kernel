@@ -15,7 +15,7 @@
 //! loop, or the end of the `range`.
 
 use super::mate::{comp_box, solve_all, Assembly, Xf};
-use super::mate_kinds::{drive_value, limit_violation, pinion_drive_for_slide, range_hit, restore_places, LimitHit};
+use super::mate_kinds::{coupled_drivers, drive_value, limit_violation, pinion_drive_for_slide, range_hit, restore_places, LimitHit};
 use super::motion_contact::{Contact, Kind, Scene};
 use super::{Brep, MateKind as K};
 use crate::regen::{self, FeatureError};
@@ -41,16 +41,28 @@ pub fn driver_kind(kind: K) -> Option<(&'static str, &'static str)> {
 
 /// The drivable mates of an assembly: `[{mate, kind, unit, value}]`, `value` the
 /// assembled value (0 for the kinds measured from the creation pose).
-pub fn drivers_json(asm: &Assembly) -> Json {
+///
+/// A gear, screw or rackPinion also gets `couples: [mateA, mateB]`, the drivers that move the components of its refs `a` and `b`
+/// (in that order), and `ratio`, the change of `mateB`'s value per unit change of `mateA`'s (see [`coupled_drivers`]); both are
+/// left out when a side is moved by no driver. A screw also gets `pitch`, its signed lead (mm per turn, left hand negative).
+pub fn drivers_json(body: &Body, asm: &Assembly) -> Json {
     let mut out = vec![];
-    for m in &asm.mates {
+    for (i, m) in asm.mates.iter().enumerate() {
         let Some((kind, unit)) = driver_kind(m.kind) else { continue };
         let value = match m.kind {
             K::Angle => m.ext.as_ref().and_then(|e| e.angle).unwrap_or(0.0).to_degrees(),
             K::Distance => m.distance,
             _ => 0.0,
         };
-        out.push(Obj::new().put("mate", m.id.as_str()).put("kind", kind).put("unit", unit).put("value", value).build());
+        let mut o = Obj::new().put("mate", m.id.as_str()).put("kind", kind).put("unit", unit).put("value", value);
+        if let Some(c) = coupled_drivers(body, asm, i) {
+            let ids = [&asm.mates[c.a].id, &asm.mates[c.b].id];
+            o = o.put("couples", Json::Arr(ids.iter().map(|s| Json::Str(s.to_string())).collect())).put("ratio", c.ratio);
+        }
+        if let (K::Screw, Some(e)) = (m.kind, m.ext.as_deref()) {
+            o = o.put("pitch", if m.flip { -e.pitch } else { e.pitch });
+        }
+        out.push(o.build());
     }
     Json::Arr(out)
 }
@@ -654,7 +666,7 @@ fn err_json(code: &str, mate: &str) -> Json {
 /// `{error, mate}` for an unknown / undrivable driver. `contact` (default true), `clearance` and `chord` in the request.
 pub fn reply(body: &Body, asm: &Assembly, msg: &Json) -> Json {
     match solve_poses_with(body, asm, &parse_poses(msg), &ContactOpts::from_json(msg)) {
-        Ok(ps) => Obj::new().put("drivers", drivers_json(asm)).put("poses", Json::Arr(ps.iter().map(Pose::to_json).collect())).build(),
+        Ok(ps) => Obj::new().put("drivers", drivers_json(body, asm)).put("poses", Json::Arr(ps.iter().map(Pose::to_json).collect())).build(),
         Err((code, mate)) => err_json(&code, &mate),
     }
 }

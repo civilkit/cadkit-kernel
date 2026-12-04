@@ -817,7 +817,7 @@ fn bad_ref(field: &str) -> FeatureError {
     FeatureError::new(codes::MISSING_REFERENCE).with("field", Json::Str(field.into()))
 }
 
-fn json_pt(j: &Json) -> Option<Vec3> {
+pub(crate) fn json_pt(j: &Json) -> Option<Vec3> {
     let a = j.as_arr()?;
     if a.len() != 3 {
         return None;
@@ -825,7 +825,7 @@ fn json_pt(j: &Json) -> Option<Vec3> {
     Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))
 }
 
-pub(super) fn strip_region(n: &ck_topo::body::FaceName) -> String {
+pub(crate) fn strip_region(n: &ck_topo::body::FaceName) -> String {
     let mut m = n.clone();
     m.region = None;
     m.id()

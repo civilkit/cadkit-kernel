@@ -92,7 +92,18 @@ for (const f of files) {
     row.bbox = bx ? bx.max.map((x, i) => +(x - bx.min[i]).toFixed(3)) : null;
     const m = rq({ type: 'massProps', tag: 'm' })?.result;
     row.volume = m?.volume; row.area = m?.area;
-    const v = rq({ type: 'validate', tag: 'm' })?.result;
+    let v = rq({ type: 'validate', tag: 'm' })?.result;
+    // a part whose only issues are edge / vertex tolerances above the default cap, no larger than the tolerances its
+    // own B-rep declares (Parasolid tolerant edges; importBody accepts such a part up to 0.1 mm): judged at the
+    // declared tolerance and listed as tolerant (file)
+    const TOL_CODES = ['EDGE_TOLERANCE_EXCEEDED', 'VERTEX_TOLERANCE_EXCEEDED'];
+    if (v && !v.ok && v.issues.every((i) => TOL_CODES.includes(i.code)) && v.toleranceUsed > 0 && v.toleranceUsed <= 0.1) {
+      const vt = rq({ type: 'validate', tag: 'm', healTolerance: v.toleranceUsed * (1 + 1e-6) })?.result;
+      if (vt?.ok) {
+        row.tolerant = v.toleranceUsed;
+        v = vt;
+      }
+    }
     row.valid = v ? v.ok : null;
     row.issues = v && !v.ok ? [...new Set(v.issues.map((i) => i.code))].join(',') : '';
     row.approx = (res.import?.approximations ?? []).map((a) => a.maxErrorMm);
@@ -134,7 +145,7 @@ else {
     if (r.error) { console.log(`${r.name.padEnd(32)}  FAIL  ${r.error}  (${r.ms ?? '-'} ms)`); continue; }
     console.log([
       r.name.padEnd(32), String(r.faces).padStart(5), f(r.volume).padStart(11), f(r.area).padStart(11), (r.bbox ?? []).join('x').padEnd(28),
-      (r.valid === null ? '?' : r.valid ? 'ok' : 'INVALID(' + r.issues + ')').padEnd(5), String(r.ms).padStart(5),
+      (r.valid === null ? '?' : r.valid ? (r.tolerant ? 'ok(tolerant ' + r.tolerant.toExponential(2) + ', file)' : 'ok') : 'INVALID(' + r.issues + ')').padEnd(5), String(r.ms).padStart(5),
       r.refVolume !== undefined ? `${r.refSrc}:${f(r.refVolume)}${r.refs?.length > 1 ? " (also " + r.refs.filter((x) => x.src !== r.refSrc).map((x) => x.src + ":" + f(x.volume)).join(" ") + ")" : ""}` : '-', r.rel !== undefined ? (r.match ? 'MATCH ' : 'DIFF  ') + r.rel.toExponential(2) : '',
       r.areaRel !== undefined ? `swArea ${r.areaRel.toExponential(1)} swVol(3 digits) ${r.swVolRel.toExponential(1)}` : '',
       r.approx?.length ? `approx(max ${Math.max(...r.approx).toExponential(2)} mm, ${r.approx.length})` : '',

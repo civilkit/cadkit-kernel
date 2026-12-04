@@ -39,9 +39,12 @@ plane) both contacts reach it in one point: no facet, and the pivot's patch woul
 The mitre keeps a little more material than the pivot (what no ball of the two extended families reaches; the pivoting
 ball reaches more): 0.02 r^3 at a right-angled corner on a plane, 2.4 mm3 at a 70 degree crease at r 6.35.
 
-Built: the mitre, where its facet is at least 0.04 mm high (or there is none and both rounds are exact cylinders or tori);
-otherwise the pivot (a 9 degree crease: the facet would be 0.2 mm long and a few microns high, and the two forms differ
-by 0.004 mm3).
+Built: the mitre, where its facet is at least 0.01 mm high (or there is none and both rounds are exact cylinders or tori).
+The reference files mitre even a 9 degree crease (NIST CTC 05, the block's curved top against its flat top: facet 0.021 mm
+high; the flat's torus is 630.688 mm2 there, the mitred torus, against 626.966 for the torus up to the crease and a pivot
+patch of 3.733). A chain built with facets under 0.15 mm (which could not always be told inside from outside by the
+boolean) is checked as a solid (`check_solid`, no more validator issues than before); where it fails, the chain is built
+again with the pivot at every crease whose facet is under 0.15 mm.
 
 ## Construction
 
@@ -83,9 +86,17 @@ by 0.004 mm3).
    cylinder) the faces carry those surfaces and the fits only give the edges. In the tool a mitre is two patches, the
    facet (on the nearer face's own surface) and five faces that close it in the material; it shares the sections at the
    crease with the runs beside it.
+   **One face per round.** A run whose round is exact (the cases above) carries that surface; a free-form run with a mitre
+   beside it is fitted once more over its own stations AND the mitre paths' stations beyond its ends, and carries that
+   surface. Each patch of a mitre takes the surface and the name of the run on its side, so that the boolean fuses them,
+   and what it does not fuse is merged after it (`merge_round_patches`: the shared edges dropped, the loops traced
+   again). The round is then one face from mitre to mitre, as in the reference files (NIST CTC 05 Fillet1: the floor
+   rounds round a boss are 8 faces, 568.0463, 1573.0527, 288.5418, 889.5620 mm2 and a 1377.3724 torus, each equal to the
+   file's; the rib rounds a 103.067 cylinder, a 407.114 free-form face and a 630.687 torus per side).
 8. **Rest.** The other picks (the plate's edges, anything else in the selection) are built by the ordinary path on the
    result; their rounds end on the corner blocks' planes.
 
-Names: a run's face is `B<k>` of its lowest pick; pivot patches and corner spheres are `V<n>`.
+Names: a run's face is `B<k>` of its lowest pick (with the mitre patches merged into it); pivot patches, the patches of a
+mitre beside a run that has no surface of its own, and corner spheres are `V<n>`.
 
 Any failure returns `None` and the selection goes on to the builders that took it before (which refuse it).

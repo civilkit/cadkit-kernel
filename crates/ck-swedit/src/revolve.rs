@@ -1159,6 +1159,10 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
     if lateral.is_empty() {
         return Err("no lateral face".into());
     }
+    // a boss whose faces are a whole body of the file's solid (merge result off) stays a body of its own, as an
+    // extrude's does: united, a ball inside a wheel adds nothing
+    let (separate, _) = crate::profile::body_scope(cx, f, &lateral, &caps, cut);
+    let op = if cut { "cut" } else if separate { "newBody" } else { "add" };
     // the half plane the sketch is drawn in, and the sweep
     let (u0, sweep, c0, c1): (Vec3, f64, Vec<FaceId>, Vec<FaceId>) = match caps.len() {
         0 if opts.start.is_some() => {
@@ -1369,7 +1373,7 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
         crate::sketch_profile::WRITTEN.with(|c| c.borrow_mut()[0] += 1);
         let rid = cx.tree.ids.next();
         let angle = sweep.to_degrees();
-        let o = Obj::new().put("type", "revolve").put("id", rid.as_str()).put("op", if cut { "cut" } else { "add" }).put("sketch", sid.as_str()).put("axis", axis.as_str()).put("angle", n(angle));
+        let o = Obj::new().put("type", "revolve").put("id", rid.as_str()).put("op", op).put("sketch", sid.as_str()).put("axis", axis.as_str()).put("angle", n(angle));
         cx.tree.push(o.build());
         for (fc, e) in named {
             cx.names.insert(fc, format!("{rid}.S.{e}"));
@@ -1473,7 +1477,7 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
     cx.tree.push(sk.json());
     let rid = cx.tree.ids.next();
     let angle = sweep.to_degrees();
-    let o = Obj::new().put("type", "revolve").put("id", rid.as_str()).put("op", if cut { "cut" } else { "add" }).put("sketch", sid.as_str()).put("axis", axis.as_str()).put("angle", n(angle));
+    let o = Obj::new().put("type", "revolve").put("id", rid.as_str()).put("op", op).put("sketch", sid.as_str()).put("axis", axis.as_str()).put("angle", n(angle));
     cx.tree.push(o.build());
     for (fc, e) in named {
         cx.names.insert(fc, format!("{rid}.S.{e}"));

@@ -203,6 +203,8 @@ Tilts faces about a neutral plane.
 | `angle` | number or expression | `0` | Degrees. |
 | `flip` | boolean | `false` | Reverses the pull direction. |
 
+Faces that can be drafted: planes (they turn about the line where they meet the neutral plane), cylinders whose axis is the pull direction (they become cones), and the walls of an extruded ellipse or spline swept along the pull direction (closed or open). Such a wall becomes a ruled B-spline surface: each point of the section moves along the pull and in or out by `tan(angle)` per unit of height from the neutral plane, as a plane face would. The surface is exact along the pull; across it the offset direction is fitted through 257 points of the section. Other faces (spheres, tori, free-form surfaces, an extrusion not swept along the pull) give `draftUnsupported` or `draftAxisNotParallel`.
+
 Face names do not change. An `angle` of 0 (also the default when `angle` is missing) is `invalidValue`. Errors: `nothingToCut` (no body), `missingReference` (neutral or faces), `noFaces`, `draftParallelFace`, `draftAxisNotParallel`, `draftUnsupported`, `draftTangentFaces`, `draftTooLarge {detail}` (an edge turns over; for tapers that close to a point `maxHeight`), `draftFailed`, `invalidValue`.
 
 ```json
@@ -639,6 +641,14 @@ Cuts a body by a plane into two bodies. It is a `combine` of op `split` with a h
 | `keep` | string | `both` | `below` or `above` drops the other half. |
 
 The cut face of each half is a planar face of the split feature; every other face keeps its name (a face the plane crosses gets `~k` on both halves). Errors: `nothingToCut`, `invalidValue {field, detail}`, `missingReference` (the plane), `cutNoEffect` (the plane misses the body or lies on a face of it), `bodyNameConflict`, `booleanFailed`.
+
+**Faces and bodies after a split.** A face the plane crosses is gone under its old name: its pieces are `<name>~1`, `<name>~2` (numbered as every split face is, by the centre of the piece's box, x then y then z; for a side wall crossed by a horizontal plane the lower piece is `~1`). Later features may still name the face by its old name (another CAD system keeps the old name on one of the pieces, so a reader of its history has only that name):
+
+* a body selection (`target` of `extrude`, `revolve`, `hole`, `rib`, ..., `combine` `target` and `tools`, `{"face": ..}` or the bare name) by the old name stands for every body that holds a piece of the face; with a point, `{"face": "F2.S.e1", "at": [x, y, z]}`, for the body of the piece under that point (a point on no piece is `missingReference`). A `combine` `split`, which needs one body, refuses an old name with pieces on several bodies with `missingReference {ref, candidates, hint}`, the pieces in `candidates`;
+* a fillet or chamfer pick (`faces` and `at`) finds the pieces by its point and works on the one body the edge lies on;
+* a body name (`names` of the split, then `{"body": name}`) is the plainest way to name a half.
+
+A cut on a part whose bodies touch (the two halves of a split, a body made on a face of another) cuts each body on its own: bodies never weld into one through a cut, whether it is an extrude, a hole or the image of a cut in a `mirror` or pattern.
 
 On the plate shelled open at the top with 2 mm walls (the document of [lip](#lip), without the lip):
 

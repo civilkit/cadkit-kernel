@@ -169,6 +169,19 @@ Readings added for histories that stopped on a cut whose faces do not bound the 
   whole circle or ellipse clear of the axis is the sketch's circle or ellipse (a ring), a circle about its own axis the half
   circle of a ball. An ellipse about its own axis (a spheroid) is given as the whole ellipse, which the kernel's revolve
   refuses for now (`profileCrossesAxis`: the sketch has no elliptic arc).
+- **Revolve kept as a body of its own.** A revolved boss whose faces are a whole body of the file's solid (SolidWorks'
+  merge result off: a ball sitting inside the wheel it belongs to) is written `newBody`, as an extrude's already is
+  (`profile::body_scope`); united, it would add only what lies outside the other body. The verification of a part of
+  several bodies takes the boolean difference body by body (bodies paired by volume and centre of mass), since our
+  boolean of two multi-body solids whose bodies overlap does not finish; and two faces on stored surfaces of revolution
+  pair up when the profile of each, turned about the shared axis, lies on the other (a spheroid has no surface
+  parameters to compare).
+- **Boss walls carried down to a round.** A convex round whose contact line on a support plane runs under a boss
+  standing on that plane: SolidWorks carries the boss's walls on down to the round and keeps the material under the
+  boss's footprint, where our round cuts the whole wedge and leaves the boss overhanging. Seen in the file as a wall of
+  the boss, square to the support plane, bordering the strip and reaching below the plane. Read from the file's state
+  after the round only: the boss's own sketch is extruded back into the round, the radius deep, and kept when it adds
+  material that lies inside that state and brings the step's volume nearer to it.
 - **Extrude cut that takes the outside of its profile** (SolidWorks' flip side to cut: a hexagon cut round a turned
   head). Every wall of the closed cycle faces away from the region it bounds. The kit's cut takes the inside, so the profile
   gets an outer rectangle past the material before the cut and the cycle is its hole. Taken only when every piece of the
@@ -202,7 +215,9 @@ the whole rebuild misses the file's body; `dump_steps` with `DUMP_TAGS=1` lists 
 * **An imported start body and steps after it** (`undo.rs`): a hole wizard step is undone by healing its walls over;
   where that does not regenerate (`healGap`), by its own plug, a round boss of the hole's size added to the file's solid
   (simple blind holes with a flat end). A Move Face after the start body leaves no faces of its own (the faces it moved
-  keep their tags): it is part of the starting body.
+  keep their tags): it is part of the starting body. So is a feature right after the imported bodies whose every face
+  also carries an imported body's tag (a boss over the body's own outline: its sides merged into the body's faces, its
+  caps on them), and a `DeleteFace` with no faces on the final body: neither left anything of its own to read back.
 * **Foreign bodies brought in after features of the part's own** (`late.rs`: an `Imported` feature in the middle of the
   history, then mates, body moves and patterns of the imported body): when every face from that feature on lies on
   regions of the file that hold no face of an earlier feature, the earlier features are read back and verified on the

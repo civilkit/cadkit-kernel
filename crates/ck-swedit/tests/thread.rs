@@ -103,3 +103,70 @@ fn groove_in_a_bore() {
     let o = run(&src);
     check(&o, "cut", 5.0, 7.5);
 }
+
+/// A V ridge of `turns` turns and pitch 1.5 from y = 3 up on a shaft of radius 4, as one thread or as two threads of
+/// half the turns each, the second going on from where the first stops: the same solid, with its helical faces cut
+/// in two in the second (a modelled thread whose faces are split otherwise than the file's: the read-back of a
+/// threaded bolt).
+fn long_ridge(turns: f64, halves: bool) -> String {
+    let depth = 1.5 * turns + 10.0;
+    let th = |id: &str, y0: f64, x: f64, t: f64| {
+        format!(
+            r#"{{"type":"thread","id":"{id}","explicit":{{"o":[0,{y0},0],"axis":[0,1,0],"x":[{x},0,0],"profile":[[3.95,2.95],[4.8,3.5],[3.95,4.05]],"angle":{a},"rise":{r},"op":"add"}}}}"#,
+            a = t * std::f64::consts::TAU,
+            r = 1.5 * t
+        )
+    };
+    let threads = if halves {
+        // (the second half starts turned by the first's turns: by a half turn when that is a whole and a half)
+        let h = turns / 2.0;
+        let x = (h * std::f64::consts::TAU).cos();
+        format!("{},{}", th("F3", 0.0, 1.0, h), th("F4", 1.5 * h, x, h))
+    } else {
+        th("F3", 0.0, 1.0, turns)
+    };
+    format!(r#"[{sk},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{depth}}},{threads}]"#, sk = circle("F1", 4.0))
+}
+
+fn solid(src: &str) -> ck_topo::body::Body {
+    let (body, errs) = rebuild::rebuild(&feats(src)).unwrap();
+    assert!(errs.is_empty(), "regen errors {errs:?}");
+    body.expect("body")
+}
+
+/// The verification of a thread against the same thread with its faces cut otherwise (another face count, volume and
+/// area to 1e-6) measures the gap between the two boundaries. That measure is bounded in work, not time
+/// ([`ck_swedit::fastverify::deviation_work_limit`]): on a threaded bolt it ran for tens of minutes at each step of the
+/// read-back. Returns the verdict and the work done.
+fn thread_cut_otherwise(turns: f64) -> (rebuild::Verify, usize, usize) {
+    use ck_swedit::fastverify::{deviation_work_limit, last_deviation_work, verify};
+    let one = solid(&long_ridge(turns, false));
+    let two = solid(&long_ridge(turns, true));
+    assert_ne!(one.num_faces(), two.num_faces(), "the two halves should keep their own helical faces");
+    let t = std::time::Instant::now();
+    let v = verify(&one, &two);
+    let ms = t.elapsed().as_millis();
+    let (work, limit) = (last_deviation_work(), deviation_work_limit(&one, &two));
+    eprintln!("{turns} turns, faces {} / {}: exact {} close {} rel {:e} gap {:?}, work {work} of {limit}, {ms} ms", one.num_faces(), two.num_faces(), v.exact, v.close, v.rel, v.sym_diff);
+    assert!(!v.exact);
+    // (the limit is checked between samples: one sample may search every face of the other body twice past it)
+    assert!(work > 0 && work <= limit + 2 * (one.num_faces() + two.num_faces()), "work {work}, limit {limit}");
+    assert!(ms < 20_000, "{ms} ms to verify");
+    (v, work, limit)
+}
+
+/// A short thread is measured to the end: close, the gap about nothing.
+#[test]
+fn a_short_thread_with_its_faces_cut_otherwise_is_close() {
+    let (v, work, limit) = thread_cut_otherwise(5.0);
+    assert!(work <= limit, "work {work}, limit {limit}");
+    assert!(v.close && v.sym_diff.is_some_and(|g| g.abs() < 1e-6 * v.vol_orig), "close {} gap {:?}", v.close, v.sym_diff);
+}
+
+/// A long thread (the same few faces, each one long) runs past the work limit: the measure gives up there instead of
+/// running on, and the verdict is left to the other tests.
+#[test]
+fn a_long_thread_with_its_faces_cut_otherwise_stops_at_the_work_limit() {
+    let (_, work, limit) = thread_cut_otherwise(41.0);
+    assert!(work > limit, "work {work}, limit {limit}: the long thread should reach the limit");
+}

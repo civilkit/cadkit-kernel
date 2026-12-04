@@ -457,6 +457,16 @@ pub fn face_points(m: &Model, f: FaceId) -> Vec<Vec3> {
 /// the history (see [`hoisted`]). A history that does not rebuild in the order of the file's feature list is read again in
 /// the order the file itself rebuilt the features, where its saved states show another one (see [`oracle::regen_order`]).
 pub fn rebuild_history(t: &Tagged) -> Outcome {
+    // (a refused fillet or chamfer is not searched for the largest size that builds while the history is read: the reader
+    // only asks whether a step builds, and each search costs several more builds of the blend; see `max_size.rs`)
+    struct Search(bool);
+    impl Drop for Search {
+        fn drop(&mut self) {
+            ck_model::features::max_size::set_blend_search(self.0);
+        }
+    }
+    let _restore = Search(ck_model::features::max_size::blend_search_enabled());
+    ck_model::features::max_size::set_blend_search(false);
     // (the reads below share their regenerations: `session::pooled`)
     session::pooled(|| rebuild_history_in(t))
 }
@@ -1032,6 +1042,19 @@ pub(crate) fn full_regen_in(t: &Tagged, out: &mut Outcome, sess: &std::cell::Ref
                     }
                     if out.fallback.is_none() && !v.close {
                         out.fallback = Some(format!("rebuilt body differs: relative error {:.2e}, area {:.2e}", v.rel, v.area_rel));
+                    }
+                    // (the same solid with its faces cut otherwise: say so, with the measured gap)
+                    if v.close && !v.exact && t.body.num_faces() != b.num_faces() {
+                        if let Some(gap) = v.sym_diff {
+                            out.notes.push(format!(
+                                "close, not exact: volume and area agree to {:.1e}, but the rebuild has {} faces where the file has {} (faces cut otherwise, such as fitted blend patches where the file has one torus per round); volume between the two boundaries {:.4} ({:.1e} of the volume)",
+                                v.rel,
+                                b.num_faces(),
+                                t.body.num_faces(),
+                                gap,
+                                gap / v.vol_orig.abs().max(1e-12)
+                            ));
+                        }
                     }
                     out.verify = Some(v);
                     out.body = Some(b);

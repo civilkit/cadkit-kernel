@@ -540,6 +540,26 @@ Two 20 x 20 x 10 blocks inserted by `insertPart`, `F1` fixed and `F2` free at x 
 
 The regen of this assembly with `"opts": { "dofReport": true }` reports `components` `[ { "id": "F1", "dof": 0, ... }, { "id": "F2", "dof": 6, ... } ]` and `assembly.dof` `{ "total": 6, "translational": 3, "rotational": 3 }`. Faces of an inserted part are named `<face>@<insert id>.<n>`. On the plate (no components) `drag` answers `{ "error": "dragNoComponent" }`.
 
+### solvePoses
+
+Drives an assembly through poses without editing the model: each pose is `{ <mate id>: value }`, degrees for an angle driver, mm for a distance driver. A driver a pose does not list stays where the pose before left it.
+
+Result: `{ drivers, poses }`. `poses` is `[{ ok, places, contact?, error?, mate? }]`, one per pose. `drivers` lists every drivable mate: `{ mate, kind, unit, value }`, `kind` `angle` (unit `deg`) for a hinge, revolute, angle, gear, screw or rackPinion, `distance` (unit `mm`) for a slot, slider or distance mate, `value` the assembled value (0 for hinges and slots, which are measured from the pose they were created at).
+
+A gear, screw or rackPinion entry also carries:
+
+| Field | Meaning |
+|---|---|
+| `couples` | `[mateA, mateB]`: the drivers that move the components of the mate's refs `a` and `b`, in that order. For a gear both are hinges (or revolutes) on the gear axes; for a rackPinion the pinion's hinge, then the slot, slider or distance mate the rack slides on; for a screw the hinge on one side and the slide on the other. Left out when a side is moved by no driver (a fixed part, a part held by a concentric only). |
+| `ratio` | The change of `mateB`'s value per unit change of `mateA`'s, signed as the solver couples them (`a` leads, `b` follows): degrees per degree for a gear, mm per degree for a rackPinion, mm per degree or degrees per mm for a screw. Present with `couples` only. |
+| `pitch` | Screw only: the signed lead in mm per turn (left hand negative). |
+
+Two hinged cylinders `F5`, `F6` and a gear `F7` with `ratio` 1.5 (`a` on the part of `F5`):
+
+```json
+{ "mate": "F7", "kind": "angle", "unit": "deg", "value": 0, "couples": ["F5", "F6"], "ratio": -0.6666666666666666 }
+```
+
 ## Verification and measurement
 
 These requests are read-only and never change the body. The entity forms, the options and the common `elapsedMs` / `truncated` fields are described first.

@@ -29,6 +29,11 @@ thread_local! {
     /// Ids of the faces the blends of the build in progress ran off (a convex round or chamfer bigger than the face it rolls
     /// onto, see [`take_ran_off`]).
     static RAN_OFF: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Ends of convex straight edges that end on a planar face, given as (end vertex, a point of that face's plane, its outward
+    /// normal): the tool runs on past the vertex and is cut by that plane, so the round ends ON the face even where the face is
+    /// not square to the edge (the corner round of a drafted pocket wall standing on its floor, `mixed.rs`). A square flush end
+    /// there leaves the tool's cap a hair under the face, as a notch.
+    pub(super) static CONVEX_END_ON_PLANE: std::cell::RefCell<Vec<(Vec3, Vec3, Vec3)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The faces the blends built since the last call ran off (and forgets them): a convex round or chamfer larger than the face
@@ -838,6 +843,7 @@ fn blend_edge_hint_inner0(
     // concave: an end at a junction vertex runs on past the shortened edge end
     // to just inside the wall behind the original vertex
     let (mut m0, mut m1) = (margin, margin);
+    let mut kink_clips: Vec<(Vec3, Vec3)> = vec![];
     if convex && circ.is_none() && !chamfer {
         // the tool pierces an end only if the body ends there; an end face that
         // leans toward the material (the edge runs into a reflex corner, e.g. a
@@ -884,6 +890,32 @@ fn blend_edge_hint_inner0(
         }
         if flush_end(ed.v1, dir) || smooth_run_on(ed.v1, dir) || junc.flush.iter().any(|&q| near(q, p1, p0)) {
             m1 = 0.0;
+        }
+        // an end on a face it stands on at a slant (CONVEX_END_ON_PLANE): run on, cut by the face's plane
+        CONVEX_END_ON_PLANE.with(|c| {
+            for &(v, o, n) in c.borrow().iter() {
+                for (pe, which) in [(p0, 0usize), (p1, 1usize)] {
+                    if v.dist(pe) <= 1e-6 * (1.0 + pe.len()) {
+                        if which == 0 { m0 = margin } else { m1 = margin }
+                        kink_clips.push((o, n));
+                    }
+                }
+            }
+        });
+        // a kink end (`KINK_WAIST`): run on past the vertex far enough for the whole section to cross the waist plane there,
+        // and keep this edge's side of it
+        let waists = KINK_WAIST.with(|c| c.borrow().clone());
+        for (pe, out, which) in [(p0, -dir, 0usize), (p1, dir, 1usize)] {
+            if (if which == 0 { m0 } else { m1 }) != 0.0 {
+                continue;
+            }
+            // (the end vertex as found before the feature: on this edge's line at this end, the edge running away from it)
+            let other = if which == 0 { p1 } else { p0 };
+            let Some(w) = waists.iter().find(|w| near(w.p, pe, other) && (w.away + out).len() < 1e-6) else { continue };
+            let tilt = w.n.cross(out).len() / w.n.dot(out).abs();
+            let m = 3.0 * r * tilt + 0.1 * r + (w.p - pe).dot(out).max(0.0);
+            if which == 0 { m0 = m } else { m1 = m }
+            kink_clips.push((w.p, w.n));
         }
     } else if convex && circ.is_none() && !junc.flush.is_empty() {
         // chamfer: only the ends where a tangent chain goes on stop flush
@@ -961,7 +993,7 @@ fn blend_edge_hint_inner0(
     // each tool is the same solid whatever order the edges are applied in.
     if convex && circ.is_none() && !chamfer {
         for &q in &junc.flush {
-            if (q - p0).cross(dir).len() > 1e-6 {
+            if (q - p0).cross(dir).len() > 1e-6 || kink_clips.iter().any(|c| c.0.dist(q) < 1e-9 * (1.0 + q.len())) {
                 continue;
             }
             let t = (q - p0).dot(dir);
@@ -979,6 +1011,7 @@ fn blend_edge_hint_inner0(
     }
     // reflex corner shared with another selected edge: run on past the vertex, clip to the bisector plane
     let mut clips: Vec<(Vec3, Vec3)> = oblique_reflex;
+    clips.extend(kink_clips.iter().copied());
     if circ.is_none() {
         let mm = if convex { margin } else { r.max(len * 0.05) + 1.0 };
         for &(q, da, db) in &junc.mitre {
@@ -1045,6 +1078,18 @@ fn blend_edge_hint_inner0(
                     m1 = mm;
                 }
                 clips.extend(ns.into_iter().map(|n| (pv, -n)));
+            } else if let Some((pv, n)) = oblique_floor_plane(b, v, &faces, od).filter(|(pv, _)| !junc.shared.iter().any(|q| q.dist(*pv) < 1e-6 * (1.0 + pv.len()))) {
+                // (the end face is a floor the edge stands on at a slant, a drafted pocket wall's corner on its floor: the
+                // tool runs on into the floor and is cut by its plane, so the round ends on the floor at every point and
+                // leaves no square cap standing on it; not where picked edges meet at the vertex, a corner of rounds)
+                let tilt = n.cross(od).len() / n.dot(od).abs();
+                let m = 3.0 * r * tilt + 0.1 * r;
+                if which == 0 {
+                    m0 = m;
+                } else {
+                    m1 = m;
+                }
+                clips.push((pv, n));
             }
         }
     }
@@ -1078,10 +1123,16 @@ fn blend_edge_hint_inner0(
                     // on the line of the edge, the vertex at or behind the end; the end face is exactly on the plane through
                     // the centre, as the vertex blend's inner face (an overlap makes two cylinders meet in a short mitre
                     // curve round the ball's contact point)
+                    // (behind the end by no more than twice the trim's setback, the most an earlier round of the corner
+                    // shortens the edge by: a corner further along the same line, the mirror image of this one across the
+                    // part, belongs to another edge. The nearest corner on the line is not enough: an edge whose own end
+                    // is not a corner of three rounds, the cap edge beside a wall's corner edge that runs on past it, has
+                    // only such far corners)
                     let hair = 0.0;
-                    if (tr.p - p0).cross(dir).len() < 1e-6 && tr.dir.dot(dir) > 1.0 - 1e-6 && (tr.p - p0).dot(dir) <= 1e-6 {
+                    let reach = 2.0 * (c - tr.p).dot(tr.dir).abs() + 1e-6;
+                    if (tr.p - p0).cross(dir).len() < 1e-6 && tr.dir.dot(dir) > 1.0 - 1e-6 && (tr.p - p0).dot(dir) <= 1e-6 && (tr.p - p0).dot(dir) >= -reach {
                         m0 = hair - (c - p0).dot(dir);
-                    } else if (tr.p - p1).cross(dir).len() < 1e-6 && tr.dir.dot(-dir) > 1.0 - 1e-6 && (tr.p - p1).dot(dir) >= -1e-6 {
+                    } else if (tr.p - p1).cross(dir).len() < 1e-6 && tr.dir.dot(-dir) > 1.0 - 1e-6 && (tr.p - p1).dot(dir) >= -1e-6 && (tr.p - p1).dot(dir) <= reach {
                         m1 = hair - (c - p1).dot(-dir);
                     }
                     continue;
@@ -1093,6 +1144,102 @@ fn blend_edge_hint_inner0(
                 }
             }
         });
+    }
+    // a straight round that ends flush on the spring line of an earlier round: one face of the edge goes on tangentially into
+    // that round's cylinder across a straight edge through the vertex that is not square to the edge (a waist between a
+    // drafted base and its flare, ending on the round of the base's drafted corner; the top edge of a drafted wall ending on
+    // the cove between that wall and the next). A flush end square to the edge leaves a sliver between its cap and the spring
+    // line; the tool runs on a little and is cut by the plane through the spring line square to that face, so the round ends
+    // on the spring line
+    if circ.is_none() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
+        let reach = (ta - pm).len().max((tb - pm).len());
+        for (v, od, which) in [(ed.v0, -dir, 0usize), (ed.v1, dir, 1usize)] {
+            // (also over a corner trim that ends the tool within a tenth of the radius of that end: the corner's third edge
+            // runs on past the corner, and its round's drafted spring line is the end)
+            // (not where a picked edge goes on from this one tangentially, a chain of picks: that end keeps its own condition)
+            let pv = b.vertex(v).p;
+            let selected_end = picked_chain_goes_on(b, e, v, &junc.sel_pts, tol);
+            if (if which == 0 { m0 } else { m1 }).abs() > 0.1 * r || (if which == 0 { has_start } else { has_end }) || selected_end {
+                continue;
+            }
+            let Some(n) = spring_line_end(b, v, &faces, od) else { continue };
+            let tilt = n.cross(od).len() / n.dot(od).abs();
+            // (square to the edge within the tolerance over the section: the flush end is already on the spring line)
+            if reach * tilt <= tol {
+                continue;
+            }
+            let m = reach * tilt + 0.05 * r;
+            if super::diag::on() {
+                eprintln!("{}: the end at {:?} is the spring line of a round, {tilt:.3e} off square: the tool runs on {m:.6} and is cut there", name.id(), b.vertex(v).p);
+            }
+            if which == 0 { m0 = m } else { m1 = m }
+            clips.push((b.vertex(v).p, n));
+        }
+    }
+    // a concave straight round whose end vertex is where one of its planes goes on smoothly into a curved face that is not
+    // rounded (a pocket wall into the large round of the pocket's corner, whose spring line on the wall leans back over the
+    // edge as it rises): the tool's leg on that plane would reach past the curved face's boundary and lie over it (a sliver
+    // tangent to it, which the union leaves open). The tool ends where that boundary first comes within the leg's width of
+    // the edge, a little short of the vertex. (A straight spring line on a cylinder is ended exactly by the spring-line end
+    // above; a cone's or a free-form face's boundary comes here.) Not where a picked edge goes on from this one tangentially
+    // (a chain of picks): those ends have their own conditions
+    if !convex && circ.is_none() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
+        let lat = |q: Vec3| (q - pm) - dir * (q - pm).dot(dir);
+        let legs = [lat(ta).len(), lat(tb).len()];
+        for (v, od, which) in [(ed.v0, -dir, 0usize), (ed.v1, dir, 1usize)] {
+            let pv = b.vertex(v).p;
+            let selected_end = picked_chain_goes_on(b, e, v, &junc.sel_pts, tol);
+            if (if which == 0 { m0 } else { m1 }) != 0.0 || (if which == 0 { has_start } else { has_end }) || selected_end {
+                continue;
+            }
+            let mut back = 0.0f64;
+            for (i, &f) in faces.iter().enumerate() {
+                let Surface::Plane { .. } = b.face(f).surface else { continue };
+                let nf = b.planar_normal(f).normalize();
+                for x in b.face_edges(f) {
+                    let ex = b.edge(x);
+                    if x == e || !(ex.v0 == v || ex.v1 == v) {
+                        continue;
+                    }
+                    let Some(g) = b.edge_faces(x).into_iter().find(|&g| g != f) else { continue };
+                    if faces.contains(&g) || matches!(b.face(g).surface, Surface::Plane { .. }) {
+                        continue;
+                    }
+                    let (u, w) = b.face(g).surface.closest_param(pv);
+                    if b.outward_normal(g, u, w).normalize().dot(nf) < 1.0 - 1e-9 {
+                        continue;
+                    }
+                    // (samples within the leg's width, and the point where the curve leaves it, found by bisection)
+                    let side = |t: f64| {
+                        let q = ex.curve.eval(t);
+                        ((q - pv) - dir * (q - pv).dot(dir)).len()
+                    };
+                    let within = |t: f64| side(t) <= legs[i] * (1.0 + 1e-6) + tol;
+                    let n = 512;
+                    let ts: Vec<f64> = (0..=n).map(|j| ex.t0 + (ex.t1 - ex.t0) * j as f64 / n as f64).collect();
+                    for (j, &t) in ts.iter().enumerate() {
+                        if within(t) {
+                            back = back.min((ex.curve.eval(t) - pv).dot(od));
+                        }
+                        if j > 0 && within(ts[j - 1]) != within(t) {
+                            let (mut a, mut c) = if within(ts[j - 1]) { (ts[j - 1], t) } else { (t, ts[j - 1]) };
+                            for _ in 0..60 {
+                                let mid = 0.5 * (a + c);
+                                if within(mid) { a = mid } else { c = mid }
+                            }
+                            back = back.min((ex.curve.eval(a) - pv).dot(od));
+                        }
+                    }
+                }
+            }
+            if back < -tol {
+                let m = back - 1e-4 * r;
+                if super::diag::on() {
+                    eprintln!("{}: the end at {pv:?} runs on smoothly into a curved face whose boundary leans back over the edge: the tool ends {:.6} short", name.id(), -m);
+                }
+                if which == 0 { m0 = m } else { m1 = m }
+            }
+        }
     }
     // a convex round or chamfer whose end face is a plane square to the edge, with a wall rising from that plane inside the
     // footprint of the tool (a ledge's corner edge, the wall standing on the ledge flush with it): the tool that pierces the end
@@ -1719,5 +1866,22 @@ pub(super) fn meets_own_blend(b: &Body, e: EdgeId, q: Vec3, feature: &str, tol: 
                 let n = &b.face(f).name;
                 n.feature == feature && matches!(n.role, Role::Blend(_) | Role::Cap(_))
             })
+    })
+}
+
+/// A picked edge goes on from `e` at its vertex `v` tangentially (a chain of picks: the outline of a top rounded at its
+/// corners, picked line and arc): an edge of `b` at `v` other than `e`, G1 with it there, through one of the selection's
+/// points `sel_pts` (found on the body before the feature).
+fn picked_chain_goes_on(b: &Body, e: EdgeId, v: ck_topo::body::VertexId, sel_pts: &[Vec3], tol: f64) -> bool {
+    let away = |x: EdgeId| {
+        let ed = b.edge(x);
+        let t = if ed.v0 == v { ed.curve.tangent(ed.t0) } else { -ed.curve.tangent(ed.t1) };
+        t.try_normalize()
+    };
+    let Some(de) = away(e) else { return false };
+    b.edge_ids().filter(|&x| x != e && (b.edge(x).v0 == v || b.edge(x).v1 == v)).any(|x| {
+        let ed = b.edge(x);
+        away(x).is_some_and(|dx| (dx + de).len() < 1e-6)
+            && sel_pts.iter().any(|&q| crate::boolean::imprint::dist_in_range(&ed.curve, (ed.t0.min(ed.t1), ed.t0.max(ed.t1)), q).1 <= 10.0 * tol * (1.0 + q.len()))
     })
 }

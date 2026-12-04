@@ -894,8 +894,10 @@ fn segment_curve(a: Vec3, c: Vec3) -> Option<Curve> {
 
 /// A piece of the tool.
 enum Part {
-    /// A run or a pivot: five strips swept between two sections.
-    Std { fit: Fit, secs: Vec<Sec>, name: FaceName },
+    /// A run or a pivot: five strips swept between two sections. `exact`: a run's round where it is a cylinder or a torus
+    /// (`analytic_round`), its blend face's surface instead of the fit (the fit lies on it to 1e-13 and still gives the
+    /// edges).
+    Std { fit: Fit, secs: Vec<Sec>, name: FaceName, exact: Option<Surface> },
     /// A mitre between two runs.
     Wedge(Box<WedgePart>),
 }
@@ -903,8 +905,10 @@ enum Part {
 struct WedgePart {
     /// The patches of the round before and after the crease, each from its section at the crease to the mitre.
     fits: [Fit; 2],
-    /// Their exact surfaces, when both are analytic (the fits then only give the edges).
-    surfs: Option<[Surface; 2]>,
+    /// Per patch, the surface it lies on instead of its fit's own (`None`): its run's face surface (an exact cylinder or
+    /// torus, or the run's round fitted on through the mitre), or for a three-sided patch both exact surfaces. The fits
+    /// then only give the edges.
+    surfs: [Option<Surface>; 2],
     /// The surface the facet lies on (`None`: no facet, both contacts reach the crease in one point).
     facet: Option<(Surface, bool)>,
     dense: Vec<Vec3>,
@@ -918,6 +922,12 @@ struct WedgePart {
 
 /// The lowest facet a mitre is built with (mm); under it the crease gets the pivot's patch.
 const MIN_FACET: f64 = 0.15;
+
+/// The lowest facet a mitre is first tried with (mm): a shallow crease (9 degrees, NIST CTC 05 where a block's curved top
+/// meets its flat top) leaves a facet of 0.02 mm, and other modellers keep the mitre there (the two rounds meet in their
+/// intersection, no patch between them). The chain is built so first; where the result is not a valid solid (such low facets
+/// could not always be told inside from outside), it is built again with [`MIN_FACET`] (pivots at those creases).
+const LOW_FACET: f64 = 0.01;
 
 /// The faces of a wedge in the tool: `[round before, round after, leg at the hub before, after, leg at the crease, back,
 /// back, facet]`.
@@ -1020,20 +1030,31 @@ fn build_tool(parts: &[Part], feature: &str) -> Result<(Body, Vec<Vec<FaceId>>),
     let mut faces: Vec<Vec<FaceId>> = vec![];
     for p in 0..m {
         match &parts[p] {
-            Part::Std { fit, name, .. } => {
+            Part::Std { fit, name, exact, .. } => {
                 let (u0, u1) = ends_of(fit);
                 let rails: Vec<EdgeId> = (0..5).map(|t| tool.add_edge(Curve::BSpline(fit.cols[TRACKS[t]].clone()), u0, u1, jv[p][t], jv[p + 1][t])).collect();
                 let strips = [
-                    Surface::BSpline(Box::new(blends[p].clone().unwrap())),
+                    exact.clone().unwrap_or_else(|| Surface::BSpline(Box::new(blends[p].clone().unwrap()))),
                     Surface::BSpline(Box::new(ruled(fit, TRACKS[1], TRACKS[2])?)),
                     Surface::BSpline(Box::new(ruled(fit, TRACKS[2], TRACKS[3])?)),
                     Surface::BSpline(Box::new(ruled(fit, TRACKS[3], TRACKS[4])?)),
                     Surface::BSpline(Box::new(ruled(fit, TRACKS[4], TRACKS[0])?)),
                 ];
+                // (the exact surface takes the fit's side: its own normal may point the other way)
+                let exact_sense = match exact {
+                    Some(sx) => {
+                        let bp = blends[p].as_ref().unwrap();
+                        let (um, vm) = (0.5 * (bp.knots_u[0] + bp.knots_u[bp.knots_u.len() - 1]), 0.5 * (bp.knots_v[0] + bp.knots_v[bp.knots_v.len() - 1]));
+                        let q = bp.eval(um, vm);
+                        let (u, v, _) = sx.closest_point(q);
+                        sx.normal(u, v).dot(bp.normal(um, vm)) > 0.0
+                    }
+                    None => true,
+                };
                 let mut fs = vec![];
                 for s in 0..5 {
                     let nm = if s == 0 { name.clone() } else { FaceName::other(feature, &format!("TA{s}")) };
-                    let f = tool.add_face(shell, strips[s].clone(), true, nm);
+                    let f = tool.add_face(shell, strips[s].clone(), s != 0 || exact_sense, nm);
                     let lp = tool.add_loop(f);
                     tool.add_coedge(lp, rails[s], false, None);
                     tool.add_coedge(lp, cross[p + 1][s], false, None);
@@ -1080,7 +1101,13 @@ fn build_tool(parts: &[Part], feature: &str) -> Result<(Body, Vec<Vec<FaceId>>),
                 let e_ba = if flat || w.split == Some(0) { None } else { Some(rail(&mut tool, fa, 1, ja[1], v_m)) };
                 let e_bb = if flat || w.split == Some(1) { None } else { Some(rail(&mut tool, fb, 1, jb[1], v_m)) };
                 let (sa, sb, mitre) = match &w.surfs {
-                    Some([x, y]) => {
+                    [None, None] => {
+                        let (pa, pb) = (blend_patch(fa)?, blend_patch(fb)?);
+                        let c = pa.iso_u(ends_of(fa).1);
+                        (Surface::BSpline(Box::new(pa)), Surface::BSpline(Box::new(pb)), c)
+                    }
+                    [x, y] => {
+                        // (on an exact surface the patch's side at the mitre is the mitre's samples, which lie on both rounds)
                         let mut u = vec![0.0; ND];
                         for i in 1..ND {
                             u[i] = u[i - 1] + w.dense[i].dist(w.dense[i - 1]).max(1e-12);
@@ -1091,12 +1118,15 @@ fn build_tool(parts: &[Part], feature: &str) -> Result<(Body, Vec<Vec<FaceId>>),
                         }
                         u[ND - 1] = 1.0;
                         let c = ck_geom::fit::interpolate_with(&w.dense, 3, &u, ck_geom::fit::averaged_knots(&u, 3)).map_err(|e| failed(&format!("junction: mitre curve: {e}")))?;
-                        (x.clone(), y.clone(), c)
-                    }
-                    None => {
-                        let (pa, pb) = (blend_patch(fa)?, blend_patch(fb)?);
-                        let c = pa.iso_u(ends_of(fa).1);
-                        (Surface::BSpline(Box::new(pa)), Surface::BSpline(Box::new(pb)), c)
+                        let sa = match x {
+                            Some(s) => s.clone(),
+                            None => Surface::BSpline(Box::new(blend_patch(fa)?)),
+                        };
+                        let sb = match y {
+                            Some(s) => s.clone(),
+                            None => Surface::BSpline(Box::new(blend_patch(fb)?)),
+                        };
+                        (sa, sb, c)
                     }
                 };
                 let (t0, t1) = mitre.domain();
@@ -1212,7 +1242,7 @@ enum Rest {
 /// The band of one chain, joined to `b`. `picks[i]` is the edge of pick `i` on `b`. Blend faces are named `B<pick>` of
 /// `feature`, the patches at the creases `Vj<n>` counting on from `*npiv`.
 #[allow(clippy::too_many_arguments)]
-fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], runons: &[(usize, Vec3, Vec3)], r: f64, feature: &str, tol: f64, npiv: &mut usize) -> Result<Body, BlendError> {
+fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], runons: &[(usize, Vec3, Vec3)], r: f64, feature: &str, tol: f64, npiv: &mut usize, min_facet: f64, low: &std::cell::Cell<bool>) -> Result<Body, BlendError> {
     use super::diag::{failed, unsupported};
     let nr = ch.runs.len();
     let mid_of = |run: &Run| b.edge_mid(run.edges[run.edges.len() / 2]);
@@ -1295,6 +1325,14 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
             let vp = b.vertex(ch.creases[i].1).p;
             let mitre = find_mitre(b, r, &sh, [&sgs[i], &sgs[i + 1]], vp, [a, c], dir).filter(|mt| {
                 let exact = analytic_round(&sh, &sgs[i], a.c, r).is_some() && analytic_round(&sh, &sgs[i + 1], c.c, r).is_some();
+                if super::diag::on() {
+                    dbg(&format!(
+                        "junction: crease {i}: mitre degenerate {} on_section {} exact {exact} facet height {:?}",
+                        mt.degenerate,
+                        mt.on_section,
+                        sls[i].sd(b, mt.pts[ND - 1]).map(|x| x.0)
+                    ));
+                }
                 if mt.degenerate {
                     // (no facet: the patches are three-sided, which only an exact surface carries)
                     exact
@@ -1303,7 +1341,12 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
                 } else {
                     // (a low facet does not survive the boolean: at 0.06 mm its fragments could not be told inside from
                     // outside, at 0.1 mm they could; the pivot's patch differs from such a mitre by next to nothing)
-                    matches!(sls[i], Sup::Line { .. }) && sls[i].sd(b, mt.pts[ND - 1]).is_some_and(|x| x.0 >= MIN_FACET)
+                    let h = sls[i].sd(b, mt.pts[ND - 1]).map(|x| x.0);
+                    let take = matches!(sls[i], Sup::Line { .. }) && h.is_some_and(|x| x >= min_facet);
+                    if take && h.is_some_and(|x| x < MIN_FACET) {
+                        low.set(true);
+                    }
+                    take
                 }
             });
             if let Some(mt) = mitre {
@@ -1359,7 +1402,22 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
     // ---- fit: the runs and pivots first, then the mitres between them
     let mut parts: Vec<Option<Part>> = vec![];
     let mut rests: Vec<Rest> = vec![];
-    for p in pre.iter_mut() {
+    // per piece: the stations of its round continued past its ends into the mitres beside it (the mitre's path of this
+    // round, from the crease's key station to the ball on both faces): before its first station and after its last
+    let exts: Vec<(Vec<Station>, Vec<Station>)> = (0..pre.len())
+        .map(|q| {
+            let before = match q.checked_sub(1).map(|x| &pre[x]) {
+                Some(Pre::Mitre(mt, _)) => mt.paths[1].sts.iter().skip(1).rev().cloned().collect(),
+                _ => vec![],
+            };
+            let after = match pre.get(q + 1) {
+                Some(Pre::Mitre(mt, _)) => mt.paths[0].sts.iter().skip(1).cloned().collect(),
+                _ => vec![],
+            };
+            (before, after)
+        })
+        .collect();
+    for (q, p) in pre.iter_mut().enumerate() {
         match p {
             Pre::Std(p) => {
                 let (fit, secs) = refine(b, r, &sh, p, kk)?;
@@ -1370,7 +1428,24 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
                         (FaceName::other(feature, &format!("Vj{}", *npiv - 1)), Rest::Pivot([p.beside[0].unwrap(), p.beside[1].unwrap()]))
                     }
                 };
-                parts.push(Some(Part::Std { fit, secs, name }));
+                // a run whose round is a cylinder or a torus: that surface, where every station's contacts lie on it
+                let exact = p.run.and_then(|_| analytic_round(&sh, &p.s2, p.sts[p.sts.len() / 2].c, r)).filter(|sx| {
+                    p.sts.iter().all(|st| [st.a, st.b].iter().all(|&q| sx.closest_point(q).2.dist(q) <= 1e-7 * (1.0 + r)))
+                });
+                // a free-form run with a mitre beside it: its round fitted on through the mitres, one surface for the run
+                // and the mitre patches on its side, so that they are one face (as the cylinders and tori above)
+                let exact = match (&exact, p.run, &exts[q]) {
+                    (None, Some(_), (bx, ax)) if !bx.is_empty() || !ax.is_empty() => {
+                        let mut sts: Vec<Station> = bx.clone();
+                        sts.extend(p.sts.iter().cloned());
+                        sts.extend(ax.iter().cloned());
+                        sts.dedup_by(|x, y| x.c.dist(y.c) < 1e-9 * (1.0 + r));
+                        let mut whole = Piece { s2: p.s2.clone(), run: p.run, beside: [None, None], sts, legs: [None, None] };
+                        refine(b, r, &sh, &mut whole, kk).ok().and_then(|(f, _)| blend_patch(&f).ok()).map(|s| Surface::BSpline(Box::new(s)))
+                    }
+                    _ => exact,
+                };
+                parts.push(Some(Part::Std { fit, secs, name, exact }));
                 rests.push(rest);
             }
             Pre::Mitre(mt, i) => {
@@ -1427,16 +1502,42 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
         let fit_near = wedge_fit(b, r, &sh, &sgs[i + near], &mt.paths[near], &near_coord, &last, (if near == 0 { a2s } else { a2e }, a2c))?.0;
         let fit_far = wedge_fit(b, r, &sh, &sgs[i + far], &mt.paths[far], &far_coord, &last, (if far == 0 { a2s } else { a2e }, a2c))?.0;
         let fits = if near == 0 { [fit_near, fit_far] } else { [fit_far, fit_near] };
-        // (the exact surfaces only where they are needed, for three-sided patches: a four-sided one on an exact cylinder
-        // took the display mesher 10 s for 30 triangles in the blend's guard; as a fitted patch it meshes at once)
-        let surfs = match (analytic_round(&sh, &sgs[i], keys[i].0.c, r), analytic_round(&sh, &sgs[i + 1], keys[i].1.c, r)) {
-            (Some(x), Some(y)) if mt.degenerate || mt.on_section => Some([x, y]),
+        // (each patch takes its run's face surface where the run has one, four-sided or not: after the boolean it is merged
+        // into the run's face, `merge_round_patches`, so that the round is one face up to the mitre, as the rolling ball leaves
+        // it; otherwise exact surfaces only for three-sided patches: a four-sided one on an exact cylinder ON ITS OWN took the
+        // display mesher 10 s for 30 triangles in the blend's guard, as a fitted patch it meshes at once)
+        let run_exact = |x: Option<&Option<Part>>| match x {
+            Some(Some(Part::Std { exact, .. })) => exact.clone(),
             _ => None,
+        };
+        let run_name = |x: Option<&Option<Part>>| match x {
+            Some(Some(Part::Std { name, .. })) => Some(name.clone()),
+            _ => None,
+        };
+        // (`onto`: the names of the two runs, which the patches take: the boolean may fuse a patch with its run, and the face
+        // then keeps the run's name whichever it came from)
+        let (before, after) = (q.checked_sub(1).and_then(|x| parts.get(x)), parts.get(q + 1));
+        let (surfs, onto) = match (run_exact(before), run_exact(after)) {
+            (None, None) => match (analytic_round(&sh, &sgs[i], keys[i].0.c, r), analytic_round(&sh, &sgs[i + 1], keys[i].1.c, r)) {
+                (Some(x), Some(y)) if mt.degenerate || mt.on_section => ([Some(x), Some(y)], [None, None]),
+                _ => ([None, None], [None, None]),
+            },
+            // (one side on its run's exact surface, the other a fit where its run is free-form)
+            (x, y) => {
+                let na = x.is_some().then(|| run_name(before)).flatten();
+                let nb = y.is_some().then(|| run_name(after)).flatten();
+                ([x, y], [na, nb])
+            }
         };
         // (the facet lies on the nearer face's surface and takes its sense: the boolean fuses the two into one face)
         let facet = (!mt.degenerate).then(|| (b.face(ch.runs[i + near].g).surface.clone(), b.face(ch.runs[i + near].g).sense));
-        let names = [0, 1, 2].map(|k| FaceName::other(feature, &format!("Vj{}", *npiv + k)));
+        let mut names = [0, 1, 2].map(|k| FaceName::other(feature, &format!("Vj{}", *npiv + k)));
         *npiv += 3;
+        for (k, nm) in onto.into_iter().enumerate() {
+            if let Some(nm) = nm {
+                names[k] = nm;
+            }
+        }
         if super::diag::on_level(2) {
             eprintln!("junction mitre {q}: near {near} tau_near {:?}", mt.tau_near.iter().step_by(4).collect::<Vec<_>>());
             eprintln!("junction mitre {q}: on_far {:?} totals {:.5} {:.5}", mt.on_far.iter().step_by(4).collect::<Vec<_>>(), mt.paths[0].total(), mt.paths[1].total());
@@ -1562,7 +1663,97 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
     crate::surfacing::trim::settle_vertices(&mut out, tol);
     super::freeform::refit_edges_on_faces(&mut out);
     crate::surfacing::trim::snap_edge_ends(&mut out, tol);
+    merge_round_patches(&mut out, feature);
     Ok(out)
+}
+
+/// The patches of a mitre that lie on their run's exact surface (`WedgePart::surfs`), merged into the run's face: the round
+/// of one run is one face from mitre to mitre (a cylinder or a torus), as the rolling ball leaves it and as other modellers
+/// keep it (NIST CTC 05 Fillet1: the floor rounds round a boss are 8 faces, not 8 runs and 12 patches).
+fn merge_round_patches(out: &mut Body, feature: &str) {
+    loop {
+        let mut done = false;
+        let runs: Vec<FaceId> = out.face_ids().filter(|&f| out.face(f).name.feature == feature && matches!(out.face(f).name.role, Role::Blend(_))).collect();
+        'runs: for f in runs {
+            for e in out.face_edges(f) {
+                let fs = out.edge_faces(e);
+                let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+                let nm = &out.face(g).name;
+                // (a patch of the mitre on the run's surface carries the run's name, see `build_chain`)
+                let patch = nm.feature == feature && (matches!(&nm.role, Role::Other(o) if o.starts_with("Vj")) || nm.role == out.face(f).name.role);
+                if fs.len() == 2 && patch && out.face(g).surface == out.face(f).surface && out.face(g).sense == out.face(f).sense && out.face(g).shell == out.face(f).shell {
+                    if let Some(m) = merge_on_surface(out, f, g) {
+                        *out = m;
+                        done = true;
+                        break 'runs;
+                    }
+                }
+            }
+        }
+        if !done {
+            return;
+        }
+    }
+}
+
+/// `g` merged into `f` (the same surface and sense): the edges they share dropped, the loops of both traced again end to
+/// start, every other coedge with its pcurve as it was (the surface is the same). `None` when a loop does not close.
+fn merge_on_surface(b: &Body, f: FaceId, g: FaceId) -> Option<Body> {
+    use ck_topo::body::CoedgeId;
+    let mut b = b.clone();
+    let shared: Vec<EdgeId> = b.face_edges(g).into_iter().filter(|&e| {
+        let fs = b.edge_faces(e);
+        fs.len() == 2 && fs.contains(&f) && fs.contains(&g)
+    }).collect();
+    if shared.is_empty() {
+        return None;
+    }
+    for &e in &shared {
+        for c in b.edge_coedges(e) {
+            b.coedges[c.idx()].alive = false;
+        }
+        b.edges[e.idx()].alive = false;
+    }
+    let mut pool: Vec<CoedgeId> = vec![];
+    for face in [f, g] {
+        for l in b.face(face).loops.clone() {
+            b.loops[l.idx()].alive = false;
+            pool.extend(b.lp(l).coedges.iter().copied().filter(|&c| b.coedges[c.idx()].alive));
+        }
+    }
+    b.faces[f.idx()].loops.clear();
+    let mut used = vec![false; pool.len()];
+    for s in 0..pool.len() {
+        if used[s] {
+            continue;
+        }
+        let nl = b.add_loop(f);
+        let mut k = s;
+        loop {
+            used[k] = true;
+            let c = pool[k];
+            b.coedges[c.idx()].lp = nl;
+            b.loops[nl.idx()].coedges.push(c);
+            let end = b.coedge_end(c);
+            // (the next coedge from this one's end; where two leave that vertex, the one of the same face first)
+            let cands: Vec<usize> = (0..pool.len()).filter(|&m| !used[m] && b.coedge_start(pool[m]) == end).collect();
+            match cands.len() {
+                0 => break,
+                1 => k = cands[0],
+                _ => return None,
+            }
+        }
+        let cs = &b.loops[nl.idx()].coedges;
+        if b.coedge_end(cs[cs.len() - 1]) != b.coedge_start(cs[0]) {
+            return None;
+        }
+    }
+    b.faces[g.idx()].alive = false;
+    let sh = b.face(g).shell;
+    b.shells[sh.idx()].faces.retain(|&x| x != g);
+    ck_topo::edit::gc(&mut b);
+    // (a vertex left between two edges that continue each other on the same two faces stays: the face is one)
+    Some(b)
 }
 
 /// `Some(result)` when the selection holds a chain of this kind and it was built.
@@ -1681,7 +1872,30 @@ fn staged(b: &Body, edges: &[(String, String, Vec3)], eids: &[EdgeId], chains: &
         if pending.len() == before {
             return Err(unsupported("junction: a chain without picks"));
         }
-        cur = build_chain(&cur, ch, &picks, &sel_all, &runons, r, &pre, tol, &mut npiv)?;
+        // (first with the low facets; again with pivots at those creases where that result is not a valid solid)
+        let low = std::cell::Cell::new(false);
+        let mut np = npiv;
+        let first = build_chain(&cur, ch, &picks, &sel_all, &runons, r, &pre, tol, &mut np, LOW_FACET, &low);
+        let first = match first {
+            Ok(x) if low.get() => {
+                let sound = super::validity::check_solid(&cur, &x, tol).is_ok() && ck_check::validate(&x, tol).len() <= ck_check::validate(&cur, tol).len();
+                dbg(&format!("junction: chain {ci} with low facets: {}", if sound { "valid" } else { "not valid, built again with pivots" }));
+                sound.then_some(x)
+            }
+            Ok(x) => Some(x),
+            Err(e) if !low.get() => return Err(e),
+            Err(e) => {
+                dbg(&format!("junction: chain {ci} with low facets failed ({} {:?}), built again with pivots", e.code, e.detail));
+                None
+            }
+        };
+        cur = match first {
+            Some(x) => {
+                npiv = np;
+                x
+            }
+            None => build_chain(&cur, ch, &picks, &sel_all, &runons, r, &pre, tol, &mut npiv, MIN_FACET, &low)?,
+        };
         if super::diag::on() {
             dbg(&format!("junction: chain {ci} volume +{:.4}", super::validity::volume(&cur) - super::validity::volume(b)));
         }
@@ -2004,7 +2218,8 @@ mod tests {
         vol
     }
 
-    /// `mitre`: the rounds meet in a mitre at the walls' tops (the facet there is 0.032 r high, so from r = 5 on).
+    /// `mitre`: the rounds meet in a mitre at the walls' tops (the facet there is 0.032 r high: mitred from 0.01 mm on,
+    /// `LOW_FACET`; it was from 0.15 mm, r = 5, with pivots below).
     fn check_ring(flat: bool, r: f64, mitre: bool) {
         let b = rib_boss(flat);
         assert!(ck_topo::check::check(&b, 1e-6).is_empty());
@@ -2026,22 +2241,28 @@ mod tests {
         eprintln!("flat {flat} r {r}: added {dv:.6}, quadrature {want:.6} (rel {:.2e}; all pivots {pivoted:.6}), faces {}, {secs:.2} s", (dv - want).abs() / want, out.num_faces());
         // (with mitres the quadrature has a step across the facet and a crease along the mitre: it is the coarser of the two)
         assert!((dv - want).abs() < if mitre { 2e-4 } else { 5e-5 } * want, "added {dv} vs quadrature {want}");
-        // per wall top: the two patches of the mitre (its facet is fused into the wall's face) or the pivot's patch; per end
-        // of the flat: the pivot's patch
-        let patches = out.face_ids().filter(|&f| out.face_id_str(f).starts_with("F9.V")).count();
-        assert_eq!(patches, if mitre { 4 } else { 2 } + if flat { 2 } else { 0 });
+        // per wall top: the pivot's patch, or a mitre, whose two patches are part of the rounds beside it (its facet is fused
+        // into the wall's face): the wall's round is one cylinder face, the top's one free-form face, each up to the mitre;
+        // per end of the flat: a mitre too where its facet is 0.01 mm high or more (r 2 and 4), else the pivot's patch (r 6)
+        let patches: Vec<String> = out.face_ids().filter(|&f| out.face_id_str(f).starts_with("F9.V")).map(|f| out.face_id_str(f)).collect();
+        let at_walls = if mitre { 0 } else { 2 };
+        assert!(patches.len() == at_walls || (flat && patches.len() == at_walls + 2), "{patches:?}");
+        if mitre {
+            let walls = out.face_ids().filter(|&f| out.face_id_str(f).starts_with("F9.B") && matches!(out.face(f).surface, Surface::Cylinder { .. })).count();
+            assert_eq!(walls, 2);
+        }
     }
 
     #[test]
     fn ring_over_a_curved_rib_top() {
-        check_ring(false, 2.0, false);
+        check_ring(false, 2.0, true);
         check_ring(false, 6.0, true);
     }
 
     #[test]
     fn ring_over_a_curved_and_flat_rib_top() {
-        check_ring(true, 2.0, false);
-        check_ring(true, 4.0, false);
+        check_ring(true, 2.0, true);
+        check_ring(true, 4.0, true);
         check_ring(true, 6.0, true);
     }
 
@@ -2117,6 +2338,12 @@ mod tests {
         }
         eprintln!("base rounds r {r}: added {dv:.6}, quadrature {want:.6} (rel {:.2e}), faces {}", (dv - want).abs() / want, out.num_faces());
         assert!((dv - want).abs() < 2e-4 * want, "added {dv} vs quadrature {want}");
+        // each round is one face on its exact surface up to the mitres (two cylinders and a torus), with no patch beside it
+        // (as the rolling ball leaves it, and as other modellers keep it: NIST CTC 05 Fillet1's floor rounds)
+        let rounds: Vec<String> = out.face_ids().filter(|&f| out.face_id_str(f).starts_with("F9.")).map(|f| format!("{} {}", out.face_id_str(f), out.face(f).surface.kind())).collect();
+        let kinds = |k: &str| out.face_ids().filter(|&f| out.face_id_str(f).starts_with("F9.B") && out.face(f).surface.kind() == k).count();
+        assert_eq!(rounds.len(), 3, "{rounds:?}");
+        assert_eq!((kinds("cylinder"), kinds("torus")), (2, 1), "{rounds:?}");
     }
 
     /// A block standing against a wall (the blend corpus's `tower`): its two side edges and its top edge on the wall, r 2.

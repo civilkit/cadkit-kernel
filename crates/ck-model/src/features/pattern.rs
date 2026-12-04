@@ -347,18 +347,51 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
             br.body = Some(img);
             return Ok(());
         }
-        let mut copy = reflect_body(b, &pl).map_err(|e| FeatureError::new(&e))?;
-        copy.push_instance(&format!("{}.1", f.id));
         // every thread of the body is mirrored with it (the copy's faces exist after the combine)
         let srcs: Vec<ck_json::Json> = if auto { state.result.threads.iter().map(|t| t.1.clone()).collect() } else { vec![] };
+        // several bodies (the two halves of a split, say): each is united with its own image only, so bodies that touch stay
+        // separate bodies and keep their names (one union of the whole part welded touching bodies into one)
+        if b.num_lumps() > 1 && br.asm.components.is_empty() {
+            let whole = b.clone();
+            let mut out = Body::new();
+            for l in whole.lump_ids().collect::<Vec<_>>() {
+                let name = whole.lump(l).name.clone();
+                let sub = ck_ops::boolean::assemble::rebuild_in_order(&whole, &ck_topo::mass::lump_faces(&whole, l));
+                let mut copy = reflect_body(&sub, &pl).map_err(|e| FeatureError::new(&e))?;
+                copy.push_instance(&format!("{}.1", f.id));
+                let mut done = if body_apart(&sub, &copy) {
+                    let mut nb = sub;
+                    nb.append(&copy);
+                    nb
+                } else {
+                    br.body = Some(sub);
+                    let r = br.combine(&copy, Combine::Add, false);
+                    let d = br.body.take();
+                    if let Err(e) = r {
+                        br.body = Some(whole);
+                        return Err(e);
+                    }
+                    d.unwrap_or_else(Body::new)
+                };
+                // the lump that holds the body's own faces keeps its name; an image apart from it is a new, unnamed lump
+                let tag = format!("@{}.1", f.id);
+                for k in done.lump_ids().collect::<Vec<_>>() {
+                    let own = ck_topo::mass::lump_faces(&done, k).into_iter().any(|x| !done.face_id_str(x).contains(&tag));
+                    done.lumps[k.idx()].name = if own { name.clone() } else { None };
+                }
+                out.append(&done);
+            }
+            super::renumber_duplicates(&mut out);
+            br.body = Some(out);
+            carry_all(br, state, f, &srcs, &[mx], false, true);
+            return Ok(());
+        }
+        let mut copy = reflect_body(b, &pl).map_err(|e| FeatureError::new(&e))?;
+        copy.push_instance(&format!("{}.1", f.id));
         // Pinned: a copy clear of the body is appended with NO boolean span
         // (reflected cone 30 off the plane); touching copies are united.
         // GUESS: "clear" = disjoint bounding boxes (exact bounds ± tol).
-        let (alo, ahi) = super::body_box(b);
-        let (blo, bhi) = super::body_box(&copy);
-        let t = super::TOL;
-        let apart = alo.x > bhi.x + t || blo.x > ahi.x + t || alo.y > bhi.y + t || blo.y > ahi.y + t || alo.z > bhi.z + t || blo.z > ahi.z + t;
-        if apart {
+        if body_apart(b, &copy) {
             let mut nb = b.clone();
             nb.append(&copy);
             br.body = Some(nb);
@@ -425,6 +458,14 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
     }
     carry_all(br, state, f, &srcs, &[mx], true, true);
     Ok(())
+}
+
+/// The boxes of `a` and `b` are clear of each other (by more than the tolerance).
+fn body_apart(a: &Body, b: &Body) -> bool {
+    let (alo, ahi) = super::body_box(a);
+    let (blo, bhi) = super::body_box(b);
+    let t = super::TOL;
+    alo.x > bhi.x + t || blo.x > ahi.x + t || alo.y > bhi.y + t || blo.y > ahi.y + t || alo.z > bhi.z + t || blo.z > ahi.z + t
 }
 
 /// Seeds of a pattern feature (`curvepattern` is not a typed kind: its seeds come from the raw DOM).

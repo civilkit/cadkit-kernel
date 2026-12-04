@@ -31,12 +31,51 @@ fn main() {
                 println!("  feature {} [{}] {} faces {faces} dims {dims:?}", f.id, f.kind, f.name);
             }
         }
+        // STORED_NEAR=x,y,z,d: the stored body's edges with an end within d of the point, with their faces
+        if let Ok(s) = std::env::var("STORED_NEAR") {
+            let v: Vec<f64> = s.split(',').map(|x| x.parse().unwrap()).collect();
+            let (b, p) = (&imp.body, ck_geom::Vec3::new(v[0], v[1], v[2]));
+            for e in b.edge_ids() {
+                let ed = b.edge(e);
+                let (a, c) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
+                if a.dist(p) <= v[3] || c.dist(p) <= v[3] {
+                    let fs: Vec<String> = b.edge_faces(e).iter().map(|&f| format!("{}:{}", b.face_id_str(f), b.face(f).surface.kind())).collect();
+                    println!("STORED_NEAR {} {:?} -> {:?} t {:.4}..{:.4} {:?}", ed.curve.kind(), a, c, ed.t0, ed.t1, fs);
+                }
+            }
+            continue;
+        }
         let out = rebuild_history(&t);
+        // WRITE_PART=<file>: the features read, as a part document (for regen_part)
+        if let Ok(path) = std::env::var("WRITE_PART") {
+            let doc = ck_json::Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("name", "history read").put("features", ck_json::Json::Arr(out.features.clone())).build();
+            let _ = std::fs::write(path, doc.to_string());
+        }
         let mp = ck_topo::mass::mass_props(&imp.body);
         println!("stored: volume {:.3} faces {}", mp.volume, imp.body.num_faces());
         if let Some(b) = &out.body {
             let mr = ck_topo::mass::mass_props(b);
             println!("rebuilt: volume {:.3} faces {}", mr.volume, b.num_faces());
+            if let Some(v) = &out.verify {
+                println!("verify: exact {} close {} rel {:.3e} sym_diff {:?}", v.exact, v.close, v.rel, v.sym_diff);
+            }
+            // FACE_EDGES=<area>: the edges (curve, length, ends) of the faces of either body with that area (to 1e-3)
+            if let Some(a) = std::env::var("FACE_EDGES").ok().and_then(|s| s.parse::<f64>().ok()) {
+                for (tag, body) in [("stored", &imp.body), ("rebuilt", b)] {
+                    for f in body.face_ids() {
+                        let fa = ck_topo::mass::faces_moments(body, &[f], ck_geom::Vec3::ZERO).area;
+                        if (fa - a).abs() > 1e-3 {
+                            continue;
+                        }
+                        println!("{tag} face {} {} area {fa:.6}", body.face_id_str(f), body.face(f).surface.kind());
+                        for e in body.face_edges(f) {
+                            let ed = body.edge(e);
+                            let other: Vec<String> = body.edge_faces(e).into_iter().filter(|&g| g != f).map(|g| format!("{}:{}", body.face_id_str(g), body.face(g).surface.kind())).collect();
+                            println!("    {} len {:.7} {:?} -> {:?} {:?}", ed.curve.kind(), body.edge_length(e), body.vertex(ed.v0).p, body.vertex(ed.v1).p, other);
+                        }
+                    }
+                }
+            }
             if std::env::var("DUMP_FACES").is_ok() {
                 use ck_recog::model::Model;
                 let (mo, mn) = (Model::new(&imp.body), Model::new(b));
@@ -76,6 +115,21 @@ fn main() {
                         println!("  rebuilt unmatched {} area {ga:.6} {:?}", mn.b.face_id_str(g), mn.kind(g));
                     }
                 }
+            }
+        }
+        // PART_JSON=<path>: the part document read (features, and the remainder's blob when there is one)
+        if let Ok(p) = std::env::var("PART_JSON") {
+            let _ = std::fs::write(&p, out.part_json(Some(&bytes)).to_string());
+        }
+        // STEP_DUMP=<i>,<dir>: the rebuilt body before step i (`<dir>/step<i>.before.ckb`, ck_topo::codec) and the
+        // features of step i (`<dir>/step<i>.feats.json`), for the blend_probe example
+        if let Some((i, dir)) = std::env::var("STEP_DUMP").ok().and_then(|s| s.split_once(',').map(|(a, d)| (a.parse::<usize>().ok(), d.to_string()))).and_then(|(i, d)| Some((i?, d))) {
+            if let (Ok((bodies, _)), Some(&(x, y))) = (ck_swedit::prefix::snapshots(&out.features, &out.ranges), out.ranges.get(i)) {
+                if let Some(b) = (0..i).rev().find_map(|k| bodies.get(k).cloned().flatten()) {
+                    let _ = std::fs::write(format!("{dir}/step{i}.before.ckb"), ck_topo::codec::encode(&b));
+                }
+                let js: Vec<String> = out.features[x.min(out.features.len())..y.min(out.features.len())].iter().map(|j| j.to_string()).collect();
+                let _ = std::fs::write(format!("{dir}/step{i}.feats.json"), format!("[{}]", js.join(",")));
             }
         }
         println!("{a}: prefix {} fallback {:?}", out.prefix, out.fallback);

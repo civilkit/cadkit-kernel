@@ -4,7 +4,7 @@ A part is a list of features, run in order. This chapter lists every feature typ
 
 ## Index of feature types
 
-The kernel knows 70 type names. Six of them (`box`, `frame`, `knurlBand`, `wrap`, `repairPart` and `importBody`) are not described in this index. A name that is not in this list is `unknownFeature`. Types marked "not built" are accepted as names but have no implementation: they fail with the error code `TODO(rebuild): <type> needs ck-ops`.
+The kernel knows 71 type names. Six of them (`box`, `frame`, `knurlBand`, `wrap`, `repairPart` and `importBody`) are not described in this index. A name that is not in this list is `unknownFeature`. Types marked "not built" are accepted as names but have no implementation: they fail with the error code `TODO(rebuild): <type> needs ck-ops`.
 
 | Type | What it does | Chapter |
 |---|---|---|
@@ -15,6 +15,7 @@ The kernel knows 70 type names. Six of them (`box`, `frame`, `knurlBand`, `wrap`
 | `extrude` | Sweeps sketch regions along the normal, with end conditions, taper, twist and thin walls. | [solids](features-solids.md#extrude) |
 | `revolve` | Revolves sketch regions about a sketch line. | [solids](features-solids.md#revolve) |
 | `sphere` | A ball by centre and radius. | [solids](features-solids.md#sphere) |
+| `subd` | A Catmull-Clark SubD solid from an editable cage, converted to B-spline faces with a measured deviation. | [solids](features-solids.md#subd) |
 | `sweep` | Moves a profile along a path (sketch, helix or curve). | [solids](features-solids.md#sweep) |
 | `loft` | Joins two or more sections, with point ends, guides and a centre line. | [solids](features-solids.md#loft) |
 | `rib` | A thin wall from an open sketch chain to the body. | [solids](features-solids.md#rib) |

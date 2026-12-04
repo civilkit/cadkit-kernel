@@ -1739,3 +1739,122 @@ pub fn limit_violation(br: &Brep) -> Option<LimitHit> {
     }
     None
 }
+
+/// What a gear, screw or rackPinion mate couples, in the terms of the drivers that move its two sides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coupled {
+    /// The drivable mate that moves the component of ref `a`, then the one of ref `b` (indices into the mates).
+    pub a: usize,
+    pub b: usize,
+    /// `value_b = ratio x value_a` (changes of the two drivers' values, each in its own unit: degrees or mm).
+    pub ratio: f64,
+}
+
+/// The drivable mate (other than `skip`) that turns component `c` about `axis` (`turn`) or slides it along `axis.1`, with the
+/// sign of its value against that motion: `(mate, ±1)`, the value growing as `c` turns positively about / moves along the axis
+/// (the other side of the mate held). A mate whose own axis or direction is not parallel to `axis` does not count; of several
+/// turning mates, one on the axis itself wins.
+fn axis_owner(body: &Body, asm: &super::mate::Assembly, c: usize, axis: (Vec3, Vec3), turn: bool, skip: usize) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, m) in asm.mates.iter().enumerate() {
+        if i == skip {
+            continue;
+        }
+        let other = match m.ext.as_deref() {
+            Some(e) => Some(e.tc),
+            None => find_ref(body, &m.target).and_then(|f| asm.components.iter().position(|k| k.owns_face(f))),
+        };
+        let side = if m.mover == c {
+            1.0
+        } else if other == Some(c) {
+            -1.0
+        } else {
+            continue;
+        };
+        let e = m.ext.as_deref();
+        // (a point on the mate's axis, its direction): the value turns the mover about it / moves the mover along it
+        let line: Option<(Vec3, Vec3)> = match (m.kind, turn) {
+            (K::Hinge, true) => e.and_then(|e| e.creation.map(|cr| cur_axis(&asm.components[e.tc].place, &cr.pt0, cr.ax_t))),
+            (K::Slot, false) => e.and_then(|e| {
+                let cr = e.creation?;
+                let dt = asm.components[e.tc].place.compose(&inv(&cr.pt0));
+                Some((Vec3::ZERO, dt.vec(cr.ax_m.1.cross(cr.ax_t.1)).try_normalize()?))
+            }),
+            (K::Revolute, true) | (K::Slider, false) => e.and_then(|e| target_conn_frame(asm, m, e)).map(|f| (f.o, f.z)),
+            (K::Distance, false) => match (geo(body, &m.moving), geo(body, &m.target)) {
+                (Some(G::Plane { .. }), Some(G::Plane { n, .. })) => Some((Vec3::ZERO, n)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((p, d)) = line else { continue };
+        let dot = d.dot(axis.1);
+        if dot.abs() < 0.99 {
+            continue;
+        }
+        let found = (i, side * sgn(dot));
+        if !turn {
+            return Some(found);
+        }
+        // the turn is the same about any parallel axis; prefer the mate that sits on this one
+        let off = axis.0 - p;
+        if (off - d.scale(off.dot(d))).len() < 1e-3 {
+            return Some(found);
+        }
+        best.get_or_insert(found);
+    }
+    best
+}
+
+/// The drivers a gear, screw or rackPinion mate `mi` couples and the ratio between them, or `None` when the axis of `a` or `b`
+/// is moved by no drivable mate (or, for a screw, the two sides do not turn on one side and slide on the other).
+///
+/// The solver reads the coupling as `a` leading and `b` following (gear: `b` turns `∓1/ratio` of `a`, the sign from `flip` and the
+/// two axis directions; rackPinion: the rack `b` moves `±radius` x the turn of `a`; screw: `b` advances `±pitch` per turn
+/// relative to `a`), whichever component it moves; `ratio` turns that into the change of `b`'s driver per unit change of `a`'s.
+pub fn coupled_drivers(body: &Body, asm: &super::mate::Assembly, mi: usize) -> Option<Coupled> {
+    let m = asm.mates.get(mi)?;
+    if !matches!(m.kind, K::Gear | K::Screw | K::RackPinion) {
+        return None;
+    }
+    let e = m.ext.as_deref()?;
+    let cr = e.creation?;
+    // the components of `a` and `b` and their axes now (the solver swaps the roles when `b` is fixed)
+    let (pa, pb) = (asm.components[e.tc].place, asm.components[m.mover].place);
+    let (ax_tc, ax_mv) = (cur_axis(&pa, &cr.pt0, cr.ax_t), cur_axis(&pb, &cr.pm0, cr.ax_m));
+    let ((ca, ax_a), (cb, ax_b)) = if e.swapped { ((m.mover, ax_mv), (e.tc, ax_tc)) } else { ((e.tc, ax_tc), (m.mover, ax_mv)) };
+    let owner = |c: usize, axis: (Vec3, Vec3), turn: bool| axis_owner(body, asm, c, axis, turn, mi);
+    match m.kind {
+        K::Gear => {
+            let user_ratio = if e.swapped { 1.0 / e.ratio } else { e.ratio };
+            // turn of b about its axis per turn of a about its own
+            let g = if m.flip { 1.0 } else { -1.0 } * sgn(ax_a.1.dot(ax_b.1)) / user_ratio;
+            let ((a, sa), (b, sb)) = (owner(ca, ax_a, true)?, owner(cb, ax_b, true)?);
+            Some(Coupled { a, b, ratio: sa * sb * g })
+        }
+        K::RackPinion => {
+            if e.swapped {
+                return None;
+            }
+            let u = geo_dir_body(body, &m.moving, e)?;
+            // rack travel (mm) per degree of the pinion
+            let k = if m.flip { -1.0 } else { 1.0 } * e.radius * std::f64::consts::PI / 180.0;
+            let ((a, sa), (b, tb)) = (owner(ca, ax_a, true)?, owner(cb, (Vec3::ZERO, u), false)?);
+            Some(Coupled { a, b, ratio: sa * tb * k })
+        }
+        _ => {
+            // advance of b relative to a along the screw axis (mm) per degree of b's turn relative to a, about that axis
+            let lead = if m.flip { -1.0 } else { 1.0 } * e.pitch / 360.0;
+            let d = ax_tc;
+            if let (Some((a, sa)), Some((b, tb))) = (owner(ca, d, true), owner(cb, d, false)) {
+                // a turns, b slides: z_b = -lead x turn_a
+                return Some(Coupled { a, b, ratio: -lead * sa * tb });
+            }
+            if let (Some((a, ta)), Some((b, sb)), true) = (owner(ca, d, false), owner(cb, d, true), lead != 0.0) {
+                // a slides, b turns: turn_b = -z_a / lead
+                return Some(Coupled { a, b, ratio: -sb * ta / lead });
+            }
+            None
+        }
+    }
+}

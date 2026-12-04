@@ -459,6 +459,15 @@ fn curve_range_box_uncached(curve: &ck_geom::curve::Curve, t0: f64, t1: f64) -> 
         _ => 32,
     };
     let mut bb = Aabb::from_points(&curve.sample(t0, t1, n));
+    // a spline of many more spans than samples can bulge between them (a narrow dip in a profile of hundreds or thousands
+    // of spans): its control points of the spans in range hold it (shorter splines keep the sampled box, as before)
+    if let ck_geom::curve::Curve::BSpline(bs) = curve {
+        if bs.ctrl.len() > 8 * n {
+            if let Some(h) = curve_hull_box(curve, t0, t1) {
+                bb = bb.union(&h);
+            }
+        }
+    }
     let conic = match curve {
         ck_geom::curve::Curve::Circle { frame, r } => Some((frame, *r, *r)),
         ck_geom::curve::Curve::Ellipse { frame, a, b } => Some((frame, *a, *b)),

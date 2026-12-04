@@ -142,7 +142,7 @@ The path tangent at the start must be perpendicular to the profile plane to with
 
 ## Draft
 
-`draft` rotates planar faces about a hinge (the intersection with the neutral plane) and turns cylinders into cones. The face normals are exact; edges and vertices are re-derived by intersecting the new surfaces. Draft 5 degrees on the four sides of the block about its bottom face gives volume 7485.27, matching `8000 - 3000 tan(5) + (1000/3) tan^2(5)` with the tangent of the draft. Codes: `draftParallelFace` (a face parallel to the neutral plane), `draftAxisNotParallel`, `draftTangentFaces`, `draftTooLarge` (an edge turns over; `detail` names it), `draftUnsupported`, `draftFailed`. Extrusion with a draft is a separate path in `ck-topo`.
+`draft` rotates planar faces about a hinge (the intersection with the neutral plane), turns cylinders into cones, and turns the wall of an extruded ellipse or spline (swept along the pull) into a ruled B-spline, degree 1 along the pull and a cubic fit of the offset section across it (an ellipse 120 x 90, 35 high, drafted 3 degrees, gives the closed form `A H -/+ P tan(a) H^2/2 + pi tan(a)^2 H^3/3` to 1e-7). The face normals are exact; edges and vertices are re-derived by intersecting the new surfaces. Draft 5 degrees on the four sides of the block about its bottom face gives volume 7485.27, matching `8000 - 3000 tan(5) + (1000/3) tan^2(5)` with the tangent of the draft. Codes: `draftParallelFace` (a face parallel to the neutral plane), `draftAxisNotParallel`, `draftTangentFaces`, `draftTooLarge` (an edge turns over; `detail` names it), `draftUnsupported`, `draftFailed`. Extrusion with a draft is a separate path in `ck-topo`.
 
 ## Helix
 

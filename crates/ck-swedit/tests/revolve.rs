@@ -211,6 +211,23 @@ fn revolve_whole_sphere() {
 }
 
 #[test]
+fn revolve_ball_kept_as_a_body_of_its_own() {
+    // a ball revolved with merge result off, half inside the turned part: united it would add only the part outside;
+    // its one face is a whole body of the file's solid, so it is read back as a body of its own
+    let src = format!(
+        r#"[{DOME},
+        {{"type":"sketch","id":"F3","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"c","x":0,"y":45}},{{"id":"p1","x":0,"y":37}},{{"id":"p2","x":0,"y":53}}],
+        "entities":[{{"id":"e1","type":"arc","c":"c","p1":"p1","p2":"p2"}},{{"id":"e2","type":"line","p1":"p2","p2":"p1"}},{{"id":"ax","type":"line","p1":"p1","p2":"p2","construction":true}}],"constraints":[]}},
+        {{"type":"revolve","id":"F4","op":"newBody","sketch":"F3","axis":"ax","angle":360}}]"#
+    );
+    let r = run(&src);
+    assert_exact(&r);
+    let ops: Vec<_> = r.out.features.iter().filter(|f| f.get_str("type") == Some("revolve")).map(|f| f.get_str("op").unwrap_or("").to_string()).collect();
+    // (the turned part is a whole body of the file's solid too: either op builds it)
+    assert_eq!(ops.last().map(String::as_str), Some("newBody"), "{ops:?}");
+}
+
+#[test]
 fn revolve_spline_profile() {
     // a vase: the side is a cubic spline (a surface of revolution with a spline profile), flat bottom and top
     let src = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"p1","x":0,"y":0},{"id":"p2","x":15,"y":0},{"id":"s1","x":22,"y":10},{"id":"s2","x":10,"y":20},{"id":"p3","x":8,"y":30},{"id":"p4","x":0,"y":30},{"id":"a1","x":0,"y":0},{"id":"a2","x":0,"y":30}],

@@ -61,6 +61,7 @@
 //! | frame           | sketch, segments, lines, profile, rotate, corner, members, joints, hardware (see frame.rs) |
 //! | wrap            | sketch, profiles, face, op, depth, method, alongAxis, around, rotation, taper, flip, tolerance (see wrap.rs) |
 //! | cellGrid        | face, shape, size, web or pitch, stagger, margin, angle, rows + columns, area or sketch, depth (see cell_grid.rs) |
+//! | subd            | cage {points, faces}, creases [[a,b(,sharpness)]], corners, level, op, body (see subd.rs) |
 //! | knurlBand       | axis, center, radius, radius2, from, to, pattern, count, depth, angle, helixAngle, ringPitch (see knurl_band.rs) |
 //! | torus, pipe, coil, boundingSolid, dome | see solids.rs |
 //! | thread          | face, standard, size, class, length, hand, start, modeled (parsed from the raw DOM, see thread.rs) |
@@ -129,6 +130,7 @@ pub mod sweep;
 pub mod thin;
 pub mod scale;
 pub mod solids;
+pub mod subd;
 pub mod thread;
 
 use crate::sketch::jtruthy;
@@ -960,6 +962,13 @@ impl Brep {
                 Ok(())
             }
             (None, extrude::Combine::Cut) => Err(crate::messages::no_body()),
+            // several bodies that touch or overlap (the halves of a split, a body made on the face of another): each is cut on
+            // its own, so a cut never welds two bodies into one
+            // (unnamed lumps only when the tool reaches one of them: lumps that meet at a point or an edge, such as lugs on a
+            // ring, are cut as one body as before, a tool across several of them cut lump by lump lost some of its holes)
+            (Some(b), extrude::Combine::Cut) if self.asm.components.is_empty() && lumps_touch(b) && (bodies::any_named(b) || tool_reaches_one_lump(b, tool)) => {
+                self.cut_lump_by_lump(tool, warn_no_effect, tol)
+            }
             (Some(b), c) => {
                 let op = if c == extrude::Combine::Cut { BOp::Cut } else { BOp::Union };
                 let (r, used, perturbed) = fuzzy_boolean(b, tool, op, tol, self.fuzz, self.auto_fuzz, self.retry_perturb);
@@ -994,15 +1003,7 @@ impl Brep {
                         }
                         if out.no_effect && op == BOp::Cut && warn_no_effect {
                             // pinned: body unchanged (original edge order)
-                            let mut fe = FeatureError::new(CUT_NO_EFFECT);
-                            // a tool whose box enters the body's by no more than a few tolerances only grazes it (solidcore #1382: a
-                            // plane 5e-7 below the pole of a unit sphere): say that, not that it misses
-                            if let Some(depth) = graze_depth(b, tool, tol) {
-                                fe = fe
-                                    .with("detail", Json::Str(format!("the tool only grazes the body: it reaches {depth:.2e} mm into it, within the geometric tolerance, so it removes nothing")))
-                                    .with("hint", Json::Str("move the tool deeper into the body (by more than the tolerance) to remove material, or leave the cut out".into()));
-                            }
-                            return Err(fe);
+                            return Err(no_effect_error(b, tool, tol));
                         }
                         if !out.no_effect && op == BOp::Cut && warn_no_effect && cut_left_nothing(b, &out.body) {
                             // wrong but valid-looking: an empty body is not a result, keep the body as it was
@@ -1034,6 +1035,67 @@ impl Brep {
                 }
             }
         }
+    }
+
+    /// A cut of `tool` from a body of several lumps that touch or overlap, one lump at a time: each lump the tool reaches is
+    /// cut on its own and its pieces keep its name, the others stay as they are, in their order. (One boolean with the whole
+    /// body welded lumps that share a face, such as the two halves of a `split` or a body made on the face of another, into
+    /// one.) A lump the cut leaves nothing of is gone. The rules of a whole-body cut hold for the cut as a whole:
+    /// `cutNoEffect` when no lump changes (with `warn_no_effect`), `cutRemovedBody` when nothing is left.
+    fn cut_lump_by_lump(&mut self, tool: &ck_topo::body::Body, warn_no_effect: bool, tol: f64) -> Result<(), crate::regen::FeatureError> {
+        use crate::regen::FeatureError;
+        use ck_ops::boolean::Op as BOp;
+        let Some(b) = self.body.clone() else { return Err(crate::messages::no_body()) };
+        let (tlo, thi) = body_box(tool);
+        let t = TOL;
+        let mut out = ck_topo::body::Body::new();
+        let mut changed = false;
+        for l in b.lump_ids().collect::<Vec<_>>() {
+            let faces = ck_topo::mass::lump_faces(&b, l);
+            let name = b.lump(l).name.clone();
+            let mut sub = ck_ops::boolean::assemble::rebuild_in_order(&b, &faces);
+            let (lo, hi) = b.bbox_of_faces(&faces);
+            let apart = lo.x > thi.x + t || tlo.x > hi.x + t || lo.y > thi.y + t || tlo.y > hi.y + t || lo.z > thi.z + t || tlo.z > hi.z + t;
+            if !apart {
+                let (r, used, perturbed) = fuzzy_boolean(&sub, tool, BOp::Cut, tol, self.fuzz, self.auto_fuzz, self.retry_perturb);
+                if used.is_some() {
+                    self.fuzz_used = used;
+                }
+                if perturbed.is_some() {
+                    self.perturb_used = perturbed;
+                }
+                let o = match r {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.spans.push(boolean_span(BOp::Cut, sub.num_faces(), tool.num_faces(), sub.num_faces()));
+                        return Err(FeatureError::new(&e));
+                    }
+                };
+                self.spans.push(boolean_span(BOp::Cut, sub.num_faces(), tool.num_faces(), o.body.num_faces()));
+                if let Some(m) = &o.mismatch {
+                    return Err(volume_mismatch(m));
+                }
+                if !o.no_effect {
+                    changed = true;
+                    sub = o.body;
+                }
+            }
+            for k in sub.lump_ids().collect::<Vec<_>>() {
+                sub.lumps[k.idx()].name = name.clone();
+            }
+            out.append(&sub);
+        }
+        if !changed {
+            return if warn_no_effect && !envelops(&b, tool) { Err(no_effect_error(&b, tool, tol)) } else { Ok(()) };
+        }
+        if warn_no_effect && cut_left_nothing(&b, &out) {
+            return Err(FeatureError::new(CUT_REMOVED_BODY)
+                .with("detail", Json::Str("the cut removes the whole body: nothing solid is left".into()))
+                .with("hint", Json::Str("make the cut smaller than the part (a countersink or counterbore head narrower than the part, a cut that leaves some material)".into())));
+        }
+        renumber_duplicates(&mut out);
+        self.body = Some(out);
+        Ok(())
     }
 
     /// An add of `tool` to a body of several lumps, one lump at a time: the tool is united with every lump it
@@ -1363,7 +1425,21 @@ impl Brep {
         let mut out: Vec<String> = vec![];
         for t in list {
             if let Some(n) = t.as_str().or_else(|| t.get_str("face")) {
-                out.push(body.find_face(n).map(|_| n.to_string()).ok_or_else(|| crate::refs::missing_face([body], n))?);
+                // a name a later feature cut in pieces (a face the plane of a `split` crossed) selects each body holding a
+                // piece of it, or with `at` the body of the piece under that point
+                let at = t.get("at").and_then(extrude::json_pt);
+                let pieces = crate::refs::face_pieces(body, n, at);
+                if pieces.is_empty() {
+                    return Err(crate::refs::missing_face([body], n));
+                }
+                let mut seen = vec![];
+                for f in pieces {
+                    let l = body.face_lump(f);
+                    if !seen.contains(&l) {
+                        seen.push(l);
+                        out.push(body.face_id_str(f));
+                    }
+                }
                 continue;
             }
             let Some(name) = t.get_str("body") else { return Err(missing()) };
@@ -1513,8 +1589,9 @@ impl Brep {
             _ => None,
         };
         // named bodies that touch (the two halves of a `split`) would be welded into one lump by a boolean with the whole
-        // body: a cut meets each of them on its own, and the whole-body boolean stays the fallback
-        let each = if scoped.is_none() && tool.combine == extrude::Combine::Cut && self.body.as_ref().map_or(false, |b| bodies::any_named(b) && b.lump_ids().count() > 1) {
+        // body: a cut meets each of them on its own, and the whole-body boolean stays the fallback (bodies that touch are
+        // cut one by one by `combine` itself, which keeps their order and names)
+        let each = if scoped.is_none() && tool.combine == extrude::Combine::Cut && self.body.as_ref().map_or(false, |b| bodies::any_named(b) && b.lump_ids().count() > 1 && !lumps_touch(b)) {
             let before = self.body.clone();
             match self.per_body(&tool, face) {
                 Some(Ok(())) => Some(Ok(())),
@@ -1550,6 +1627,52 @@ pub const CUT_REMOVED_BODY: &str = "cutRemovedBody";
 
 /// A cut of a solid body that leaves no faces, or only a sliver of zero volume. Surface bodies (no volume to begin with)
 /// and bodies with material left never match.
+/// `cutNoEffect` for a cut of `tool` that removes nothing from `b`: a tool whose box enters the body's by no more than a few
+/// tolerances only grazes it (solidcore #1382: a plane 5e-7 below the pole of a unit sphere), which the error says.
+fn no_effect_error(b: &ck_topo::body::Body, tool: &ck_topo::body::Body, tol: f64) -> crate::regen::FeatureError {
+    let mut fe = crate::regen::FeatureError::new(CUT_NO_EFFECT);
+    if let Some(depth) = graze_depth(b, tool, tol) {
+        fe = fe
+            .with("detail", Json::Str(format!("the tool only grazes the body: it reaches {depth:.2e} mm into it, within the geometric tolerance, so it removes nothing")))
+            .with("hint", Json::Str("move the tool deeper into the body (by more than the tolerance) to remove material, or leave the cut out".into()));
+    }
+    fe
+}
+
+/// The box of `tool` holds the box of `b`: a hollow tool round the body that removes nothing is a valid no-op.
+fn envelops(b: &ck_topo::body::Body, tool: &ck_topo::body::Body) -> bool {
+    let (blo, bhi) = body_box(b);
+    let (tlo, thi) = body_box(tool);
+    let eps = 1e-6 * (1.0 + (thi - tlo).len());
+    blo.x >= tlo.x - eps && bhi.x <= thi.x + eps && blo.y >= tlo.y - eps && bhi.y <= thi.y + eps && blo.z >= tlo.z - eps && bhi.z <= thi.z + eps
+}
+
+/// The box of `tool` meets the box of exactly one lump of `b`.
+fn tool_reaches_one_lump(b: &ck_topo::body::Body, tool: &ck_topo::body::Body) -> bool {
+    let (tlo, thi) = body_box(tool);
+    let t = TOL;
+    let hit = |l| {
+        let (lo, hi) = b.bbox_of_faces(&ck_topo::mass::lump_faces(b, l));
+        !(lo.x > thi.x + t || tlo.x > hi.x + t || lo.y > thi.y + t || tlo.y > hi.y + t || lo.z > thi.z + t || tlo.z > hi.z + t)
+    };
+    b.lump_ids().filter(|&l| hit(l)).count() == 1
+}
+
+/// A body of several lumps of which two touch or overlap (their boxes come within the tolerance of each other).
+fn lumps_touch(b: &ck_topo::body::Body) -> bool {
+    if b.num_lumps() < 2 {
+        return false;
+    }
+    let boxes: Vec<_> = b.lump_ids().map(|l| b.bbox_of_faces(&ck_topo::mass::lump_faces(b, l))).collect();
+    let t = TOL;
+    (0..boxes.len()).any(|i| {
+        (i + 1..boxes.len()).any(|j| {
+            let ((alo, ahi), (blo, bhi)) = (boxes[i], boxes[j]);
+            !(alo.x > bhi.x + t || blo.x > ahi.x + t || alo.y > bhi.y + t || blo.y > ahi.y + t || alo.z > bhi.z + t || blo.z > ahi.z + t)
+        })
+    })
+}
+
 fn cut_left_nothing(before: &ck_topo::body::Body, after: &ck_topo::body::Body) -> bool {
     if after.num_faces() == 0 {
         return before.num_faces() > 0;
@@ -1932,6 +2055,7 @@ impl Brep {
             FeatureKind::Sphere { .. } => extrude::exec_sphere(state, f, self.body.is_some())?,
             FeatureKind::Box { .. } => extrude::exec_box(state, f, self.body.is_some())?,
             _ if f.type_name == "torus" => solids::exec_torus(state, f, self.body.is_some())?,
+            _ if f.type_name == "subd" => subd::exec_subd(state, f, self.body.is_some())?,
             _ if f.type_name == "pipe" => solids::exec_pipe(self, state, f)?,
             _ if f.type_name == "coil" => solids::exec_coil(state, f, self.body.is_some())?,
             _ if f.type_name == "boundingSolid" => solids::exec_bounding_solid(self, state, f)?,

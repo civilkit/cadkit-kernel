@@ -378,6 +378,78 @@ fn gear_follows_the_same_when_the_poses_come_in_any_order() {
     }
 }
 
+/// The `drivers` entry of mate `id`.
+fn driver_entry(r: &Run, id: &str) -> ck_json::Json {
+    let d = motion::drivers_json(&r.body, &r.asm);
+    d.as_arr().unwrap().iter().find(|e| e.get_str("mate") == Some(id)).unwrap().clone()
+}
+fn couples_of(e: &ck_json::Json) -> Option<Vec<String>> {
+    e.get_arr("couples").map(|c| c.iter().map(|s| s.as_str().unwrap().to_string()).collect())
+}
+/// The value (degrees) of hinge `id` after solving `pose` on a fresh runner.
+fn hinge_value_after(r: &Run, pose_: &[(&str, f64)], id: &str) -> f64 {
+    let mut run = motion::Runner::new(&r.body, &r.asm);
+    run.solve(&pose(pose_)).unwrap();
+    let m = run.br.asm.mates.iter().find(|m| m.id == id).unwrap();
+    ck_model::features::mate_kinds::drive_value(&run.br, m).unwrap().to_degrees()
+}
+
+#[test]
+fn a_gear_names_the_hinges_it_couples_and_the_ratio_the_solver_uses() {
+    for flip in [false, true] {
+        let r = run(&gear_doc(if flip { r#","ratio":1.5,"flip":true"# } else { r#","ratio":1.5"# }));
+        let e = driver_entry(&r, "F7");
+        assert_eq!(couples_of(&e), Some(vec!["F5".to_string(), "F6".to_string()]), "{}", ck_json::to_string(&e));
+        let ratio = e.get_f64("ratio").unwrap();
+        let want = if flip { 1.0 } else { -1.0 } / 1.5;
+        assert!(near(ratio, want, 1e-12), "flip {flip}: ratio {ratio} want {want}");
+        // the follower's hinge moves by ratio x the leader's
+        let (v0, v1) = (hinge_value_after(&r, &[("F5", 0.0)], "F6"), hinge_value_after(&r, &[("F5", 60.0)], "F6"));
+        assert!(near(v1 - v0, ratio * 60.0, 1e-6), "flip {flip}: F6 moved {} for 60 of F5, ratio {ratio}", v1 - v0);
+        // the hinges themselves carry no coupling
+        assert!(driver_entry(&r, "F5").get("couples").is_none() && driver_entry(&r, "F5").get("ratio").is_none());
+    }
+    // refs the other way round: the order follows a and b
+    let mut f = gear_doc(r#","ratio":2"#);
+    f[6] = mate("F7", "gear", "F2.S.e1@F3.1", "F2.S.e1@F2.1", r#","ratio":2"#);
+    let r = run(&f);
+    let e = driver_entry(&r, "F7");
+    assert_eq!(couples_of(&e), Some(vec!["F6".to_string(), "F5".to_string()]));
+    let ratio = e.get_f64("ratio").unwrap();
+    assert!(near(ratio, -0.5, 1e-12), "{ratio}");
+    let (v0, v1) = (hinge_value_after(&r, &[("F6", 0.0)], "F5"), hinge_value_after(&r, &[("F6", 40.0)], "F5"));
+    assert!(near(v1 - v0, ratio * 40.0, 1e-6), "F5 moved {}", v1 - v0);
+}
+
+#[test]
+fn a_gear_on_a_part_without_a_hinge_couples_nothing() {
+    // the follower is held only by the gear and a concentric: no driver turns it
+    let mut f = gear_doc(r#","ratio":1.5"#);
+    f[5] = mate("F6", "concentric", "F2.S.e1@F3.1", "F2.S.e1@F4.1", "");
+    let r = run(&f);
+    let e = driver_entry(&r, "F7");
+    assert!(e.get("couples").is_none() && e.get("ratio").is_none(), "{}", ck_json::to_string(&e));
+}
+
+#[test]
+fn a_screw_names_the_hinge_and_the_slide_it_couples() {
+    let cyl = cylp(5.0, 20.0);
+    let f = vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F2", &cyl, r#","dx":0,"dy":30,"dz":0"#),
+        ins("F3", &cyl, r#","dx":50,"dy":0,"dz":9"#),
+        // the screw turns on a hinge; the nut rides it and is held at a distance from the base
+        mate("F4", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", r#","a2":"F2.C0@F2.1","b2":"F2.C1@F1.1""#),
+        mate("F5", "screw", "F2.S.e1@F2.1", "F2.S.e1@F3.1", r#","pitch":2"#),
+        mate("F6", "distance", "F2.C0@F3.1", "F2.C1@F1.1", r#","distance":30"#),
+    ];
+    let r = run(&f);
+    let e = driver_entry(&r, "F5");
+    assert_eq!(couples_of(&e), Some(vec!["F4".to_string(), "F6".to_string()]), "{}", ck_json::to_string(&e));
+    assert!(near(e.get_f64("ratio").unwrap().abs(), 2.0 / 360.0, 1e-12), "{}", ck_json::to_string(&e));
+    assert_eq!(e.get_f64("pitch"), Some(2.0));
+}
+
 fn rack_doc() -> Vec<String> {
     let cyl = cylp(5.0, 20.0);
     let b = boxp(40.0, 20.0, 10.0);

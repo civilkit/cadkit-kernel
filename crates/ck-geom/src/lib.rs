@@ -24,6 +24,7 @@ pub mod offset;
 pub mod pcurve;
 pub mod procedural;
 pub mod procsurf;
+pub mod subd;
 pub mod surface;
 
 pub use ck_core::linalg::{Frame, Vec3};

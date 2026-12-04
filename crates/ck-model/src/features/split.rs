@@ -128,12 +128,20 @@ fn side(b: &Body, l: LumpId, pl: &Pl) -> f64 {
     best
 }
 
-/// `(below, above)` lump of a body made of two lumps.
-fn halves(b: &Body, pl: &Pl) -> Option<(LumpId, LumpId)> {
+/// `(below, above)` lump of a body made of two lumps: the lumps that hold the cut faces of the split `fid`.
+fn halves(b: &Body, pl: &Pl, fid: &str) -> Option<(LumpId, LumpId)> {
     let mut ls: Vec<(LumpId, f64)> = b.lump_ids().map(|l| (l, side(b, l, pl))).collect();
     let (below, above): (Vec<_>, Vec<_>) = ls.drain(..).partition(|x| x.1 < 0.0);
-    // the split leaves the other lumps of the part where they are: the halves are the ones touching the plane
+    // the split leaves the other lumps of the part where they are: the halves are the ones holding its cut faces (faces
+    // of the feature's own tool); a body already cut by the same plane (the halves of an earlier split, now split the
+    // other way) has faces in the plane too, so a face in the plane alone does not say it (only where no cut face is
+    // found by its name)
+    let own = |l: LumpId| ck_topo::mass::lump_faces(b, l).into_iter().any(|f| b.face(f).name.feature == fid && b.face(f).name.suffix.is_empty() && plane_face(b, f, pl));
+    let by_name = b.lump_ids().any(own);
     let touches = |l: LumpId| {
+        if by_name {
+            return own(l);
+        }
         ck_topo::mass::lump_faces(b, l).into_iter().any(|f| plane_face(b, f, pl))
     };
     let pick = |v: Vec<(LumpId, f64)>| v.into_iter().map(|x| x.0).find(|&l| touches(l));
@@ -239,7 +247,7 @@ fn split_whole(br: &Brep, body: &Body, tool: &Body) -> Result<Split, FeatureErro
 
 /// Name the two halves and refuse a name a lump outside the split already has.
 fn name_halves(b: &mut Body, pl: &Pl, names: &Option<[String; 2]>, target: Option<&str>, fid: &str) -> Result<(), FeatureError> {
-    let Some((below, above)) = halves(b, pl) else { return Ok(()) };
+    let Some((below, above)) = halves(b, pl, fid) else { return Ok(()) };
     let (nb, na) = match (names, target) {
         (Some([x, y]), _) => (Some(x.clone()), Some(y.clone())),
         (None, Some(t)) => (Some(t.to_string()), Some(format!("{t} 2"))),
@@ -293,7 +301,7 @@ pub fn exec_split(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     let mut nb = out.body;
     name_halves(&mut nb, &pl, &names, target.as_deref(), &f.id)?;
     if keep != "both" {
-        let Some((below, above)) = halves(&nb, &pl) else { return Err(FeatureError::new(codes::MISSING_REFERENCE)) };
+        let Some((below, above)) = halves(&nb, &pl, &f.id) else { return Err(FeatureError::new(codes::MISSING_REFERENCE)) };
         let drop = if keep == "below" { above } else { below };
         let names: Vec<(LumpId, Option<String>)> = nb.lump_ids().filter(|&l| l != drop).map(|l| (l, nb.lump(l).name.clone())).collect();
         let faces: Vec<FaceId> = names.iter().flat_map(|(l, _)| ck_topo::mass::lump_faces(&nb, *l)).collect();
@@ -438,7 +446,7 @@ pub fn exec_lip_joint(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Res
         br.perturb_used = out.perturb_used;
     }
     let nb = out.body;
-    let Some((below, above)) = halves(&nb, &pl) else { return Err(FeatureError::new(codes::MISSING_REFERENCE)) };
+    let Some((below, above)) = halves(&nb, &pl, &f.id) else { return Err(FeatureError::new(codes::MISSING_REFERENCE)) };
     let extract = |l: LumpId| ck_ops::boolean::assemble::rebuild_in_order(&nb, &ck_topo::mass::lump_faces(&nb, l));
     let (lo, hi) = (extract(below), extract(above));
     // wall thickness from the cut face of the half that carries the tongue

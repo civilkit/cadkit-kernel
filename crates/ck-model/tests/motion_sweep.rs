@@ -466,3 +466,60 @@ fn a_rack_driven_through_a_distance_mate_turns_the_pinion() {
         assert!(near(wrap(turn - sign * want), 0.0, 1e-3), "distance {v}: pinion turned {turn}, rack moved {dx}");
     }
 }
+
+// ------------------------------------------------------------------------------ the drivers a rack and pinion couples
+
+fn driver_entry(r: &Run, id: &str) -> ck_json::Json {
+    let d = motion::drivers_json(&r.body, &r.asm);
+    d.as_arr().unwrap().iter().find(|e| e.get_str("mate") == Some(id)).unwrap().clone()
+}
+fn couples_of(e: &ck_json::Json) -> Option<Vec<String>> {
+    e.get_arr("couples").map(|c| c.iter().map(|s| s.as_str().unwrap().to_string()).collect())
+}
+
+#[test]
+fn a_rack_and_pinion_names_the_hinge_and_the_distance_it_couples() {
+    let cyl = cylp(5.0, 20.0);
+    let rack = boxp(40.0, 20.0, 10.0);
+    let wall = boxp(10.0, 20.0, 10.0);
+    let f = vec![
+        ins("F1", &cyl, r#","fixed":true"#),
+        ins("F2", &cyl, r#","dx":0,"dy":0,"dz":0"#),
+        ins("F3", &rack, r#","dx":-20,"dy":0,"dz":-30"#),
+        ins("F4", &wall, r#","fixed":true,"dx":60,"dy":0,"dz":-30"#),
+        mate("F5", "hinge", "F2.S.e1@F2.1", "F2.S.e1@F1.1", ""),
+        mate("F6", "distance", "F2.S.e2@F3.1", "F2.S.e4@F4.1", r#","distance":40"#),
+        mate("F7", "rackPinion", "F2.S.e1@F2.1", "F2.S.e2@F3.1", r#","radius":5,"dir":[1,0,0]"#),
+    ];
+    let r = run(&f);
+    let e = driver_entry(&r, "F7");
+    assert_eq!(couples_of(&e), Some(vec!["F5".to_string(), "F6".to_string()]), "{}", ck_json::to_string(&e));
+    let ratio = e.get_f64("ratio").unwrap();
+    // mm of the distance per degree of the hinge: turning the pinion moves the rack toward the wall
+    assert!(near(ratio.abs(), 5.0 * std::f64::consts::PI / 180.0, 1e-12), "{ratio}");
+    // what the solver does: drive the distance, the pinion's hinge turns by the change / ratio
+    let mut run = motion::Runner::new(&r.body, &r.asm);
+    let h = run.br.asm.mates.iter().position(|m| m.id == "F5").unwrap();
+    run.solve(&[("F6".to_string(), 40.0)]).unwrap();
+    let h0 = ck_model::features::mate_kinds::drive_value(&run.br, &run.br.asm.mates[h]).unwrap().to_degrees();
+    run.solve(&[("F6".to_string(), 35.0)]).unwrap();
+    let h1 = ck_model::features::mate_kinds::drive_value(&run.br, &run.br.asm.mates[h]).unwrap().to_degrees();
+    assert!(near(h1 - h0, -5.0 / ratio, 1e-4), "hinge turned {} for -5 mm, ratio {ratio}", h1 - h0);
+}
+
+#[test]
+fn a_rack_and_pinion_names_the_hinge_and_the_slot_it_couples() {
+    let r = run(&slide_rack());
+    let e = driver_entry(&r, "F8");
+    assert_eq!(couples_of(&e), Some(vec!["F7".to_string(), "F3".to_string()]), "{}", ck_json::to_string(&e));
+    let ratio = e.get_f64("ratio").unwrap();
+    assert!(near(ratio.abs(), 5.0 * std::f64::consts::PI / 180.0, 1e-12), "{ratio}");
+    // drive the slot: the hinge turns by value / ratio
+    let mut run = motion::Runner::new(&r.body, &r.asm);
+    run.solve(&[("F3".to_string(), 0.0)]).unwrap();
+    let h = run.br.asm.mates.iter().position(|m| m.id == "F7").unwrap();
+    let h0 = ck_model::features::mate_kinds::drive_value(&run.br, &run.br.asm.mates[h]).unwrap().to_degrees();
+    run.solve(&[("F3".to_string(), 4.0)]).unwrap();
+    let h1 = ck_model::features::mate_kinds::drive_value(&run.br, &run.br.asm.mates[h]).unwrap().to_degrees();
+    assert!(near(h1 - h0, 4.0 / ratio, 1e-4), "hinge turned {} for 4 mm, ratio {ratio}", h1 - h0);
+}

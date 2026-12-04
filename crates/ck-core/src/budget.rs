@@ -27,6 +27,12 @@ thread_local! {
     static EXP_REGEN: Cell<bool> = const { Cell::new(false) };
     static EXP_FEATURE: Cell<bool> = const { Cell::new(false) };
     static TICK: Cell<u32> = const { Cell::new(0) };
+    /// Deterministic work done on this thread: one unit per [`poll`], [`STRIDE`] per [`expired`] (the loops that call
+    /// them), whether or not a clock is installed.
+    static WORK: Cell<u64> = const { Cell::new(0) };
+    /// The work count past which the running work limit ([`WorkScope`]) has run out, and its latched expiry.
+    static WORK_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+    static EXP_WORK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Which limit ran out.
@@ -83,12 +89,69 @@ impl Drop for Scope {
 }
 
 fn latched() -> bool {
-    EXP_REGEN.with(|e| e.get()) || EXP_FEATURE.with(|e| e.get())
+    EXP_REGEN.with(|e| e.get()) || EXP_FEATURE.with(|e| e.get()) || EXP_WORK.with(|e| e.get())
+}
+
+/// Count `n` units of work and check the work limit (latching its expiry).
+fn count_work(n: u64) -> bool {
+    let w = WORK.with(|w| {
+        let v = w.get().wrapping_add(n);
+        w.set(v);
+        v
+    });
+    match WORK_LIMIT.with(|l| l.get()) {
+        Some(limit) if w > limit => {
+            EXP_WORK.with(|e| e.set(true));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Count `n` units of work done outside a polling loop (a closest-point search: the blend builders spend most of their
+/// time in those without polling). A work limit that this passes is noticed by the next [`poll`] / [`expired`].
+#[inline]
+pub fn tick(n: u64) {
+    count_work(n);
+}
+
+/// The work count of this thread so far: a deterministic measure of how much the polling loops have done, the same on
+/// every machine and with or without a host clock (for comparing the cost of two builds, see [`WorkScope`]).
+pub fn work() -> u64 {
+    WORK.with(|w| w.get())
+}
+
+/// A deterministic limit: once `units` more of work ([`work`]) have been done inside it, [`poll`] and [`expired`] report it
+/// as run out, exactly as a clock limit, until the scope ends (a nested work scope cannot outlast the one around it). The
+/// limit does not depend on the host clock, so a refusal path bounded by it takes the same course on every machine.
+pub struct WorkScope {
+    prev: Option<u64>,
+    prev_exp: bool,
+}
+
+impl WorkScope {
+    pub fn start(units: u64) -> WorkScope {
+        let prev = WORK_LIMIT.with(|l| l.get());
+        let prev_exp = EXP_WORK.with(|e| e.replace(false));
+        let mine = work().saturating_add(units);
+        WORK_LIMIT.with(|l| l.set(Some(prev.map_or(mine, |p| p.min(mine)))));
+        WorkScope { prev, prev_exp }
+    }
+}
+
+impl Drop for WorkScope {
+    fn drop(&mut self) {
+        WORK_LIMIT.with(|l| l.set(self.prev));
+        EXP_WORK.with(|e| e.set(self.prev_exp));
+    }
 }
 
 /// Has a limit run out? Reads the clock every [`STRIDE`]-th call (and always when a limit already ran out).
 pub fn poll() -> bool {
     if latched() {
+        return true;
+    }
+    if count_work(1) {
         return true;
     }
     if REGEN.with(|c| c.get()).is_none() && FEATURE.with(|c| c.get()).is_none() {
@@ -108,6 +171,9 @@ pub fn poll() -> bool {
 /// Like [`poll`] but always reads the clock (for loops whose iterations are already expensive).
 pub fn expired() -> bool {
     if latched() {
+        return true;
+    }
+    if count_work(STRIDE as u64) {
         return true;
     }
     check_now()
@@ -388,6 +454,30 @@ mod tests {
         let idx: Vec<usize> = posts().into_iter().map(|p| p.0).collect();
         assert_eq!(idx, vec![0, 3, 4]);
         set_progress(None);
+    }
+
+    #[test]
+    fn a_work_limit_runs_out_without_a_clock_and_clears() {
+        CLOCK.with(|c| c.set(None));
+        {
+            let _w = WorkScope::start(40);
+            for _ in 0..40 {
+                assert!(!poll());
+            }
+            assert!(poll());
+            assert!(expired());
+            {
+                // a nested scope cannot extend the one around it, and ends with its own state
+                let _inner = WorkScope::start(1_000);
+                assert!(poll());
+            }
+            assert!(expired());
+        }
+        assert!(!expired());
+        assert!(!poll());
+        let w = work();
+        expired();
+        assert_eq!(work(), w + STRIDE as u64);
     }
 
     #[test]

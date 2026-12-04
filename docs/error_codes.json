@@ -793,6 +793,9 @@
     "sketchSameCurveTwice": {"severity": "warning", "rows": [
       {"cause":"A constraint names the same curve twice.","action":"Pick two different curves."}
     ]},
+    "subdInvalid": {"severity": "error", "rows": [
+      {"cause":"The subdivision cage can't be turned into a solid.","action":"Check that the cage is closed and every edge has two faces running opposite ways."}
+    ]},
     "suppressedSkipped": {"severity": "warning", "rows": [
       {"cause":"Suppressed features were left out.","action":"Unsuppress them if you want them included."}
     ]},

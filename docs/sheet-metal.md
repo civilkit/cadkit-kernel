@@ -394,11 +394,15 @@ All fields but the type are optional except where stated; every result has a `sh
 **sheetConvert** (`sheet_convert.rs`): the current solid becomes a sheet. `thickness` is read from the body (the smallest gap
 between facing planar faces) unless given; `rule` names the rule that supplies the k-factor (default the active rule or the
 defaults), the converted rule is named `Converted` (thickness, bend radius of the first bend) and becomes active. The body must
-be a bent plate: planar panels (pairs of parallel faces `t` apart), cylindrical bends (coaxial pairs `t` apart in radius, straight
+be a bent plate: planar panels (pairs of parallel faces `t` apart with material between them: with outward normals the two
+faces give `d_a + d_b = +t`; two walls facing each other across a gap of `t`, such as the slot round a tab, give `-t` and are not a
+panel), cylindrical bends (coaxial pairs `t` apart in radius, straight
 axes) and walls: planes, and cylinders whose axis runs along the thickness (round holes, slot ends, rounded corners; these are
 walls, not bends, and stay true arcs in the rebuilt sheet). The panels are walked from the largest and unfolded into its plane (front = the face of the largest
 panel with the first ring edge; `N` points into the material); the sheet is rebuilt from the tree and its volume must be within
-1 % of the body's, else the body is kept and the feature refused. Refused: sharp corners between panels (no bend radius),
+1 % of the body's, else the body is kept and the feature refused. A bend is as wide as both its sides share: a tab bent out of a
+window whose root edge on the window is longer than the tab (small transitions where the bend's sides meet the window) gets a
+bend between the tab's side walls, and the transitions are lost. Refused: sharp corners between panels (no bend radius),
 cones / tori / free-form bends, a body that is not one connected chain of panels, reliefs and embossed features (the volume check
 catches these). The flat pattern, bend table and DXF are the sheet's. Tested by round trip: flanged, folded and chained sheets
 converted back give the same volume, flat size, flat area, bend allowances, angles and radii.
@@ -500,7 +504,11 @@ one sheet, so the result is one panel tree; code: `sheet_features::mirror_sheet`
   Faces keep their roles (`P0.front`, `B1.back`, ...).
 * otherwise the image is joined to the sheet. That is one sheet only when the plane is square to the base plate and runs along one
   straight edge of it that carries no bend, and nothing else of the sheet touches the plane (the folded solid has exactly the four
-  corners of the end face on it). The two plates become one panel, the bends and panels of the image hang on it, and the joined sheet
+  corners of the end face on it). When the plane misses the base plate, the same holds for a flange (the free end of a flange, or
+  of a flange on a flange): the flange and its image become one panel, and in the image the bends from that flange back to the
+  base turn round (`Tree::rerooted`: parent and child swap, the zone is read from the other side, angle, radius and side stay), so
+  the image's base plate hangs on the joined flange. In flat coordinates it is the same reflection across the flat image of that
+  edge. The two plates become one panel, the bends and panels of the image hang on it, and the joined sheet
   unfolds as a whole (flat pattern twice as long for the L-bracket mirrored about its far end).
 * every other plane (a face of the sheet, parallel to the plate, tilted, through a bend, across the sheet, a flange reaching the plane)
   is refused with `sheetMetalUnsupported {detail, hint}`: the two halves would not be one sheet (double wall, overlap, apart), and the

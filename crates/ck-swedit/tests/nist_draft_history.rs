@@ -73,3 +73,17 @@ fn ftc_07_separate_bodies_combined() {
     let kept = o.steps[..o.prefix.min(o.steps.len())].iter().filter(|s| s.status == Status::Rebuilt).count();
     assert!(o.exact() || o.close() || kept >= 21, "ftc_07: {kept} steps kept, fallback {:?}", o.fallback);
 }
+
+/// NIST CTC 02, the rounds at the end of the history: Fillet1 (R25 round the drafted shell, with corner rounds at its
+/// outline's two reflex kinks whose walls lean 2 degrees) and Fillet2 (R6 round the floor of a drafted pocket with corners
+/// of radius 6.43, whose rounds are tori wider in the tube than in the ring, kept in the file as spun arcs) are read and
+/// rebuilt. (Fillet2 was unread: "fillet face is a revolution".)
+#[test]
+fn ctc_02_rounds_of_drafted_walls_are_read_and_rebuilt() {
+    let Some(o) = read("nist_ctc_02") else { return };
+    for name in ["Fillet1", "Fillet2"] {
+        let s = o.steps.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} step"));
+        assert_eq!(s.status, Status::Rebuilt, "{name}: {}", s.note);
+    }
+    assert!(!o.errors.iter().any(|e| e.contains("Fillet")), "{:?}", o.errors);
+}

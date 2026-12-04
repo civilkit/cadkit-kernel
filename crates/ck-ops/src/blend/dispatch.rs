@@ -81,6 +81,9 @@ thread_local! {
     /// Host-clock mark of the outermost `blend_edges` call in progress, and how long the last one took (ms; 0 without a clock).
     static STARTED: RefCell<Option<f64>> = const { RefCell::new(None) };
     static LAST_MS: RefCell<f64> = const { RefCell::new(0.0) };
+    /// The work count ([`ck_core::budget::work`]) at the start of the outermost call in progress, and what the last one did.
+    static STARTED_WORK: RefCell<u64> = const { RefCell::new(0) };
+    static LAST_WORK: RefCell<u64> = const { RefCell::new(0) };
     static DEPTH: RefCell<u32> = const { RefCell::new(0) };
     static CUR: RefCell<PathTrace> = RefCell::new(PathTrace::default());
     static LOG: RefCell<Vec<PathTrace>> = const { RefCell::new(Vec::new()) };
@@ -97,6 +100,7 @@ pub(super) fn begin() -> Scope {
         if *d == 0 {
             CUR.with(|c| *c.borrow_mut() = PathTrace::default());
             STARTED.with(|s| *s.borrow_mut() = ck_core::budget::mark());
+            STARTED_WORK.with(|s| *s.borrow_mut() = ck_core::budget::work());
         }
         *d += 1;
     });
@@ -113,6 +117,8 @@ impl Drop for Scope {
         if outer {
             let started = STARTED.with(|s| s.borrow_mut().take());
             LAST_MS.with(|l| *l.borrow_mut() = ck_core::budget::since(started));
+            let w0 = STARTED_WORK.with(|s| *s.borrow());
+            LAST_WORK.with(|l| *l.borrow_mut() = ck_core::budget::work().saturating_sub(w0));
             let t = CUR.with(|c| std::mem::take(&mut *c.borrow_mut()));
             if super::diag::on() {
                 eprintln!("blend path: {}", t.summary());
@@ -165,6 +171,13 @@ pub fn last_blend_ms() -> f64 {
 /// Forget the recorded time (call before the build whose time [`last_blend_ms`] should report).
 pub fn reset_last_blend_ms() {
     LAST_MS.with(|l| *l.borrow_mut() = 0.0);
+    LAST_WORK.with(|l| *l.borrow_mut() = 0);
+}
+
+/// The deterministic work ([`ck_core::budget::work`]) of the last outermost `blend_edges` call on this thread: what
+/// [`last_blend_ms`] measures, but the same on every machine and without a host clock.
+pub fn last_blend_work() -> u64 {
+    LAST_WORK.with(|l| *l.borrow())
 }
 
 /// Forget the log (call before the operation whose paths are of interest).

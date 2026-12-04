@@ -38,13 +38,22 @@ pub fn sources(features: &[SwFeature], tags: &[Vec<(i64, i64)>]) -> Option<HashS
     let with_faces: HashSet<i64> = tags.iter().flatten().map(|t| t.0).collect();
     let mut src = HashSet::new();
     for f in features.iter().filter(|f| crate::classify(f) != crate::Class::Skip && with_faces.contains(&f.id)) {
-        if is_source(f) {
+        if is_source(f) || (!src.is_empty() && merged_into(f.id, &src, tags)) {
             src.insert(f.id);
         } else if !src.is_empty() {
             return Some(src);
         }
     }
     None
+}
+
+/// A feature right after the imported bodies whose every face also carries a source's tag (a boss over the imported
+/// body's own outline: its side faces merged into the body's, its caps on the body's faces): it left no face of its
+/// own to read back or undo, so it is part of what the starting body stands for (as a `DeleteFace` with no faces on
+/// the final body is).
+fn merged_into(id: i64, src: &HashSet<i64>, tags: &[Vec<(i64, i64)>]) -> bool {
+    let mine: Vec<&Vec<(i64, i64)>> = tags.iter().filter(|v| v.iter().any(|t| t.0 == id)).collect();
+    !mine.is_empty() && mine.iter().all(|v| v.iter().any(|t| src.contains(&t.0)))
 }
 
 /// The file's solid as our `importBody` feature `F1` puts it in the document, for a history that starts with
@@ -645,5 +654,23 @@ mod tests {
         assert!((vol(&plugged) - v0).abs() < 1e-6 * v0, "plugged {} plate {v0}", vol(&plugged));
         // a countersunk hole has none
         assert!(hole_plug_solid(&arr(&hole.replace(r#""kind":"simple""#, r#""kind":"countersink""#)), Some(4.0), &mut || "U".into()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod merged_tests {
+    use super::*;
+
+    #[test]
+    fn a_boss_whose_faces_all_carry_the_import_tag_is_part_of_the_start() {
+        let src: HashSet<i64> = [82].into_iter().collect();
+        // the boss (93) tags only faces the import (82) also tags: folded into the start
+        let tags = vec![vec![(93, 81), (82, 77)], vec![(93, 81), (82, 77)], vec![(82, 77)], vec![(116, 49)]];
+        assert!(merged_into(93, &src, &tags));
+        // a feature with a face of its own is not; nor one with no faces at all
+        assert!(!merged_into(116, &src, &tags));
+        assert!(!merged_into(200, &src, &tags));
+        let features: Vec<SwFeature> = [(82, "Imported"), (93, "Boss-Extrude"), (116, "HoleWizard")].iter().map(|&(id, k)| SwFeature { id, name: format!("{k}{id}"), kind: k.into(), dims: vec![] }).collect();
+        assert_eq!(sources(&features, &tags), Some([82, 93].into_iter().collect()));
     }
 }

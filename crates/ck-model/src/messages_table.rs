@@ -190,6 +190,7 @@ pub static TABLE: &[Msg] = &[
     m("ribNeedsOpenSketch", E, "A rib needs an open line, not a closed shape.", "Use a sketch with an open line."),
     mn("knurlBandTooLarge", E, "max", "The knurl band is larger than the face allows.", "Use {max} or less."),
     m("knurlBandTooLarge", E, "The knurl band is larger than the face allows.", "Use a smaller band."),
+    m("subdInvalid", E, "The subdivision cage can't be turned into a solid.", "Check that the cage is closed and every edge has two faces running opposite ways."),
     m("knurlBandInvalid", E, "A knurl band setting is out of range.", "Check the band's size and count."),
     m("bodyNameConflict", E, "Another body already has this name.", "Choose a different body name."),
     m("ambiguousBody", E, "The name matches more than one body.", "Pick the body in the model."),

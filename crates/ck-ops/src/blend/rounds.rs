@@ -107,6 +107,14 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
             };
         }
     }
+    // free-form picks and lines or circles between analytic faces far apart from them (the round foot of a boss and the
+    // rounds of a pocket or another boss's foot elsewhere): the free-form builder would get the whole selection, analytic
+    // corners and all, so the groups are built one after the other first (the same rounds, as they do not meet)
+    if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && EDGE_RADII.with(|c| c.borrow().is_none()) && !GROUPED.with(|c| c.get()) && mixed_builders(b, edges) {
+        if let Some(out) = build_groups(b, edges, spec, feature, tol) {
+            return Ok(out);
+        }
+    }
     let first = attempt();
     // The band over the creases of a rib that runs into a boss (`junction.rs`) is a retry: a selection the builders above
     // make keeps their result (their rounds are exact cylinders and tori).
@@ -133,11 +141,36 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
     }
     // a straight round that runs into a vertex where an edge left sharp is concave (the corner edge of a base meeting the
     // flared faces above it at a kink): its tool runs on past the vertex and cuts the base below the flare (the extent check
-    // refuses it). Retry with such ends flush; selections that worked keep their result
+    // refuses it). Retry with such ends cut by the waist plane at the vertex ([`kink_waist_plane`]), else flush; selections
+    // that worked keep their result
+    if first.is_err() && more() && matches!(spec, Spec::Fillet(..)) && !KINK_FLUSH.with(|c| c.get()) && has_kink_ends(b, edges) {
+        let waists = kink_waists(b, edges);
+        if !waists.is_empty() {
+            KINK_FLUSH.with(|c| c.set(true));
+            let prev = KINK_WAIST.with(|c| std::mem::replace(&mut *c.borrow_mut(), waists));
+            let r = attempt();
+            KINK_WAIST.with(|c| *c.borrow_mut() = prev);
+            KINK_FLUSH.with(|c| c.set(false));
+            if r.is_ok() {
+                return r;
+            }
+        }
+    }
     if first.is_err() && more() && matches!(spec, Spec::Fillet(..)) && !KINK_FLUSH.with(|c| c.get()) && has_kink_ends(b, edges) {
         KINK_FLUSH.with(|c| c.set(true));
         let r = attempt();
         KINK_FLUSH.with(|c| c.set(false));
+        if r.is_ok() {
+            return r;
+        }
+    }
+    // a concave corner of three planes at other than right angles (a pocket's inner corner between drafted walls): its tools
+    // end on the planes through the ball's centre square to them, as at an oblique convex corner (run to the vertex or to
+    // the spring lines of the rounds before them, they leave slivers along those lines)
+    if first.is_err() && more() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && EDGE_RADII.with(|c| c.borrow().is_none()) && has_oblique_concave_corner(b, edges, spec.size()) {
+        let prev = OBLIQUE_CONCAVE.with(|c| c.replace(true));
+        let r = attempt();
+        OBLIQUE_CONCAVE.with(|c| c.set(prev));
         if r.is_ok() {
             return r;
         }
@@ -182,12 +215,140 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
             return Ok(out);
         }
     }
+    // a selection of several groups of edges far apart (the foot of a boss on the floor, rounds in a pocket on a side wall,
+    // the feet of bosses on the walls) whose builders could not take it in one pass: each group is built on its own, one
+    // after the other. The groups share no vertex and their rounds do not come near each other, so the order does not
+    // change the result; a group that fails fails the whole selection with the first refusal, as before.
+    if res.is_err() && more() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && EDGE_RADII.with(|c| c.borrow().is_none()) && !GROUPED.with(|c| c.get()) {
+        if let Some(out) = build_groups(b, edges, spec, feature, tol) {
+            return Ok(out);
+        }
+    }
     if res.is_err() && matches!(spec, Spec::Fillet(..)) {
         if let Some(e) = curved_corner_refusal(b, edges, spec.size()) {
             return Err(e);
         }
     }
     res
+}
+
+/// Some picks of `edges` take the free-form builder and some do not, and they fall in separate groups ([`pick_groups`]).
+fn mixed_builders(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
+    let ff: Vec<bool> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).map(|e| super::freeform::needs_freeform(b, e) && !super::torus_corner::analytic_wall_edge(b, e)).collect();
+    ff.len() == edges.len() && ff.iter().any(|x| *x) && ff.iter().any(|x| !*x)
+}
+
+thread_local! {
+    /// Set while the groups of a selection are built one by one ([`build_groups`]): a group is not split again.
+    static GROUPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The picks of `edges` in groups: two picks are in one group when their edges share a vertex, or come within a few radii of
+/// each other (their boxes grown by `2.5 r`) and take the same builder (both lines and circles between analytic faces: a
+/// free-form pick sends its whole selection to the free-form builder, which takes no branching selection, so the round foot of
+/// a boss is not grouped with the rounds of a pocket beside it), or both take the free-form builder. `None` when an edge is
+/// not found or everything is one group.
+fn pick_groups(b: &Body, edges: &[(String, String, Vec3)], r: f64) -> Option<Vec<Vec<usize>>> {
+    let eids: Vec<EdgeId> = edges.iter().map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect::<Option<_>>()?;
+    let n = eids.len();
+    let ff: Vec<bool> = eids.iter().map(|&e| super::freeform::needs_freeform(b, e) && !super::torus_corner::analytic_wall_edge(b, e)).collect();
+    let pad = 2.5 * r;
+    let boxes: Vec<(Vec3, Vec3)> = eids
+        .iter()
+        .map(|&e| {
+            let ed = b.edge(e);
+            let (mut lo, mut hi) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+            for k in 0..=16 {
+                let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 16.0);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            (lo - Vec3::new(pad, pad, pad), hi + Vec3::new(pad, pad, pad))
+        })
+        .collect();
+    let mut root: Vec<usize> = (0..n).collect();
+    fn find(root: &mut Vec<usize>, i: usize) -> usize {
+        let mut i = i;
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            let (ei, ej) = (b.edge(eids[i]), b.edge(eids[j]));
+            let touch = [ei.v0, ei.v1].iter().any(|v| *v == ej.v0 || *v == ej.v1);
+            let (a, c) = (boxes[i], boxes[j]);
+            let near = a.0.x <= c.1.x && c.0.x <= a.1.x && a.0.y <= c.1.y && c.0.y <= a.1.y && a.0.z <= c.1.z && c.0.z <= a.1.z;
+            // (the free-form picks stay together: that builder takes the ring of a boss's foot split in two edges as one
+            // closed chain, and two such rings in one call built where either alone gave a ring tool turned inside out)
+            if touch || (near && ff[i] == ff[j]) || (ff[i] && ff[j]) {
+                let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+                root[ri] = rj;
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![];
+    let mut of_root: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        let r0 = find(&mut root, i);
+        match of_root[r0] {
+            Some(g) => groups[g].push(i),
+            None => {
+                of_root[r0] = Some(groups.len());
+                groups.push(vec![i]);
+            }
+        }
+    }
+    // (the free-form groups first: their builder judges its supports by the faces as they are, and an analytic group built
+    // before it on the same wall leaves that wall cut into pieces; the analytic builder takes the walls as it finds them)
+    groups.sort_by_key(|g| !g.iter().any(|&i| ff[i]));
+    (groups.len() >= 2).then_some(groups)
+}
+
+/// The selection built group by group ([`pick_groups`]); the blend faces keep the selection's numbering (`B<k>` is pick `k`),
+/// other faces a group made are named `G<group><role>`. `None` when there is one group or a group does not build.
+fn build_groups(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Option<Body> {
+    let groups = pick_groups(b, edges, spec.size())?;
+    if super::diag::on() {
+        for (gi, g) in groups.iter().enumerate() {
+            eprintln!("{feature}: group {gi}: {:?}", g.iter().map(|&i| format!("{}|{}", edges[i].0, edges[i].1)).collect::<Vec<_>>());
+        }
+    }
+    let prev = GROUPED.with(|c| c.replace(true));
+    let mut out = b.clone();
+    let mut ok = true;
+    for (gi, g) in groups.iter().enumerate() {
+        let sub = format!("{feature}_g{gi}");
+        let sel: Vec<(String, String, Vec3)> = g.iter().map(|&i| edges[i].clone()).collect();
+        match blend_edges(&out, &sel, spec, &sub, tol) {
+            Ok(next) => out = next,
+            Err(e) => {
+                dbg_fail(&format!("group {gi} of {} ({} picks): {} {:?}", groups.len(), g.len(), e.code, e.detail));
+                ok = false;
+                break;
+            }
+        }
+        for fi in 0..out.faces.len() {
+            let nm = &mut out.faces[fi].name;
+            if nm.feature != sub {
+                continue;
+            }
+            nm.feature = feature.to_string();
+            nm.role = match std::mem::replace(&mut nm.role, Role::Blend(0)) {
+                Role::Blend(k) => Role::Blend(g.get(k as usize).map_or(k + edges.len() as u32, |&i| i as u32)),
+                Role::Other(x) => Role::Other(format!("G{gi}{x}")),
+                Role::Cap(k) => Role::Other(format!("G{gi}C{k}")),
+                Role::Side(x) => Role::Other(format!("G{gi}S.{x}")),
+            };
+        }
+    }
+    GROUPED.with(|c| c.set(prev));
+    if ok && super::diag::on() {
+        eprintln!("{feature}: built in {} groups of picks, one after the other", groups.len());
+    }
+    ok.then_some(out)
 }
 
 /// The end vertices of picked straight convex edges where an edge that is not picked is concave (see [`KINK_FLUSH`]).
@@ -207,6 +368,81 @@ pub(super) fn kink_ends(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
         }
     }
     out
+}
+
+/// The waist plane at a kink end `v` of the straight edge `e` (see [`KINK_WAIST`]): `v` has four edges, `e`, one more convex
+/// edge and two straight concave ones; the plane through `v` spanned by the two concave edges, its normal pointing along
+/// `e` away from `v`. Near `v` the body is the union of two wedges, `W` (the faces of `e`) and `U` (the faces of the other
+/// convex edge), each holding the other on its side of this plane. Rounding both convex edges by the rolling ball (its
+/// surface the union of `W` and `U` each rounded along its whole edge line) removes `e`'s sliver on `e`'s side of the plane
+/// only, short of a thin piece next to the waist edges that the other round keeps (a 1e-2 mm3 per corner on a round of
+/// radius 3 at a 14 degree kink).
+pub(super) fn kink_waist_plane(b: &Body, v: ck_topo::body::VertexId, e: EdgeId) -> Option<Vec3> {
+    use super::torus_corner::edge_concave;
+    let inc: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v).collect();
+    if inc.len() != 4 || !inc.contains(&e) {
+        return None;
+    }
+    let pv = b.vertex(v).p;
+    let away = |x: EdgeId| {
+        let ed = b.edge(x);
+        (b.vertex(if ed.v0 == v { ed.v1 } else { ed.v0 }).p - pv).normalize()
+    };
+    let straight = |x: EdgeId| matches!(b.edge(x).curve, ck_geom::curve::Curve::Line { .. });
+    let (concave, convex): (Vec<EdgeId>, Vec<EdgeId>) = inc.iter().filter(|&&x| x != e).partition(|&&x| edge_concave(b, x) == Some(true));
+    if concave.len() != 2 || convex.len() != 1 || !concave.iter().all(|&x| straight(x)) || edge_concave(b, convex[0]) != Some(false) {
+        return None;
+    }
+    let n = away(concave[0]).cross(away(concave[1]));
+    if n.len() < 1e-6 {
+        return None;
+    }
+    let n = n.normalize();
+    let d = away(e);
+    // the edge and its partner lie on either side of the plane
+    // (and the edge not nearly in the plane: its run-on past the vertex grows as the tangent of its tilt)
+    if (n.dot(d) * n.dot(away(convex[0]))) >= 0.0 || n.dot(d).abs() < 0.3 {
+        return None;
+    }
+    Some(if n.dot(d) > 0.0 { n } else { -n })
+}
+
+/// A kink end of the selection with a waist plane ([`KINK_WAIST`]), found on the body before the feature: the vertex, the
+/// direction away from it along the picked edge and the plane's normal (pointing along that direction).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KinkWaist {
+    pub(super) p: Vec3,
+    pub(super) away: Vec3,
+    pub(super) n: Vec3,
+}
+
+fn kink_waists(b: &Body, edges: &[(String, String, Vec3)]) -> Vec<KinkWaist> {
+    let eids: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    let ends = kink_ends(b, &eids);
+    let mut out = vec![];
+    for &e in &eids {
+        let ed = b.edge(e);
+        for (v, o) in [(ed.v0, ed.v1), (ed.v1, ed.v0)] {
+            let p = b.vertex(v).p;
+            if !ends.iter().any(|q| q.dist(p) < 1e-9 * (1.0 + p.len())) {
+                continue;
+            }
+            // (only where both convex edges of the kink are rounded: one alone keeps the flush end of the older retry)
+            let partner_picked = eids.iter().any(|&x| x != e && (b.edge(x).v0 == v || b.edge(x).v1 == v) && super::torus_corner::edge_concave(b, x) == Some(false));
+            if let Some(n) = kink_waist_plane(b, v, e).filter(|_| partner_picked) {
+                out.push(KinkWaist { p, away: (b.vertex(o).p - p).normalize(), n });
+            }
+        }
+    }
+    out
+}
+
+fn has_oblique_concave_corner(b: &Body, edges: &[(String, String, Vec3)], r: f64) -> bool {
+    let eids: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    let prev = OBLIQUE_CONCAVE.with(|c| c.replace(true));
+    let any = super::corner::find_corner(b, &eids).iter().any(|c| c.concave && super::corner::oblique_corner_centre(b, c, r).is_some());
+    OBLIQUE_CONCAVE.with(|c| c.set(prev));
+    any
 }
 
 fn has_kink_ends(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
@@ -355,6 +591,31 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
             return super::freeform::fillet_freeform(b, edges, r, feature, tol);
         }
         super::dispatch::decline(super::dispatch::BlendPath::Freeform, "every pick is a line or circle between analytic faces");
+    }
+    // an equal-distance chamfer of free-form edges whose faces keep one angle along them (a cap edge of an extruded spline
+    // outline that the spline rim builder does not take: a part of a rim, or a rim later features cut into): the rolling-ball
+    // build with a flat section
+    if let Spec::Chamfer(d, ChamferLeg::Dist(d2)) = spec {
+        let free = |e: EdgeId| matches!(b.edge(e).curve, ck_geom::curve::Curve::BSpline(_)) && super::freeform::needs_freeform(b, e);
+        if (d - d2).abs() <= 1e-12 * d.abs().max(1.0) && !has_partial_offsets() && edges.iter().all(|(fa, fb, at)| find_edge(b, fa, fb, *at).is_some_and(free)) {
+            // (a build that fails here, such as an end against a third face that the tool's boolean does not close on, leaves
+            // the refusal of the spline rim builder below: it names what does build, where this failure would only list
+            // the check's codes and start a size search a smaller distance does not help)
+            match super::freeform::chamfer_freeform(b, edges, d, feature, tol) {
+                Some(Ok(done)) => {
+                    super::dispatch::chosen(super::dispatch::BlendPath::Freeform);
+                    return Ok(done);
+                }
+                // (an end that runs into a curved face of joined material names that face: the rim builder's refusal
+                // below would only say the pick is not a whole rim)
+                Some(Err(e)) if e.detail.as_deref().is_some_and(|d| d.contains(super::freeform::END_INTO_CURVED)) => return Err(e),
+                Some(Err(e)) => {
+                    dbg(&format!("free-form chamfer failed: {} {}", e.code, e.detail.as_deref().unwrap_or("")));
+                    super::dispatch::decline(super::dispatch::BlendPath::Freeform, "the free-form chamfer did not build");
+                }
+                None => super::dispatch::decline(super::dispatch::BlendPath::Freeform, "the faces of a free-form chamfer edge do not keep one angle"),
+            }
+        }
     }
     super::dispatch::chosen(super::dispatch::BlendPath::Analytic);
     // a circle split in arcs by a seam (a lofted cone's rim is two arcs on one surface) is one smooth edge: selecting
@@ -822,7 +1083,7 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                         out.face_ids().position(|g| out.face_id_str(g) == n).unwrap_or(usize::MAX)
                     };
                     let mut o: Vec<FaceId> = cut.face_ids().collect();
-                    o.sort_by_key(|&f| key(f));
+                    o.sort_by_cached_key(|&f| key(f));
                     o
                 };
                 out = crate::boolean::assemble::rebuild_in_order(&cut, &order);
@@ -928,6 +1189,12 @@ thread_local! {
     /// Retry: a straight convex round ends flush at a vertex where an edge that is not rounded is concave (a corner edge
     /// running into a flared top: run on, its tool cuts into the material below the flare).
     pub(super) static KINK_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Retry: concave corners of three planes at other than right angles get the trims of `corner::oblique_corner_centre`.
+    pub(super) static OBLIQUE_CONCAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With [`KINK_FLUSH`]: a kink end whose two other sharp edges are concave ([`kink_waist_plane`]) runs on past the vertex
+    /// and is cut by the waist plane there, instead of stopping square to the edge.
+    /// Every such end, found on the body before the feature (the tools are built in turn on a body the earlier ones changed).
+    pub(super) static KINK_WAIST: std::cell::RefCell<Vec<KinkWaist>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Retry: the band over creases (`junction.rs`) is tried before the other builders (0: off; 1: for the selection of
     /// the retry, which ends there if the band declines; 2: inside the band's own staged builds).
     pub(super) static JUNCTION_RETRY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -1148,7 +1415,7 @@ pub(super) fn blend_edges_at(
         }
     };
     let mut order: Vec<FaceId> = out.face_ids().collect();
-    order.sort_by_key(|&f| rank(f)); // stable: keeps relative order within ties
+    order.sort_by_cached_key(|&f| rank(f)); // stable: keeps relative order within ties (each key computed once)
     let out = crate::boolean::assemble::rebuild_in_order(&out, &order);
     Ok((out, refs, touched))
 }

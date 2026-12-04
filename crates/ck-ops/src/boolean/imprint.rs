@@ -843,7 +843,11 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
 }
 
 /// See step 1c of [`imprint_hooked`]: each soft cut end goes to the nearest exact point within its window, at the
-/// curve's closest parameter, when the curve passes within `tol` of that point (so the end welds to it).
+/// curve's closest parameter, when the curve passes within `tol` of that point (so the end welds to it) and the point
+/// lies on the boundary of one of the cut's faces. (A soft end is a touch with a boundary edge of those faces, so the
+/// exact point it stands for is on that boundary too; any other point the curve happens to pass near, as a vertex of an
+/// unrelated face, would leave the end dangling inside a face or push it past the rim, by up to the window: about
+/// 0.1 at the fuzzy tolerance 1e-3.)
 fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol: f64) {
     if !cuts.iter().any(|c| c.soft[0] || c.soft[1]) {
         return;
@@ -867,11 +871,19 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
             }
             let t = if k == 0 { c.t0 } else { c.t1 };
             let p = c.curve.eval(t);
-            // the nearest exact point within the window (ties: the first listed)
+            // the nearest exact point within the window on the boundary of the cut's faces (ties: the first listed)
+            let on_boundary = |q: Vec3| {
+                c.faces.iter().any(|&(s, f)| {
+                    bodies[s].face_edges(f).into_iter().any(|e| {
+                        let ed = bodies[s].edge(e);
+                        near_in_range(&ed.curve, (ed.t0, ed.t1), q, tol)
+                    })
+                })
+            };
             let mut best: Option<(f64, Vec3)> = None;
             for &q in &exact {
                 let d = q.dist(p);
-                if d > tol && d < c.win && best.map_or(true, |(bd, _)| d < bd) {
+                if d > tol && d < c.win && best.map_or(true, |(bd, _)| d < bd) && on_boundary(q) {
                     best = Some((d, q));
                 }
             }
@@ -1219,6 +1231,42 @@ mod tests {
         cut_crossings(&along, &seg(Vec3::new(5.0, -5.0, 0.0), Vec3::new(0.0, 1.0, 0.0)), 1e-6, &mut out);
         assert_eq!(out.len(), 1);
         assert!(out[0].dist(Vec3::new(5.0, 0.0, 0.0)) < 1e-9, "{out:?}");
+    }
+
+    /// A soft cut end snaps onto an exact point within its window only when that point lies on the boundary of the
+    /// cut's faces: a point on the curve inside the face (here a crossing from elsewhere) leaves the end where it is,
+    /// a point on the face's rim takes it.
+    #[test]
+    fn soft_end_snaps_only_onto_the_faces_boundary() {
+        let tol = 1e-3; // the fuzzy retry tolerance: the window is about 0.095
+        let a = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let b = cyl_body("F4", 100.0, 100.0, 1.0, 0.0, 1.0); // far away: none of its vertices is in reach
+        let top = a.face_ids().find(|&f| a.face(f).name.id() == "F2.C1").expect("top face");
+        let bx = Aabb::new(Vec3::new(0.0, 0.0, -20.0), Vec3::new(40.0, 10.0, 0.0));
+        let win = soft_window(tol, &bx);
+        assert!(win > 0.09, "{win}");
+        // (the sketch plane is the ground: the box spans x 0..40, y 0..10 up, z -20..0)
+        // a line on the top face along z = -10, its soft end 0.05 short of a point
+        let seg = |x0: f64, x1: f64| CutSeg {
+            curve: Curve::line(Vec3::new(0.0, 10.0, -10.0), Vec3::new(1.0, 0.0, 0.0)),
+            t0: x0,
+            t1: x1,
+            faces: vec![(0, top)],
+            soft: [false, true],
+            win,
+        };
+        // inside the top face: not on its boundary, the end stays
+        let mut cuts = vec![seg(5.0, 15.0)];
+        snap_touch_ends(&mut cuts, [&a, &b], &[Vec3::new(15.05, 10.0, -10.0)], tol);
+        assert_eq!(cuts[0].t1, 15.0);
+        // on the face's rim (the edge x = 40): the end moves onto it
+        let mut cuts = vec![seg(30.0, 39.95)];
+        snap_touch_ends(&mut cuts, [&a, &b], &[Vec3::new(40.0, 10.0, -10.0)], tol);
+        assert!((cuts[0].t1 - 40.0).abs() < 1e-9, "{}", cuts[0].t1);
+        // both in reach: the nearer one inside the face is passed over for the one on the rim
+        let mut cuts = vec![seg(30.0, 39.97)];
+        snap_touch_ends(&mut cuts, [&a, &b], &[Vec3::new(39.985, 10.0, -10.0), Vec3::new(40.0, 10.0, -10.0)], tol);
+        assert!((cuts[0].t1 - 40.0).abs() < 1e-9, "{}", cuts[0].t1);
     }
 
     #[test]

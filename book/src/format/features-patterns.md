@@ -189,8 +189,8 @@ Reflects seeds, or the whole body, about a plane.
 |---|---|---|---|
 | `seeds` | list of feature ids | required unless `body` | The features to reflect. Each copy is instance 1 of the mirror (`F4.C0@F5.1`); a mirrored cap keeps its cap number. |
 | `plane` | plane reference | required | A standard plane, a plane feature or a planar face. A missing plane is `missingReference`. |
-| `body` | boolean | `false` | Reflect the whole body made so far and unite it with the body (seeds are then ignored). The copy's faces get `@<mirror id>.1`. A copy clear of the body is added as a separate body without a boolean. |
-| `replace` | boolean | `false` | With `body`: the image takes the place of the body instead of being united with it. On a sheet metal part (the last feature was a sheet feature) the part stays a sheet: the reflected panel tree, with the same flat pattern and bend table, for any plane including a flat face of the sheet. Without `replace`, a sheet is joined to its image only when the plane runs along a bend-free straight edge of the base plate, square to it (one sheet that unfolds as a whole); any other plane is refused with `sheetMetalUnsupported {detail, hint}` and the part is unchanged. |
+| `body` | boolean | `false` | Reflect the whole body made so far and unite it with the body (seeds are then ignored). The copy's faces get `@<mirror id>.1`. A copy clear of the body is added as a separate body without a boolean. A part of several bodies (the two halves of a `split`, say): each body is united with its own image only, so bodies that touch or overlap stay separate and keep their names; an image clear of its body is a new, unnamed body. |
+| `replace` | boolean | `false` | With `body`: the image takes the place of the body instead of being united with it. On a sheet metal part (the last feature was a sheet feature) the part stays a sheet: the reflected panel tree, with the same flat pattern and bend table, for any plane including a flat face of the sheet. Without `replace`, a sheet is joined to its image only when the plane runs along a bend-free straight edge of the base plate, or of a flange when it misses the base plate, square to that panel (one sheet that unfolds as a whole); any other plane is refused with `sheetMetalUnsupported {detail, hint}` and the part is unchanged. |
 
 ```json
 [
@@ -290,7 +290,7 @@ A boolean between whole bodies of one part. `bodyBoolean` is accepted as a secon
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `op` | string | required | `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`) or `split`. Anything else is `invalidValue`. |
-| `target` | selector | required | Exactly one body (`a` is a synonym): `{"face": ..}`, `{"lump": n}` or `{"body": name}`. Several bodies with the name are `ambiguousBody`. |
+| `target` | selector | required | Exactly one body (`a` is a synonym): `{"face": ..}`, `{"face": .., "at": [x, y, z]}`, `{"lump": n}` or `{"body": name}`. Several bodies with the name are `ambiguousBody`. A face name that a later feature cut in pieces (a face a `split` crossed) selects the bodies holding its pieces, or with `at` the body of the piece under the point; see [split](features-edits.md#split). |
 | `tools` | list of selectors | required | One or more bodies (`tool` or `b`). A tool may not be the target. |
 | `keepTools` | boolean | `false` | Keep the tool bodies; otherwise they are consumed. |
 | `body` | string | the target's name | Name of the result body. |

@@ -53,3 +53,34 @@ fn a_moved_hole_is_not_close() {
     assert!(v.rel > 1e-6 && v.rel < 1e-5, "relative error {:e}", v.rel);
     assert!(close_by_shell(&file, &ours, &v).is_none());
 }
+
+/// The plate of [`plate`] (straight side, hole at (`hx`, 30)) with its side at y = 0 drawn as two lines meeting at x = 40:
+/// the same solid with one face more when the rebuild keeps the two pieces apart.
+fn plate_split(hx: f64) -> Body {
+    let src = format!(
+        r#"[{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"p1","x":0,"y":0}},{{"id":"m","x":40,"y":0}},{{"id":"p2","x":100,"y":0}},{{"id":"p3","x":100,"y":100}},{{"id":"p4","x":0,"y":100}},{{"id":"c","x":{hx},"y":30}}],"entities":[{{"id":"e0","type":"line","p1":"p1","p2":"m"}},{{"id":"e1","type":"line","p1":"m","p2":"p2"}},{{"id":"e2","type":"line","p1":"p2","p2":"p3"}},{{"id":"e3","type":"line","p1":"p3","p2":"p4"}},{{"id":"e4","type":"line","p1":"p4","p2":"p1"}},{{"id":"e5","type":"circle","c":"c","r":5}}],"constraints":[]}},
+{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}}]"#
+    );
+    let Json::Arr(fs) = ck_json::parse(&src).unwrap() else { panic!("array expected") };
+    let (body, errs) = rebuild::rebuild(&fs).unwrap();
+    assert!(errs.is_empty(), "{errs:?}");
+    body.expect("body")
+}
+
+#[test]
+fn the_same_solid_cut_into_other_faces_is_close_not_exact() {
+    let (file, ours) = (plate(100.0, 0.0, 30.0), plate_split(30.0));
+    assert_ne!(file.num_faces(), ours.num_faces(), "the split side should stay two faces");
+    let v = verify(&file, &ours);
+    assert!(v.close && !v.exact, "exact {} close {} rel {:e} gap {:?}", v.exact, v.close, v.rel, v.sym_diff);
+    assert!(v.sym_diff.is_some_and(|g| g < 1e-6 * v.vol_orig), "exact {} close {} rel {:e} gap {:?}", v.exact, v.close, v.rel, v.sym_diff);
+}
+
+#[test]
+fn another_face_count_with_a_moved_hole_is_not_close() {
+    // (the same volume and area exactly, one face more, the hole 1 mm away: the volume between the boundaries is not small)
+    let (file, ours) = (plate(100.0, 0.0, 30.0), plate_split(31.0));
+    assert_ne!(file.num_faces(), ours.num_faces());
+    let v = verify(&file, &ours);
+    assert!(!v.exact && !v.close, "exact {} close {} rel {:e} gap {:?}", v.exact, v.close, v.rel, v.sym_diff);
+}

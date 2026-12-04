@@ -1796,7 +1796,8 @@ pub fn convert_to_tree(br: &mut Brep) -> Result<(), FeatureError> {
 ///   the rule as they were; the layout frame is reflected, so the bend sides and the inside and outside of every bend stay correct),
 ///   which unfolds to the same flat pattern as the original. Any plane will do.
 /// * otherwise the image is joined to the sheet, which is one sheet only when the two meet along a straight edge of the base plate
-///   that carries no bend, with the plane square to the plate and nothing else of the sheet touching it. The joined panel tree
+///   (or, when the plane misses the base plate, of a flange: the image's bends from that flange back to its base then turn round)
+///   that carries no bend, with the plane square to that panel and nothing else of the sheet touching it. The joined panel tree
 ///   unfolds as a whole. Everything else (a plane across a face, apart from the sheet, through a bend, tilted) cannot be one sheet
 ///   and is refused with the reason, since a part holds one sheet.
 ///
@@ -1809,7 +1810,7 @@ pub fn mirror_sheet(br: &mut Brep, pl: &Plane, replace: bool) -> Result<bool, Fe
     let tree = tree_of(&model)?;
     let fl = tree.flat;
     let t = model.sheet.rule.thickness;
-    let hint_part = "mirror inside a part of its own and insert both, or pick a plane square to the base plate through one of its straight edges that carries no bend";
+    let hint_part = "mirror inside a part of its own and insert both, or pick a plane square to the base plate (or to a flange) through one of its straight edges that carries no bend";
     if replace {
         let m = Xform::mirror(pl);
         let fl2 = Flat3 { o: m.apply_point(fl.o), x: m.apply_vec(fl.x), y: -m.apply_vec(fl.y), n: m.apply_vec(fl.n) };
@@ -1823,6 +1824,23 @@ pub fn mirror_sheet(br: &mut Brep, pl: &Plane, replace: bool) -> Result<bool, Fe
         br.sheet.model = Some(model);
         return Ok(true);
     }
+    // the panel the image is joined at: the base plate, or else a panel square to the plane with an edge on it (the end of a
+    // flange). The plane is read in the flat frame of that panel: the joined tree is the same reflection across the flat image
+    // of its edge, with the image rerooted at the image of that panel.
+    let xfs = sheet_tree3d::xforms(&tree, t);
+    let root = tree.panels.iter().position(|p| p.via.is_none()).unwrap_or(0);
+    let meets = |i: usize| {
+        let pn = &tree.panels[i];
+        let n = pn.poly.len();
+        let on = |p: P| pl.signed_dist(xfs[i].apply_point(fl.point(p, 0.0))).abs() <= 1e-6;
+        pn.area() > 1e-9 && pl.n.dot(xfs[i].apply_vec(fl.n)).abs() <= 1e-9 && (0..n).any(|j| on(pn.poly[j].0) && on(pn.poly[(j + 1) % n].0))
+    };
+    let seam = std::iter::once(root).chain(0..tree.panels.len()).find(|&i| meets(i)).unwrap_or(root);
+    let pl_world = *pl;
+    let pl = &{
+        let back = xfs[seam].inverse_rigid();
+        Plane::new(back.apply_point(pl_world.o), back.apply_vec(pl_world.n))
+    };
     let across = pl.n.dot(fl.n).abs();
     if across > 1.0 - 1e-9 {
         let face = |h: f64| pl.signed_dist(fl.point([0.0, 0.0], h)).abs() < 1e-6;
@@ -1850,19 +1868,25 @@ pub fn mirror_sheet(br: &mut Brep, pl: &Plane, replace: bool) -> Result<bool, Fe
         let k = 2.0 * (m2[0] * v[0] + m2[1] * v[1]);
         [v[0] - k * m2[0], v[1] - k * m2[1]]
     };
-    let image = tree.reflected(fl, refl, refl_v);
-    let joined = tree.joined_mirror(&image, c, m2).map_err(|why| unsupported(format!("the mirror image cannot be joined to the sheet as one sheet: {why}"), hint_part))?;
+    let mut image = tree.reflected(fl, refl, refl_v);
+    if seam != root {
+        image = image.rerooted(seam);
+    }
     // the solids may meet along the seam face only: one side of the plane, four corners on it
-    if let Some(b) = &br.body {
-        let ds: Vec<f64> = b.vertices.iter().map(|v| pl.signed_dist(v.p)).collect();
-        let (lo, hi) = ds.iter().fold((f64::MAX, f64::MIN), |a, d| (a.0.min(*d), a.1.max(*d)));
-        let on = ds.iter().filter(|d| d.abs() <= 1e-6).count();
-        if lo < -1e-6 && hi > 1e-6 {
-            return Err(unsupported("the mirror plane cuts through the sheet, so the image overlaps it", hint_part));
+    let (cuts, on) = match &br.body {
+        Some(b) => {
+            let ds: Vec<f64> = b.vertices.iter().map(|v| pl_world.signed_dist(v.p)).collect();
+            let (lo, hi) = ds.iter().fold((f64::MAX, f64::MIN), |a, d| (a.0.min(*d), a.1.max(*d)));
+            (lo < -1e-6 && hi > 1e-6, ds.iter().filter(|d| d.abs() <= 1e-6).count())
         }
-        if on != 4 {
-            return Err(unsupported("the sheet touches the mirror plane at more than the end face of the base plate (a bend or flange reaches it), so the halves would fuse along more than a seam", hint_part));
-        }
+        None => (false, 4),
+    };
+    if cuts {
+        return Err(unsupported("the mirror plane cuts through the sheet, so the image overlaps it", hint_part));
+    }
+    let joined = tree.joined_mirror(&image, seam, c, m2).map_err(|why| unsupported(format!("the mirror image cannot be joined to the sheet as one sheet: {why}"), hint_part))?;
+    if on != 4 {
+        return Err(unsupported("the sheet touches the mirror plane at more than the end face of the panel it is joined at (a bend or flange reaches it), so the halves would fuse along more than a seam", hint_part));
     }
     model.tree = Some(joined);
     rebuild(br, &mut model)?;

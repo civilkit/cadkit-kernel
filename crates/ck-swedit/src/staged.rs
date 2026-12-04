@@ -113,7 +113,18 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
             }
         }
         let mut later: Vec<Later> = drafted.iter().filter_map(|d| Some(Later { face: *by_key.get(&d.face)?, pos: d.pos, feat: d.feat, angle: d.angle, neutral: *by_key.get(&d.neutral)?, before: d.before.clone() })).collect();
-        let mine = if *class == Class::Draft { oracle::before(t.body, f.id).filter(|b| b.faults == 0).map(|b| tilted(&m, &sb.keys, &b.kinds, f, k)).unwrap_or_default() } else { vec![] };
+        let mine = if *class == Class::Draft {
+            oracle::before(t.body, f.id)
+                .filter(|b| b.faults == 0)
+                .map(|b| {
+                    let mut v = tilted(&m, &sb.keys, &b.kinds, f, k);
+                    v.extend(tilted_swept(&m, &sb.keys, &b, f, k));
+                    v
+                })
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         later.extend(mine.iter().cloned());
         // a combine: the file's solid has several bodies before it and fewer after
         let joined: Option<usize> = if f.kind == "Combine" && faces.is_empty() { oracle::before(t.body, f.id).filter(|b| b.faults == 0).map(|b| b.body.lump_ids().count()).filter(|&n| n > 1 && sb.body.lump_ids().count() < n) } else { None };
@@ -155,6 +166,7 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
             tree.ids.0 = ids0;
             let prev = crate::profile::listed_depth(variant == 0);
             let prev_all = crate::blend::all_edges(true);
+            let prev_state = crate::blend::from_state(true);
             let mut cx = Cx { m: &m, tags: &sb.tags, unit_mm: t.unit_mm, tree: std::mem::take(&mut tree), names: names.clone(), notes: vec![], later: later.clone(), undrafted: None, sess: std::mem::take(&mut sess), shift: HashMap::new(), regen_failed: false, start_names: HashMap::new() };
             let mut step = Step { sw_id: f.id, name: f.name.clone(), kind: f.kind.clone(), faces: faces.len(), status: Status::Rebuilt, note: String::new() };
             let r: Result<(), String> = if *class == Class::Draft {
@@ -229,6 +241,7 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
             };
             crate::profile::listed_depth(prev);
             crate::blend::all_edges(prev_all);
+            crate::blend::from_state(prev_state);
             let Cx { tree: tr, notes: ns, sess: ss, names: nm, .. } = cx;
             tree = tr;
             sess = ss;
@@ -375,6 +388,21 @@ fn tilted(m: &Model, keys: &[Option<Key>], before: &HashMap<Key, Kind>, f: &SwFe
     let best = cands.iter().copied().map(|h| (found.iter().filter(|x| holds(h, x)).count(), h)).filter(|x| x.0 > 0).max_by(|a, b| a.0.cmp(&b.0).then(b.1.idx().cmp(&a.1.idx()))).map(|x| x.1);
     let listed = later_draft::angle(f);
     let mut out = vec![];
+    // a round wall the draft turned into a cone (same axis, the cone's radius at its origin the cylinder's): it turns about
+    // the circle at that origin, so the neutral is a planar face normal to the axis through it
+    for &g in &m.faces {
+        let Some(key) = keys.get(g.idx()).copied().flatten() else { continue };
+        let Some(was) = before.get(&key).cloned() else { continue };
+        let (Kind::Cone { o, a, r0, half, .. }, Kind::Cyl { o: oc, a: ac, r, .. }) = (m.kind(g).clone(), was.clone()) else { continue };
+        let size = 1.0 + o.len();
+        if a.cross(ac).len() > 1e-7 || (o - oc).cross(ac).len() > 1e-6 * size || (r0 - r).abs() > 1e-6 * (1.0 + r) || half.abs() < 1e-9 {
+            continue;
+        }
+        let on_neutral = |h: FaceId| matches!(m.kind(h), Kind::Plane { n, d } if n.dot(a).abs() > 1.0 - 1e-9 && (n.dot(o) - d).abs() < 1e-6 * size);
+        if let Some(neutral) = m.faces.iter().copied().find(|&h| h != g && on_neutral(h)) {
+            out.push(Later { face: g, pos, feat: f.id, angle: listed.unwrap_or(half.abs().to_degrees()), neutral, before: was });
+        }
+    }
     for x in &found {
         let neutral = match best.filter(|&h| holds(h, x)) {
             Some(h) => Some(h),
@@ -382,6 +410,40 @@ fn tilted(m: &Model, keys: &[Option<Key>], before: &HashMap<Key, Kind>, f: &SwFe
         };
         if let Some(neutral) = neutral {
             out.push(Later { face: x.0, pos, feat: f.id, angle: listed.unwrap_or(x.4), neutral, before: x.1.clone() });
+        }
+    }
+    out
+}
+
+/// The walls of extruded ellipses or splines draft `f` tilted (free-form faces, the draft's own tag absent): a face of
+/// the solid after the draft (`m`) whose face before it (`b`, by the file's face ids) was swept straight along a
+/// direction, now lies off that surface, and meets a planar face normal to the sweep along an edge that stayed on it
+/// (the neutral: the wall turns about that rim).
+fn tilted_swept(m: &Model, keys: &[Option<Key>], b: &oracle::StateBody, f: &SwFeature, pos: usize) -> Vec<Later> {
+    let mb = Model::new(&b.body);
+    let by_key: HashMap<Key, FaceId> = mb.faces.iter().filter_map(|&h| Some((b.keys.get(h.idx()).copied().flatten()?, h))).collect();
+    let Some(angle) = later_draft::angle(f) else { return vec![] };
+    let mut out = vec![];
+    for &g in &m.faces {
+        if !matches!(m.kind(g), Kind::Other(_)) {
+            continue;
+        }
+        let Some(&h) = keys.get(g.idx()).copied().flatten().and_then(|k| by_key.get(&k)) else { continue };
+        let Some(a) = crate::profile::swept_dir(&mb, h) else { continue };
+        let was = &b.body.face(h).surface;
+        let size = 1.0 + crate::face_points(m, g).iter().map(|p| p.len()).fold(0.0, f64::max);
+        let off = |p: Vec3| was.distance(p) > 1e-6 * size;
+        if !crate::face_points(m, g).into_iter().any(off) {
+            continue;
+        }
+        let neutral = m.edges(g).into_iter().find_map(|e| {
+            let n = m.across(e, g)?;
+            let Kind::Plane { n: nn, .. } = m.kind(n) else { return None };
+            let on = [m.p0(e), m.mid(e), m.p1(e)].iter().all(|&p| was.distance(p) < 1e-4 * size);
+            (nn.dot(a).abs() > 1.0 - 1e-9 && on).then_some(n)
+        });
+        if let Some(neutral) = neutral {
+            out.push(Later { face: g, pos, feat: f.id, angle, neutral, before: mb.kind(h).clone() });
         }
     }
     out

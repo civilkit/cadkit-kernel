@@ -485,14 +485,23 @@ Run result: no errors; no solid body. The sheet grows 3 mm at its bottom edge: `
 
 ## deleteFace
 
-Removes faces from a solid or sheet. A solid that loses a face becomes a sheet.
+Removes faces from a solid or sheet. With `mode: "delete"` a solid that loses a face becomes a sheet; with `mode: "heal"` the solid stays a solid: the neighbouring faces are extended until they meet and close the gap (delete and patch).
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `faces` | list of face names | required | Faces to remove. An empty or unresolved list is `missingReference`. |
-| `mode` | string | `"delete"` | Any other value fails with `TODO(rebuild): deleteFace fill/heal needs ck-ops`. |
+| `faces` | list of face names | required | Faces to remove, all of one body. An empty or unresolved list is `missingReference`. |
+| `mode` | string | `"delete"` | `"delete"`: leave the rest as an open sheet. `"heal"`: close the gap from the neighbours (solids only). `"fill"` is not implemented yet (`notImplemented`); any other value, or a value that is not a text, is `invalidValue`. |
 
 The remaining faces keep their names.
+
+**Heal.** Per connected group of deleted faces: a gap whose edges lie wholly on one surviving face that has other loops (a hole wall, a whole boss or pocket with its cap or floor) is dropped from that face; two rings, each on one face (a round about a cylinder's rim, a counterbore step), are glued; a round or chamfer along an edge (one loop of two to four runs of edges) is closed by gluing the two blended faces, whose surfaces are extended to their intersection (plane, cylinder, cone and free-form neighbours). The faces may be of any origin, the faces of an imported body (`importStep`, `importBody`) included. The result must be a valid closed solid with the same number of bodies, else the feature is refused and the model is unchanged:
+
+* `healGap {detail, faces}`: the neighbours do not meet (parallel faces, such as the wall of a blind hole without its floor, or one side wall of a boss without its cap) or the result is not a valid solid; `faces` names the neighbours that stop it.
+* `healUnsupported {detail}`: a surface body, deleted faces that meet only at a corner, more than four runs of edges round one gap.
+
+```json
+{"type": "deleteFace", "id": "D1", "faces": ["F2.B1"], "mode": "heal"}
+```
 
 ```json
 {

@@ -92,3 +92,36 @@ Reproduced on the staged history documents. Neither refused fillet is a three-ro
 * **Reference integrals.** On these coves the fine display mesh and the ray-containment integral disagree with the B-rep
   by up to 20 mm3, while closed-form section quadratures agree with it to 1e-5: those two tools are not reliable
   references for thin coves and tori.
+
+## NIST FTC 07 past Fillet1
+
+* **Kink, rolling-ball result.** Near the kink vertex the body is the union of two wedges, `W` (the base's corner) and
+  `U` (the flare's), and the concave waist edges span a plane `P` that separates them (`W` holds `U` below it, `U` holds
+  `W` above). Rounding both convex edges by the rolling ball gives `W` and `U` each rounded along its whole edge line, and
+  their union. In the kink retry each tool now runs on past the vertex and is cut by `P` (`rounds::kink_waist_plane`,
+  `KINK_WAIST`): exact but for a thin piece next to the waist edges that the flare's round keeps below `P` (0.0116 mm3 per
+  corner at r 3.048 and a 14 degree kink, a small planar face on `P` instead). Checked against a grid integral of the
+  opening (difference with the flush ends 0.496 mm3 per corner, four corners 1.985 against the measured 2.015). FTC 07
+  Fillet1: 1727386.499 (flush) -> 1727384.435, the file 1727384.484. Subtracting the partner's rounded wedge from each
+  tool instead (exact) was tried: the boolean leaves slivers along the waist, so the plane cut stays.
+* **Ends on a leaning spring line** (`ends::spring_line_end`). A straight round whose end lies on the spring line of an
+  earlier round (one of its faces rolls on into that round's cylinder) where the spring line is not square to the edge
+  (a drafted wall): the flush end left a sliver against the spring line; the tool now runs on a little and is cut by the
+  plane through the spring line square to that face. FTC 07 Fillet2 (the waist rounds, ending on Fillet1's corner rounds)
+  builds: 1727390.215, the file 1727390.481 (the file also rounds on along the curved waist past the spring line).
+* **Concave end at a smooth curved run-on.** A concave round whose wall rolls into a curved face (a variable cove) whose
+  boundary leans back over the edge ends where that boundary first comes within the leg (from ftc07f2).
+* **Oblique concave corners** of three planes get the ball-centre trims in a retry, and a trim no longer reaches an edge
+  from a collinear corner further along its line (the mirror corner across the part).
+* **Free-form feet.** A ball-centre foot on a plane of a set that mixes planes and curved faces is taken inside its face
+  when another face of the set gives one (`freeform::foot_set`): the floor round along the foot of a variable cove now
+  converges.
+* **Concave round standing at a slant on its floor** (a drafted groove's corner edge): runs on into the floor and is cut
+  by its plane (FTC 07 Fillet4 adds the file's 64.272; it left eight square caps of 3.04 mm2 before).
+* **FTC 07 after these** (staged replay, native): equal prefix 23 -> 26 (Fillet1, Fillet2, VarFillet1 now the file's
+  solid within the check). Open: Fillet3 builds but adds 10.48 mm3 more than the file's 515.106: the file's Fillet3 also
+  rounds the tangent chains floor | variable cove and cap | cove (16 spline faces), which the reader reads as corner
+  patches. Picked, the selection is a "branching blend selection" for the free-form builder (straight and curved links
+  with three-edge corners at the chain ends); the chain alone fails at its ends ("the section does not clear the end
+  plane"). Fillet5 (r 0.4318, 24 edges) is refused the same way ("concave chain end is not on a planar face", on
+  VarFillet3's spline). A mixed analytic and free-form build of one selection is the missing piece for both.

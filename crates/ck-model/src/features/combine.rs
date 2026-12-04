@@ -72,6 +72,8 @@ fn missing() -> FeatureError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sel {
     Face(String),
+    /// A face name and a point on the face (`{face, at}`): the piece under the point of a face a later feature cut in pieces.
+    FaceAt(String, ck_geom::Vec3),
     Lump(usize),
     Body(String),
 }
@@ -82,6 +84,9 @@ fn sels(j: Option<&Json>) -> Result<Vec<Sel>, FeatureError> {
             return Ok(Sel::Face(s.to_string()));
         }
         if let Some(s) = j.get_str("face") {
+            if let Some(p) = j.get("at").and_then(super::extrude::json_pt) {
+                return Ok(Sel::FaceAt(s.to_string(), p));
+            }
             return Ok(Sel::Face(s.to_string()));
         }
         if let Some(n) = j.get("lump").and_then(|n| n.as_f64()) {
@@ -187,9 +192,18 @@ pub const CUT_NO_EFFECT_WARNING: &str = CUT_NO_EFFECT;
 fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, String)]) -> Result<usize, FeatureError> {
     match s {
         Sel::Lump(n) => (*n < comps.len()).then_some(*n).ok_or_else(missing),
-        Sel::Face(name) => {
-            let fid = b.find_face(name).ok_or_else(|| crate::refs::missing_face([b], name))?;
-            comps.iter().position(|c| c.contains(&fid)).ok_or_else(missing)
+        Sel::Face(name) | Sel::FaceAt(name, _) => {
+            let at = if let Sel::FaceAt(_, p) = s { Some(*p) } else { None };
+            let ix = face_comps(b, comps, name, at)?;
+            if ix.len() > 1 {
+                // the pieces of a face a later feature cut in pieces lie on several lumps: a point says which
+                let pieces: Vec<Json> = ix.iter().filter_map(|&i| comps[i].iter().find(|&&f| crate::refs::face_pieces(b, name, None).contains(&f)).map(|&f| Json::Str(b.face_id_str(f)))).collect();
+                return Err(FeatureError::new(codes::MISSING_REFERENCE)
+                    .with("ref", Json::Str(name.clone()))
+                    .with("candidates", Json::Arr(pieces))
+                    .with("hint", Json::Str(format!("face {name} was cut in pieces that lie on {} bodies: name one piece, or give {{face, at}} with a point on the piece", ix.len()))));
+            }
+            Ok(ix[0])
         }
         Sel::Body(name) => {
             let ix = comps_of(b, comps, s, absorbed)?;
@@ -202,7 +216,21 @@ fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, String
     }
 }
 
-/// Every component a selector selects (a `{body}` name may select several lumps).
+/// The components holding the faces a face selection stands for ([`crate::refs::face_pieces`]), in order, each once.
+fn face_comps(b: &Body, comps: &[Vec<FaceId>], name: &str, at: Option<ck_geom::Vec3>) -> Result<Vec<usize>, FeatureError> {
+    let fs = crate::refs::face_pieces(b, name, at);
+    if fs.is_empty() {
+        return Err(crate::refs::missing_face([b], name));
+    }
+    let ix: Vec<usize> = (0..comps.len()).filter(|&i| fs.iter().any(|f| comps[i].contains(f))).collect();
+    if ix.is_empty() {
+        return Err(missing());
+    }
+    Ok(ix)
+}
+
+/// Every component a selector selects (a `{body}` name may select several lumps, a face name a later feature cut in
+/// pieces every lump holding a piece).
 fn comps_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, String)]) -> Result<Vec<usize>, FeatureError> {
     match s {
         Sel::Body(name) => {
@@ -213,6 +241,8 @@ fn comps_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, Strin
             }
             Ok(ix)
         }
+        Sel::Face(name) => face_comps(b, comps, name, None),
+        Sel::FaceAt(name, p) => face_comps(b, comps, name, Some(*p)),
         _ => Ok(vec![comp_of(b, comps, s, absorbed)?]),
     }
 }

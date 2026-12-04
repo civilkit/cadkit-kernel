@@ -1,5 +1,24 @@
 # Blend notes
 
+## NIST CTC 02 rounds: drafted pocket floor, mixed kinks, groups, fast refusals (2026-12-04)
+
+- **Planes a hair off parallel.** A concave round's tool face on a drafted wall turned 1.6e-12 rad against the wall about
+  their shared end line. `ss::plane_plane` treats only |n1 x n2| < 1e-12 as parallel, so the pair was cut in a line, the wall
+  was never imprinted with the tool face and its strip stayed (open and non-manifold edges). `ss::near_coincident_planes`: normals
+  1e-12 to 1e-9 apart and within tol / 2 of each other over the pair's box are coincident. CTC 02 Fillet2 (R6 round the floor of a
+  drafted pocket with 6.43 corners: tori with the tube wider than the ring) then builds with the file's 12 face areas.
+- **Mixed kinks, both kinds, drafted.** `mixed.rs` now takes the outer (concave corner edge between convex feet) and inner (convex
+  corner edge between concave floor edges) vertices of one kink in one selection. The inner corner round is cut by the floor
+  (`analytic::CONVEX_END_ON_PLANE`). On drafted walls the arcs where the corner rounds meet the floor are ellipses: the straight
+  picks go first, then the arcs alone through the free-form builder, each tool run on a little and cut by the plane the straight
+  round beside it was cut by (`freeform::FLUSH_SECTION_ENDS`; flush in its own end section when that does not close). CTC 02
+  Fillet1: the file's 343 faces, 0.53 mm3 off (the junction lies 0.14 mm further into the arc than SW's).
+- **Groups.** A selection of free-form picks and analytic picks apart from them is built group by group (`rounds::build_groups`),
+  free-form groups first and together; also the last resort after every attempt failed. CTC 02 Fillet3 builds; its pockets' far
+  corners still leave tool faces where SW has spline patches (2300 mm3 off).
+- **Refusals fail fast by work, not time.** `ck_core::budget::work()` counts polls and closest-point searches; a refused blend whose
+  build did more than 3M units is not searched for a size, a search stops after 6M and cuts each trial at 2M (`max_size.rs`).
+
 ## Rim of an extruded closed spline: built in place (2026-11-26)
 
 `crates/ck-ops/src/blend/spline_rim.rs`, hooked at the top of `blend_edges`. A round or an equal chamfer on the cap rim of an extruded

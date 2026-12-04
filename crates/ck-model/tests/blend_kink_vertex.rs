@@ -82,6 +82,96 @@ fn round_into_a_flared_top_ends_flush_at_the_kink() {
     }
 }
 
+/// A base 40 x 40 square drafted 1 degree outward over `hb`, and on it a flare drafted 15 degrees outward over 12.7; the
+/// fillet (radius `r`) rounds the corner edge of the base at (40, 0) and the flare's corner edge above it.
+fn flared_base(hb: f64, r: f64, fillet: bool) -> Vec<String> {
+    let ob = hb * 1f64.to_radians().tan();
+    let fl = 12.7 * 15f64.to_radians().tan();
+    let (a, b) = (-ob, 40.0 + ob);
+    let mut f = vec![
+        SQ.to_string(),
+        format!(r#"{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{hb},"draft":1,"draftOut":true}}"#),
+        format!(r#"{{"type":"plane","id":"F6","mode":"offset","base":{{"kind":"std","id":"front"}},"offset":{hb}}}"#),
+        SQ.replace(r#""id":"F1","plane":{"kind":"std","id":"front"}"#, r#""id":"F3","plane":{"kind":"feature","id":"F6"}"#)
+            .replace(r#""x":0,"y":0"#, &format!(r#""x":{a},"y":{a}"#))
+            .replace(r#""x":40,"y":0"#, &format!(r#""x":{b},"y":{a}"#))
+            .replace(r#""x":40,"y":40"#, &format!(r#""x":{b},"y":{b}"#))
+            .replace(r#""x":0,"y":40"#, &format!(r#""x":{a},"y":{b}"#)),
+        r#"{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":12.7,"draft":15,"draftOut":true}"#.to_string(),
+    ];
+    if fillet {
+        f.push(format!(
+            r#"{{"type":"fillet","id":"F5","radius":{r},"edges":[{{"faces":["F2.S.e1","F2.S.e2"],"at":[{},{},{}]}},{{"faces":["F4.S.e1","F4.S.e2"],"at":[{},{},{}]}}]}}"#,
+            40.0 + ob / 2.0,
+            -ob / 2.0,
+            hb / 2.0,
+            40.0 + ob + fl / 2.0,
+            -ob - fl / 2.0,
+            hb + 6.35
+        ));
+    }
+    f
+}
+
+/// The two rounds at a kink whose other two edges are concave (the waist): each tool runs on past the vertex and is cut by
+/// the waist plane, which is the rolling ball's result (the union of the lower wedge and the flared upper wedge, each rounded
+/// along its whole edge line) but for a thin piece next to the waist edges that the flare's round keeps below the plane.
+/// Reference: the straight run of the base's round in closed form (its section r^2 (tan(psi / 2) - psi / 2) for faces whose
+/// normals are psi apart, over the 110 mm below the corner box) plus a grid integral (0.01 mm) of the rolling-ball removal
+/// in the 22.7 mm box round the kink: 262.2599 mm3, and 0.0116 mm3 for the piece the plane takes. Ending both rounds square
+/// to their edges at the vertex removes 0.50 mm3 less.
+#[test]
+fn rounds_meet_at_a_kink_as_the_rolling_ball() {
+    let base = run(&flared_base(120.0, 3.048, false));
+    let vb = ck_topo::mass::mass_props(base.body.as_ref().unwrap()).volume;
+    let o = run(&flared_base(120.0, 3.048, true));
+    assert!(o.errors.is_empty(), "{:?}", o.errors);
+    let b = o.body.unwrap();
+    let issues: Vec<_> = ck_check::validate(&b, 1e-6).iter().map(|i| i.code).collect();
+    assert!(issues.is_empty(), "{issues:?}");
+    let names: Vec<String> = b.face_ids().map(|f| b.face_id_str(f)).collect();
+    assert!(names.iter().all(|n| !n.starts_with("F5.C") && !n.starts_with("F5.S")), "{names:?}");
+    let removed = vb - ck_topo::mass::mass_props(&b).volume;
+    assert!((removed - (262.2599 + 0.0116)).abs() < 0.03, "removed {removed}");
+}
+
+/// After the kink's rounds, the concave waist edge along x (base face F2.S.e1 against the flare face F4.S.e1, 14 degrees
+/// apart) rounded at the same radius: at the corner its base face rolls into the base corner's round across that round's
+/// spring line, which leans 1 degree off square (the base's draft). The round ends on the spring line: valid, and it adds its
+/// section r^2 (tan(t / 2) - t / 2) along the waist from the far corner to the spring line (the spring line's point on the
+/// waist from the two base normals). A flush end square to the edge left a sliver against the spring line (open edges).
+#[test]
+fn concave_round_ends_on_a_leaning_spring_line() {
+    let hb = 120.0;
+    let r = 3.048;
+    let first = run(&flared_base(hb, r, true));
+    let v0 = ck_topo::mass::mass_props(first.body.as_ref().unwrap()).volume;
+    let ob = hb * 1f64.to_radians().tan();
+    let mut f = flared_base(hb, r, true);
+    f.push(format!(r#"{{"type":"fillet","id":"F7","radius":{r},"edges":[{{"faces":["F2.S.e1","F4.S.e1"],"at":[20,{},{hb}]}}]}}"#, -ob));
+    let o = run(&f);
+    assert!(o.errors.is_empty(), "{:?}", o.errors);
+    let b = o.body.unwrap();
+    let issues: Vec<_> = ck_check::validate(&b, 1e-6).iter().map(|i| i.code).collect();
+    assert!(issues.is_empty(), "{issues:?}");
+    let (t1, t15) = (1f64.to_radians().tan(), 15f64.to_radians().tan());
+    let unit = |v: ck_geom::Vec3| v.normalize();
+    let (na, nb, nc) = (unit(ck_geom::Vec3::new(0.0, -1.0, -t1)), unit(ck_geom::Vec3::new(1.0, 0.0, -t1)), unit(ck_geom::Vec3::new(0.0, -1.0, -t15)));
+    // the base corner's round: its contact on F2.S.e1 runs along the drafted corner edge, r tan(psi / 2) from it
+    let psi = na.dot(nb).acos();
+    let d = unit(na.cross(nb));
+    let mut u = unit(na.cross(d));
+    if u.x > 0.0 {
+        u = -u;
+    }
+    let p = ck_geom::Vec3::new(40.0 + ob, -ob, hb) + u * (r * (0.5 * psi).tan());
+    let spring_x = (p + d * ((hb - p.z) / d.z)).x;
+    let th = na.dot(nc).acos();
+    let want = r * r * ((0.5 * th).tan() - 0.5 * th) * (spring_x + ob);
+    let added = ck_topo::mass::mass_props(&b).volume - v0;
+    assert!((added - want).abs() < 1e-4, "added {added}, want {want}");
+}
+
 /// `CK_PROBE_DOC=<ckpart> CK_PROBE_UPTO=<n>`: tessellate the body after the first `n` features at the body tolerance and
 /// list the faces with the most triangles, with their edges.
 #[test]

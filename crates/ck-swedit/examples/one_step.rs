@@ -12,6 +12,16 @@ fn main() {
     for name in &args[1..] {
         match one_step(&t, name) {
             Ok(s) => {
+                // ONE_STEP_DUMP=<dir>: the file's solid before the feature (`<name>.before.ckb`, ck_topo::codec) and the
+                // features read, whole (`<name>.feats.json`), for the blend_probe example
+                if let Ok(dir) = std::env::var("ONE_STEP_DUMP") {
+                    let f = t.features.iter().find(|f| &f.name == name).unwrap();
+                    if let Some(b0) = ck_swedit::oracle::before(t.body, f.id) {
+                        let _ = std::fs::write(format!("{dir}/{name}.before.ckb"), ck_topo::codec::encode(&b0.body));
+                    }
+                    let js: Vec<String> = s.feats.iter().map(|j| j.to_string()).collect();
+                    let _ = std::fs::write(format!("{dir}/{name}.feats.json"), format!("[{}]", js.join(",")));
+                }
                 println!("{name}: {}", s.note);
                 for j in &s.feats {
                     println!("    {}", j.to_string().chars().take(1200).collect::<String>());

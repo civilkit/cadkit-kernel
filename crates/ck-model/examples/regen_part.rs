@@ -15,9 +15,11 @@ impl FeatureExec for Timed {
     }
     fn exec(&mut self, s: &mut regen::RegenState, f: &ck_model::Feature) -> Result<(), regen::FeatureError> {
         let t = Instant::now();
+        let w = ck_core::budget::work();
         let r = self.0.exec(s, f);
+        let w = ck_core::budget::work() - w;
         let spans: Vec<String> = std::mem::take(&mut self.0.spans).into_iter().map(|s| s.label).collect();
-        eprintln!("{} {}: {:?} {:.3}s {:?} faces={:?}", f.id, f.type_name, r.as_ref().err().map(|e| e.describe()), t.elapsed().as_secs_f64(), spans, self.0.face_count());
+        eprintln!("{} {}: {:?} {:.3}s work={w} {:?} faces={:?}", f.id, f.type_name, r.as_ref().err().map(|e| e.describe()), t.elapsed().as_secs_f64(), spans, self.0.face_count());
         if let (Ok(names), Some(b)) = (std::env::var("CK_LUMPS"), self.0.body.as_ref()) {
             for l in b.lump_ids() {
                 let Some(n) = b.lump(l).name.as_deref().filter(|n| names.split(',').any(|x| x == *n)) else { continue };
@@ -37,7 +39,10 @@ fn native_ms() -> f64 {
 }
 
 fn main() {
-    ck_core::budget::set_clock(native_ms);
+    // CK_NO_CLOCK=1: no host clock (as a native test): only the deterministic work limits apply
+    if std::env::var_os("CK_NO_CLOCK").is_none() {
+        ck_core::budget::set_clock(native_ms);
+    }
     let a: Vec<String> = std::env::args().collect();
     let part = ck_model::Part::parse(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
     let mut opts = RegenOpts::default();
@@ -48,5 +53,30 @@ fn main() {
         let negative = b.lump_ids().filter(|&l| ck_topo::mass::signed_volume(b, &ck_topo::mass::lump_faces(b, l)) < 0.0).count();
         eprintln!("RESULT lumps={} negative-volume lumps={negative}", b.num_lumps());
         eprintln!("RESULT volume={:.6} faces={} issues={}", ck_topo::mass::mass_props(b).volume, b.num_faces(), ck_check::validate(b, 1e-6).len());
+        // CK_ISSUES=1: the validator's issues
+        if std::env::var_os("CK_ISSUES").is_some() {
+            for i in ck_check::validate(b, 1e-6) {
+                eprintln!("ISSUE {i:?}");
+            }
+        }
+        // CK_NEAR=x,y,z,d: the edges with an end within d of the point, with their faces
+        if let Ok(s) = std::env::var("CK_NEAR") {
+            let v: Vec<f64> = s.split(',').map(|x| x.parse().unwrap()).collect();
+            let p = ck_geom::Vec3::new(v[0], v[1], v[2]);
+            for e in b.edge_ids() {
+                let ed = b.edge(e);
+                let (a, c) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
+                if a.dist(p) <= v[3] || c.dist(p) <= v[3] {
+                    let fs: Vec<String> = b.edge_faces(e).iter().map(|&f| format!("{}:{}", b.face_id_str(f), b.face(f).surface.kind())).collect();
+                    eprintln!("NEAR {} {:?} -> {:?} mid {:?} {:?}", ed.curve.kind(), a, c, ed.curve.eval(0.5 * (ed.t0 + ed.t1)), fs);
+                }
+            }
+        }
+        // CK_FACES=1: every face's name, surface kind and area
+        if std::env::var_os("CK_FACES").is_some() {
+            for f in b.face_ids() {
+                eprintln!("FACE {} {} area={:.6}", b.face_id_str(f), b.face(f).surface.kind(), ck_topo::mass::faces_moments(b, &[f], ck_geom::Vec3::ZERO).area);
+            }
+        }
     }
 }

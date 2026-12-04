@@ -673,7 +673,8 @@ export interface DeleteFaceFeature {
   id: string;
   name?: string;
   faces: string[];
-  mode?: string;
+  /** `delete` (default): leave an open sheet; `heal`: extend the neighbours to close the gap (solids only). */
+  mode?: 'delete' | 'heal' | 'fill' | (string & {});
   continuity?: string;
   edges: EdgeRef[];
   [key: string]: unknown;
@@ -970,8 +971,12 @@ export interface PressPullFeature {
   [key: string]: unknown;
 }
 
-/** A body of a `moveBody`: the lump holding a face, or a surface body by its feature id. */
-export type BodyRef = string | { face: string } | { surface: string } | { body: string } | { feature: string } | { lump: number };
+/**
+ * A body of a `moveBody`: the lump holding a face, or a surface body by its feature id. As a `target` (extrude, hole,
+ * combine...), a face name that a later `split` cut in pieces selects every body holding a piece; `at` (a point on the
+ * face) selects the body of the piece under it.
+ */
+export type BodyRef = string | { face: string; at?: [number, number, number] } | { surface: string } | { body: string } | { feature: string } | { lump: number };
 
 /**
  * Rigid move (rotate about `rotate.axis` through `rotate.origin` by `rotate.angle` degrees,
@@ -1075,6 +1080,36 @@ export interface CellGridFeature {
   depth?: Expr | 'through';
   /** refused when true: only whole cells are cut */
   keepPartial?: boolean;
+  [key: string]: unknown;
+}
+
+/**
+ * A Catmull-Clark SubD solid. The cage is the editable source of truth; the kernel converts it to B-spline faces
+ * (exact limit surface on regular quads, approximated and measured next to extraordinary points and creases) and
+ * reports the measured deviation in the regen result (`subd`). Faces are `<id>.S<n>`.
+ */
+export interface SubdFeature {
+  type: 'subd';
+  id: string;
+  name?: string;
+  op?: 'add' | 'cut' | 'newBody';
+  body?: string;
+  cage: {
+    /** control points */
+    points: [number, number, number][];
+    /** faces of 3+ point numbers, counter-clockwise seen from outside */
+    faces: number[][];
+  };
+  /** [a, b] is a crease; [a, b, sharpness] a semi-sharp edge (above 0) */
+  creases?: ([number, number] | [number, number, number])[];
+  /** points that stay fixed */
+  corners?: number[];
+  /** Catmull-Clark steps before conversion, 1..4 (default 1) */
+  level?: number;
+  /** fit of the approximated faces: auto (default: the better of the two), tangent (usually smaller normal jumps) or closest (smaller deviation) */
+  fit?: 'auto' | 'tangent' | 'closest';
+  /** extra steps inside the approximated faces round extraordinary points, 0..4 (default 2) */
+  evRefine?: number;
   [key: string]: unknown;
 }
 
@@ -1410,7 +1445,7 @@ export type KnownFeature =
   | DeleteFaceFeature | ThickenFeature | CutWithSurfaceFeature | PipeCutFeature
   | FreeformFeature | EditCurveFeature | ProjectCurveFeature | OffsetCurveFeature | CompositeCurveFeature | SweepSurfaceFeature | BlendSurfaceFeature | ExtendFeature
   | DomeFeature | SplitLineFeature | MoveFaceFeature | PressPullFeature | MoveBodyFeature
-  | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | CellGridFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
+  | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | SubdFeature | CellGridFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
   | TorusFeature | PipeFeature | CoilFeature | BoundingSolidFeature
   | SheetRulesFeature | BaseFlangeFeature | ContourFlangeFeature | EdgeFlangeFeature | HemFeature | FoldFeature
   | UnfoldFeature | RefoldFeature | SheetConvertFeature | SheetCutFeature | SheetCornerFeature;
@@ -1425,7 +1460,7 @@ export const FEATURE_TYPES = [
   'deleteBody', 'deleteFace', 'thicken', 'cutWithSurface', 'pipeCut',
   'freeform', 'editCurve', 'projectCurve', 'offsetCurve', 'compositeCurve', 'sweepSurface', 'blendSurface', 'extend', 'dome', 'splitLine',
   'moveFace', 'pressPull', 'moveBody', 'scale', 'axis', 'connector', 'thread', 'combine', 'split', 'lipJoint', 'sphere', 'knurlBand', 'cellGrid', 'wrap', 'importStep', 'repairPart', 'frame',
-  'torus', 'pipe', 'coil', 'boundingSolid',
+  'torus', 'pipe', 'coil', 'boundingSolid', 'subd',
   'sheetRules', 'baseFlange', 'edgeFlange', 'hem', 'fold', 'contourFlange', 'unfold', 'refold', 'sheetConvert', 'sheetCut', 'sheetCorner',
 ] as const;
 

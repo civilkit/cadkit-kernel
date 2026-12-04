@@ -142,6 +142,20 @@ fn foot(b: &Body, f: FaceId, q: Vec3) -> Option<(Vec3, Vec3)> {
 }
 
 thread_local! {
+    /// Chain ends (their vertices) where the round goes on along a tangent edge that another tool of the same feature has
+    /// already rounded (the arc where a corner round meets a floor, between the floor rounds on either side, `mixed.rs`). With
+    /// a plane `(o, n)` (`n` towards the chain): the tool runs on a little past the end and is cut by that plane, where the
+    /// other tool was cut (the plane through the corner round's spring line square to the wall). Without one: the tool ends
+    /// flush in its own end section.
+    pub(super) static FLUSH_SECTION_ENDS: std::cell::RefCell<Vec<(Vec3, Option<(Vec3, Vec3)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The [`FLUSH_SECTION_ENDS`] entry of the chain end at `p`: `None` when it is not one, `Some(plane)` when it is.
+fn flush_section_end(p: Vec3) -> Option<Option<(Vec3, Vec3)>> {
+    FLUSH_SECTION_ENDS.with(|c| c.borrow().iter().find(|(q, _)| q.dist(p) <= 1e-6 * (1.0 + p.len())).map(|x| x.1))
+}
+
+thread_local! {
     /// Last foot parameters per face (warm starts for the next station) and
     /// each face's bounding box (candidates farther than the ball radius
     /// from a face's box are skipped).
@@ -193,12 +207,29 @@ fn foot_hint(b: &Body, f: FaceId, q: Vec3) -> Option<(Vec3, Vec3)> {
 
 fn foot_set(b: &Body, fs: &[FaceId], q: Vec3) -> Option<(Vec3, Vec3)> {
     let mut best: Option<(f64, Vec3, Vec3)> = None;
+    // (a foot on a plane of the set outside that face, the plane carried on past a wall's edge where the wall rolls on into
+    // a curved face of the set, loses to the curved face's foot when that one lies inside its face: nearer, it would pull
+    // the centre off the curved face, and the Newton step swings between the two. Where no curved foot is inside its face,
+    // a station run on past a chain end, the nearest foot is kept as before)
+    let mixed = fs.len() > 1 && fs.iter().any(|&f| !matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. }));
+    let mut feet: Vec<(f64, Vec3, Vec3, bool, bool)> = vec![];
     for &f in fs {
         if let Some((pt, n)) = foot_hint(b, f, q) {
             let d = pt.dist(q);
             if best.as_ref().map_or(true, |x| d < x.0) {
                 best = Some((d, pt, n));
             }
+            if mixed {
+                let plane = matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. });
+                let inside = crate::boolean::classify::point_in_face(b, f, pt, 1e-6 * (1.0 + pt.len())) != crate::boolean::classify::Where::Out;
+                feet.push((d, pt, n, plane, inside));
+            }
+        }
+    }
+    if feet.iter().any(|x| !x.3 && x.4) {
+        let pick = feet.iter().filter(|x| x.4).fold(None::<&(f64, Vec3, Vec3, bool, bool)>, |m, x| if m.map_or(true, |y| x.0 < y.0) { Some(x) } else { m });
+        if let Some(x) = pick {
+            return Some((x.1, x.2));
         }
     }
     best.map(|x| (x.1, x.2))
@@ -683,10 +714,11 @@ pub(super) fn section(st: &Station, sg: f64, r: f64, k: f64) -> Result<Sec, Blen
     if sin < 1e-3 {
         return Err(unsupported("blend arc degenerate (faces tangent or folded)"));
     }
+    let flat = FLAT.with(|c| c.get());
     let mut pts = [Vec3::ZERO; NT];
     for j in 0..NV {
         let v = j as f64 / (NV - 1) as f64;
-        pts[j] = st.c + (a * ((1.0 - v) * th).sin() + bb * (v * th).sin()) / sin;
+        pts[j] = if flat { st.a + (st.b - st.a) * v } else { st.c + (a * ((1.0 - v) * th).sin() + bb * (v * th).sin()) / sin };
     }
     pts[0] = st.a;
     pts[NV - 1] = st.b;
@@ -696,8 +728,7 @@ pub(super) fn section(st: &Station, sg: f64, r: f64, k: f64) -> Result<Sec, Blen
     pts[NV] = st.b - n2 * (sg * k);
     pts[NV + 1] = e2d - (n1 + n2) * (sg * k);
     pts[NV + 2] = st.a - n1 * (sg * k);
-    let d0 = (bb - a * cth) * (th / sin);
-    let d1 = (bb * cth - a) * (th / sin);
+    let (d0, d1) = if flat { (st.b - st.a, st.b - st.a) } else { ((bb - a * cth) * (th / sin), (bb * cth - a) * (th / sin)) };
     Ok(Sec { pts, d0, d1 })
 }
 
@@ -937,6 +968,24 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
             ));
         }
     }
+    // A convex chain whose end runs into a curved face with material ahead (the edge of a cap ends where a joined boss's
+    // cylinder or another extruded body rises from the cap) and that still failed when its tool was cut back to that face
+    // (`blend_chain_inner`'s retry with `trim_tool_face`: a cylinder or an extrusion of a planar profile, nothing else): the
+    // tool runs on into that body's material and its boolean does not close there, at every size (on an imported part the size
+    // search of a round ran for minutes). Said after one check at a smaller size, so the caller does not search sizes for it.
+    if let Err(e) = &whole {
+        if e.code == "blendFailed" {
+            // (checked once at a quarter of the size: an end that builds smaller is left to the size search as before)
+            let at_quarter = || fillet_freeform_chains(b, edges, 0.25 * r, feature, tol, false).is_err();
+            if let Some((p, name, kind)) = end_into_curved(b, edges).filter(|_| at_quarter()) {
+                let what = if FLAT.with(|c| c.get()) { "chamfer" } else { "round" };
+                return Err(failed_hint(
+                    &format!("the {what} ends at ({:.3}, {:.3}, {:.3}), {END_INTO_CURVED} {kind} face {name} of material joined to it; the {what}'s end could not be closed against that face (a free-form {what} is cut back at its end to a flat face, a cylinder or the side of an extrusion of a planar profile). This does not depend on the size", p.x, p.y, p.z),
+                    &format!("a smaller size will not help: {what} the edge before the body that face belongs to is joined, or leave this edge sharp"),
+                ));
+            }
+        }
+    }
     // Faces of a twisted extrude are screw surfaces. A failure there is not the generic "smaller radius" one (a ring of
     // end edges at a twist of 60 degrees and over leaves the last chains' tools open, issue 67).
     if let Err(e) = &whole {
@@ -949,6 +998,104 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
         }
     }
     whole
+}
+
+/// The words of the refusal of a free-form blend whose end runs into a curved face of joined material (see `end_into_curved`).
+pub const END_INTO_CURVED: &str = "where the edge runs into the";
+
+/// The end of a convex picked edge that runs into a curved face with material ahead: the end vertex, that face's id and its
+/// surface kind. A face there that is not one of the edge's two, not a plane, whose outward normal at the vertex points back
+/// along the edge (the edge, carried on past its end, enters that face's material). Ends of an edge that another picked edge
+/// continues are skipped (the chain runs on there).
+fn end_into_curved(b: &Body, edges: &[(String, String, Vec3)]) -> Option<(Vec3, String, &'static str)> {
+    let sel: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    for &e in &sel {
+        let fs = b.edge_faces(e);
+        if fs.len() != 2 {
+            continue;
+        }
+        let ed = b.edge(e);
+        let normal_at = |f: FaceId, p: Vec3| {
+            let (u, v) = b.face(f).surface.closest_param(p);
+            b.outward_normal(f, u, v).try_normalize()
+        };
+        // convex: the direction into the first face (across the edge, in that face) against the second face's outward normal
+        let tm = 0.5 * (ed.t0 + ed.t1);
+        let pm = ed.curve.eval(tm);
+        let Some(co) = b.edge_coedges(e).into_iter().find(|&c| b.coedge_face(c) == fs[0]) else { continue };
+        let d = ed.curve.tangent(tm).normalize();
+        let tdir = if b.coedge(co).rev { -d } else { d };
+        let (Some(n1), Some(n2)) = (normal_at(fs[0], pm), normal_at(fs[1], pm)) else { continue };
+        if n1.cross(tdir).dot(n2) >= 0.0 {
+            continue;
+        }
+        for (v, t, sgn) in [(ed.v0, ed.t0, -1.0), (ed.v1, ed.t1, 1.0)] {
+            if sel.iter().any(|&x| x != e && (b.edge(x).v0 == v || b.edge(x).v1 == v)) {
+                continue;
+            }
+            let p = b.vertex(v).p;
+            let t_out = ed.curve.tangent(t).normalize() * sgn;
+            for f in b.face_ids() {
+                if fs.contains(&f) || matches!(b.face(f).surface, Surface::Plane { .. }) {
+                    continue;
+                }
+                if !b.face_edges(f).iter().any(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v) {
+                    continue;
+                }
+                if normal_at(f, p).is_some_and(|n| n.dot(t_out) < -0.1) {
+                    return Some((p, b.face_id_str(f), b.face(f).surface.kind()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// An equal-distance chamfer of `d` along free-form edges whose two faces meet at the same angle all along every picked edge
+/// (the cap edge of an extruded free-form outline: the wall stands square to the cap). It is the rolling-ball build of
+/// [`fillet_freeform`] with the chord between the ball's contacts in place of its arc: a ball of radius `d tan(phi / 2)` (`phi`
+/// the angle between the faces inside the corner) touches each face `d` from the edge, measured across the edge on that face,
+/// so the chord is the chamfer exactly where the faces are a plane and a wall square to it. `None` when the edges do not keep
+/// one angle (the chamfer's legs would not be equal along the edge): the caller refuses as before.
+pub fn chamfer_freeform(b: &Body, edges: &[(String, String, Vec3)], d: f64, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
+    if !(d > 0.0) || !d.is_finite() {
+        return None;
+    }
+    let mut half_tan: Option<f64> = None;
+    for (fa, fb, at) in edges {
+        let e = find_edge(b, fa, fb, *at)?;
+        let fs = b.edge_faces(e);
+        if fs.len() != 2 || fs.iter().any(|&f| b.face(f).surface.is_procedural()) {
+            return None;
+        }
+        let ed = b.edge(e);
+        let (t0, t1) = (ed.t0, ed.t1);
+        const N: usize = 33;
+        for i in 0..N {
+            let p = ed.curve.eval(t0 + (t1 - t0) * (i as f64 / (N - 1) as f64));
+            let (Some((_, n1)), Some((_, n2))) = (foot(b, fs[0], p), foot(b, fs[1], p)) else { return None };
+            // the angle inside the corner is pi minus the angle between the outward normals
+            let between = n1.dot(n2).clamp(-1.0, 1.0).acos();
+            let phi = std::f64::consts::PI - between;
+            if !(phi > 1e-3 && phi < std::f64::consts::PI - 1e-3) {
+                return None;
+            }
+            let ht = (0.5 * phi).tan();
+            match half_tan {
+                None => half_tan = Some(ht),
+                Some(h0) if (h0 - ht).abs() <= 1e-6 * h0.max(1.0) => {}
+                Some(_) => {
+                    dbg("free-form chamfer: the faces do not meet at one angle along the edges");
+                    return None;
+                }
+            }
+        }
+    }
+    let r = d * half_tan?;
+    let old = FLAT.with(|c| c.replace(true));
+    let res = fillet_freeform(b, edges, r, feature, tol);
+    FLAT.with(|c| c.set(old));
+    Some(res)
 }
 
 /// True when the selected edges include a closed ring of 2 or more links, joined tangentially all round (no corner), every
@@ -1153,20 +1300,149 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
     // (a tool that runs into the point the torus meets the wall at, when the round is small), the end is cut flush with the
     // plane the torus rises from, as it was: it builds, the earlier round stops at the plane.
     let first = blend_chain_inner_with(b, links.clone(), r, feature, k, tol, closed, end_ext, force_spine, true);
-    match first {
+    let first = match first {
         Err(_) if TORUS_CLIP_USED.with(|c| c.replace(false)) => {
-            blend_chain_inner_with(b, links, r, feature, k, tol, closed, end_ext, force_spine, false)
+            blend_chain_inner_with(b, links.clone(), r, feature, k, tol, closed, end_ext, force_spine, false)
         }
         other => {
             TORUS_CLIP_USED.with(|c| c.set(false));
             other
         }
+    };
+    // A convex chain whose end runs into a curved face of joined material (a boss's cylinder, an extruded body rising from
+    // the cap): its tool ran on into that material and the boolean did not close. Built again with the tool cut back to that
+    // face (`trim_tool_face`). Only after the first build failed, so every chain that built before builds as it did.
+    match first {
+        Err(e) if !closed && chain_curved_ends(b, &links).iter().any(|x| x.is_some()) => {
+            let old = CURVED_TRIM.with(|c| c.replace(true));
+            let again = blend_chain_inner_with(b, links, r, feature, k, tol, closed, end_ext, force_spine, false);
+            CURVED_TRIM.with(|c| c.set(old));
+            match again {
+                Ok(x) => Ok(x),
+                Err(e2) => {
+                    dbg(&format!("curved end trim failed too: {} {}", e2.code, e2.detail.as_deref().unwrap_or("")));
+                    Err(e)
+                }
+            }
+        }
+        other => other,
     }
 }
 
+/// The face each end of a chain runs into when that end, carried on past the chain, enters the material of a curved face
+/// that `trim_tool_face` can cut the tool back to (a cylinder, or an extrusion of a closed planar profile); `None` for an end
+/// that does not, or for a chain that is not convex.
+fn chain_curved_ends(b: &Body, links: &[Link]) -> [Option<FaceId>; 2] {
+    let mut out = [None, None];
+    let (Some(first), Some(last)) = (links.first(), links.last()) else { return out };
+    // convex: the direction into f1 across the edge against f2's outward normal (as `concave_circle`)
+    let ed = b.edge(first.e);
+    let tm = 0.5 * (ed.t0 + ed.t1);
+    let pm = ed.curve.eval(tm);
+    let nrm = |f: FaceId, p: Vec3| {
+        let (u, v) = b.face(f).surface.closest_param(p);
+        b.outward_normal(f, u, v).try_normalize()
+    };
+    let Some(co) = b.edge_coedges(first.e).into_iter().find(|&c| b.coedge_face(c) == first.f1) else { return out };
+    let d = ed.curve.tangent(tm).normalize();
+    let tdir = if b.coedge(co).rev { -d } else { d };
+    let (Some(n1), Some(n2)) = (nrm(first.f1, pm), nrm(first.f2, pm)) else { return out };
+    if n1.cross(tdir).dot(n2) >= 0.0 {
+        return out;
+    }
+    for end in [0usize, 1] {
+        let l = if end == 0 { first } else { last };
+        let ed = b.edge(l.e);
+        // the vertex at this end of the chain and the direction out of the chain there
+        let at_start = (end == 0) == l.fwd;
+        let (v, t) = if at_start { (ed.v0, ed.t0) } else { (ed.v1, ed.t1) };
+        let tan = ed.curve.tangent(t).normalize();
+        let t_out = if at_start { -tan } else { tan };
+        let fs: Vec<FaceId> = b
+            .face_ids()
+            .filter(|&f| f != l.f1 && f != l.f2 && b.face_edges(f).iter().any(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v))
+            .collect();
+        // (a flat floor there is the plane trim's: left to it)
+        if fs.iter().any(|&f| matches!(b.face(f).surface, Surface::Plane { .. }) && b.planar_normal(f).dot(t_out) < -0.1) {
+            continue;
+        }
+        out[end] = curved_floor(b, v, &fs, t_out);
+    }
+    out
+}
+
+/// Among the faces `fs` at the chain end `v`, the curved one whose material lies ahead of the chain (its outward normal at `v`
+/// points back along `t_out`, the direction out of the chain), when `trim_tool_face` can cut a tool back to its surface.
+fn curved_floor(b: &Body, v: ck_topo::body::VertexId, fs: &[FaceId], t_out: Vec3) -> Option<FaceId> {
+    let p = b.vertex(v).p;
+    if super::diag::on() {
+        for &f in fs {
+            let (u, w) = b.face(f).surface.closest_param(p);
+            let n = b.outward_normal(f, u, w).normalize();
+            let why = match &b.face(f).surface {
+                Surface::Extrusion { profile, dir } => match profile.as_ref() {
+                    Curve::BSpline(bs) => {
+                        let (lo, hi) = bs.domain();
+                        format!("bspline closed gap {:.2e}, dir {:?}", bs.eval(lo).dist(bs.eval(hi)), dir)
+                    }
+                    c => c.kind().to_string(),
+                },
+                _ => String::new(),
+            };
+            dbg(&format!("curved end candidate {} {} n.t_out {:.3} trimmable {} {why}", b.face_id_str(f), b.face(f).surface.kind(), n.dot(t_out), trim_solid_kind(&b.face(f).surface)));
+        }
+    }
+    fs.iter()
+        .copied()
+        .filter(|&f| trim_solid_kind(&b.face(f).surface))
+        .filter_map(|f| {
+            let (u, w) = b.face(f).surface.closest_param(p);
+            let n = b.outward_normal(f, u, w).try_normalize()?;
+            let d = n.dot(t_out);
+            (d < -0.1).then_some((d, f))
+        })
+        .min_by(|a, c| a.0.total_cmp(&c.0))
+        .map(|x| x.1)
+}
+
+/// Can `trim_tool_face` build the solid of this surface's material: a cylinder, or an extrusion of a closed profile that lies in
+/// a plane square to the extrusion direction?
+fn trim_solid_kind(sf: &Surface) -> bool {
+    match sf {
+        Surface::Cylinder { .. } => true,
+        Surface::Extrusion { profile, dir } => planar_profile(profile, *dir).is_some(),
+        _ => false,
+    }
+}
+
+/// The profile of an extrusion as a planar 2D B-spline in the plane through its start square to `dir`, with that plane's
+/// frame and whether it closes; `None` when the profile is not a B-spline in such a plane.
+fn planar_profile(profile: &Curve, dir: Vec3) -> Option<(ck_core::linalg::Frame, BSplineCurve<Vec2>, bool)> {
+    let Curve::BSpline(bs) = profile else { return None };
+    let z = dir.try_normalize()?;
+    let o = bs.ctrl[0];
+    let (lo, hi) = bs.domain();
+    let closed = bs.eval(lo).dist(bs.eval(hi)) <= 1e-9 * (1.0 + o.len());
+    let scale = bs.ctrl.iter().fold(0.0f64, |m, p| m.max(p.dist(o))).max(1.0);
+    if bs.ctrl.iter().any(|p| (*p - o).dot(z).abs() > 1e-9 * scale) {
+        return None;
+    }
+    let axis = if z.x.abs() < 0.6 { Vec3::X } else { Vec3::Y };
+    let x = axis.cross(z).normalize();
+    let y = z.cross(x);
+    let ctrl: Vec<Vec2> = bs.ctrl.iter().map(|p| Vec2::new((*p - o).dot(x), (*p - o).dot(y))).collect();
+    Some((ck_core::linalg::Frame { o, x, y, z }, BSplineCurve { degree: bs.degree, knots: bs.knots.clone(), ctrl, weights: bs.weights.clone() }, closed))
+}
+
 thread_local! {
+    /// The section is the chord between the contacts, not the ball's arc: an equal-distance chamfer built on the rolling-ball
+    /// contacts (`chamfer_freeform`).
+    static FLAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last chain built cut a tool by an earlier round's torus.
     static TORUS_CLIP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A convex chain end that runs into a curved face of joined material has its tool cut back to that face
+    /// (`trim_tool_face`); set for the second build of a chain whose first build failed.
+    static CURVED_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1409,6 +1685,9 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     let mut trims: Vec<(Vec3, Vec3)> = vec![];
     // the surface of an earlier round (a quarter tube on a plane) that cuts the finished tool: (centre on the axis, up, major, minor)
     let mut torus_clips: Vec<(Vec3, Vec3, f64, f64, FaceName)> = vec![];
+    // curved faces of joined material that cut the finished tool (`trim_tool_face`)
+    // (with the chain end and how far from it the tool runs into that material)
+    let mut curved_trims: Vec<(FaceId, Vec3, f64)> = vec![];
     let mut pre = 0usize;
     // ends whose cap lies in the end face's plane
     let mut plane_caps = [false; 2];
@@ -1427,10 +1706,27 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
             let last = nodes.len() - 1;
             let nd = nodes[if end == 0 { 0 } else { last }].clone();
             let t_out = if end == 0 { -nd.st.t } else { nd.st.t };
+            if let Some(cut) = flush_section_end(b.vertex(end_info(end).0).p) {
+                if let Some((o, n)) = cut {
+                    let out = extend_short_beyond(&ctx, &nd, t_out, o, n, r, sg, kk)?;
+                    for (sc, p) in out {
+                        if end == 0 {
+                            secs.insert(0, sc);
+                            ps.insert(0, p);
+                            pre += 1;
+                        } else {
+                            secs.push(sc);
+                            ps.push(p);
+                        }
+                    }
+                    trims.push((o, n));
+                }
+                continue;
+            }
             // A neighbouring plane whose material lies behind the chain end (the edge runs down into a floor, a concave
             // corner): a prism past the end would cut into that material. The tool then continues along the faces past
             // the plane and is trimmed to it, its cap flush with the plane.
-            let (_, fs) = end_info(end);
+            let (ev, fs) = end_info(end);
             let floor = fs
                 .iter()
                 .filter_map(|&f| match &b.face(f).surface {
@@ -1453,6 +1749,28 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
                     }
                 }
                 trims.push((o, n));
+            } else if let Some(cf) = CURVED_TRIM.with(|c| c.get()).then(|| curved_floor(b, ev, &fs, t_out)).flatten() {
+                // a curved face of joined material ahead (see `trim_tool_face`): the tool runs on until its section lies in
+                // that material, and is cut back to the face's surface
+                let inside = |p: Vec3| foot(b, cf, p).is_some_and(|(q, n)| (p - q).dot(n) < -1e-3);
+                let out = extend_beyond_until(&ctx, &nd, t_out, r, sg, kk, &|sc: &Sec| sc.pts.iter().all(|p| inside(*p)))?;
+                let vp = b.vertex(ev).p;
+                let reach = out.iter().flat_map(|(sc, _)| sc.pts.iter()).chain(secs[idx].pts.iter()).map(|p| p.dist(vp)).fold(0.0f64, f64::max);
+                for (sc, p) in out {
+                    if end == 0 {
+                        secs.insert(0, sc);
+                        ps.insert(0, p);
+                        pre += 1;
+                    } else {
+                        secs.push(sc);
+                        ps.push(p);
+                    }
+                }
+                // (one solid serves both ends on one cylinder or closed extrusion: it is the whole of that material)
+                let global = !matches!(&b.face(cf).surface, Surface::Extrusion { profile, dir } if planar_profile(profile, *dir).is_some_and(|x| !x.2));
+                if !(global && curved_trims.iter().any(|x| x.0 == cf)) {
+                    curved_trims.push((cf, vp, reach));
+                }
             } else {
                 let d = t_out * m;
                 // a chain end on a twisted face: the ball is carried on along the faces (a straight shift of the
@@ -1475,6 +1793,25 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     } else {
         for end in [0usize, 1] {
             let (ev, fs) = end_info(end);
+            if let Some(cut) = flush_section_end(b.vertex(ev).p) {
+                if let Some((o, n)) = cut {
+                    let nd = nodes[if end == 0 { 0 } else { nodes.len() - 1 }].clone();
+                    let t_out = if end == 0 { -nd.st.t } else { nd.st.t };
+                    let out = extend_short_beyond(&ctx, &nd, t_out, o, n, r, sg, kk)?;
+                    for (sc, p) in out {
+                        if end == 0 {
+                            secs.insert(0, sc);
+                            ps.insert(0, p);
+                            pre += 1;
+                        } else {
+                            secs.push(sc);
+                            ps.push(p);
+                        }
+                    }
+                    trims.push((o, n));
+                }
+                continue;
+            }
             let plane = fs.iter().find_map(|&f| match &b.face(f).surface {
                 Surface::Plane { frame } => Some((frame.o, b.planar_normal(f))),
                 _ => None,
@@ -1633,6 +1970,14 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     for (c, up, major, minor, name) in &torus_clips {
         tool = trim_tool_torus(&tool, *c, *up, *major, *minor, name, &FaceName::blend(feature, k))?;
     }
+    for &(cf, at, reach) in &curved_trims {
+        let before = ck_topo::mass::mass_props(&tool).volume;
+        tool = trim_tool_face(&tool, b, cf, at, reach, &FaceName::blend(feature, k))?;
+        if super::diag::on() {
+            let names: Vec<String> = tool.face_ids().map(|f| tool.face_id_str(f)).collect();
+            dbg(&format!("tool cut back to {}: volume {before:.4} -> {:.4}, faces {names:?}", b.face_id_str(cf), ck_topo::mass::mass_props(&tool).volume));
+        }
+    }
     if std::env::var("CK_FF_STOP").as_deref() == Ok("3") {
         return Err(failed("stopped after tool"));
     }
@@ -1670,6 +2015,11 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
         if blend_fs.contains(&g) && (f1set.contains(&f) || f2set.contains(&f)) {
             return Some(vec![]);
         }
+        // (the tool's face on a curved face it was cut back to lies on that face's own surface: no curves between the two,
+        // the other faces of the tool bound it there)
+        if !curved_trims.is_empty() && !matches!(b.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. }) && tool.face(g).surface == b.face(f).surface {
+            return Some(vec![]);
+        }
         if let Some(i) = leg_as.iter().position(|&x| x == g) {
             if f1set.contains(&f) {
                 return Some(vec![curves_a[i.min(curves_a.len() - 1)].clone()]);
@@ -1687,7 +2037,11 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     let apply = if closed && ctx.links.len() >= 2 { apply_tool_hooked_ring } else { apply_tool_hooked };
     // (an earlier round's torus the tool was cut by: its fragments on both sides of the tool's end merge into one face)
     let old_merge = crate::boolean::assemble::MERGE_TORI.with(|c| c.replace(!torus_clips.is_empty()));
+    // (a tool cut back to a curved face of the body has a face on that face's surface: the pieces of the body's face on both
+    // sides of the tool's edges are one face again)
+    let old_same = crate::boolean::assemble::MERGE_SAME.with(|c| c.replace(!curved_trims.is_empty()));
     let applied = apply(b, &tool, op, &blend_name, hint, tol.max(FF_TOL), Some(&hook));
+    crate::boolean::assemble::MERGE_SAME.with(|c| c.set(old_same));
     crate::boolean::assemble::MERGE_TORI.with(|c| c.set(old_merge));
     let (mut out, _) = applied?;
     // the imprint welded at FF_TOL: put the vertices back on their faces and
@@ -1741,7 +2095,27 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
 /// behind it (the material side of a face with outward normal `n`), +1.0 in front of it.
 #[allow(clippy::too_many_arguments)]
 fn extend_beyond(ctx: &Ctx, nd: &Node, t_out: Vec3, o: Vec3, n: Vec3, beyond: f64, r: f64, sg: f64, kk: f64) -> Result<Vec<(Sec, Vec3)>, BlendError> {
-    let mut mult = 2.0;
+    extend_beyond_until(ctx, nd, t_out, r, sg, kk, &|sc: &Sec| sc.pts.iter().all(|p| beyond * (*p - o).dot(n) > 1e-3))
+}
+
+/// [`extend_beyond`] for a plane `(o, n)` (`n` towards the chain) that crosses the end section at a slant of a few thousandths
+/// (the spring-line plane of [`FLUSH_SECTION_ENDS`]): the run-on starts at a fiftieth of the radius, not twice it, so the
+/// stations stay near the end, where the faces still carry the ball.
+#[allow(clippy::too_many_arguments)]
+fn extend_short_beyond(ctx: &Ctx, nd: &Node, t_out: Vec3, o: Vec3, n: Vec3, r: f64, sg: f64, kk: f64) -> Result<Vec<(Sec, Vec3)>, BlendError> {
+    extend_beyond_from(ctx, nd, t_out, r, sg, kk, &|sc: &Sec| sc.pts.iter().all(|p| (*p - o).dot(n) < -1e-3), 0.02)
+}
+
+/// [`extend_beyond`] until the last section passes `clear`.
+#[allow(clippy::too_many_arguments)]
+fn extend_beyond_until(ctx: &Ctx, nd: &Node, t_out: Vec3, r: f64, sg: f64, kk: f64, clear: &dyn Fn(&Sec) -> bool) -> Result<Vec<(Sec, Vec3)>, BlendError> {
+    extend_beyond_from(ctx, nd, t_out, r, sg, kk, clear, 2.0)
+}
+
+/// [`extend_beyond_until`] with the first run-on `mult0 * r` (doubled up to `32 r`).
+#[allow(clippy::too_many_arguments)]
+fn extend_beyond_from(ctx: &Ctx, nd: &Node, t_out: Vec3, r: f64, sg: f64, kk: f64, clear: &dyn Fn(&Sec) -> bool, mult0: f64) -> Result<Vec<(Sec, Vec3)>, BlendError> {
+    let mut mult = mult0;
     while mult <= 32.0 {
         let mut out: Vec<(Sec, Vec3)> = vec![];
         let mut prev_c = nd.st.c;
@@ -1764,7 +2138,7 @@ fn extend_beyond(ctx: &Ctx, nd: &Node, t_out: Vec3, o: Vec3, n: Vec3, beyond: f6
                 }
             }
         }
-        if ok && out.last().is_some_and(|(sc, _)| sc.pts.iter().all(|p| beyond * (*p - o).dot(n) > 1e-3)) {
+        if ok && out.last().is_some_and(|(sc, _)| clear(sc)) {
             return Ok(out);
         }
         mult *= 2.0;
@@ -1806,6 +2180,294 @@ fn trim_tool_torus(tool: &Body, c: Vec3, up: Vec3, major: f64, minor: f64, torus
         }
     }
     Ok(out)
+}
+
+/// `tool` cut back to the curved face `f` of `b` that a convex chain end runs into (the cylinder of a boss joined over the end
+/// of a cap edge, or the side of an extruded body rising from the cap): the material of that face, a solid whose boundary is
+/// the face's surface (a cylinder long enough to pass through the tool, or the extrusion of the face's closed profile), is
+/// taken off the tool (or the tool is kept inside it, when the material lies outside the surface: a hole). The new face on the
+/// surface takes the name of `f`; the curves where the surface meets the tool's strips are handed to the imprint directly.
+///
+/// An extrusion whose profile is open (a side of the body split by earlier booleans) gives a local solid instead: the profile
+/// within `2 reach + r`-ish of the chain end `at` (`reach`: how far from `at` the tool's end sections lie), closed by straight
+/// lines run that far into the material.
+fn trim_tool_face(tool: &Body, b: &Body, f: FaceId, at: Vec3, reach: f64, blend: &FaceName) -> Result<Body, BlendError> {
+    use ck_core::linalg::Frame;
+    use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    let sf = b.face(f).surface.clone();
+    let (lo, hi) = tool.bbox();
+    let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z })).collect();
+    let span = |o: Vec3, z: Vec3| {
+        let hs: Vec<f64> = corners.iter().map(|c| (*c - o).dot(z)).collect();
+        let pad = 1.0 + 0.1 * (hi - lo).len();
+        (hs.iter().cloned().fold(f64::INFINITY, f64::min) - pad, hs.iter().cloned().fold(f64::NEG_INFINITY, f64::max) + pad)
+    };
+    // a point of the face and its outward normal: which side of the surface the material is on
+    let p0 = b.face_edges(f).first().map(|&e| b.edge_mid(e)).ok_or_else(|| failed("trim face has no edges"))?;
+    let (q0, n0) = foot(b, f, p0).ok_or_else(|| failed("trim face normal"))?;
+    let (solid, material_inside) = match &sf {
+        Surface::Cylinder { frame, r } => {
+            let z = frame.z.normalize();
+            let (h0, h1) = span(frame.o, z);
+            let x = (frame.x - z * frame.x.dot(z)).normalize();
+            let y = z.cross(x);
+            let lp = ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::new(0.0, 0.0), *r)]);
+            let prof = Profile::new(Frame { o: frame.o + z * h0, x, y, z }, vec![ProfileRegion { outer: lp, holes: vec![] }]);
+            let solid = extrude("Ft", &prof, ExtrudeOpts { s0: 0.0, s1: h1 - h0, dir: None, draft: 0.0 }).map_err(|e| failed(&format!("trim cylinder: {e}")))?;
+            let radial = q0 - frame.o - z * (q0 - frame.o).dot(z);
+            (solid, n0.dot(radial) > 0.0)
+        }
+        Surface::Extrusion { profile, dir } => {
+            let (fr, c2, closed) = planar_profile(profile, *dir).ok_or_else(|| unsupported("trim face: an extrusion of a non-planar profile"))?;
+            let (h0, h1) = span(fr.o, fr.z);
+            if !closed {
+                let (mut solid, w) = open_profile_solid(&fr, &c2, h0, h1, n0, at, reach)?;
+                adopt_surface(&mut solid, &sf, h0);
+                // (the surface's crossings of the strips that the local solid's face carries: those near the end)
+                let keep = |q: Vec3| {
+                    let d = q - at;
+                    (d - fr.z * d.dot(fr.z)).len() <= w
+                };
+                return finish_trim(tool, b, f, &sf, solid, true, &keep, blend);
+            }
+            let (t0, t1) = c2.domain();
+            // (the material is inside the closed profile when a point just behind the face is: crossings of a ray in 2D)
+            let probe = q0 - n0 * 1e-3 - fr.o;
+            let (px, py) = (probe.dot(fr.x), probe.dot(fr.y));
+            let ns = 2000;
+            let poly: Vec<Vec2> = (0..ns).map(|i| c2.eval(t0 + (t1 - t0) * i as f64 / ns as f64)).collect();
+            let mut inside = false;
+            for i in 0..ns {
+                let (a, c) = (poly[i], poly[(i + 1) % ns]);
+                if (a.y > py) != (c.y > py) && px < a.x + (py - a.y) * (c.x - a.x) / (c.y - a.y) {
+                    inside = !inside;
+                }
+            }
+            let lp = ProfileLoop::new(vec![ProfileSeg { tag: "e1".into(), curve: Curve2::BSpline(c2), t0, t1, rev: false }]);
+            let lp = if lp.signed_area() < 0.0 { lp.reversed() } else { lp };
+            let prof = Profile::new(Frame { o: fr.o + fr.z * h0, ..fr }, vec![ProfileRegion { outer: lp, holes: vec![] }]);
+            let mut solid = extrude("Ft", &prof, ExtrudeOpts { s0: 0.0, s1: h1 - h0, dir: None, draft: 0.0 }).map_err(|e| failed(&format!("trim extrusion: {e}")))?;
+            adopt_surface(&mut solid, &sf, h0);
+            (solid, inside)
+        }
+        _ => return Err(unsupported("trim face: not a cylinder or an extrusion")),
+    };
+    finish_trim(tool, b, f, &sf, solid, material_inside, &|_| true, blend)
+}
+
+/// The tool less the material `solid` of the face `f` (or kept inside it when the material is outside), the new faces
+/// named as `f`, the strips' cut curves hooked.
+#[allow(clippy::too_many_arguments)]
+fn finish_trim(tool: &Body, b: &Body, f: FaceId, sf: &Surface, solid: Body, material_inside: bool, keep: &dyn Fn(Vec3) -> bool, blend: &FaceName) -> Result<Body, BlendError> {
+    let side: Vec<FaceId> = solid.face_ids().filter(|&g| solid.face(g).surface == *sf || !matches!(solid.face(g).surface, Surface::Plane { .. })).collect();
+    // the signed distance to the surface (its own normal: consistent all over it)
+    let g = |p: Vec3| {
+        let (u, v, q) = sf.closest_point(p);
+        (p - q).dot(sf.normal(u, v))
+    };
+    let hook = |tf: FaceId, sg: FaceId| -> Option<Vec<Curve>> {
+        if !side.contains(&sg) {
+            return None;
+        }
+        let Surface::BSpline(bs) = &tool.face(tf).surface else { return None };
+        strip_cut(bs, &g, keep)
+    };
+    let op = if material_inside { Op::Cut } else { Op::Intersect };
+    let (mut out, _) = apply_tool_hooked(tool, &solid, op, blend, vec![], FF_TOL, Some(&hook))?;
+    for h in out.face_ids().collect::<Vec<_>>() {
+        if out.face(h).name.feature == "Ft" {
+            out.faces[h.idx()].name = b.face(f).name.clone();
+        }
+    }
+    Ok(out)
+}
+
+/// The faces of `solid` on an extrusion surface that is `sf` up to rounding and a shift `h` along it (the same profile curve and
+/// unit direction, the profile moved `h` along the direction: the solid was swept from there) take `sf` itself, their pcurves
+/// moved by `h` in v: the boolean then sees the tool's face and the body's on one surface, not two a few 1e-13 apart that it
+/// would intersect along every ruling.
+fn adopt_surface(solid: &mut Body, sf: &Surface, h: f64) {
+    let Surface::Extrusion { profile: p0, dir: d0 } = sf else { return };
+    let Curve::BSpline(b0) = p0.as_ref() else { return };
+    if (d0.len() - 1.0).abs() > 1e-12 {
+        return;
+    }
+    let shift = *d0 * h;
+    let scale = b0.ctrl.iter().fold(1.0f64, |m, p| m.max(p.len()));
+    for f in solid.face_ids().collect::<Vec<_>>() {
+        let same = match &solid.face(f).surface {
+            Surface::Extrusion { profile, dir } => match profile.as_ref() {
+                Curve::BSpline(b1) => {
+                    b1.degree == b0.degree
+                        && b1.knots == b0.knots
+                        && b1.weights == b0.weights
+                        && b1.ctrl.len() == b0.ctrl.len()
+                        && b1.ctrl.iter().zip(&b0.ctrl).all(|(a, c)| a.dist(*c + shift) <= 1e-10 * scale)
+                        && (*dir - *d0).len() <= 1e-12 * (1.0 + d0.len())
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        dbg(&format!("trim solid face {}: same surface as the body's {same}", solid.face_id_str(f)));
+        if same {
+            solid.faces[f.idx()].surface = sf.clone();
+            let dv = Vec2::new(0.0, h);
+            for e in solid.face_edges(f) {
+                for c in solid.edge_coedges(e) {
+                    if solid.coedge_face(c) != f {
+                        continue;
+                    }
+                    if let Some(pc) = solid.coedge(c).pcurve.clone() {
+                        solid.coedge_mut(c).pcurve = Some(match pc {
+                            Curve2::Line { o, d } => Curve2::Line { o: o + dv, d },
+                            Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: c + dv, x, r, ccw },
+                            Curve2::Ellipse { c, x, a, b, ccw } => Curve2::Ellipse { c: c + dv, x, a, b, ccw },
+                            Curve2::BSpline(mut bs) => {
+                                for p in bs.ctrl.iter_mut() {
+                                    *p = *p + dv;
+                                }
+                                Curve2::BSpline(bs)
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The material behind an open extruded profile near a chain end `at`: the profile's run within `w` of `at` (in the profile's
+/// plane), closed by lines that go `w` into the material (the side `n_out`, the face's outward normal at the end, points away
+/// from), swept along the extrusion over `[h0, h1]`. Returns the solid and `w`.
+#[allow(clippy::too_many_arguments)]
+fn open_profile_solid(fr: &ck_core::linalg::Frame, c2: &BSplineCurve<Vec2>, h0: f64, h1: f64, n_out: Vec3, at: Vec3, reach: f64) -> Result<(Body, f64), BlendError> {
+    use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    let to2 = |p: Vec3| {
+        let d = p - fr.o;
+        Vec2::new(d.dot(fr.x), d.dot(fr.y))
+    };
+    let a2 = to2(at);
+    let m2 = {
+        let n = Vec2::new(n_out.dot(fr.x), n_out.dot(fr.y));
+        if n.len() < 1e-6 {
+            return Err(unsupported("trim face: its normal runs along the extrusion"));
+        }
+        -n * (1.0 / n.len())
+    };
+    let w = 2.0 * reach + 1.0;
+    let (t0, t1) = c2.domain();
+    let ns = 4000;
+    let ts: Vec<f64> = (0..=ns).map(|i| t0 + (t1 - t0) * i as f64 / ns as f64).collect();
+    let i0 = (0..=ns).min_by(|&i, &j| c2.eval(ts[i]).dist(a2).total_cmp(&c2.eval(ts[j]).dist(a2))).unwrap_or(0);
+    // (refined between the samples either side)
+    let (mut lo, mut hi) = (ts[i0.saturating_sub(1)], ts[(i0 + 1).min(ns)]);
+    for _ in 0..100 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if c2.eval(m1).dist(a2) < c2.eval(m2).dist(a2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    if c2.eval(0.5 * (lo + hi)).dist(a2) > 1e-4 * (1.0 + reach) {
+        return Err(failed("trim face: the chain end is not on the profile"));
+    }
+    let mut ia = i0;
+    while ia > 0 && c2.eval(ts[ia - 1]).dist(a2) <= w {
+        ia -= 1;
+    }
+    let mut ib = i0;
+    while ib < ns && c2.eval(ts[ib + 1]).dist(a2) <= w {
+        ib += 1;
+    }
+    let (ua, ub) = (ts[ia], ts[ib]);
+    if ub - ua < 1e-9 {
+        return Err(failed("trim face: no run of the profile near the end"));
+    }
+    // the material side of the profile at a parameter: the left or right normal, whichever the end's material side is
+    let left = |t: f64| {
+        let d = c2.tangent(t);
+        let d = d * (1.0 / d.len().max(1e-300));
+        Vec2::new(-d.y, d.x)
+    };
+    let sgn = if left(ts[i0]).dot(m2) >= 0.0 { 1.0 } else { -1.0 };
+    let (pa, pb) = (c2.eval(ua), c2.eval(ub));
+    let (qa, qb) = (pa + left(ua) * (sgn * w), pb + left(ub) * (sgn * w));
+    let segs = vec![
+        ProfileSeg { tag: "e1".into(), curve: Curve2::BSpline(c2.clone()), t0: ua, t1: ub, rev: false },
+        ProfileSeg::line("e2", pb, qb),
+        ProfileSeg::line("e3", qb, qa),
+        ProfileSeg::line("e4", qa, pa),
+    ];
+    let lp = ProfileLoop::new(segs);
+    let lp = if lp.signed_area() < 0.0 { lp.reversed() } else { lp };
+    let prof = Profile::new(ck_core::linalg::Frame { o: fr.o + fr.z * h0, ..*fr }, vec![ProfileRegion { outer: lp, holes: vec![] }]);
+    let solid = extrude("Ft", &prof, ExtrudeOpts { s0: 0.0, s1: h1 - h0, dir: None, draft: 0.0 }).map_err(|e| failed(&format!("trim extrusion: {e}")))?;
+    Ok((solid, w))
+}
+
+/// The curve where a tool strip crosses the zero set of `g` (one crossing on each iso-v line, found along u), or `None` when
+/// some iso-v line does not cross it.
+fn strip_cut(bs: &BSplineSurface, g: &dyn Fn(Vec3) -> f64, keep: &dyn Fn(Vec3) -> bool) -> Option<Vec<Curve>> {
+    let ((u0, u1), (v0, v1)) = bs.domain();
+    let nvs = 24;
+    let mut rows: Vec<Vec<Vec3>> = vec![];
+    for j in 0..=nvs {
+        let v = v0 + (v1 - v0) * j as f64 / nvs as f64;
+        let gu = |u: f64| g(bs.eval(u, v));
+        let nus = 384;
+        let mut found: Vec<Vec3> = vec![];
+        let mut prev = (u0, gu(u0));
+        for i in 1..=nus {
+            let u = u0 + (u1 - u0) * i as f64 / nus as f64;
+            let x = gu(u);
+            if prev.1 == 0.0 || prev.1 * x < 0.0 {
+                let (mut a, mut c) = (prev.0, u);
+                let mut ga = prev.1;
+                for _ in 0..80 {
+                    let m = 0.5 * (a + c);
+                    let gm = gu(m);
+                    if ga * gm <= 0.0 {
+                        c = m;
+                    } else {
+                        a = m;
+                        ga = gm;
+                    }
+                }
+                let q = bs.eval(0.5 * (a + c), v);
+                if keep(q) {
+                    found.push(q);
+                }
+            }
+            prev = (u, x);
+        }
+        if rows.first().is_some_and(|r0| r0.len() != found.len()) {
+            return None;
+        }
+        rows.push(found);
+    }
+    let k = rows.first().map_or(0, |r| r.len());
+    if k == 0 {
+        return None;
+    }
+    (0..k).map(|i| fit_through(&rows.iter().map(|r| r[i]).collect::<Vec<_>>())).collect()
+}
+
+/// A cubic through `pts` (chord-length parameters on [0, 1]).
+fn fit_through(pts: &[Vec3]) -> Option<Curve> {
+    let mut t = vec![0.0; pts.len()];
+    for i in 1..pts.len() {
+        t[i] = t[i - 1] + pts[i].dist(pts[i - 1]).max(1e-9);
+    }
+    let tot = t[pts.len() - 1];
+    for x in &mut t {
+        *x /= tot;
+    }
+    let last = t.len() - 1;
+    t[last] = 1.0;
+    let ku = averaged_knots(&t, 3);
+    interpolate_with(pts, 3, &t, ku).ok().map(Curve::BSpline)
 }
 
 /// `tool` cut back to the side of the plane `(o, n)` that `n` points to (the air side of a face with outward normal

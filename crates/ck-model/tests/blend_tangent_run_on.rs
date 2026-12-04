@@ -51,6 +51,10 @@ fn loc(m: &M, p: [f64; 3]) -> Loc {
 
 const PART: &str = include_str!("fixtures/tangent_run_on/plate-rolled-wall-fillet.ckpart");
 const SLANTED: &str = include_str!("fixtures/tangent_run_on/plate-slanted-side-rolled-wall-fillet.ckpart");
+/// The same plate with its side moved back to y = -2.5 for x < 0, so that a 2.5 mm notch face (x = 0, y -2.5..0) runs on
+/// coplanar into the wall's end face: the picked edge is x = 0, y = -2.5, and the plate's top and bottom roll into the wall's
+/// cylinders along joints 2.5 mm from the edge's ends, inside the round's section.
+const SET_BACK: &str = include_str!("fixtures/tangent_run_on/plate-set-back-rolled-wall-fillet.ckpart");
 const T: f64 = 3.0;
 const RI: f64 = 10.0;
 
@@ -85,8 +89,9 @@ fn tri_span(q: [(f64, f64); 3], y: f64) -> Option<(f64, f64)> {
 
 /// Added volume of a round of radius r in the corner at (0, 0) between the plate's side, leaving the corner along `da`
 /// (unit, x < 0), and the wall's end (x = 0, along +y): its section (the triangle corner-contact-contact less the ball's
-/// disc), integrated over y with the sheet's height there. An independent numeric integral.
-fn expected(r: f64, da: (f64, f64)) -> f64 {
+/// disc), integrated over y with the sheet's height there. An independent numeric integral. `y0`: the corner's y (the
+/// joint stays at y = 0).
+fn expected(r: f64, da: (f64, f64), y0c: f64) -> f64 {
     let db = (0.0, 1.0);
     let th = (da.0 * db.0 + da.1 * db.1).acos();
     let d = r / (0.5 * th).tan();
@@ -109,17 +114,21 @@ fn expected(r: f64, da: (f64, f64)) -> f64 {
             } else {
                 0.0
             };
-            ((b - a) - inside) * height(y)
+            ((b - a) - inside) * height(y + y0c)
         })
         .sum::<f64>()
         * h
 }
 
 fn check(src: &str, r: f64, da: (f64, f64)) {
+    check_at(src, r, da, 0.0)
+}
+
+fn check_at(src: &str, r: f64, da: (f64, f64), y0c: f64) {
     let a = run(&with_radius(src, r), true).unwrap_or_else(|e| panic!("base failed: {e:?}"));
     let b = run(&with_radius(src, r), false).unwrap_or_else(|e| panic!("fillet r={r} failed: {e:?}"));
     let got = b.vol - a.vol;
-    let exp = expected(r, da);
+    let exp = expected(r, da, y0c);
     eprintln!("r={r}: added {got:.6}, expected {exp:.6}");
     assert!((got - exp).abs() < 1e-4 * exp, "r={r}: added {got}, expected {exp}");
     // over the wall, beside its end face: round material up to the inner cylinder (a straight filler stops at z = 3) and down
@@ -155,5 +164,14 @@ fn concave_round_on_a_slanted_side_follows_the_rolled_wall() {
     let l = 30f64.hypot(10.0);
     for r in [3.0, 6.0] {
         check(SLANTED, r, (-30.0 / l, -10.0 / l));
+    }
+}
+
+#[test]
+fn concave_round_follows_the_rolled_wall_past_a_set_back_joint() {
+    // a straight filler (the plate's 3 mm) adds 16.095138 at r 5; the round that runs on over the wall past the joint adds
+    // 16.099005
+    for r in [5.0, 8.0] {
+        check_at(SET_BACK, r, SQUARE, -2.5);
     }
 }

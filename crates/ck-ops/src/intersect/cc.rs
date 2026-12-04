@@ -358,8 +358,8 @@ pub fn general(c1: &Curve, r1: (f64, f64), c2: &Curve, r2: (f64, f64), tol: f64)
         r.hits.retain(|h| h.t1 >= r1.0 && h.t1 <= r1.1 && h.t2 >= r2.0 && h.t2 <= r2.1);
         return r;
     }
-    let n1 = samples_for(c1);
-    let n2 = samples_for(c2);
+    let n1 = samples_for(c1, c2);
+    let n2 = samples_for(c2, c1);
     let (s1, s2) = (sampled(c1, r1, n1), sampled(c2, r2, n2));
     let (p1, sag1_c) = (&s1.pts, s1.sag);
     let (p2, sag2_c) = (&s2.pts, s2.sag);
@@ -643,10 +643,21 @@ fn range_box(c: &Curve, r: (f64, f64)) -> Option<(Vec3, Vec3)> {
     Some((lo, hi))
 }
 
-fn samples_for(c: &Curve) -> usize {
+/// Control points past which a spline is sampled per knot span (see [`samples_for`]).
+pub(crate) const LONG_SPLINE: usize = 1000;
+
+/// Samples of `c` for the crossing scan against `other`.
+fn samples_for(c: &Curve, other: &Curve) -> usize {
     match c {
         Curve::Line { .. } => 1,
         Curve::Circle { .. } | Curve::Ellipse { .. } => 64,
+        // (at least 4 per knot span of a spline of over LONG_SPLINE control points against a line or conic: a narrow
+        // dip of a profile of thousands of spans lies between 512 even samples, and a circle crossing it there was
+        // missed. Against another spline the scan keeps 512: a fitted blend curve of over a thousand control points
+        // met by other splines took several times longer per fillet (minutes on a cone pocket's rim). Shorter splines,
+        // fitted blend and offset curves of a few hundred, keep 512 too: finer scans of those changed which
+        // near-tangent roots were found, and rounds and shells that built stopped building)
+        Curve::BSpline(b) if b.ctrl.len() > LONG_SPLINE && !matches!(other, Curve::BSpline(_)) => (b.ctrl.len() * 4).min(16384),
         Curve::BSpline(b) => (b.ctrl.len() * 8).clamp(16, 512),
         _ => 64,
     }

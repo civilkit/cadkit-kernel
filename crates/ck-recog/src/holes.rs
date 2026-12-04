@@ -61,8 +61,12 @@ fn axis_of(k: &Kind) -> Option<(Vec3, Vec3)> {
 
 fn s_range(m: &Model, f: FaceId, o: Vec3, a: Vec3) -> (f64, f64) {
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    // (along the edges, not only at their ends: a bore that runs out through a face at a slant, a drafted wall, ends on a
+    // closed edge whose one vertex may sit anywhere on it; the far end of the exit is where the bore stops)
     for e in m.b.face_edges(f) {
-        for p in [m.p0(e), m.p1(e)] {
+        let ed = m.b.edge(e);
+        for k in 0..=32 {
+            let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 32.0);
             let s = (p - o).dot(a);
             lo = lo.min(s);
             hi = hi.max(s);

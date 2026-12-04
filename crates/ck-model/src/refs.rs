@@ -26,6 +26,26 @@ pub fn find_face(body: &Body, id: &str) -> Option<FaceId> {
     body.find_face(id)
 }
 
+/// The faces a selection by the face name `id` (and the point `at`, when given) stands for. The live face of that name;
+/// else, for a name no face has any more because a later feature cut the face in pieces (a `split` or a cut leaves
+/// `F2.S.e1~1`, `F2.S.e1~2` where `F2.S.e1` was), its pieces: with `at`, the pieces `at` lies on (within 1e-4 mm), without
+/// it every piece. A piece name (`F2.S.e1~2`) that is gone finds the other pieces of its face the same way. Empty: nothing
+/// of that name is left (or `at` lies on none of its pieces).
+pub fn face_pieces(body: &Body, id: &str, at: Option<Vec3>) -> Vec<FaceId> {
+    if let Some(f) = body.find_face(id) {
+        return vec![f];
+    }
+    let base = id.split('~').next().unwrap_or(id);
+    let fam: Vec<FaceId> = body.face_ids().filter(|&f| crate::features::extrude::strip_region(&body.face(f).name) == base).collect();
+    match at {
+        None => fam,
+        Some(p) => fam
+            .into_iter()
+            .filter(|&f| body.face(f).surface.distance(p) <= 1e-4 && ck_ops::boolean::classify::point_in_face(body, f, p, 1e-5) != ck_ops::boolean::classify::Where::Out)
+            .collect(),
+    }
+}
+
 /// Frame of the planar face `id` (see module docs).
 pub fn face_frame(body: &Body, id: &str) -> Option<Frame> {
     let f = find_face(body, id)?;

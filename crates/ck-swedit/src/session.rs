@@ -78,7 +78,28 @@ impl FeatureExec for Exec {
                 }
                 self.brep.combine(&b, ck_model::features::extrude::Combine::Separate, false)
             }
-            _ => self.brep.exec(s, f),
+            _ => {
+                // (`SW_EXEC_LOG`: every feature the reads run, with its time: where a read's regenerations go)
+                if std::env::var_os("SW_EXEC_LOG").is_some() {
+                    // (with content keys of the feature and of the body it ran on: which runs repeat the very same work)
+                    let fk = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        ck_json::to_string(&f.raw).hash(&mut h);
+                        h.finish()
+                    };
+                    let bk = self.brep.body.as_ref().map_or(0, |b| {
+                        let fp = ck_model::features::central_validate::fingerprint(b);
+                        fp.3 ^ (fp.0 as u64) << 40 ^ (fp.2 as u64) << 20
+                    });
+                    let t0 = std::time::Instant::now();
+                    let r = self.brep.exec(s, f);
+                    eprintln!("SW_EXEC {} {} {:.4}s {} feature {fk:016x} body {bk:016x}", f.type_name, f.id, t0.elapsed().as_secs_f64(), if r.is_ok() { "ok" } else { "err" });
+                    r
+                } else {
+                    self.brep.exec(s, f)
+                }
+            }
         };
         *self.last.borrow_mut() = Some(self.brep.save(None));
         self.after.insert(f.id.clone(), self.brep.body.clone());

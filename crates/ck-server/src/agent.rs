@@ -173,6 +173,12 @@ pub fn sheet_bend_table(cx: &mut Cx) -> Result<Json, String> {
     cx.query("sheetBendTable")
 }
 
+/// `{type:"subdMesh", cage, creases?, corners?, steps?}`: the limit surface of a SubD cage as a triangle mesh, no B-rep
+/// (stateless; features/subd.rs).
+pub fn subd_mesh(cx: &mut Cx) -> Result<Json, String> {
+    cx.query("subdMesh")
+}
+
 /// `{type:"checkProfile", tag? | part?, profile:"<id>"|{rules:[..]}, opts?}`:
 /// run a design-rule profile (fdm-print, cnc-3axis, injection or inline) on
 /// the tag's body, or on `part` regenerated privately. Read-only. No body: null.

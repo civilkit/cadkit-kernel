@@ -271,6 +271,7 @@ pub fn draft(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], angle: f64
             Surface::Cone { frame, r, semi_angle } if semi_angle.abs() < 1e-12 => {
                 cyl_to_cone(body, f, frame, *r, d, neutral, angle, tol, &name)?
             }
+            Surface::Extrusion { profile, dir } => extrusion_to_ruled(body, f, profile, *dir, d, neutral, angle, tol, &name)?,
             other => return Err(err("draftUnsupported", format!("{}: {}", name, kind_name(other)))),
         };
         let Some((p, n_old)) = interior_point(body, f, tol) else {
@@ -311,6 +312,226 @@ fn cyl_to_cone(
         return Err(DraftError { code: "draftFailed", detail: Some("no interior point".into()), tip: None });
     };
     Ok(cone_from_cylinder(r, fr, d, neutral, angle, inside))
+}
+
+/// Samples along the section of a drafted extruded wall (one more closes the ring).
+const RULED_SAMPLES: usize = 256;
+
+/// The wall of an extruded section (`Surface::Extrusion`, swept along `dir`, which must be parallel to the pull `d`)
+/// drafted by `ang` about the neutral plane through `q`: the section point `E(t)` moved onto the neutral plane, then
+/// along `d - tan(ang) N(t)` (`N` the outward normal of the wall in the section's plane), as a pull of a plane face
+/// tilts it. That surface is exactly linear along the pull, so it is a ruled B-spline, degree 1 across two rows at the
+/// face's lowest and highest level (with a margin); each row is a cubic through `RULED_SAMPLES` + 1 points of the
+/// section (the offset direction `N(t)` of an ellipse or spline has no closed rational form), both rows at the same
+/// parameters and knots. A closed section starts its rows at the face's seam vertex, so the surface closes along the
+/// seam edge; a piece of a closed wall (no seam) starts them in the gap it leaves. Parasolid writes such a drafted wall
+/// the same way (a degree (1, 3) B-spline).
+#[allow(clippy::too_many_arguments)]
+fn extrusion_to_ruled(body: &Body, f: FaceId, profile: &Curve, dir: Vec3, d: Vec3, q: Vec3, ang: f64, tol: f64, name: &str) -> Result<Surface, DraftError> {
+    let a = dir.normalize();
+    if !(a.len() > 0.5) || a.cross(d).len() > 1e-9 {
+        return Err(err("draftAxisNotParallel", name));
+    }
+    let Some((pin, nin)) = interior_point(body, f, tol) else {
+        return Err(DraftError { code: "draftFailed", detail: Some("no interior point".into()), tip: None });
+    };
+    let failed = |m: &str| DraftError { code: "draftFailed", detail: Some(format!("{name}: {m}")), tip: None };
+    let (r0, r1) = profile.range();
+    let e0 = if r0.is_finite() { profile.eval(r0) } else { profile.eval(0.0) };
+    // a point moved along the sweep into the section's own plane
+    let onto = |p: Vec3| p - a * (p - e0).dot(a);
+    let mut pts: Vec<Vec3> = vec![];
+    let mut verts: Vec<(Vec3, bool)> = vec![];
+    for e in body.face_edges(f) {
+        let ed = body.edge(e);
+        for i in 0..=16 {
+            pts.push(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 16.0));
+        }
+        for v in [ed.v0, ed.v1] {
+            verts.push((body.vertex(v).p, body.is_seam(e)));
+        }
+    }
+    if pts.is_empty() {
+        return Err(failed("no edges"));
+    }
+    let size = 1.0 + pts.iter().map(|p| p.len()).fold(0.0, f64::max);
+    let closed = r0.is_finite() && r1.is_finite() && profile.eval(r0).dist(profile.eval(r1)) < 1e-9 * size;
+    // (a section that runs round more than once, as the extrusion of a closed sketch spline may carry it: its period
+    // is the first turn)
+    let mut per = r1 - r0;
+    while closed && per > 0.0 && {
+        let h = 0.5 * per;
+        (0..8).all(|i| {
+            let t = r0 + h * i as f64 / 8.0;
+            profile.eval(t).dist(profile.eval(t + h)) < 1e-9 * size
+        })
+    } {
+        per *= 0.5;
+    }
+    let wrap = |t: f64| {
+        if !closed {
+            return t;
+        }
+        let mut t = t;
+        while t > r1 {
+            t -= per;
+        }
+        while t < r0 {
+            t += per;
+        }
+        t
+    };
+    // (the section's parameter of the interior point: the outward side below)
+    let tp = profile.closest_param(onto(pin));
+    // the section's parameters of the face's boundary; on a closed section, taken round the circle and cut open at the
+    // widest gap between them (the part of the section the face does not cover)
+    let mut ps: Vec<f64> = pts.iter().map(|&p| profile.closest_param(onto(p))).collect();
+    let (lo, hi) = if closed {
+        for t in ps.iter_mut() {
+            *t = r0 + (*t - r0).rem_euclid(per);
+        }
+        ps.sort_by(f64::total_cmp);
+        let n = ps.len();
+        let (k, _) = (0..n).map(|i| (i, if i + 1 < n { ps[i + 1] - ps[i] } else { ps[0] + per - ps[n - 1] })).max_by(|x, y| x.1.total_cmp(&y.1)).unwrap_or((n - 1, 0.0));
+        // (the face runs from just after the gap round to just before it)
+        let lo = ps[(k + 1) % n];
+        let hi = ps[k];
+        (lo, if hi < lo { hi + per } else { hi })
+    } else {
+        (ps.iter().copied().fold(f64::INFINITY, f64::min), ps.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    };
+    let seam = verts.iter().find(|x| x.1).map(|x| x.0);
+    let (ts, te) = match (closed, seam) {
+        // a wall right round the section: from the seam's vertex, so the surface closes where the face does
+        (true, Some(v)) => {
+            let t = profile.closest_param(onto(v));
+            (t, t + per)
+        }
+        // a piece of a closed wall (the rest is another face): the whole section from the middle of the gap the face
+        // leaves, so the face's edges run inside the rows and every piece gets the same ruled surface up to the fit
+        (true, None) => {
+            let t = hi + 0.5 * (per - (hi - lo));
+            (t, t + per)
+        }
+        _ => {
+            let pad = 0.05 * (hi - lo);
+            let (lo, hi) = (lo - pad, hi + pad);
+            (if r0.is_finite() { lo.max(r0) } else { lo }, if r1.is_finite() { hi.min(r1) } else { hi })
+        }
+    };
+    if !(te > ts) {
+        return Err(failed("empty section"));
+    }
+    // heights along the pull, from the neutral plane
+    let (mut h0, mut h1) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &pts {
+        let h = (p - q).dot(d);
+        h0 = h0.min(h);
+        h1 = h1.max(h);
+    }
+    let pad = 0.05 * (h1 - h0) + 1e-3 * size;
+    let (h0, h1) = (h0 - pad, h1 + pad);
+    // the outward side of the wall in the section's plane
+    let nrm = |t: f64| profile.tangent(wrap(t)).cross(a);
+    let side = if nrm(tp).dot(nin) >= 0.0 { 1.0 } else { -1.0 };
+    let tn = ck_topo::trig::sin(ang) / ck_topo::trig::cos(ang);
+    let n = RULED_SAMPLES;
+    let u: Vec<f64> = (0..=n).map(|i| ts + (te - ts) * i as f64 / n as f64).collect();
+    let mut rows: Vec<Vec<Vec3>> = vec![Vec::with_capacity(n + 1), Vec::with_capacity(n + 1)];
+    for &t in &u {
+        let e = profile.eval(wrap(t));
+        let p0 = e + d * (q - e).dot(d);
+        let nv = nrm(t);
+        let Some(nv) = nv.try_normalize() else { return Err(failed("section with no tangent")) };
+        let g = d - nv * (side * tn);
+        rows[0].push(p0 + g * h0);
+        rows[1].push(p0 + g * h1);
+    }
+    if closed {
+        for r in rows.iter_mut() {
+            r[n] = r[0];
+        }
+    }
+    // (fitted over [0, 1]: the knot averaging takes parameters there)
+    let s: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    let knots = ck_geom::fit::averaged_knots(&s, 3);
+    let fit = ck_geom::fit::interpolate_with_many(&rows, 3, &s, &knots).map_err(|m| failed(&m))?;
+    // (u across the two rows, v along the section: a closed section closes the surface in v, the direction the
+    // classifiers unwrap a closed B-spline in)
+    let m = fit[0].len();
+    let ctrl: Vec<Vec3> = fit[0].iter().chain(fit[1].iter()).copied().collect();
+    let bs = ck_geom::nurbs::bsurf::BSplineSurface::new(1, 3, vec![0.0, 0.0, 1.0, 1.0], knots, 2, m, ctrl, None).map_err(|m| failed(&m))?;
+    Ok(Surface::BSpline(Box::new(bs)))
+}
+
+/// The two rows of a ruled B-spline (degree 1 across two rows of control points, either parameter, no weights): the
+/// rows, the degree and knots along them.
+fn ruled_rows(s: &ck_geom::nurbs::bsurf::BSplineSurface) -> Option<(Vec<Vec3>, Vec<Vec3>, usize, Vec<f64>)> {
+    if s.weights.is_some() {
+        return None;
+    }
+    if s.deg_u == 1 && s.nu == 2 {
+        Some((s.ctrl[..s.nv].to_vec(), s.ctrl[s.nv..].to_vec(), s.deg_v, s.knots_v.clone()))
+    } else if s.deg_v == 1 && s.nv == 2 {
+        Some(((0..s.nu).map(|i| s.ctrl[2 * i]).collect(), (0..s.nu).map(|i| s.ctrl[2 * i + 1]).collect(), s.deg_u, s.knots_u.clone()))
+    } else {
+        None
+    }
+}
+
+/// The section of a ruled B-spline ([`ruled_rows`]) whose rows each lie in a plane normal to `n`, cut by the plane
+/// `n . p = c`: the row between them at that level, exact.
+fn ruled_level(s: &ck_geom::nurbs::bsurf::BSplineSurface, n: Vec3, c: f64) -> Option<Curve> {
+    let (r0, r1, deg, knots) = ruled_rows(s)?;
+    let size = 1.0 + s.ctrl.iter().map(|p| p.len()).fold(0.0, f64::max);
+    let (c0, c1) = (n.dot(r0[0]), n.dot(r1[0]));
+    if (c1 - c0).abs() < 1e-9 * size {
+        return None;
+    }
+    if r0.iter().any(|p| (n.dot(*p) - c0).abs() > 1e-9 * size) || r1.iter().any(|p| (n.dot(*p) - c1).abs() > 1e-9 * size) {
+        return None;
+    }
+    let v = (c - c0) / (c1 - c0);
+    let ctrl: Vec<Vec3> = r0.iter().zip(&r1).map(|(a, b)| *a * (1.0 - v) + *b * v).collect();
+    ck_geom::nurbs::bspline::BSplineCurve::new(deg, knots, ctrl).ok().map(Curve::BSpline)
+}
+
+/// The section of a ruled B-spline ([`ruled_rows`]) cut by a plane `n . p = c` that crosses every ruling (the base of a
+/// drafted extruded wall standing on a tilted face): each ruling meets the plane at one point, found exactly; a cubic
+/// through those points at `2 * RULED_SAMPLES` + 1 even steps along the rows (closed when the rows are).
+fn ruled_plane(s: &ck_geom::nurbs::bsurf::BSplineSurface, n: Vec3, c: f64) -> Option<Curve> {
+    let (r0, r1, deg, knots) = ruled_rows(s)?;
+    let row = |r: Vec<Vec3>| ck_geom::nurbs::bspline::BSplineCurve::new(deg, knots.clone(), r).ok();
+    let (c0, c1) = (row(r0)?, row(r1)?);
+    let (w0, w1) = (c0.domain(), knots[knots.len() - 1]);
+    let m = 2 * RULED_SAMPLES;
+    let mut pts = Vec::with_capacity(m + 1);
+    for i in 0..=m {
+        let w = w0.0 + (w1 - w0.0) * i as f64 / m as f64;
+        let (a, b) = (c0.eval(w), c1.eval(w));
+        let den = n.dot(b - a);
+        if den.abs() < 1e-9 * (b - a).len().max(1e-12) {
+            return None;
+        }
+        pts.push(a + (b - a) * ((c - n.dot(a)) / den));
+    }
+    let size = 1.0 + pts.iter().map(|p| p.len()).fold(0.0, f64::max);
+    if c0.start().dist(c0.end()) < 1e-9 * size && c1.start().dist(c1.end()) < 1e-9 * size {
+        pts[m] = pts[0];
+    }
+    let t: Vec<f64> = (0..=m).map(|i| i as f64 / m as f64).collect();
+    let knots = ck_geom::fit::averaged_knots(&t, 3);
+    ck_geom::fit::interpolate_with(&pts, 3, &t, knots).ok().map(Curve::BSpline)
+}
+
+/// A closed B-spline ring `c` turned to start (and end) at its parameter `t`: the same curve.
+fn ring_from(c: &ck_geom::nurbs::bspline::BSplineCurve, t: f64) -> ck_geom::nurbs::bspline::BSplineCurve {
+    let (lo, hi) = c.domain();
+    if !(t > lo && t < hi) {
+        return c.clone();
+    }
+    let tail = c.segment(lo, t).reparam(hi, hi + (t - lo));
+    ck_geom::procedural::join_nurbs(vec![c.segment(t, hi), tail])
 }
 
 // ------------------------------------------------------------------ taper tip
@@ -479,6 +700,12 @@ fn new_edge_curve(sa: &Surface, sb: &Surface, old: &Curve, near: Vec3, span: (Ve
             let Curve::Circle { frame: of, .. } = old else { return None };
             Some(Curve::Circle { frame: Frame { o: c, ..*of }, r: rad })
         }
+        // a drafted extruded wall (ruled, `extrusion_to_ruled`) cut by a plane normal to the pull: a row of it
+        (Surface::Plane { frame: pf }, Surface::BSpline(s)) | (Surface::BSpline(s), Surface::Plane { frame: pf }) if ruled_rows(s).is_some()
+                && (ruled_level(s, pf.z, pf.z.dot(pf.o)).is_some() || ruled_plane(s, pf.z, pf.z.dot(pf.o)).is_some()) =>
+        {
+            ruled_level(s, pf.z, pf.z.dot(pf.o)).or_else(|| ruled_plane(s, pf.z, pf.z.dot(pf.o)))
+        }
         _ => {
             let mut r = crate::intersect::ss::intersect(sa, sb, None, 1e-9);
             if r.curves().is_empty() {
@@ -583,14 +810,40 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
             let ed = b.edge(e);
             let Curve::Line { d, .. } = &ed.curve else { return None };
             let f = *b.edge_faces(e).first()?;
-            if !(ed.v0 == v || ed.v1 == v) || !b.is_seam(e) || edits.iter().any(|x| x.face == f) {
+            if !(ed.v0 == v || ed.v1 == v) || !b.is_seam(e) {
                 return None;
+            }
+            if let Some(x) = edits.iter().find(|x| x.face == f) {
+                // the seam of a wall the draft turned into a cone: a ruling, in the plane through the axis and the
+                // vertex (two surfaces alone let the vertex slide round the rim, off the seam)
+                let (Surface::Cone { frame, .. } | Surface::Cylinder { frame, .. }) = &x.surface else { return None };
+                let n = frame.z.cross(p0 - frame.o);
+                return (n.len() > 1e-9).then(|| (n.normalize(), p0));
             }
             let n = d.cross(outward_at(b, f, p0));
             (n.len() > 1e-9).then(|| (n.normalize(), p0))
         });
         let p = solve_vertex(p0, &surfs, pin)
             .ok_or_else(|| failed(&format!("no vertex position near {:?}", b.vertex(v).p)))?;
+        // the end of the seam of a drafted extruded wall (`extrusion_to_ruled`: its rows start on the seam): on the
+        // seam's straight line, where a planar neighbour cuts it, so the rim closes on the vertex
+        let p = fs
+            .iter()
+            .find_map(|&g| {
+                let Surface::BSpline(s) = &nb.faces[g.idx()].surface else { return None };
+                let seam = b.edge_ids().any(|e| b.is_seam(e) && b.edge_faces(e).contains(&g) && (b.edge(e).v0 == v || b.edge(e).v1 == v));
+                if !seam || !edits.iter().any(|x| x.face == g) {
+                    return None;
+                }
+                let (r0, r1, _, _) = ruled_rows(s)?;
+                let (l0, l1) = (r0[0], r1[0]);
+                fs.iter().filter(|&&h| h != g).find_map(|&h| {
+                    let Surface::Plane { frame } = &nb.faces[h.idx()].surface else { return None };
+                    let den = frame.z.dot(l1 - l0);
+                    (den.abs() > 1e-12).then(|| l0 + (l1 - l0) * (frame.z.dot(frame.o - l0) / den))
+                })
+            })
+            .unwrap_or(p);
         newp.push((v, p));
     }
     let pos = |v: VertexId| newp.iter().find(|x| x.0 == v).map(|x| x.1).unwrap_or_else(|| b.vertex(v).p);
@@ -618,7 +871,14 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
                 return Err(failed(&format!("edge {} with {} faces", e.0, fs.len())));
             }
             let (fa, fb) = if fs[0].0 <= fs[1].0 { (fs[0], fs[1]) } else { (fs[1], fs[0]) };
-            let mut c = new_edge_curve(&nb.faces[fa.idx()].surface, &nb.faces[fb.idx()].surface, &ed.curve, near, (p0, p1, ed.t0, ed.t1));
+            let ruled = |f: FaceId| changed.contains(&f) && matches!(&nb.faces[f.idx()].surface, Surface::BSpline(s) if ruled_rows(s).is_some());
+            // two pieces of one drafted extruded wall meet along a ruling: the same surface on both sides (up to the
+            // fit), whose intersection is not traced; the edge is the straight line between its new ends
+            let mut c = if matches!(ed.curve, Curve::Line { .. }) && ruled(fa) && ruled(fb) && p0.dist(p1) > 1e-9 {
+                Some(Curve::line_through(p0, p1))
+            } else {
+                new_edge_curve(&nb.faces[fa.idx()].surface, &nb.faces[fb.idx()].surface, &ed.curve, near, (p0, p1, ed.t0, ed.t1))
+            };
             if c.is_none() && matches!(ed.curve, Curve::Line { .. }) && p0.dist(p1) > 1e-9 {
                 // two drafted faces that join tangentially touch along a ruling: the surfaces intersect in a double
                 // curve the marcher does not trace, and the edge is the straight line between its new ends
@@ -682,16 +942,92 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
                     }
                     curve = ln;
                 }
+                Curve::BSpline(bc) if ed.v0 == ed.v1 && bc.start().dist(bc.end()) < 1e-9 * (1.0 + bc.start().len()) => {
+                    // a closed ring (the rim of a drafted extruded wall): it runs the old ring's way, a whole period
+                    // from its one vertex (the wall's rows start at its seam vertex)
+                    let tm = 0.5 * (ed.t0 + ed.t1);
+                    let (om, ot) = (ed.curve.eval(tm), ed.curve.tangent(tm));
+                    let c = Curve::BSpline(bc);
+                    let c = if c.tangent(c.closest_param(om)).dot(ot) < 0.0 { c.reversed() } else { c };
+                    let Curve::BSpline(bc) = c else { unreachable!() };
+                    let (lo, hi) = bc.domain();
+                    let a = bc.closest_param(p0);
+                    let size = 1.0 + p0.len();
+                    let bc = if bc.start().dist(p0) <= 1e-9 * size || bc.end().dist(p0) <= 1e-9 * size || !(a > lo && a < hi) {
+                        bc
+                    } else {
+                        // (a ring marched from elsewhere: turned to start at the vertex)
+                        ring_from(&bc, a)
+                    };
+                    if bc.start().dist(p0) > 1e-6 * size {
+                        return Err(failed("a drafted ring does not start at its vertex"));
+                    }
+                    let (lo, hi) = bc.domain();
+                    t0 = lo;
+                    t1 = hi;
+                    curve = Curve::BSpline(bc);
+                }
+                other if matches!(other, Curve::Ellipse { .. }) || matches!(other, Curve::Conic { e, .. } if e.abs() < 1.0) => {
+                    // a closed conic (the rim a cone or cylinder leaves on a tilted plane): its parameter is periodic,
+                    // so an arc may run across its origin; it runs the old edge's way (by the tangent at its middle),
+                    // from the start vertex forward to the end one, a whole period for a closed edge
+                    let tm = 0.5 * (ed.t0 + ed.t1);
+                    let (om, ot) = (ed.curve.eval(tm), ed.curve.tangent(tm));
+                    let other = if other.tangent(other.closest_param(om)).dot(ot) < 0.0 { other.reversed() } else { other };
+                    let a = other.closest_param(p0);
+                    let mut bb = other.closest_param(p1);
+                    if ed.v0 == ed.v1 {
+                        bb = a + std::f64::consts::TAU;
+                    } else {
+                        while bb <= a {
+                            bb += std::f64::consts::TAU;
+                        }
+                        while bb - a > std::f64::consts::TAU {
+                            bb -= std::f64::consts::TAU;
+                        }
+                    }
+                    t0 = a;
+                    t1 = bb;
+                    curve = other;
+                }
+                Curve::BSpline(bc) if bc.start().dist(bc.end()) < 1e-9 * (1.0 + bc.start().len()) => {
+                    // an arc of a closed ring (a piece of a drafted extruded wall: its rows run right round the section
+                    // and start in the gap the piece leaves): either way round joins its vertices, so it runs the old
+                    // edge's way (by the tangent at its middle)
+                    let tm = 0.5 * (ed.t0 + ed.t1);
+                    let (om, ot) = (ed.curve.eval(tm), ed.curve.tangent(tm));
+                    let c = Curve::BSpline(bc);
+                    let c = if c.tangent(c.closest_param(om)).dot(ot) < 0.0 { c.reversed() } else { c };
+                    let (mut a, mut bb) = (c.closest_param(p0), c.closest_param(p1));
+                    let c = if bb > a {
+                        c
+                    } else {
+                        // (an arc across the ring's start: the ring turned to start at the arc's first vertex)
+                        let Curve::BSpline(x) = &c else { unreachable!() };
+                        let r = Curve::BSpline(ring_from(x, a));
+                        (a, bb) = (r.closest_param(p0), r.closest_param(p1));
+                        if bb <= a {
+                            a = match &r {
+                                Curve::BSpline(x) => x.domain().0,
+                                _ => a,
+                            };
+                        }
+                        r
+                    };
+                    if !(bb > a) {
+                        return Err(failed("a drafted arc runs across its ring's start"));
+                    }
+                    t0 = a;
+                    t1 = bb;
+                    curve = c;
+                }
                 other => {
                     // a marched curve may run against the edge: flip it
                     let (a0, b0) = (other.closest_param(p0), other.closest_param(p1));
                     let other = if a0 > b0 { other.reversed() } else { other };
                     let (a, bb) = (other.closest_param(p0), other.closest_param(p1));
-                    // a closed edge (a hole's full circle, now the ellipse a tilted plane cuts from the cylinder)
-                    // runs a whole period from its one vertex, as the circle case does
-                    let closed = ed.v0 == ed.v1 && matches!(other, Curve::Ellipse { .. });
                     t0 = a;
-                    t1 = if closed { a + std::f64::consts::TAU } else { bb };
+                    t1 = bb;
                     curve = other;
                 }
             }
@@ -804,7 +1140,103 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
             nb.coedges[c.idx()].pcurve = pc;
         }
     }
+    // a drafted extruded wall (`extrusion_to_ruled`) gets explicit pcurves: its surface is closed round a closed section
+    // and its rims start and end on the seam, where a projected parameter is either end of the period
+    for x in edits {
+        if matches!(&x.surface, Surface::BSpline(s) if ruled_rows(s).is_some()) {
+            ruled_pcurves(&mut nb, x.face, tol)?;
+        }
+    }
     Ok(nb)
+}
+
+/// The pcurves of every coedge of face `f` on its ruled B-spline: each edge projected (`pcurve_of`), the pieces of a
+/// loop laid end to end across the surface's period (each coedge starts where the one before it ended), the seam's two
+/// uses straight lines at the parameter the loop reaches it with.
+fn ruled_pcurves(nb: &mut Body, f: FaceId, tol: f64) -> Result<(), DraftError> {
+    let surf = nb.faces[f.idx()].surface.clone();
+    // (the parameter the surface closes in, if any, and its period)
+    let (axis, per) = match ck_geom::pcurve::closed_periods(&surf) {
+        (Some(p), _) => (0usize, Some(p)),
+        (None, Some(p)) => (1usize, Some(p)),
+        _ => (0usize, None),
+    };
+    let along = move |du: f64| if axis == 0 { Vec2::new(du, 0.0) } else { Vec2::new(0.0, du) };
+    let comp = move |q: Vec2| if axis == 0 { q.x } else { q.y };
+    let failed = |m: String| err("draftFailed", m);
+    let shift = |pc: &Curve2, du: f64| match pc {
+        Curve2::Line { o, d } => Curve2::Line { o: *o + along(du), d: *d },
+        Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: *c + along(du), x: *x, r: *r, ccw: *ccw },
+        Curve2::Ellipse { c, x, a, b, ccw } => Curve2::Ellipse { c: *c + along(du), x: *x, a: *a, b: *b, ccw: *ccw },
+        Curve2::BSpline(b) => Curve2::BSpline(b.map(|p| p + along(du))),
+    };
+    let loops: Vec<ck_topo::body::LoopId> = nb.face(f).loops.clone();
+    for lp in loops {
+        let cs = nb.loops[lp.idx()].coedges.clone();
+        let n = cs.len();
+        // (coedge, pcurve in the edge's parameter, its start and end in the coedge's direction)
+        let mut pcs: Vec<Option<(Curve2, Vec2, Vec2)>> = vec![None; n];
+        for (i, &c) in cs.iter().enumerate() {
+            let co = &nb.coedges[c.idx()];
+            let e = co.edge;
+            if nb.is_seam(e) {
+                continue;
+            }
+            let ed = nb.edge(e);
+            let pc = ck_geom::pcurve::pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, tol).map_err(|m| failed(format!("{}: pcurve: {m}", nb.face_id_str(f))))?;
+            let (a, b) = (pc.eval(ed.t0), pc.eval(ed.t1));
+            pcs[i] = Some(if co.rev { (pc, b, a) } else { (pc, a, b) });
+        }
+        // lay the pieces end to end from the first projected one
+        let Some(first) = pcs.iter().position(|x| x.is_some()) else { continue };
+        let mut at = pcs[first].as_ref().unwrap().2;
+        for k in 1..=n {
+            let i = (first + k) % n;
+            if let (Some(p), Some((pc, a, b))) = (per, pcs[i].clone()) {
+                let du = p * ((comp(at) - comp(a)) / p).round();
+                if du != 0.0 {
+                    pcs[i] = Some((shift(&pc, du), a + along(du), b + along(du)));
+                }
+            }
+            if let Some((_, _, b)) = &pcs[i] {
+                at = *b;
+            }
+        }
+        // (the loop moved by whole periods into the surface's own parameter range, where a point's projection lands)
+        if let (Some(p), Surface::BSpline(sb)) = (per, &surf) {
+            let u0 = if axis == 0 { sb.domain().0 .0 } else { sb.domain().1 .0 };
+            let lo = pcs.iter().flatten().flat_map(|x| [comp(x.1), comp(x.2)]).fold(f64::INFINITY, f64::min);
+            let du = -p * ((lo - u0 + 1e-9 * p) / p).floor();
+            if du != 0.0 && du.is_finite() {
+                for x in pcs.iter_mut().flatten() {
+                    *x = (shift(&x.0, du), x.1 + along(du), x.2 + along(du));
+                }
+            }
+        }
+        for (i, &c) in cs.iter().enumerate() {
+            let co = nb.coedges[c.idx()].clone();
+            let pc = match &pcs[i] {
+                Some((pc, _, _)) => pc.clone(),
+                None => {
+                    // a use of the seam: from where the loop reached it to where the next piece starts
+                    let prev = (0..n).map(|k| (i + n - 1 - k) % n).find_map(|j| pcs[j].as_ref().map(|x| x.2));
+                    let next = (1..=n).map(|k| (i + k) % n).find_map(|j| pcs[j].as_ref().map(|x| x.1));
+                    let (Some(s0), Some(s1)) = (prev, next) else { continue };
+                    let ed = nb.edge(co.edge);
+                    // (the edge runs from its v0 at t0: the coedge's start is v1 when reversed)
+                    let (q0, q1) = if co.rev { (s1, s0) } else { (s0, s1) };
+                    let dt = ed.t1 - ed.t0;
+                    if dt.abs() < 1e-15 {
+                        continue;
+                    }
+                    let d = (q1 - q0) * (1.0 / dt);
+                    Curve2::Line { o: q0 - d * ed.t0, d }
+                }
+            };
+            nb.coedges[c.idx()].pcurve = Some(pc);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

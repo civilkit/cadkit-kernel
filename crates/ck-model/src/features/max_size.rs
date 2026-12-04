@@ -75,6 +75,26 @@ pub const TRIAL_MS: f64 = 1500.0;
 /// The share of the time left on the feature / regen limit that one size search may spend.
 pub const SEARCH_SHARE: f64 = 0.1;
 
+/// The deterministic counterparts of the clock limits above, in units of [`ck_core::budget::work`] (the polls of the long loops
+/// and the closest-point searches, the same on every machine and with no host clock; about 0.5 to 1 million units per second
+/// of a native build). A refusal path bounded by these takes the same course everywhere: a refused blend whose own build did
+/// more than [`SLOW_REFUSAL_WORK`] is returned without the search; a search starts no trial once it has done
+/// [`SEARCH_WORK`]; one trial build is cut (counted as refused) after [`TRIAL_WORK`].
+pub const SLOW_REFUSAL_WORK: u64 = 3_000_000;
+pub const SEARCH_WORK: u64 = 6_000_000;
+pub const TRIAL_WORK: u64 = 2_000_000;
+
+static SLOW_WORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(SLOW_REFUSAL_WORK);
+
+/// The work above which a refused blend is not searched (default [`SLOW_REFUSAL_WORK`]; a test lowers it).
+pub fn slow_refusal_work() -> u64 {
+    SLOW_WORK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_slow_refusal_work(n: u64) {
+    SLOW_WORK.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The clock of one size search on a refusal path: the whole search gets [`SEARCH_MS`] (at most [`SEARCH_SHARE`] of the time
 /// left on the running limits), and each trial build runs under its own limit of at most [`TRIAL_MS`], so one slow build
 /// cannot outlast the search and the refusal still comes back in time. Without a host clock nothing is timed (the build
@@ -83,25 +103,32 @@ pub const SEARCH_SHARE: f64 = 0.1;
 pub struct SearchClock {
     started: Option<f64>,
     total: f64,
+    work0: u64,
 }
 
 impl SearchClock {
     pub fn new() -> SearchClock {
         let total = ck_core::budget::remaining_ms().map_or(SEARCH_MS, |left| (SEARCH_SHARE * left).min(SEARCH_MS));
-        SearchClock { started: ck_core::budget::mark(), total }
+        SearchClock { started: ck_core::budget::mark(), total, work0: ck_core::budget::work() }
     }
-    /// Whether the search has used its time (or a limit already ran out).
+    /// The work the search has done so far.
+    fn used(&self) -> u64 {
+        ck_core::budget::work().saturating_sub(self.work0)
+    }
+    /// Whether the search has used its time or its work (or a limit already ran out).
     pub fn spent(&self) -> bool {
-        ck_core::budget::expired() || ck_core::budget::since(self.started) >= self.total
+        ck_core::budget::expired() || ck_core::budget::since(self.started) >= self.total || self.used() >= SEARCH_WORK
     }
-    /// The limit for one trial build: `None` when the search is out of time, else a scope to hold while the trial runs.
-    pub fn trial(&self) -> Option<ck_core::budget::Scope> {
+    /// The limits for one trial build: `None` when the search is out of time or work, else the scopes to hold while the
+    /// trial runs (the clock's, and the deterministic [`TRIAL_WORK`], at most what is left of [`SEARCH_WORK`]).
+    pub fn trial(&self) -> Option<(ck_core::budget::Scope, ck_core::budget::WorkScope)> {
         if self.spent() {
             return None;
         }
         let left = self.total - ck_core::budget::since(self.started);
         let cap = TRIAL_MS.min(left).min(0.5 * ck_core::budget::remaining_ms().unwrap_or(f64::INFINITY));
-        Some(ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(cap.max(1.0))))
+        let work = TRIAL_WORK.min(SEARCH_WORK.saturating_sub(self.used())).max(1);
+        Some((ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(cap.max(1.0))), ck_core::budget::WorkScope::start(work)))
     }
 }
 

@@ -1326,6 +1326,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "sketchFreedoms" => crate::sketch_q::freedoms_q(cx),
         "sheetDxf" => ck_model::features::sheet_export::dxf_reply(cx.msg),
         "sheetBendTable" => ck_model::features::sheet_export::bend_table_reply(cx.msg),
+        "subdMesh" => ck_model::features::subd::mesh_reply(cx.msg),
         "textMetrics" => ck_model::sketch::text::metrics_reply(cx.msg),
         "textOutline" => ck_model::sketch::text::outline_reply(cx.msg),
         "equationCurve" => ck_model::sketch::equation::reply(cx.msg),

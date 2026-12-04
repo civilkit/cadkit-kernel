@@ -37,7 +37,7 @@ Sweeps the profile of a sketch along its normal.
 | `offset` | number or expression | `0` | `offsetFromFace`: distance from the face along its outward normal. |
 | `strictEnd` | boolean | `false` | Report an unreachable end condition as an error instead of falling back. |
 | `body` | string | none | Name of the new body (with `op: "newBody"`). |
-| `target` | selection or list | none | The bodies an `add` or `cut` acts on, as `{"body":"A"}` or `{"face":"F2.C1"}` (a list acts on each). Without it a cut reaches every body it meets. A name that does not exist is refused with the names that do; a cut that reaches none of the named bodies is `cutNoEffect`; with `op: "newBody"` it is `invalidValue`. `extrude`, `revolve`, `loft`, `sweep` and `hole` take it. |
+| `target` | selection or list | none | The bodies an `add` or `cut` acts on, as `{"body":"A"}` or `{"face":"F2.C1"}` (a list acts on each; `{"face": .., "at": [x, y, z]}` picks the piece under the point of a face a later feature cut in pieces, which the bare old name selects all of: see [split](features-edits.md#split)). Without it a cut reaches every body it meets. A name that does not exist is refused with the names that do; a cut that reaches none of the named bodies is `cutNoEffect`; with `op: "newBody"` it is `invalidValue`. `extrude`, `revolve`, `loft`, `sweep` and `hole` take it. |
 
 End conditions:
 
@@ -436,6 +436,71 @@ The poles lie along +Y. The single face is `S.e1`.
 
 Run result: no errors; 1 face, volume 4188.7902 mm³. One spherical face, `F1.S.e1`; the volume is 4/3 pi 10³ = 4188.7902.
 
+
+## subd
+
+A SubD (Catmull-Clark subdivision) solid. The cage, a control net of points and faces, is what you edit and what
+the document stores. The kernel makes the B-rep from the cage at every regeneration, as B-spline faces.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `cage` | `{points, faces}` | required | `points`: `[[x, y, z], ...]`. `faces`: lists of 3 or more point numbers, counter-clockwise seen from outside. The faces must close into a manifold: every edge has exactly two faces, and they run opposite ways along it. |
+| `creases` | `[[a, b], [a, b, s], ...]` | none | `[a, b]` is a crease: the edge stays sharp. `[a, b, s]` is semi-sharp with sharpness `s` above 0: sharp for `s` subdivision steps, then smooth (fractions blend). |
+| `corners` | `[i, ...]` | none | Points that stay where they are. |
+| `level` | whole number 1..4 | `1` | Catmull-Clark steps before conversion. Each quad of that level becomes one face: a quad of the cage gives 4^level faces, an n-sided face gives n * 4^(level-1). |
+| `fit` | string | `"auto"` | How the approximated faces are fitted: `tangent` (edge curves end in the limit tangent plane at smooth points, inner points also follow the limit tangent across edges: usually smaller normal jumps, larger deviation), `closest` (positions only: smaller deviation) or `auto` (both are made; tangent is kept when its normal jump is smaller and its deviation at most twice closest's). The result's `fit` says which was used. |
+| `op` | string | `"add"` | `add`, `cut` or `newBody`. |
+| `body` | string | none | Name of the body, with `newBody`. |
+
+How the faces are made:
+
+- **Regular quads.** A quad whose four corners are smooth points with four edges each, with no sharp edge in its
+  3 x 3 neighbourhood, gets the bicubic B-spline patch of its 16 surrounding points. That patch is the
+  Catmull-Clark limit surface there, exactly.
+- **All other quads.** These are the quads next to a point with other than four edges, a crease, a semi-sharp
+  edge or a corner. They get a bicubic patch fitted by least squares to limit points:
+  - Each edge curve is shared with the neighbouring face, so the faces meet without gaps (G0).
+  - With the tangent fit, the curves at a smooth point end in its limit tangent plane, and across smooth edges the
+    fit also follows the limit surface's tangent. The normals stay close there, but they are not equal.
+- **Measured, not assumed.** The deviation of these faces is measured against limit points on a grid twice as fine
+  as the fit, and reported.
+
+Raising `level` makes the approximated regions smaller.
+
+Faces are named `<id>.S<n>`. The regen result carries one entry per `subd` feature in `subd`:
+`{id, level, fit, faces, exactFaces, maxDeviation, normalJumpDeg, worstFace, cage}`.
+- `maxDeviation` is in mm: the largest distance between a patch and the limit surface at the same parameters, which
+  is an upper bound of the distance to the surface.
+- `normalJumpDeg` is the largest angle between the normals of two faces along a smooth edge.
+
+Errors: `subdInvalid` with a `detail` and a `hint`, for any of:
+- a malformed cage, an open cage or an edge with more than two faces;
+- faces that run the same way along an edge;
+- a level outside 1..4;
+- more than 400 000 faces.
+
+Open cages, which would make surface bodies, are not supported yet.
+
+`evRefine` (whole number 0..4, default 2) makes that many extra subdivision steps, but only inside the approximated
+faces round extraordinary points, and only where every neighbour is exact or refined too. Each step makes three of
+the four new quads exact and halves the approximated region. Coarse faces meet the finer ones along split edges, and
+the solid stays one valid shell. The reply's `faces` and `exactFaces` count the faces after refinement.
+
+A stateless request draws a cage without making a B-rep: `{type:"subdMesh", cage, creases?, corners?, steps?}`. It
+returns the limit surface as a triangle mesh: `steps` (1..6, default 3) Catmull-Clark steps with every point moved to
+its limit position. The reply is `{positions, normals, indices, triangles, points}`, flat number arrays. Normals are
+averaged from the triangles.
+
+```json
+{
+  "format": "ck-part", "version": 1,
+  "features": [{"type": "subd", "id": "F1", "level": 1,
+    "cage": {"points": [[-10,-10,-10],[10,-10,-10],[-10,10,-10],[10,10,-10],[-10,-10,10],[10,-10,10],[-10,10,10],[10,10,10]],
+             "faces": [[0,2,3,1],[4,5,7,6],[0,1,5,4],[2,6,7,3],[0,4,6,2],[1,3,7,5]]}}]
+}
+```
+
+Run result: no errors; 24 faces (none exact: every quad of a cube cage after one step touches an extraordinary point), volume 2614.94 mm³ with the tangent fit chosen by `auto`. The limit surface encloses about 2620.41 mm³ (extrapolated from subdivided limit points); `maxDeviation` is about 0.05 mm. At `level: 2` the 96 faces (24 exact) enclose 2620.16 mm³ with the tangent fit, or 2620.44 mm³ with `fit: "closest"`.
 
 ## sweep
 

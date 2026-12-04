@@ -285,6 +285,34 @@ fn convert_a_tab_bent_out_of_a_window() {
     assert!(vc > v + 100.0 * 6.0 * 2.0 * 0.9, "flanged {vc} vs {v}");
 }
 
+#[test]
+fn convert_a_tab_in_a_window_one_thickness_wider_than_it() {
+    // the window x 38..62 round the tab x 40..60: the window's side walls face the tab's side walls across a gap of exactly
+    // one thickness. With outward normals those faces give d_a + d_b = -t (air between them), not +t (material): they are not
+    // the two faces of a panel and the convert must not pair them
+    let mut fs = tab_in_window();
+    let mut s = Sk::new();
+    s.poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]);
+    s.poly(&[(38.0, 20.0), (62.0, 20.0), (62.0, 40.0), (38.0, 40.0)]);
+    fs[1] = s.build("S1");
+    let a = run(&fs);
+    ok(&a);
+    let v = valid_one_lump(&a);
+    rel(v, 6000.0 * 2.0 - 480.0 * 2.0 + 20.0 * (PI / 4.0) * (16.0 - 4.0) + 20.0 * 2.0 * 8.0, 1e-9, "the body");
+    fs.push(CONVERT.into());
+    let b = run(&fs);
+    ok(&b);
+    rel(valid_one_lump(&b), v, 1e-9, "converted volume");
+    let m = b.brep.sheet.model.as_ref().expect("a sheet");
+    let tree = m.tree.as_ref().expect("a panel tree");
+    rel(m.sheet.rule.thickness, 2.0, 1e-12, "thickness");
+    assert_eq!(tree.bends.len(), 1, "the tab's bend");
+    // the bend is as wide as the tab, on both of its sides
+    let bend = &tree.bends[0];
+    rel(bend.v0[1] - bend.v0[0], 20.0, 1e-9, "bend width at the root");
+    assert_eq!(bend.v0, bend.v1, "a straight-sided bend");
+}
+
 // ---------------------------------------------------------------- arcs of non-circular holes stay arcs on the panel tree
 
 /// Volume of one 90 degree bend of the rule (t 2, r 2) across `width`.

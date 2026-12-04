@@ -171,7 +171,7 @@ pub const KNOWN_TYPES: &[&str] = &[
     "fillpattern", "curvepattern", "moveBody", "mate", "insertPart", "scale", "surfaceExtrude", "surfaceRevolve",
     "surfacePlanar", "surfaceOffset", "deleteFace", "fill", "knit", "extend", "freeform", "trimSurface", "thicken",
     "cutWithSurface", "pipeCut", "deleteBody", "editCurve", "projectCurve", "offsetCurve", "compositeCurve", "sweepSurface", "blendSurface", "helix", "thread", "combine", "bodyBoolean", "split", "lipJoint", "knurlBand", "cellGrid", "wrap", "importStep",
-    "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert",
+    "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "subd",
 ];
 
 /// The error the oracle reports for each known type when the payload is
@@ -254,6 +254,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("blendSurface", "blendSurfaceNoInput"),
     ("helix", "missingSketch"),
     ("torus", "invalidValue"),
+    ("subd", "subdInvalid"),
     ("pipe", "invalidValue"),
     ("coil", "invalidValue"),
     ("boundingSolid", "nothingToCut"),
@@ -524,6 +525,8 @@ pub struct RegenResult {
     pub frames: Vec<(String, Json)>,
     /// Sheet metal features: the rule and the flat pattern after each (id-keyed, see features/sheet_features.rs). Only on the wire when non-empty.
     pub sheet_metal: Vec<(String, Json)>,
+    /// `subd` features: the conversion report and the cage of each (id-keyed, see features/subd.rs). Only on the wire when non-empty.
+    pub subd: Vec<(String, Json)>,
     /// `connector` features (Mate Connectors): `(id, name, frame)`. Only on the wire when non-empty.
     pub connectors: Vec<(String, String, Frame)>,
 }
@@ -558,6 +561,9 @@ impl RegenResult {
     }
     pub fn put_frame(&mut self, id: &str, j: Json) {
         upsert(&mut self.frames, |x| &x.0, (id.to_string(), j));
+    }
+    pub fn put_subd(&mut self, id: &str, j: Json) {
+        upsert(&mut self.subd, |x| &x.0, (id.to_string(), j));
     }
     pub fn put_sheet_metal(&mut self, id: &str, j: Json) {
         upsert(&mut self.sheet_metal, |x| &x.0, (id.to_string(), j));
@@ -600,6 +606,9 @@ impl RegenResult {
             }
             if !self.frames.is_empty() {
                 m.push(("frames".into(), Json::Arr(sorted(&self.frames, |t| &t.0).into_iter().map(|t| t.1.clone()).collect())));
+            }
+            if !self.subd.is_empty() {
+                m.push(("subd".into(), Json::Arr(sorted(&self.subd, |t| &t.0).into_iter().map(|t| t.1.clone()).collect())));
             }
             if !self.sheet_metal.is_empty() {
                 m.push(("sheetMetal".into(), Json::Arr(sorted(&self.sheet_metal, |t| &t.0).into_iter().map(|t| t.1.clone()).collect())));

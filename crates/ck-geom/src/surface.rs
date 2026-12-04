@@ -624,6 +624,8 @@ impl Surface {
 
     /// Parameters of the closest point to `q`.
     pub fn closest_param(&self, q: Vec3) -> (f64, f64) {
+        // (deterministic work count: a search on a free-form surface costs more than an analytic projection)
+        ck_core::budget::tick(if self.is_analytic_foot() { 1 } else { 8 });
         match self {
             Surface::Plane { frame } => {
                 let l = frame.to_local(q);
@@ -747,10 +749,18 @@ impl Surface {
     /// (`None` = none for this surface): the same answers, bit for bit.
     pub fn closest_param_keyed(&self, q: Vec3, key: Option<u64>) -> (f64, f64) {
         match (self, key) {
-            (Surface::BSpline(bs), Some(k)) => bs.closest_param_fp(k, q),
+            (Surface::BSpline(bs), Some(k)) => {
+                ck_core::budget::tick(8);
+                bs.closest_param_fp(k, q)
+            }
             (Surface::Revolution { profile, axis_o, axis }, Some(_)) => self.revolution_closest(profile, *axis_o, *axis, q, Some(key)),
             _ => self.closest_param(q),
         }
+    }
+
+    /// A plane, cylinder, cone, sphere or torus: the closest point is a closed-form projection.
+    fn is_analytic_foot(&self) -> bool {
+        matches!(self, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })
     }
 
     /// (u, v, point)
@@ -773,6 +783,7 @@ impl Surface {
     pub fn closest_point_fp(&self, q: Vec3, fp: Option<u64>) -> (f64, f64, Vec3) {
         match (self, fp) {
             (Surface::BSpline(bs), Some(fp)) => {
+                ck_core::budget::tick(8);
                 let (u, v) = bs.closest_param_fp(fp, q);
                 (u, v, self.eval(u, v))
             }
@@ -782,6 +793,7 @@ impl Surface {
 
     /// [`Self::closest_point_near`] with the fingerprint taken by the caller (see [`Self::closest_point_fp`]).
     pub fn closest_point_near_fp(&self, q: Vec3, hint: (f64, f64), fp: Option<u64>) -> (f64, f64, Vec3) {
+        ck_core::budget::tick(if self.is_analytic_foot() { 1 } else { 4 });
         if matches!(self, Surface::BSpline(_) | Surface::Revolution { .. } | Surface::Extrusion { .. } | Surface::Screw { .. }) {
             let dom = match self {
                 Surface::Revolution { .. } => {

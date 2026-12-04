@@ -126,6 +126,7 @@ fn on_curve(p: Vec3) -> f64 {
     2e-6 * (1.0 + p.len())
 }
 
+#[derive(Clone)]
 struct FwCurve {
     curve: Curve,
     /// Parameter period of circles / ellipses.
@@ -171,10 +172,12 @@ struct EdgeInfo {
 struct B<'a> {
     ir: &'a Ir,
     body: Body,
-    curves: HashMap<(usize, Option<(u64, u64)>), Rc<FwCurve>>,
-    surfaces: HashMap<usize, Rc<Surface>>,
-    /// Surfaces as blend supports ([`B::support`]).
-    supports: HashMap<usize, Rc<Surface>>,
+    /// The carriers, surfaces and blend supports built, kept over the passes of [`build`] (see [`GeoMemo`]).
+    geo: Rc<std::cell::RefCell<GeoMemo>>,
+    /// The memo entries this pass has already taken whose answer the pass keeps ([`GKey::kept`]).
+    touched: std::collections::HashSet<GKey>,
+    /// The events of the memo entries being built (innermost last).
+    frames: Vec<Vec<Ev>>,
     verts: HashMap<usize, (VertexId, Vec3)>,
     edges: HashMap<usize, EdgeInfo>,
     approx: Vec<Approx>,
@@ -189,17 +192,101 @@ struct B<'a> {
 }
 
 type ProjectKey = (u64, u64, [u64; 2], [u64; 3]);
+
+/// A carrier, surface or blend support of one IR, as [`B`] builds it: a pure function of the IR (it reads no vertex, edge
+/// or split), so the passes of [`build`] (which differ only in their edge splits) share them instead of building each again.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum GKey {
+    /// [`B::curve_t`]
+    Curve(usize, Option<(u64, u64)>),
+    /// [`B::surface`]
+    Surface(usize),
+    /// [`B::support`]
+    Support(usize),
+    /// [`B::blend_surface`] (widen's bits)
+    Blend(usize, u64),
+    /// [`B::intersection_curve`] (ext, relaxed)
+    Inter(usize, bool, bool),
+}
+
+impl GKey {
+    /// A pass keeps the answer of the first call that succeeds (the others are built again on every call).
+    fn kept(&self) -> bool {
+        matches!(self, GKey::Curve(..) | GKey::Surface(..) | GKey::Support(..))
+    }
+}
+
+#[derive(Clone)]
+enum GVal {
+    Curve(Rc<FwCurve>),
+    Surface(Rc<Surface>),
+}
+
+/// What building a memo entry did besides its answer, in order: an approximation recorded, another entry taken.
+enum Ev {
+    Push(Approx),
+    Touch(GKey),
+}
+
+struct GEntry {
+    val: Result<GVal, SldprtError>,
+    log: Rc<Vec<Ev>>,
+}
+
+/// The entries built so far (one memo per IR, for all the passes of one [`build`]). Taking an entry the pass has not
+/// taken yet (or one the pass does not keep) does again what building it did: its approximations are recorded again, in
+/// the same order, and the entries it took are taken, so every pass records exactly what it recorded when it built them
+/// all itself.
+#[derive(Default)]
+struct GeoMemo {
+    entries: HashMap<GKey, GEntry>,
+}
 thread_local! {
     /// Ball-centre projections already found ([`B::project_offsets`]); emptied at the start of every build.
     static PROJECT_MEMO: std::cell::RefCell<HashMap<ProjectKey, Option<Vec3>>> = std::cell::RefCell::new(HashMap::new());
+    /// The start grid of [`B::far_foot`] per (support, offset): the offset points do not depend on the point the foot is
+    /// sought for. Emptied at the start of every build.
+    static FAR_GRID: std::cell::RefCell<HashMap<(u64, u64), Rc<Vec<(f64, f64, Vec3)>>>> = std::cell::RefCell::new(HashMap::new());
+    /// Ball feet already found ([`B::blend_foot`]): the cross-sections of a blend built again for another widening (as a
+    /// support, as a wider face surface) stand at the same centres. Emptied at the start of every build.
+    static FOOT_MEMO: std::cell::RefCell<HashMap<FootKey, (f64, f64, Vec3)>> = std::cell::RefCell::new(HashMap::new());
 }
+
+/// The surface, curve and range of a coedge's parameter curve ([`B::face`]), by content: two independent 64-bit hashes
+/// of their `push_key` words (the words of a long fitted curve are too many to keep per coedge).
+type PcurveKey = (u64, u64, usize);
+
+fn pcurve_key(words: &[u64]) -> PcurveKey {
+    use std::hash::{Hash, Hasher};
+    let mut a = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut a);
+    let mut b = std::collections::hash_map::DefaultHasher::new();
+    0x9e37_79b9_7f4a_7c15u64.hash(&mut b);
+    for w in words.iter().rev() {
+        w.hash(&mut b);
+    }
+    (a.finish(), b.finish(), words.len())
+}
+
+thread_local! {
+    /// The parameter curves of the coedges already found: the passes of [`build`] rebuild every face, and most of its
+    /// coedges are the same curve on the same surface in each. Emptied at the start of every build.
+    static PCURVE_MEMO: std::cell::RefCell<HashMap<PcurveKey, Option<Curve2>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// (support, offset, centre, hint, far) of [`B::blend_foot`].
+type FootKey = (u64, u64, [u64; 3], Option<[u64; 2]>, bool);
 
 /// Build the kernel body of one or more IRs (all solid bodies end up as lumps of one body).
 pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
     let _ = limits;
     PROJECT_MEMO.with(|m| m.borrow_mut().clear());
+    FAR_GRID.with(|m| m.borrow_mut().clear());
+    FOOT_MEMO.with(|m| m.borrow_mut().clear());
+    PCURVE_MEMO.with(|m| m.borrow_mut().clear());
     let mut splits: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
     let mut last_err = None;
+    let geo: Vec<Rc<std::cell::RefCell<GeoMemo>>> = irs.iter().map(|_| Rc::default()).collect();
     for pass in 0..4 {
         // every IR keeps its own split table (edge indices are per IR)
         let mut need_all: Vec<Vec<(usize, Vec3)>> = vec![];
@@ -207,7 +294,7 @@ pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
         let (mut solids, mut approx, mut notes, mut parts) = (0usize, vec![], vec![], vec![]);
         let mut err: Option<SldprtError> = None;
         for (k, ir) in irs.iter().enumerate() {
-            let mut b = B { ir, body, curves: HashMap::new(), surfaces: HashMap::new(), supports: HashMap::new(), verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: filter_splits(&splits, k), need_split: vec![], parts: vec![], vedges: None };
+            let mut b = B { ir, body, geo: geo[k].clone(), touched: Default::default(), frames: vec![], verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: filter_splits(&splits, k), need_split: vec![], parts: vec![], vedges: None };
             let r = b.run(&mut solids);
             need_all.push(std::mem::take(&mut b.need_split));
             approx.extend(b.approx);
@@ -325,14 +412,20 @@ impl<'a> B<'a> {
                     let (lo, hi) = bbox_of(&all);
                     shells.push((s, if lo.x <= hi.x { lo.dist(hi) } else { 0.0 }));
                 }
+                // (a pass that has asked for edge splits is thrown away whole by `build`, which builds every face again
+                // with the splits: its shells are not oriented, nor its edges given tolerances, for nothing)
                 if !sheet {
-                    self.orient_shells(&shells);
+                    if self.need_split.is_empty() {
+                        self.orient_shells(&shells);
+                    }
                     *solids += 1;
                 }
                 self.parts.push(part);
             }
         }
-        self.tolerant_edges();
+        if self.need_split.is_empty() {
+            self.tolerant_edges();
+        }
         Ok(())
     }
 
@@ -431,10 +524,14 @@ impl<'a> B<'a> {
     /// The carrier of IR curve `ci`, restricted to the parameter range `trim` (of its own parameterisation) when the
     /// curve is a B-spline or an SP-curve; analytic curves are bounded by their edge's vertices instead.
     fn curve_t(&mut self, ci: usize, trim: Option<(f64, f64)>) -> R<Rc<FwCurve>> {
-        let key = (ci, trim.map(|(a, b)| (a.to_bits(), b.to_bits())));
-        if let Some(c) = self.curves.get(&key) {
-            return Ok(c.clone());
+        let key = GKey::Curve(ci, trim.map(|(a, b)| (a.to_bits(), b.to_bits())));
+        match self.memo(key, |b| b.curve_t_built(ci, trim).map(GVal::Curve))? {
+            GVal::Curve(c) => Ok(c),
+            GVal::Surface(_) => unreachable!(),
         }
+    }
+
+    fn curve_t_built(&mut self, ci: usize, trim: Option<(f64, f64)>) -> R<Rc<FwCurve>> {
         let node = &self.ir.curves[ci];
         let sense = node.sense_plus;
         let fc = match &node.geom {
@@ -481,17 +578,17 @@ impl<'a> B<'a> {
                 let extendable = surfaces.iter().flatten().any(|&si| self.surface(si).map_or(false, |sf| extended_support(&sf).is_some()));
                 // the supports as they are and to the strict limit first, then continued, and only then with the fit allowed
                 // to stay its chart's chordal error from the supports
-                let mut r = self.intersection_curve(ci, false, false);
+                let mut r = self.intersection_curve_m(ci, false, false);
                 if r.is_err() && extendable {
-                    if let Ok(c) = self.intersection_curve(ci, true, false) {
+                    if let Ok(c) = self.intersection_curve_m(ci, true, false) {
                         r = Ok(c);
                     }
                 }
                 if r.is_err() {
-                    if let Ok(c) = self.intersection_curve(ci, false, true) {
+                    if let Ok(c) = self.intersection_curve_m(ci, false, true) {
                         r = Ok(c);
                     } else if extendable {
-                        if let Ok(c) = self.intersection_curve(ci, true, true) {
+                        if let Ok(c) = self.intersection_curve_m(ci, true, true) {
                             r = Ok(c);
                         }
                     }
@@ -590,14 +687,75 @@ impl<'a> B<'a> {
                 if worst > MAX_APPROX_MM {
                     return Err(gerr(format!("SP-curve #{}: the sampled curve stays {worst:.3e} mm from its surface", node.id)));
                 }
-                self.approx.push(Approx { what: format!("SP-curve #{} sampled through {} points", node.id, clean.len()), max_err_mm: worst });
+                self.push_approx(Approx { what: format!("SP-curve #{} sampled through {} points", node.id, clean.len()), max_err_mm: worst });
                 FwCurve { curve, period: None, dir_inc: true, closed_spline: closed }
             }
             IrCurve::Unsupported(m) => return Err(uerr(format!("curve #{}: {m}", node.id))),
         };
-        let rc = Rc::new(fc);
-        self.curves.insert(key, rc.clone());
-        Ok(rc)
+        Ok(Rc::new(fc))
+    }
+
+    /// Record an approximation (and, while a memo entry is being built, in its events).
+    fn push_approx(&mut self, a: Approx) {
+        if let Some(f) = self.frames.last_mut() {
+            f.push(Ev::Push(a.clone()));
+        }
+        self.approx.push(a);
+    }
+
+    /// The memo entry `key`, built by `build` when no pass has built it yet. See [`GeoMemo`].
+    fn memo(&mut self, key: GKey, build: impl FnOnce(&mut Self) -> R<GVal>) -> R<GVal> {
+        if let Some(f) = self.frames.last_mut() {
+            f.push(Ev::Touch(key.clone()));
+        }
+        if self.geo.borrow().entries.contains_key(&key) {
+            return self.retake(&key);
+        }
+        self.frames.push(vec![]);
+        let val = build(self);
+        let log = self.frames.pop().unwrap_or_default();
+        if key.kept() && val.is_ok() {
+            self.touched.insert(key.clone());
+        }
+        self.geo.borrow_mut().entries.insert(key, GEntry { val: val.clone(), log: Rc::new(log) });
+        val
+    }
+
+    /// Take a memo entry already built: what building it did, again, unless this pass took it before and keeps it.
+    fn retake(&mut self, key: &GKey) -> R<GVal> {
+        let (val, log) = {
+            let g = self.geo.borrow();
+            let e = &g.entries[key];
+            (e.val.clone(), e.log.clone())
+        };
+        if key.kept() && val.is_ok() && !self.touched.insert(key.clone()) {
+            return val;
+        }
+        for ev in log.iter() {
+            match ev {
+                Ev::Push(a) => self.approx.push(a.clone()),
+                Ev::Touch(k) => {
+                    let _ = self.retake(k);
+                }
+            }
+        }
+        val
+    }
+
+    /// [`Self::intersection_curve`], memoised.
+    fn intersection_curve_m(&mut self, ci: usize, ext: bool, relaxed: bool) -> R<FwCurve> {
+        match self.memo(GKey::Inter(ci, ext, relaxed), |b| b.intersection_curve(ci, ext, relaxed).map(|c| GVal::Curve(Rc::new(c))))? {
+            GVal::Curve(c) => Ok((*c).clone()),
+            GVal::Surface(_) => unreachable!(),
+        }
+    }
+
+    /// [`Self::blend_surface`], memoised.
+    fn blend_surface_m(&mut self, si: usize, widen: f64) -> R<Surface> {
+        match self.memo(GKey::Blend(si, widen.to_bits()), |b| b.blend_surface(si, widen).map(|s| GVal::Surface(Rc::new(s))))? {
+            GVal::Surface(s) => Ok((*s).clone()),
+            GVal::Curve(_) => unreachable!(),
+        }
     }
 
     /// The intersection curve `ci` fitted through its chart points and refined onto its supports (`ext`: the supports
@@ -625,12 +783,15 @@ impl<'a> B<'a> {
             _ => None,
         };
         let fine = |q: Vec3| 1e-6 * (1.0 + q.len());
+        let sup_keys = sups.as_ref().map(Self::supports_keys);
         let onto = |q: Vec3| -> Option<Vec3> {
-            if let Some(sup) = &sups {
+            if let (Some(sup), Some(keys)) = (&sups, sup_keys) {
                 // alternating projection settles slowly where the supports meet at a shallow angle (a blend run
                 // out onto another): where it leaves the point off a support, Newton on the tangent planes
-                let off_by = |c: Vec3| sup[0].distance(c).max(sup[1].distance(c));
-                let a = Self::project_offsets(sup, [0.0, 0.0], q);
+                // (`distance` with each spline's fingerprint taken once, not once per point: the same distances)
+                let fps = [0, 1].map(|k| if matches!(*sup[k], Surface::BSpline(_)) { keys[k] } else { None });
+                let off_by = |c: Vec3| sup[0].closest_point_fp(c, fps[0]).2.dist(c).max(sup[1].closest_point_fp(c, fps[1]).2.dist(c));
+                let a = Self::project_offsets_keyed(sup, keys, [0.0, 0.0], q);
                 if a.map_or(true, |c| off_by(c) > fine(c)) {
                     if let Some(m) = Self::project_meet(sup, [0.0, 0.0], q) {
                         if a.map_or(true, |c| off_by(m) < off_by(c)) {
@@ -710,10 +871,12 @@ impl<'a> B<'a> {
         for s in surfaces.iter().flatten().chain(bounds.iter().flatten().map(|b| &b.0).filter(|_| refined_bound)) {
             if let Ok(sf) = self.meeting_support(*s, ext) {
                 let (a, b) = curve.range();
+                // (`distance` with a spline's fingerprint taken once: the same distances)
+                let fp = Self::fp_of(&sf);
                 for k in 0..48 {
                     let t = a + (b - a) * (k as f64 + 0.37) / 48.0;
                     let q = curve.eval(t);
-                    let d = sf.distance(q);
+                    let d = sf.closest_point_fp(q, fp).2.dist(q);
                     // the file's chart runs on past the end of a bounded patch (the intersection with the surface
                     // continued): that stretch is not the support's, and the edges that use the curve stop inside it
                     if d > MAX_APPROX_MM && Self::beyond_patch(&sf, q) {
@@ -729,15 +892,19 @@ impl<'a> B<'a> {
         if worst > limit {
             return Err(gerr(format!("intersection curve #{}: the fit stays {worst:.3e} mm from its support surfaces", node.id)));
         }
-        self.approx.push(Approx { what: format!("intersection curve #{} ({} chart points, {} support surfaces checked)", node.id, pts.len(), checked), max_err_mm: worst });
+        self.push_approx(Approx { what: format!("intersection curve #{} ({} chart points, {} support surfaces checked)", node.id, pts.len(), checked), max_err_mm: worst });
         Ok(FwCurve { curve, period: None, dir_inc: true, closed_spline: closed })
     }
 
     // ------------------------------------------------------------ surfaces
     fn surface(&mut self, si: usize) -> R<Rc<Surface>> {
-        if let Some(s) = self.surfaces.get(&si) {
-            return Ok(s.clone());
+        match self.memo(GKey::Surface(si), |b| b.surface_built(si).map(GVal::Surface))? {
+            GVal::Surface(s) => Ok(s),
+            GVal::Curve(_) => unreachable!(),
         }
+    }
+
+    fn surface_built(&mut self, si: usize) -> R<Rc<Surface>> {
         let node = &self.ir.surfaces[si];
         let s = match &node.geom {
             IrSurface::Plane { o, n, x } => {
@@ -802,9 +969,7 @@ impl<'a> B<'a> {
                     if rev.normal(u, v).dot(rev.eval(u, v) - tube) < 0.0 {
                         rev = make(-ax)?;
                     }
-                    let rc = Rc::new(rev);
-                    self.surfaces.insert(si, rc.clone());
-                    return Ok(rc);
+                    return Ok(Rc::new(rev));
                 }
                 Surface::Torus { frame: frame_from(pt(*c), v3(*axis), v3(*x)), major: major * SCALE, minor: minor * SCALE }
             }
@@ -839,9 +1004,7 @@ impl<'a> B<'a> {
             IrSurface::Blend { .. } => self.blend_surface(si, 0.0)?,
             IrSurface::Unsupported(m) => return Err(uerr(format!("surface #{}: {m}", node.id))),
         };
-        let rc = Rc::new(s);
-        self.surfaces.insert(si, rc.clone());
-        Ok(rc)
+        Ok(Rc::new(s))
     }
 
     // ------------------------------------------------------------ rolling-ball blends
@@ -849,9 +1012,13 @@ impl<'a> B<'a> {
     /// a blend (a blend on a blend) with its cross-section arcs continued past its contact lines, where the ball of the
     /// other blend can touch it.
     fn support(&mut self, si: usize) -> R<Rc<Surface>> {
-        if let Some(s) = self.supports.get(&si) {
-            return Ok(s.clone());
+        match self.memo(GKey::Support(si), |b| b.support_built(si).map(GVal::Surface))? {
+            GVal::Surface(s) => Ok(s),
+            GVal::Curve(_) => unreachable!(),
         }
+    }
+
+    fn support_built(&mut self, si: usize) -> R<Rc<Surface>> {
         if let IrSurface::Blend { range: [0.0, 0.0], spine: Some(sp), .. } = self.ir.surfaces[si].geom {
             // a zero-radius blend is the sharp edge along its spine: the ball touches the edge itself, so the support is
             // a pipe of negligible radius round it (the ball's centre is at the blend radius from the edge)
@@ -864,13 +1031,11 @@ impl<'a> B<'a> {
                 },
                 _ => return Err(uerr(format!("blend #{}: a support is a sharp edge along a {} (only lines, circles and splines)", self.ir.surfaces[si].id, self.curve(sp)?.curve.kind()))),
             };
-            let s = Rc::new(s);
-            self.supports.insert(si, s.clone());
-            return Ok(s);
+            return Ok(Rc::new(s));
         }
         let s = if matches!(self.ir.surfaces[si].geom, IrSurface::Blend { .. }) {
             // and continued a little past the ends of its spine (the other ball can touch it just past them)
-            let b = self.blend_surface(si, 0.5)?;
+            let b = self.blend_surface_m(si, 0.5)?;
             let e = match &b {
                 Surface::BSpline(bs) => extend_surface_u(bs, SUPPORT_EXTENSION).map(|e| Surface::BSpline(Box::new(e))),
                 _ => None,
@@ -880,7 +1045,6 @@ impl<'a> B<'a> {
             let s = self.surface(si)?;
             extended_support(&s).map_or(s, Rc::new)
         };
-        self.supports.insert(si, s.clone());
         Ok(s)
     }
 
@@ -916,6 +1080,31 @@ impl<'a> B<'a> {
     /// inward past its axis/centre (`off < -r`), the ball encloses the support and its tangent foot is on the far
     /// (antipodal) side rather than the nearest point.
     fn blend_foot(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>, far: bool) -> (f64, f64, Vec3) {
+        // a pure function of the support's content, the offset, the centre and the hint: remembered for the spline supports,
+        // whose feet are the cost (the content key is the fingerprint the caller took)
+        let key = match (sup, fp) {
+            (Surface::BSpline(_), Some(k)) => Some((k, off.to_bits(), [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()], hint.map(|h| [h.0.to_bits(), h.1.to_bits()]), far)),
+            _ => None,
+        };
+        if let Some(k) = &key {
+            if let Some(r) = FOOT_MEMO.with(|m| m.borrow().get(k).copied()) {
+                return r;
+            }
+        }
+        let r = Self::blend_foot_search(sup, off, q, hint, fp, far);
+        if let Some(k) = key {
+            FOOT_MEMO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 1 << 18 {
+                    m.clear();
+                }
+                m.insert(k, r);
+            });
+        }
+        r
+    }
+
+    fn blend_foot_search(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>, far: bool) -> (f64, f64, Vec3) {
         let near = Self::blend_foot_near(sup, off, q, hint, fp);
         if far && matches!(sup, Surface::BSpline(_)) && off != 0.0 && (near.2.dist(q) - off.abs()).abs() > 0.02 * off.abs() {
             // the nearest point is not at the ball's radius: the ball is larger than the support's local radius of curvature
@@ -970,21 +1159,37 @@ impl<'a> B<'a> {
             }
             (r.len() < 1e-7 * (1.0 + q.len())).then_some((u, v))
         };
-        let mut starts: Vec<(f64, f64)> = vec![];
-        if let Some(h) = hint {
-            starts.push(h);
+        // the hint first; the grid of starts only when it does not settle (the grid's offset points are the same for every
+        // `q`: kept per support and offset)
+        if let Some((u, v)) = hint.and_then(|h| solve(h.0, h.1)) {
+            return Some((u, v, sup.eval(u, v)));
         }
         let n = 24;
-        let mut grid: Vec<(f64, f64, f64)> = vec![];
-        for i in 0..=n {
-            for j in 0..=n {
-                let (u, v) = (u0 + (u1 - u0) * i as f64 / n as f64, v0 + (v1 - v0) * j as f64 / n as f64);
-                grid.push(((o(u, v) - q).len(), u, v));
+        let key = Self::support_key(sup).map(|k| (k, off.to_bits()));
+        let made = key.and_then(|k| FAR_GRID.with(|m| m.borrow().get(&k).cloned()));
+        let pts = made.unwrap_or_else(|| {
+            let mut pts = Vec::with_capacity((n + 1) * (n + 1));
+            for i in 0..=n {
+                for j in 0..=n {
+                    let (u, v) = (u0 + (u1 - u0) * i as f64 / n as f64, v0 + (v1 - v0) * j as f64 / n as f64);
+                    pts.push((u, v, o(u, v)));
+                }
             }
-        }
+            let pts = Rc::new(pts);
+            if let Some(k) = key {
+                FAR_GRID.with(|m| {
+                    let mut m = m.borrow_mut();
+                    if m.len() >= 256 {
+                        m.clear();
+                    }
+                    m.insert(k, pts.clone());
+                });
+            }
+            pts
+        });
+        let mut grid: Vec<(f64, f64, f64)> = pts.iter().map(|&(u, v, p)| ((p - q).len(), u, v)).collect();
         grid.sort_by(|a, b| a.0.total_cmp(&b.0));
-        starts.extend(grid.iter().take(3).map(|g| (g.1, g.2)));
-        for (u, v) in starts {
+        for (u, v) in grid.iter().take(3).map(|g| (g.1, g.2)) {
             if let Some((u, v)) = solve(u, v) {
                 return Some((u, v, sup.eval(u, v)));
             }
@@ -1029,12 +1234,23 @@ impl<'a> B<'a> {
     /// Alternating projection of `p` onto the two support surfaces offset by `off` along their natural normals
     /// (the locus of the rolling ball's centre).
     fn project_offsets(sup: &[Rc<Surface>; 2], off: [f64; 2], p: Vec3) -> Option<Vec3> {
+        Self::project_offsets_keyed(sup, Self::supports_keys(sup), off, p)
+    }
+
+    /// The content keys of two supports ([`Self::support_key`]), taken once by a caller that projects many points.
+    fn supports_keys(sup: &[Rc<Surface>; 2]) -> [Option<u64>; 2] {
+        [Self::support_key(&sup[0]), Self::support_key(&sup[1])]
+    }
+
+    /// [`Self::project_offsets`] with the supports' keys taken by the caller (the same answers: the keys are
+    /// what it would take itself; a B-spline's key is its fingerprint).
+    fn project_offsets_keyed(sup: &[Rc<Surface>; 2], keys: [Option<u64>; 2], off: [f64; 2], p: Vec3) -> Option<Vec3> {
         // The projection is a pure function of the two supports' content, the offsets and the point, and it is asked for
         // again and again: a blend that is the support of another is built a second time for it, and a face whose
         // vertices are off its blend builds it again wider. Memoised per content (a B-spline by its fingerprint, an
         // analytic surface by its parameters), for supports of those kinds only and only when one of them is a B-spline
         // (the analytic pairs are cheap). The answers are the very ones the search gives.
-        let memo_key = match (Self::support_key(&sup[0]), Self::support_key(&sup[1])) {
+        let memo_key = match (keys[0], keys[1]) {
             (Some(a), Some(b)) if matches!(*sup[0], Surface::BSpline(_)) || matches!(*sup[1], Surface::BSpline(_)) => {
                 Some((a, b, [off[0].to_bits(), off[1].to_bits()], [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]))
             }
@@ -1045,9 +1261,11 @@ impl<'a> B<'a> {
                 return r;
             }
         }
-        let mut r = Self::project_offsets_search(sup, off, p, false);
+        // (a B-spline's fingerprint is its key)
+        let fps = [0, 1].map(|k| if matches!(*sup[k], Surface::BSpline(_)) { keys[k] } else { None });
+        let mut r = Self::project_offsets_search_fp(sup, fps, off, p, false);
         if r.is_none() && (0..2).any(|k| matches!(*sup[k], Surface::BSpline(_)) && off[k] != 0.0) {
-            r = Self::project_offsets_search(sup, off, p, true);
+            r = Self::project_offsets_search_fp(sup, fps, off, p, true);
         }
         if let Some(k) = memo_key {
             PROJECT_MEMO.with(|m| {
@@ -1077,39 +1295,120 @@ impl<'a> B<'a> {
     }
 
     fn project_offsets_search(sup: &[Rc<Surface>; 2], off: [f64; 2], p: Vec3, far: bool) -> Option<Vec3> {
+        Self::project_offsets_search_fp(sup, [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])], off, p, far)
+    }
+
+    fn project_offsets_search_fp(sup: &[Rc<Surface>; 2], fps: [Option<u64>; 2], off: [f64; 2], p: Vec3, far: bool) -> Option<Vec3> {
         let mut hint: [Option<(f64, f64)>; 2] = [None, None];
         let mut c = p;
         // the first foot on each support is the global closest point; the iteration moves the centre a little each
         // round, so the later feet are found by Newton from the previous one (`closest_point_near` takes the global
         // search again whenever that foot is not a stationary point of the distance)
-        let fps = [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])];
         let foot_of = |k: usize, q: Vec3, hint: &mut [Option<(f64, f64)>; 2]| -> (f64, f64, Vec3) {
             let r = Self::blend_foot(&sup[k], off[k], q, hint[k], fps[k], far);
             hint[k] = Some((r.0, r.1));
             r
         };
-        for _ in 0..60 {
-            let c0 = c;
+        // Alternating projection converges only linearly, slowly where the two offsets meet at a shallow angle (it
+        // ran all 60 rounds on many spine points without settling). After a few rounds the centre is near the
+        // locus: Newton steps on the two offset tangent planes there (as `project_meet`, but from feet found by
+        // Newton near the previous ones) settle it in a few more. Abandoned for plain rounds when a step does not
+        // reduce the residual or the planes are nearly parallel.
+        // A centre is taken when each foot is at the offset along its normal and not much further off across it.
+        let fits = |k: usize, c: Vec3, (foot, n): (Vec3, Vec3)| {
+            !(((c - foot).dot(n) - off[k]).abs() > 1e-5 * (1.0 + off[k].abs()) || (c - foot).len() > off[k].abs() * 1.05 + 1e-6)
+        };
+        const ALT_ROUNDS: usize = 4;
+        let mut newton = true;
+        let mut stepped = false;
+        let mut prev_res = f64::INFINITY;
+        let mut before = c;
+        // the centre and feet where the Newton steps start, to take the plain rounds up again from there
+        let mut resume = (c, hint);
+        let mut first = 0;
+        let feet = loop {
+            for round in first..60 {
+                let c0 = c;
+                if newton && round >= ALT_ROUNDS {
+                    if round == ALT_ROUNDS {
+                        resume = (c, hint);
+                    }
+                    let mut f = [Vec3::new(0.0, 0.0, 0.0); 2];
+                    let mut n = f;
+                    for k in 0..2 {
+                        let (u, v, foot) = foot_of(k, c, &mut hint);
+                        let nn = sup[k].normal(u, v);
+                        if nn.len() < 1e-12 {
+                            return None;
+                        }
+                        f[k] = foot;
+                        n[k] = nn.normalize();
+                    }
+                    let (d0, d1) = (n[0].dot(c - f[0]) - off[0], n[1].dot(c - f[1]) - off[1]);
+                    let res = d0.abs().max(d1.abs());
+                    if res < 1e-12 * (1.0 + c.len()) {
+                        break;
+                    }
+                    let g = n[0].dot(n[1]);
+                    let det = 1.0 - g * g;
+                    if det < 1e-10 || !(res < prev_res) {
+                        // back to the centre before the step that did not help, and on by plain rounds
+                        newton = false;
+                        c = before;
+                        continue;
+                    }
+                    prev_res = res;
+                    before = c;
+                    stepped = true;
+                    c = c + n[0] * ((-d0 + g * d1) / det) + n[1] * ((-d1 + g * d0) / det);
+                    if c.dist(c0) < 1e-10 {
+                        break;
+                    }
+                    continue;
+                }
+                for k in 0..2 {
+                    let (u, v, foot) = foot_of(k, c, &mut hint);
+                    let n = sup[k].normal(u, v);
+                    if n.len() < 1e-12 {
+                        return None;
+                    }
+                    c = foot + n.normalize() * off[k];
+                }
+                if c.dist(c0) < 1e-10 {
+                    break;
+                }
+            }
+            let mut feet = [(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)); 2];
+            let mut edge = [false; 2];
             for k in 0..2 {
                 let (u, v, foot) = foot_of(k, c, &mut hint);
-                let n = sup[k].normal(u, v);
-                if n.len() < 1e-12 {
-                    return None;
+                feet[k] = (foot, sup[k].normal(u, v).normalize());
+                let ((u0, u1), (v0, v1)) = sup[k].domain();
+                edge[k] = [(u, u0, u1), (v, v0, v1)].iter().any(|&(t, a, b)| a.is_finite() && b.is_finite() && (t - a).abs().min((b - t).abs()) <= 1e-12 * (b - a).abs().max(1.0));
+            }
+            // Newton settles on the locus of the two offset tangent planes. Where a foot is held at the edge of a
+            // support's domain those planes run on past the edge, and the centre found is not one the ball reaches: the
+            // foot is then not square under it (a foot found square under the centre is so to about 1e-13, these are off
+            // by 1e-7 and more). Such an answer is not taken: the plain rounds go on from where the Newton steps began,
+            // as they did before there were any (unless the answer fails the test below anyway, as it mostly does
+            // there, and the plain rounds would crawl along the edge to no use).
+            let across = |k: usize| {
+                let (foot, n) = feet[k];
+                (c - foot - n * (c - foot).dot(n)).len()
+            };
+            if stepped && (0..2).any(|k| edge[k] && across(k) > 1e-9 * (1.0 + off[k].abs())) {
+                if !(0..2).all(|k| fits(k, c, feet[k])) {
+                    return None; // refused by the plain rounds' own test as well: no search again for it
                 }
-                c = foot + n.normalize() * off[k];
+                (c, hint) = resume;
+                newton = false;
+                stepped = false;
+                first = ALT_ROUNDS;
+                continue;
             }
-            if c.dist(c0) < 1e-10 {
-                break;
-            }
-        }
-        for k in 0..2 {
-            let (u, v, foot) = foot_of(k, c, &mut hint);
-            let n = sup[k].normal(u, v).normalize();
-            if ((c - foot).dot(n) - off[k]).abs() > 1e-5 * (1.0 + off[k].abs()) || (c - foot).len() > off[k].abs() * 1.05 + 1e-6 {
-                return None;
-            }
-        }
-        Some(c)
+            break feet;
+        };
+        (0..2).all(|k| fits(k, c, feet[k])).then_some(c)
     }
 
     /// [`Self::project_offsets`] by Newton steps on the two (offset) tangent planes: quadratic where the supports cross
@@ -1186,6 +1485,7 @@ impl<'a> B<'a> {
         let nid = node.id;
         let (Some(a), Some(b)) = (supports[0], supports[1]) else { return Err(uerr(format!("blend #{nid}: a support is a blend boundary or a cliff edge"))) };
         let sup = [self.support(a)?, self.support(b)?];
+        let keys = Self::supports_keys(&sup);
         let sg = |p: bool| if p { 1.0 } else { -1.0 };
         let mut off = [range[0] * SCALE * sg(support_plus[0]), range[1] * SCALE * sg(support_plus[1])];
         let expect = range[0].abs().max(range[1].abs()) * SCALE;
@@ -1202,7 +1502,7 @@ impl<'a> B<'a> {
         match &self.ir.curves[sci].geom {
             IrCurve::Intersection { pts, .. } => {
                 for q in pts {
-                    if let Some(c) = Self::project_offsets(&sup, off, pt(*q)) {
+                    if let Some(c) = Self::project_offsets_keyed(&sup, keys, off, pt(*q)) {
                         if centres.last().map_or(true, |l| l.dist(c) > 1e-9) {
                             centres.push(c);
                         }
@@ -1240,7 +1540,7 @@ impl<'a> B<'a> {
         if centres.len() < 2 {
             return Err(gerr(format!("blend #{nid}: spine too short")));
         }
-        let fps = [Self::fp_of(&sup[0]), Self::fp_of(&sup[1])];
+        let fps = [0, 1].map(|k| if matches!(*sup[k], Surface::BSpline(_)) { keys[k] } else { None });
         let feet_of = |c: Vec3| -> Option<(Vec3, Vec3)> {
             let f = [Self::blend_foot(&sup[0], off[0], c, None, fps[0], true).2, Self::blend_foot(&sup[1], off[1], c, None, fps[1], true).2];
             let (f0, f1) = if swap { (f[1], f[0]) } else { (f[0], f[1]) };
@@ -1297,7 +1597,7 @@ impl<'a> B<'a> {
                 let d = (last - prev).normalize();
                 let mut more = vec![];
                 for _ in 0..4 {
-                    let Some(c) = Self::project_offsets(&sup, off, last + d * step) else { break };
+                    let Some(c) = Self::project_offsets_keyed(&sup, keys, off, last + d * step) else { break };
                     let Some((f0, f1)) = feet_of(c) else { break };
                     if (c - last).dot(d) < 0.1 * step {
                         break;
@@ -1367,7 +1667,7 @@ impl<'a> B<'a> {
                     let tm = 0.5 * (entries[i].2 + entries[i + 1].2);
                     let q = match &analytic {
                         Some((c, t0, t1)) => Some(c.eval(t0 + (t1 - t0) * tm)),
-                        None => Self::project_offsets(&sup, off, m),
+                        None => Self::project_offsets_keyed(&sup, keys, off, m),
                     };
                     let Some(q) = q else { continue };
                     if q.dist(m) > 0.5 * ca.dist(cb) || q.dist(ca) < 1e-9 || q.dist(cb) < 1e-9 {
@@ -1410,7 +1710,7 @@ impl<'a> B<'a> {
         if worst_final > MAX_APPROX_MM {
             return Err(gerr(format!("blend #{nid}: the rolling-ball surface could not be reproduced within {MAX_APPROX_MM} mm (best {worst_final:.3e} mm)")));
         }
-        self.approx.push(Approx { what: format!("rolling-ball blend #{nid}{} ({} sections x {narc} arc points, cubic interpolation)", if widen > 0.0 { " as a support" } else { "" }, entries.len()), max_err_mm: worst_final });
+        self.push_approx(Approx { what: format!("rolling-ball blend #{nid}{} ({} sections x {narc} arc points, cubic interpolation)", if widen > 0.0 { " as a support" } else { "" }, entries.len()), max_err_mm: worst_final });
         Ok(Surface::BSpline(Box::new(surf)))
     }
 
@@ -1551,7 +1851,7 @@ impl<'a> B<'a> {
         if worst > MAX_APPROX_MM {
             return None;
         }
-        self.approx.push(Approx { what: format!("SP-curve #{} on a blend, taken between its vertices", self.ir.curves[cj].id), max_err_mm: worst });
+        self.push_approx(Approx { what: format!("SP-curve #{} on a blend, taken between its vertices", self.ir.curves[cj].id), max_err_mm: worst });
         Some(FwCurve { curve, period: None, dir_inc: true, closed_spline: closed })
     }
 
@@ -1568,7 +1868,7 @@ impl<'a> B<'a> {
         if !surfaces.iter().flatten().any(|&si| self.surface(si).map_or(false, |sf| extended_support(&sf).is_some())) {
             return None;
         }
-        let c = self.intersection_curve(cj, true, false).ok()?;
+        let c = self.intersection_curve_m(cj, true, false).ok()?;
         Some(FwCurve { dir_inc, ..c })
     }
 
@@ -1837,7 +2137,7 @@ impl<'a> B<'a> {
             let off = |s: &Surface| checked.iter().any(|p| s.distance(*p) > 20.0 * geo_tol(*p));
             if off(&surface) {
                 for w in [0.25, 0.5] {
-                    if let Ok(wider) = self.blend_surface(si, w) {
+                    if let Ok(wider) = self.blend_surface_m(si, w) {
                         if !off(&wider) {
                             surface = wider;
                             break;
@@ -1915,6 +2215,8 @@ impl<'a> B<'a> {
         let name = FaceName::other("sldprt", &format!("F{fid}"));
         let face = self.body.add_face(shell, surface.clone(), sense, name);
         let (pu, pv) = surface.periods();
+        let mut skey: Vec<u64> = vec![];
+        surface.push_key(&mut skey);
         // (per loop: its coedges with their pcurves and the uv points they start and end at)
         let mut rings: Vec<Vec<(Ce, Option<Curve2>, Option<(Vec2, Vec2)>, bool)>> = vec![];
         for ring in loops {
@@ -1931,7 +2233,27 @@ impl<'a> B<'a> {
                 let mut pc = match (ce.pc.clone(), ce.meridian, at) {
                     (Some(p), _, _) => Some(p),
                     (None, true, Some(q)) => Some(Curve2::Line { o: Vec2::new(q.x, 0.0), d: Vec2::new(0.0, 1.0) }),
-                    _ => pcurve_of_dense(&surface, &curve, t0, t1, 1e-6, 1e-6).ok(),
+                    _ => {
+                        // (a pure function of the surface, the curve and its range: remembered for the next passes)
+                        let mut words = skey.clone();
+                        curve.push_key(&mut words);
+                        words.extend([t0.to_bits(), t1.to_bits()]);
+                        let key = pcurve_key(&words);
+                        match PCURVE_MEMO.with(|m| m.borrow().get(&key).cloned()) {
+                            Some(pc) => pc,
+                            None => {
+                                let pc = pcurve_of_dense(&surface, &curve, t0, t1, 1e-6, 1e-6).ok();
+                                PCURVE_MEMO.with(|m| {
+                                    let mut m = m.borrow_mut();
+                                    if m.len() >= 1 << 16 {
+                                        m.clear();
+                                    }
+                                    m.insert(key, pc.clone());
+                                });
+                                pc
+                            }
+                        }
+                    }
                 };
                 if let (Some(c), false) = (pc.as_mut(), explicit) {
                     if ce.pole_jump {
@@ -2133,7 +2455,17 @@ impl<'a> B<'a> {
     /// other surface).
     fn swept_closed_as_spline(&self, surface: &Surface, loops: &[Vec<Ce>]) -> Option<Surface> {
         let Surface::Extrusion { profile, dir } = surface else { return None };
-        let Curve::BSpline(sec) = profile.as_ref() else { return None };
+        // (an extruded ellipse, the wall of an elliptical boss, as its exact rational B-spline section: its two rings
+        // otherwise leave the face with no region, area 0)
+        let conic;
+        let sec = match profile.as_ref() {
+            Curve::BSpline(sec) => sec,
+            Curve::Ellipse { .. } => {
+                conic = ck_geom::convert::curve_to_nurbs(profile, 0.0, std::f64::consts::TAU);
+                &conic
+            }
+            _ => return None,
+        };
         if !Self::is_closed(sec) || loops.is_empty() || loops.iter().flatten().any(|c| c.pc.is_some()) {
             return None;
         }
@@ -3496,7 +3828,7 @@ mod tests {
 
     /// A builder over `ir` with nothing built yet.
     fn builder(ir: &Ir) -> B<'_> {
-        B { ir, body: Body::new(), curves: HashMap::new(), surfaces: HashMap::new(), supports: HashMap::new(), verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: HashMap::new(), need_split: vec![], parts: vec![], vedges: None }
+        B { ir, body: Body::new(), geo: Rc::default(), touched: Default::default(), frames: vec![], verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: HashMap::new(), need_split: vec![], parts: vec![], vedges: None }
     }
 
     fn sn(id: i64, geom: IrSurface) -> IrSurfaceNode {
@@ -3599,6 +3931,38 @@ mod tests {
         let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
         let p = s.eval(u, v);
         assert!(s.normal(u, v).normalize().dot((p - Vec3::new(1.0, p.y, 1.0)).normalize()) > 0.999);
+    }
+
+    #[test]
+    fn a_pass_that_takes_built_geometry_records_what_building_it_recorded() {
+        // the passes of `build` share the surfaces they build (`GeoMemo`): a pass that takes them from the memo records
+        // the same approximations, in the same order, as the pass that built them, and gets the very same surfaces
+        let ir = round_ir(IrSurface::Plane { o: [0.0; 3], n: [1.0, 0.0, 0.0], x: [0.0, 1.0, 0.0] });
+        let rec = |b: &B| b.approx.iter().map(|a| format!("{} {:e}", a.what, a.max_err_mm)).collect::<Vec<_>>();
+        let mut first = builder(&ir);
+        let s = first.surface(2).unwrap();
+        let w = first.support(2).unwrap();
+        first.surface(2).unwrap();
+        first.support(2).unwrap();
+        let want = rec(&first);
+        assert_eq!(want.len(), 2, "{want:?}: the blend, and the blend as a support, once each");
+        let mut second = builder(&ir);
+        second.geo = first.geo.clone();
+        let s2 = second.surface(2).unwrap();
+        let w2 = second.support(2).unwrap();
+        second.surface(2).unwrap();
+        second.support(2).unwrap();
+        assert_eq!(rec(&second), want);
+        assert!(Rc::ptr_eq(&s, &s2) && Rc::ptr_eq(&w, &w2));
+        // taken in the other order, the records follow that order, as a fresh build would make them
+        let mut fresh = builder(&ir);
+        fresh.support(2).unwrap();
+        fresh.surface(2).unwrap();
+        let mut third = builder(&ir);
+        third.geo = first.geo.clone();
+        third.support(2).unwrap();
+        third.surface(2).unwrap();
+        assert_eq!(rec(&third), rec(&fresh));
     }
 
     #[test]
