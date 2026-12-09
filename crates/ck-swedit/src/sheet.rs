@@ -61,12 +61,25 @@ struct Leg {
 thread_local! {
     /// The legs of the edge flanges read so far (for the cuts and holes that follow: they are already in the outlines).
     static LEGS: std::cell::RefCell<Vec<Leg>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Holes listed after a mirror of the whole sheet that were cut before it (the mirror copies them): read there.
+    static EARLY: std::cell::RefCell<HashSet<i64>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// Was the feature `id` already read before a mirror that copies it ([`read_early`])?
+pub fn read_early_done(id: i64) -> bool {
+    EARLY.with(|e| e.borrow().contains(&id))
+}
+
+/// Mark the feature `id` as read before the mirror that copies it.
+pub fn read_early(id: i64) {
+    EARLY.with(|e| e.borrow_mut().insert(id));
 }
 
 /// A new read starts: no plate yet.
 pub fn reset() {
     PLATE.with(|p| *p.borrow_mut() = None);
     LEGS.with(|l| l.borrow_mut().clear());
+    EARLY.with(|e| e.borrow_mut().clear());
 }
 
 /// Is `f` the sheet metal rules feature (the one with a `Thickness` dimension)?
@@ -823,6 +836,74 @@ fn flange_on(cx: &mut Cx, bend_f: &SwFeature, caps: &[(FaceId, V3, f64)], is_leg
     let o = if holes.is_empty() { o } else { o.put("holes", Json::Arr(holes.clone())) };
     cx.tree.push(o.build());
     Ok((format!("edgeFlange: {:.3} deg bend of radius {r} (rule {rule}), flange width {:.3}, outline of {} edge(s) and {} hole(s) from the inner cap face", theta.to_degrees(), hi - lo, segs.len(), holes.len()), leg_face))
+}
+
+/// SolidWorks' `MirrorBend` after a mirror of the whole sheet holds the bends of the image: no step of its own.
+pub fn is_mirror_bend(f: &SwFeature) -> bool {
+    f.kind == "MirrorBend"
+}
+
+/// Before a mirror of the whole sheet in the plane `n . p = c`: an edge flange whose leg the final body shows merged with
+/// its image (one face across the plane) has its outline cut back to the plane, on the side `keep` (sign of `n . p - c`)
+/// of the original. Returns how many legs were cut; an error when a leg crossing the plane has arcs or holes there.
+pub fn clip_legs(cx: &mut Cx, n: V3, c: f64, keep: f64) -> Result<usize, String> {
+    let legs = LEGS.with(|l| l.borrow().clone());
+    let mut cut = 0;
+    for leg in &legs {
+        let Some(feat) = cx.tree.feats.get(leg.feat).cloned() else { continue };
+        let Some(segs) = feat.get_arr("profile") else { continue };
+        let world = |q: [f64; 2]| leg.a * (q[0] + leg.lo) + leg.u * (q[1] - leg.reach + leg.o.dot(leg.u)) + leg.normal * leg.o.dot(leg.normal);
+        let side = |q: [f64; 2]| (n.dot(world(q)) - c) * keep;
+        let mut poly: Vec<[f64; 2]> = vec![];
+        let mut lines_only = true;
+        for sg in segs {
+            match sg.get_arr("line").and_then(|l| l.first()).and_then(|p| p.as_f64_vec()) {
+                Some(v) if v.len() == 2 => poly.push([v[0], v[1]]),
+                _ => lines_only = false,
+            }
+        }
+        let tol = 1e-7 * (1.0 + c.abs());
+        if poly.iter().all(|&q| side(q) >= -tol) {
+            continue;
+        }
+        if !lines_only {
+            return Err("a flange leg that crosses the mirror plane has arcs".into());
+        }
+        if feat.get("holes").is_some() {
+            return Err("a flange leg that crosses the mirror plane has holes".into());
+        }
+        // the outline on the kept side (Sutherland-Hodgman with one half plane)
+        let mut out: Vec<[f64; 2]> = vec![];
+        for k in 0..poly.len() {
+            let (p, q) = (poly[k], poly[(k + 1) % poly.len()]);
+            let (sp, sq) = (side(p), side(q));
+            if sp >= -tol {
+                out.push(p);
+            }
+            if (sp > tol && sq < -tol) || (sp < -tol && sq > tol) {
+                let t = sp / (sp - sq);
+                out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+            }
+        }
+        out.dedup_by(|a, b| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9);
+        if out.len() >= 2 && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) < 1e-9 {
+            out.pop();
+        }
+        if out.len() < 3 {
+            return Err("a flange leg lies across the mirror plane with nothing kept".into());
+        }
+        let pt = |q: [f64; 2]| Json::Arr(vec![ck_recog::emit::n(q[0]), ck_recog::emit::n(q[1])]);
+        let lines: Vec<Json> = (0..out.len()).map(|k| Obj::new().put("line", Json::Arr(vec![pt(out[k]), pt(out[(k + 1) % out.len()])])).build()).collect();
+        let mut o = Obj::new();
+        if let Json::Obj(kv) = &feat {
+            for (key, v) in kv {
+                o = if key == "profile" { o.put("profile", Json::Arr(lines.clone())) } else { o.put(key.as_str(), v.clone()) };
+            }
+        }
+        cx.tree.feats[leg.feat] = o.build();
+        cut += 1;
+    }
+    Ok(cut)
 }
 
 /// `Swept Flange` (+ its `Sweptbend1_`) whose path is one arc and whose profile is a line across the thickness: a rolled wall,

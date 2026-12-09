@@ -80,8 +80,8 @@ export interface SketchFeature {
   constraints: SketchConstraint[];
 }
 
-/** `newBody` makes a separate body (lump) instead of uniting; name it with `body` (docs/adr/0004-multiple-bodies-in-one-part.md). */
-export type ExtrudeOp = 'add' | 'cut' | 'newBody';
+/** `newBody` makes a separate body (lump) instead of uniting; name it with `body` (docs/adr/0004-multiple-bodies-in-one-part.md). `intersect` keeps only the volume the tool shares with the body (no overlap: `intersectNoOverlap`). */
+export type ExtrudeOp = 'add' | 'cut' | 'newBody' | 'intersect';
 export type ExtrudeEnd = 'blind' | 'mid' | 'throughBoth';
 
 export interface ExtrudeFeature {

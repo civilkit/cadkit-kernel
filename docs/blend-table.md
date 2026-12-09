@@ -200,3 +200,19 @@ flipped from expected_fail to pass, with analytic references (the round's sectio
 `plate-edge-r3` (2325.004152626), `plate-edge-r5` (2223.647609009), `plate-ring-r3` (2147.845375949; the four rounds meet
 in mitres, removed = integral of min(2, depth(s)) over the boundary strips of perimeter 140 - 8 s). All three agree with the
 built volume to 0.000 %. No other row of the 447 moved. Still refused: both contacts off their faces.
+
+## Chamfers against a ball (branch gap-chamfer)
+
+A chamfer of a circular edge whose face is a ball centred on the edge's axis (a rod or bore through a ball, a hemisphere's
+rim, a lens) is built in the meridian plane: a distance on the ball is a straight chord from the edge, an angle is measured
+from the straight face (plane, cylinder or cone) and cast to where it first meets the ball. The table has no ball bases, so
+none of its rows move; the cases are closed forms (Pappus, the section's first moment by Green's theorem) in
+`crates/ck-model/tests/blend_sphere_chamfer.rs`: hemisphere (two distances; angle 45 and 30 degrees; `face` naming the disc),
+cut sector, lens, bored ball (distances 2 and 3.5 on the bore), ball on a post, in a cone seat, on a plate and on a 0.05 mm
+plate. Refused with the reason: an angle measured from the ball (`blendUnsupported`), a contact on or past the axis (a chord
+past a cap's apex), past the far end of its face or exactly on its far rim (`blendOverflow`), an angle whose line never meets
+the other face (`blendFailed`), and a tool that cannot reach past (convex) or into (concave) the faces without meeting other
+material (`blendUnsupported`). Every built ball chamfer is then checked against its own closed form, worked out from the
+faces and contacts only: the volume change must equal the swept angle times the section's first moment about the axis
+(Pappus) and the chamfer face's area the frustum between the contact circles, both to 1e-5; otherwise it is refused as
+`blendVolumeMismatch` instead of returning the body.

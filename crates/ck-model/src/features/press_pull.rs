@@ -257,7 +257,7 @@ pub fn moving_ends(part: &crate::Part) -> Vec<MovingEnd> {
             // a cut runs against the sketch normal unless flipped (see extrude.rs): the end that moves is C1 for a
             // forward run, C0 for a backward one
             FeatureKind::Extrude { op, end, flip, .. } => {
-                let back = *flip ^ (*op == Op::Cut);
+                let back = *flip ^ matches!(op, Op::Cut | Op::Intersect);
                 let caps = match end {
                     End::Blind => vec![if back { "C0" } else { "C1" }],
                     End::Mid => vec!["C0", "C1"],

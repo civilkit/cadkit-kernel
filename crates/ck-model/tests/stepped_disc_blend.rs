@@ -300,6 +300,43 @@ fn rim_blends_match_the_analytic_volume() {
 
 // ---- the wall edges: E2 (concave wall bottom), E5 (wall top), E6/E7 (vertical wall | cylinder) ----
 
+/// A convex rim arc that the cylinder's seam splits in two edges (the half of the disc whose rim crosses the seam) is one
+/// smooth edge: rounded, it gives ONE torus face (one tool over both arcs), as a reference CAD system keeps it, and the
+/// Pappus volume. It used to give two faces of the same torus side by side, one per arc (NIST FTC 10 Fillet1: 208 faces
+/// against the file's 206).
+#[test]
+fn a_convex_seam_split_rim_rounds_into_one_torus_face() {
+    let mut checked = 0;
+    for (mv, up) in [(5.0, true), (-5.0, false)] {
+        let moved = format!(r#"{DISC},{{"type":"moveFace","id":"F4","faces":["F2.C1~2"],"mode":"offset","distance":{mv}}}"#);
+        let base = strict_run(&moved, "");
+        let b = base.body.as_ref().unwrap();
+        let v0 = ck_topo::mass::mass_props(b).volume;
+        let piece = ["F2.C1~1", "F2.C1~2"].into_iter().find(|p| rim_edges(b, p).len() == 2).expect("a seam-split rim");
+        if up == (piece == "F2.C1~2") {
+            continue; // the split rim stands above the step: its ends run out over the step walls (no closed-form volume)
+        }
+        let rims = rim_edges(b, piece);
+        for (d, chain) in [(0.5, false), (2.0, false), (2.0, true), (4.0, false)] {
+            let picks: Vec<&str> = rims.iter().map(|r| r.0.as_str()).collect();
+            let f = format!(r#"{{"type":"fillet","id":"F5","radius":{d},"propagate":{chain},"edges":[{}]}}"#, picks.join(","));
+            let o = strict_run(&moved, &f);
+            assert!(o.errs.is_empty(), "d={d}: {:?}", o.errs);
+            let ob = o.body.as_ref().unwrap();
+            let tori: Vec<String> = ob.face_ids().filter(|&x| ob.face_id_str(x).starts_with("F5.") && matches!(ob.face(x).surface, ck_geom::surface::Surface::Torus { .. })).map(|x| ob.face_id_str(x)).collect();
+            assert_eq!(tori.len(), 1, "d={d} chain={chain}: one round face over the split rim, got {tori:?}");
+            assert_eq!(ob.num_faces(), b.num_faces() + 1, "d={d} chain={chain}");
+            let cen = d * (10.0 - 3.0 * std::f64::consts::PI) / (3.0 * (4.0 - std::f64::consts::PI));
+            let want = -d * d * (1.0 - std::f64::consts::FRAC_PI_4) * std::f64::consts::PI * (35.0 - cen);
+            let dv = ck_topo::mass::mass_props(ob).volume - v0;
+            assert!((dv - want).abs() <= 1e-6 * want.abs(), "d={d} chain={chain}: removed {dv} want {want}");
+            assert!(issues_of(ob).is_empty(), "d={d} chain={chain}: {:?}", issues_of(ob));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 4);
+}
+
 /// Simpson integral of f on [a, b] (n even).
 fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
     let n = 2000;

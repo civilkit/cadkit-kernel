@@ -2,13 +2,16 @@
 
 use super::BlendError;
 use crate::boolean::Op;
-use ck_geom::Vec3;
+use ck_geom::{surface::Surface, Vec3};
 use ck_topo::body::{Body, EdgeId, FaceId, FaceName, Role};
 use super::{analytic::*, apply::*, chain::*, diag::*, ends::*, find::*, layout::*, model::*};
 
 /// Shared fillet / chamfer driver (see [`fillet`]).
 pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Result<Body, BlendError> {
     let _scope = super::dispatch::begin();
+    if super::dispatch::outermost() {
+        GROUP_OVERFLOW.with(|c| *c.borrow_mut() = None);
+    }
     // a build that cannot finish (a rim round whose tool never settles ran 19 s to its refusal) is cut at a work budget where the
     // host has a clock: the intersection searches poll it and find nothing once it has passed, and whatever the build then
     // returns is replaced by a refusal that says why
@@ -16,7 +19,31 @@ pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, featu
     // would then run past the caller's featureTimeMs / regenTimeMs; its expiry is reported by the feature as a budget error)
     let own_cap = super::dispatch::outermost() && ck_core::budget::remaining_ms().is_none_or(|left| left > BLEND_BUILD_MS);
     let _budget = own_cap.then(|| ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(BLEND_BUILD_MS)));
-    let r = blend_edges_paths(b, edges, spec, feature, tol);
+    // (the points of the feature's own picks, for the builders that work on part of it: `ALL_PICKS`)
+    let outer = super::dispatch::outermost();
+    if outer {
+        ALL_PICKS.with(|a| *a.borrow_mut() = edges.iter().map(|x| x.2).collect());
+        FEATURE_START.with(|o| *o.borrow_mut() = Some(b.clone()));
+    }
+    // a chordal round whose edges all turn by one angle is the circular round of the matching radius: built as that (a corner of
+    // chordal rounds of different radii is refused)
+    let converted = chord_as_circular(b, edges, spec);
+    if converted.is_err() {
+        super::dispatch::chosen(super::dispatch::BlendPath::Analytic);
+    }
+    // (a partly rounded spline rim refused for a neck is handed on; its refusal is the answer when the other builders fail too)
+    let caller = super::spline_rim::take_partial_refusal();
+    let r = converted.and_then(|spec| blend_edges_paths(b, edges, spec, feature, tol));
+    let handed = super::spline_rim::take_partial_refusal();
+    super::spline_rim::put_partial_refusal(caller);
+    let r = match (r, handed) {
+        (Err(_), Some(e)) => Err(e),
+        (r, _) => r,
+    };
+    if outer {
+        ALL_PICKS.with(|a| a.borrow_mut().clear());
+        FEATURE_START.with(|o| *o.borrow_mut() = None);
+    }
     let r = if ck_core::budget::expired() {
         Err(BlendError::detail("blendFailed", &format!("the blend did not finish within {} s; try fewer edges, a smaller radius, or round in separate steps", BLEND_BUILD_MS / 1000.0)))
     } else {
@@ -24,6 +51,91 @@ pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, featu
     };
     super::dispatch::finish(r.is_ok());
     r
+}
+
+/// The angle `phi` by which the faces of a straight or circular edge turn (between their outward normals), when it is the same
+/// at the edge's two ends and its middle (to 1e-9 rad); `None` for another edge, a face other than a plane, cylinder, cone,
+/// sphere or torus, or an angle that changes along the edge.
+fn constant_turn_angle(b: &Body, e: EdgeId) -> Option<f64> {
+    let ed = b.edge(e);
+    let fs = b.edge_faces(e);
+    if fs.len() != 2 || fs[0] == fs[1] || !(matches!(ed.curve, ck_geom::curve::Curve::Line { .. }) || ed.curve.circle_info().is_some()) {
+        return None;
+    }
+    let nrm = |f: FaceId, p: Vec3| -> Option<Vec3> {
+        match &b.face(f).surface {
+            Surface::Plane { .. } => Some(b.planar_normal(f).normalize()),
+            sf @ (Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) => {
+                let (u, v) = sf.closest_param(p);
+                Some(b.outward_normal(f, u, v).normalize())
+            }
+            _ => None,
+        }
+    };
+    let mut phi: Option<f64> = None;
+    for k in 0..3 {
+        let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * 0.5 * k as f64);
+        let a = nrm(fs[0], p)?.dot(nrm(fs[1], p)?).clamp(-1.0, 1.0).acos();
+        if !a.is_finite() {
+            return None;
+        }
+        match phi {
+            None => phi = Some(a),
+            Some(x) if (x - a).abs() <= 1e-9 => {}
+            Some(_) => return None,
+        }
+    }
+    phi
+}
+
+/// A chordal round (`FilletProfile::Chord`, its size the chord width `w`) is, on an edge whose faces turn by `phi`, the circular
+/// round of radius `w / (2 sin(phi / 2))` (`analytic.rs` builds each edge so). When every picked edge turns by the same angle
+/// the whole selection IS the circular round of that one radius, corners and ends included: it is built as that round (and
+/// judged by the circular round's volume bounds). Picks that turn by different angles get rounds of different radii; where
+/// three of them meet at a corner the ball that joins them would need one radius for all three, so such a corner is refused
+/// with the reason (before, the ball was built with the chord width as its radius: a sphere standing out of the rounds, the
+/// rounds cut short beside it). Any other spec is returned unchanged.
+fn chord_as_circular(b: &Body, edges: &[(String, String, Vec3)], spec: Spec) -> Result<Spec, BlendError> {
+    let Spec::Fillet(w, FilletProfile::Chord) = spec else { return Ok(spec) };
+    if !(w > 0.0) || !w.is_finite() || EDGE_RADII.with(|c| c.borrow().is_some()) {
+        return Ok(spec);
+    }
+    let Some(eids) = edges.iter().map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect::<Option<Vec<EdgeId>>>() else { return Ok(spec) };
+    let fits = |p: f64| p > 1e-9 && p < std::f64::consts::PI - 1e-9;
+    let phis: Vec<Option<f64>> = eids.iter().map(|&e| constant_turn_angle(b, e)).collect();
+    if let Some(Some(p0)) = phis.first().copied() {
+        if fits(p0) && phis.iter().all(|p| p.is_some_and(|p| (p - p0).abs() <= 1e-9)) {
+            return Ok(Spec::Fillet(w / (2.0 * (0.5 * p0).sin()), FilletProfile::Circular));
+        }
+    }
+    if let Some(c) = super::corner::find_corner(b, &eids).first() {
+        let vp = b.vertex(c.vertex).p;
+        let radii: Vec<String> = c
+            .edges
+            .iter()
+            .map(|&e| constant_turn_angle(b, e).filter(|p| fits(*p)).map_or_else(|| "not constant".to_string(), |p| format!("{:.6}", w / (2.0 * (0.5 * p).sin()))))
+            .collect();
+        return Err(BlendError {
+            detail: Some(format!(
+                "a chordal round of width {w} where three picked edges meet at ({:.3}, {:.3}, {:.3}): a corner of chordal rounds is built only when every picked edge turns by the same angle between its faces (it is then the circular round of radius w / (2 sin(angle / 2))); here the picks turn by different angles, and the rounds at this corner would have the radii {}",
+                vp.x,
+                vp.y,
+                vp.z,
+                radii.join(", ")
+            )),
+            params: vec![("hint".into(), "use the circular profile for these edges (with a radius for each edge where they differ), or round the edges that meet at this corner in a feature of their own".into())],
+            ..BlendError::code("blendCorner")
+        });
+    }
+    Ok(spec)
+}
+
+thread_local! {
+    /// A point on every edge the feature picked (set by the outermost `blend_edges`): the staged builders blend part of the
+    /// selection at a time, and a tool can still tell whether an edge at its end belongs to the feature.
+    pub(super) static ALL_PICKS: std::cell::RefCell<Vec<Vec3>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The body the feature started from (set with `ALL_PICKS`).
+    pub(super) static FEATURE_START: std::cell::RefCell<Option<Body>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Host-clock ms after which a failed attempt of the selection driver starts no alternative attempt (each rebuilds the
@@ -229,6 +341,13 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
             return Err(e);
         }
     }
+    // a selection that failed as a whole, one of whose groups was refused as an overflow on its own: that refusal (it names the
+    // size limit) instead of the whole build's failure
+    if res.as_ref().is_err_and(|e| e.code == "blendFailed") {
+        if let Some(e) = GROUP_OVERFLOW.with(|c| c.borrow_mut().take()) {
+            return Err(e);
+        }
+    }
     res
 }
 
@@ -241,6 +360,9 @@ fn mixed_builders(b: &Body, edges: &[(String, String, Vec3)]) -> bool {
 thread_local! {
     /// Set while the groups of a selection are built one by one ([`build_groups`]): a group is not split again.
     static GROUPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The overflow refusal of a group of picks built on its own ([`build_groups`]): a size limit of that group (the rounds of a
+    /// thin wall's two rims, wider together than the wall), which says more than the whole selection's failure.
+    static GROUP_OVERFLOW: std::cell::RefCell<Option<BlendError>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The picks of `edges` in groups: two picks are in one group when their edges share a vertex, or come within a few radii of
@@ -326,6 +448,12 @@ fn build_groups(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature:
             Ok(next) => out = next,
             Err(e) => {
                 dbg_fail(&format!("group {gi} of {} ({} picks): {} {:?}", groups.len(), g.len(), e.code, e.detail));
+                if e.code == "blendOverflow" {
+                    let mut e = e;
+                    // (the group's own feature name is not the user's)
+                    e.detail = e.detail.map(|d| d.replace(&format!("{sub}."), &format!("{feature}.")));
+                    GROUP_OVERFLOW.with(|c| *c.borrow_mut() = Some(e));
+                }
                 ok = false;
                 break;
             }
@@ -588,6 +716,14 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
         }
         if free {
             super::dispatch::chosen(super::dispatch::BlendPath::Freeform);
+            // (the free-form builder rolls a circular ball of radius `r`: a conic, chordal or curvature section would silently
+            // become a circular round of the size given, a chord width taken for a radius)
+            if !matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
+                return Err(super::diag::unsupported_hint(
+                    "a conic, chordal or curvature-continuous round on an edge between free-form faces: the free-form builder rounds with a circular section only",
+                    "use the circular profile on this edge",
+                ));
+            }
             return super::freeform::fillet_freeform(b, edges, r, feature, tol);
         }
         super::dispatch::decline(super::dispatch::BlendPath::Freeform, "every pick is a line or circle between analytic faces");
@@ -621,7 +757,11 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
     // a circle split in arcs by a seam (a lofted cone's rim is two arcs on one surface) is one smooth edge: selecting
     // one arc selects the whole ring, so the blend runs all the way round instead of stopping at the seam vertex
     let expanded;
-    let edges = if !has_partial_offsets() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && EDGE_RADII.with(|c| c.borrow().is_none()) {
+    // (a chamfer of a circular rim against a ball too: a sphere's own seam splits its rim circle the same way; a curve on a
+    // ball that is not a circle, such as an off-axis cut, does not turn the expansion on for the rest of the selection)
+    let ball_chamfer = chamfer_only(spec)
+        && edges.iter().any(|(fa, fb, at)| find_edge(b, fa, fb, *at).is_some_and(|e| b.edge(e).curve.circle_info().is_some() && b.edge_faces(e).iter().any(|&f| matches!(b.face(f).surface, Surface::Sphere { .. }))));
+    let edges = if !has_partial_offsets() && (matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) || ball_chamfer) && EDGE_RADII.with(|c| c.borrow().is_none()) {
         expanded = with_ring_siblings(b, edges);
         &expanded[..]
     } else {
@@ -1016,7 +1156,24 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                     NO_AUTO_CORNER.with(|c| c.set(true));
                     let r = blend_edges_inner(b, edges, spec, feature, tol);
                     NO_AUTO_CORNER.with(|c| c.set(false));
-                    r
+                    // the mitre of rounds of different radii is the rounds crossing each other; a tool that ended short of the
+                    // vertex leaves its flat end face in the body (a step at the corner): that is not a mitre, refused
+                    let r = r?;
+                    if let Some(f) = r.face_ids().find(|&f| {
+                        let n = &r.face(f).name;
+                        n.feature == feature && matches!(n.role, Role::Cap(_))
+                    }) {
+                        let vp = b.vertex(corner.vertex).p;
+                        return Err(BlendError {
+                            detail: Some(format!(
+                                "the rounds of radii {:.6}, {:.6} and {:.6} that meet at the corner ({:.3}, {:.3}, {:.3}) cannot be joined: a corner patch tangent to them does not fit ({why}), and their mitre leaves the flat end {} of a round in the body",
+                                rs[0], rs[1], rs[2], vp.x, vp.y, vp.z, r.face_id_str(f)
+                            )),
+                            params: vec![("hint".into(), "use radii closer together or longer edges at this corner, or round the edges that meet at it in separate features".into())],
+                            ..BlendError::code("blendCorner")
+                        });
+                    }
+                    Ok(r)
                 };
                 let name = FaceName::other(feature, &format!("V{}", corners.len()));
                 let (tool, setback_patch) = match explicit_setback {
@@ -1250,10 +1407,37 @@ pub(super) fn blend_edges_at(
         if !CORNER_TRIMS.with(|t| t.borrow().is_empty()) {
             seq.sort_by_key(|&k| (matches!(b.edge(sel_edges[k]).curve, ck_geom::curve::Curve::Circle { .. }), sel_edges[k].idx()));
         }
+        // the mitre of a convex corner whose rounds have different radii (no corner patch fits, see `redo` in
+        // `blend_edges_inner`): the edges of the corner are built smallest radius first. Built after a larger round has cut
+        // into the corner, a smaller round's tool ends short of the vertex on a flat end and leaves a step of material that
+        // neither round removes (a box 100 x 100 x 60, rim 30, vertical edges 10: 0.98 mm^3 at each corner); built first,
+        // it runs on past the vertex and the larger rounds cross it in the mitre (the volume is then the box less the
+        // three rounds' grooves, crossing, to 1e-9)
+        if NO_AUTO_CORNER.with(|c| c.get()) {
+            if let Some(radii) = EDGE_RADII.with(|c| c.borrow().clone()) {
+                let rad = |k: usize| radii.get(idx[k] as usize).copied().unwrap_or(f64::NAN);
+                for c in super::corner::find_corner(b, &sel_edges).iter().filter(|c| !c.concave) {
+                    let pos: Vec<usize> = (0..seq.len()).filter(|&i| c.edges.contains(&sel_edges[seq[i]])).collect();
+                    let mut ks: Vec<usize> = pos.iter().map(|&i| seq[i]).collect();
+                    if ks.iter().any(|&k| !rad(k).is_finite()) {
+                        continue;
+                    }
+                    ks.sort_by(|&x, &y| rad(x).total_cmp(&rad(y)));
+                    for (&i, k) in pos.iter().zip(ks) {
+                        seq[i] = k;
+                    }
+                }
+            }
+        }
     }
     for k in seq {
         let (fa, fb, at) = &edges[k];
-        let Some(e) = find_pick(&out, fa, fb, *at) else {
+        // (an arc an earlier tool's chain swept over is blended: what the pick finds on its faces now, away from the pick,
+        // is another piece of the circle, the end of the rim the corner patch takes, not this edge)
+        let found = find_pick(&out, fa, fb, *at).filter(|&x| {
+            !swept_pick(*at) || crate::boolean::imprint::dist_in_range(&out.edge(x).curve, (out.edge(x).t0.min(out.edge(x).t1), out.edge(x).t0.max(out.edge(x).t1)), *at).1 <= 1e-6 * (1.0 + at.len())
+        });
+        let Some(e) = found else {
             // an earlier tool of this feature already blended it: collinear edges
             // separated by a notch (a hole centred on the edge line) are cut by one
             // tool, whose margin runs on over the notch; the edge is gone but both of

@@ -262,10 +262,10 @@ fn thread_sources(state: &mut RegenState, f: &Feature, seeds: &[Ref], auto: bool
     (geo, out)
 }
 
-/// Carry every source thread onto every instance (`xs[k]` is instance `k + 1`).
-fn carry_all(br: &mut Brep, state: &mut RegenState, f: &Feature, srcs: &[ck_json::Json], xs: &[Xform], rebuild: bool, mirrored: bool) {
-    for (k, x) in xs.iter().enumerate() {
-        let label = format!("{}.{}", f.id, k + 1);
+/// Carry every source thread onto every instance (`(k, x)`: copy number `k` and its transform).
+fn carry_all(br: &mut Brep, state: &mut RegenState, f: &Feature, srcs: &[ck_json::Json], xs: &[(usize, Xform)], rebuild: bool, mirrored: bool) {
+    for (k, x) in xs {
+        let label = format!("{}.{}", f.id, k);
         for src in srcs {
             if let Err(e) = thread::carry(br, state, src, x, &label, &f.id, rebuild, mirrored) {
                 state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: e });
@@ -317,6 +317,13 @@ fn seed_tools<'a>(br: &'a Brep, part: &crate::Part, seeds: &[Ref]) -> Result<Vec
         }
         copies.reverse();
         out.extend(copies);
+    }
+    // an intersect keeps only what lies inside its tool: copies of that tool elsewhere would keep only what lies inside all
+    // of them (nothing, for copies that do not overlap), so a pattern or a mirror of an intersect is refused
+    if let Some((id, _)) = out.iter().find(|(_, t)| t.combine == Combine::Intersect) {
+        return Err(FeatureError::new(codes::INVALID_VALUE)
+            .with("detail", ck_json::Json::Str(format!("{id} is an intersect: a pattern or a mirror repeats an add, a cut or a new body")))
+            .with("hint", ck_json::Json::Str("pattern or mirror the bodies (bodies field) instead, or make the seed an add or a cut".into())));
     }
     Ok(out)
 }
@@ -383,7 +390,7 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
             }
             super::renumber_duplicates(&mut out);
             br.body = Some(out);
-            carry_all(br, state, f, &srcs, &[mx], false, true);
+            carry_all(br, state, f, &srcs, &[(1, mx)], false, true);
             return Ok(());
         }
         let mut copy = reflect_body(b, &pl).map_err(|e| FeatureError::new(&e))?;
@@ -398,7 +405,7 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
         } else {
             br.combine(&copy, Combine::Add, false)?;
         }
-        carry_all(br, state, f, &srcs, &[mx], false, true);
+        carry_all(br, state, f, &srcs, &[(1, mx)], false, true);
         return Ok(());
     }
     if seeds.is_empty() {
@@ -456,7 +463,7 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
     for (k, (b, c)) in copies.into_iter().enumerate() {
         br.tools.push((format!("{}#{k}", f.id), std::rc::Rc::new(Tool { body: b, combine: c, recipe: None })));
     }
-    carry_all(br, state, f, &srcs, &[mx], true, true);
+    carry_all(br, state, f, &srcs, &[(1, mx)], true, true);
     Ok(())
 }
 
@@ -506,8 +513,9 @@ fn seeds_mid(br: &Brep, seeds: &[Ref]) -> Option<Vec3> {
     any.then(|| (lo + hi) * 0.5)
 }
 
-/// Seeds and instance transforms of an `lpattern` / `cpattern` / `curvepattern` (`xs[k]` is instance `k + 1`).
-fn pattern_xforms(br: &mut Brep, state: &RegenState, f: &Feature) -> Result<(Vec<Ref>, Vec<Xform>), FeatureError> {
+/// Seeds and copies of an `lpattern` / `cpattern` / `curvepattern`: `(k, x)` is copy number `k` (from 1, the seed being 0)
+/// and its transform. The copies listed in `skip` are left out; the others keep their numbers.
+fn pattern_xforms(br: &mut Brep, state: &RegenState, f: &Feature) -> Result<(Vec<Ref>, Vec<(usize, Xform)>), FeatureError> {
     let seeds = seeds_of(f);
     let xs = match &f.kind {
         FeatureKind::LPattern { .. } => {
@@ -553,7 +561,65 @@ fn pattern_xforms(br: &mut Brep, state: &RegenState, f: &Feature) -> Result<(Vec
         _ if f.type_name == "curvepattern" => pattern_place::path_instances(br, state, f, seeds_mid(br, &seeds).unwrap_or(Vec3::ZERO), seed_axis(br, &seeds), count_of)?,
         _ => unreachable!(),
     };
+    let skip = skip_list(f, xs.len())?;
+    let xs = xs.into_iter().enumerate().map(|(i, x)| (i + 1, x)).filter(|(k, _)| skip.binary_search(k).is_err()).collect();
     Ok((seeds, xs))
+}
+
+/// The `skip` field of a pattern: the copy numbers to leave out, sorted, checked against the `n` copies the pattern makes.
+/// Absent, null or empty: none. The seed (0), a number past the last copy, a number listed twice or an entry that is not
+/// a whole number is `invalidValue` with `field: "skip"`, a `detail`, the offending `copy`, and (when there are copies) the
+/// `last` copy number and the `allowed` range `[1, last]`.
+pub fn skip_list(f: &Feature, n: usize) -> Result<Vec<usize>, FeatureError> {
+    use ck_json::Json;
+    let items = match f.raw.get("skip") {
+        None | Some(Json::Null) => return Ok(vec![]),
+        Some(Json::Arr(a)) => a,
+        Some(_) => return Err(skip_error(n, "skip is not a list: give a list of whole copy numbers", None)),
+    };
+    let mut out: Vec<usize> = Vec::with_capacity(items.len());
+    for v in items {
+        let k = match v.as_f64() {
+            Some(k) if k.is_finite() && k.fract() == 0.0 => k,
+            _ => return Err(skip_error(n, "an entry of skip is not a whole copy number", None)),
+        };
+        if k == 0.0 {
+            return Err(skip_error(n, "copy 0 is the seed itself, which always stays: the copies are numbered from 1", Some(0.0)));
+        }
+        if n == 0 {
+            return Err(skip_error(n, "the pattern makes no copies (its count is 1 or less), so there is no copy to leave out", Some(k)));
+        }
+        if k < 0.0 || k > n as f64 {
+            return Err(skip_error(n, &format!("there is no copy numbered {}: the copies are numbered 1 to {n}", fmt_copy(k)), Some(k)));
+        }
+        let k = k as usize;
+        if out.contains(&k) {
+            return Err(skip_error(n, &format!("copy {k} is listed twice in skip"), Some(k as f64)));
+        }
+        out.push(k);
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn fmt_copy(k: f64) -> String {
+    if k.abs() < 1e15 {
+        format!("{}", k as i64)
+    } else {
+        format!("{k}")
+    }
+}
+
+fn skip_error(n: usize, detail: &str, copy: Option<f64>) -> FeatureError {
+    use ck_json::Json;
+    let mut e = FeatureError::new(codes::INVALID_VALUE).with("field", Json::Str("skip".into())).with("detail", Json::Str(detail.into()));
+    if let Some(k) = copy {
+        e = e.with("copy", Json::Num(k));
+    }
+    if n > 0 {
+        e = e.with("last", Json::Num(n as f64)).with("allowed", Json::Arr(vec![Json::Num(1.0), Json::Num(n as f64)]));
+    }
+    e
 }
 
 /// A thread feature that comes AFTER a pattern / mirror of its host (the thread was added to a
@@ -574,7 +640,7 @@ pub fn carry_into_earlier(br: &mut Brep, state: &mut RegenState, tf: &Feature) {
             },
             FeatureKind::Mirror { seeds, plane, body: false } => {
                 let Some(fr) = plane.as_ref().and_then(|g| plane_frame(br, state, g)) else { continue };
-                (seeds.clone(), vec![Xform::mirror(&Plane::new(fr.o, fr.z))], true)
+                (seeds.clone(), vec![(1, Xform::mirror(&Plane::new(fr.o, fr.z)))], true)
             }
             _ if p.type_name == "curvepattern" => match pattern_xforms(br, state, p) {
                 Ok((s, xs)) => (s, xs, false),
@@ -594,8 +660,8 @@ pub fn carry_into_earlier(br: &mut Brep, state: &mut RegenState, tf: &Feature) {
         }
         carry_all(br, state, p, &srcs, &xs, true, mirror);
         for src in &srcs {
-            for k in 0..xs.len() {
-                fresh.push(format!("{}@{}.{}", src.get_str("id").unwrap_or(""), p.id, k + 1));
+            for (k, _) in &xs {
+                fresh.push(format!("{}@{}.{}", src.get_str("id").unwrap_or(""), p.id, k));
             }
         }
     }
@@ -613,7 +679,9 @@ pub fn exec_pattern(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
     let (seeds, xs) = pattern_xforms(br, state, f)?;
     state.result.warnings.retain(|w| w.feature != f.id);
     let (geo, srcs) = thread_sources(state, f, &seeds, carry_threads(f));
-    let tools: Vec<(Body, Combine)> = if xs.is_empty() || geo.is_empty() { vec![] } else { seed_tools(br, state.part, &geo)?.into_iter().map(|(_, t)| (t.body.clone(), t.combine)).collect() };
+    // every copy left out by `skip`: the seeds are still the pattern's tool (a pattern of this pattern copies the seeds alone)
+    let all_skipped = xs.is_empty() && f.raw.get("skip").is_some_and(|v| v.as_arr().is_some_and(|a| !a.is_empty()));
+    let tools: Vec<(Body, Combine)> = if (xs.is_empty() && !all_skipped) || geo.is_empty() { vec![] } else { seed_tools(br, state.part, &geo)?.into_iter().map(|(_, t)| (t.body.clone(), t.combine)).collect() };
     // the body before the copies, for the check of copies that change nothing (only cloned when there are copies)
     let before = if tools.is_empty() { None } else { br.body.clone() };
     // Pinned: per seed ONE boolean with all its instances (`boolean Subtract
@@ -627,11 +695,11 @@ pub fn exec_pattern(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
     for (seed, c) in &tools {
         let mut tool: Option<Acc> = None;
         let spans0 = br.spans.len();
-        for (k, x) in xs.iter().enumerate() {
+        for (k, x) in &xs {
             if ck_core::budget::expired() {
                 return Err(FeatureError::new(crate::regen::codes::FEATURE_BUDGET));
             }
-            let inst = ck_ops::boolean::apply::instance(seed, x, &f.id, k + 1);
+            let inst = ck_ops::boolean::apply::instance(seed, x, &f.id, *k);
             tool = Some(match tool {
                 None => Acc::new(inst),
                 Some(t) => t.add(br, inst)?,
@@ -639,11 +707,13 @@ pub fn exec_pattern(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
         }
         let tool = tool.unwrap_or_else(|| Acc::new(Body::new()));
         let mut united = br.spans.len() > spans0;
-        if br.retry_perturb && f.type_name == "curvepattern" {
+        if xs.is_empty() {
+            // every copy left out: nothing to combine
+        } else if br.retry_perturb && f.type_name == "curvepattern" {
             // copies turned to the local normal meet the face each in its own degenerate way: one bounded perturbation of a
             // tool holding all of them seldom frees every copy, so each copy is cut on its own (and retried on its own)
-            for (k, x) in xs.iter().enumerate() {
-                br.combine(&ck_ops::boolean::apply::instance(seed, x, &f.id, k + 1), *c, false)?;
+            for (k, x) in &xs {
+                br.combine(&ck_ops::boolean::apply::instance(seed, x, &f.id, *k), *c, false)?;
             }
         } else {
             br.combine(&tool.body, *c, false)?;
@@ -695,10 +765,12 @@ fn json_list(v: &[usize]) -> ck_json::Json {
 /// The warnings of a built pattern, found cheaply from the result's face names: a copy that left no face (and no
 /// absorbed face name) changed nothing, unless it is a cut whose box meets the body and that cuts material away
 /// whole (then an exact intersection decides); a lump made only of copies is copies apart from the body.
-fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body, Combine)], xs: &[Xform], before: Option<&Body>, overlap: bool) {
+fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body, Combine)], xs: &[(usize, Xform)], before: Option<&Body>, overlap: bool) {
     let Some(body) = br.body.as_ref() else { return };
+    // `n` copies are made; `top` is the highest copy number (above `n` when copies are left out by `skip`)
     let n = xs.len();
-    let mut present = vec![false; n + 1];
+    let top = xs.last().map_or(0, |x| x.0);
+    let mut present = vec![false; top + 1];
     let mut ks = vec![];
     for fid in body.face_ids() {
         let face = body.face(fid);
@@ -708,14 +780,15 @@ fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body,
             copy_numbers(a, &f.id, &mut ks);
         }
         for &k in &ks {
-            if k <= n {
+            if k <= top {
                 present[k] = true;
             }
         }
     }
     let warn = |state: &mut RegenState, e: FeatureError| state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: e });
     let mut missed: Vec<usize> = vec![];
-    for k in 1..=n {
+    for (k, x) in xs {
+        let k = *k;
         if present[k] {
             continue;
         }
@@ -723,7 +796,7 @@ fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body,
         let took = before.is_some_and(|b| {
             let (blo, bhi) = super::body_box(b);
             tools.iter().filter(|(_, c)| *c == Combine::Cut).any(|(seed, _)| {
-                let inst = ck_ops::boolean::apply::instance(seed, &xs[k - 1], &f.id, k);
+                let inst = ck_ops::boolean::apply::instance(seed, x, &f.id, k);
                 let (lo, hi) = super::body_box(&inst);
                 let t = super::TOL;
                 let apart = lo.x > bhi.x + t || blo.x > hi.x + t || lo.y > bhi.y + t || blo.y > hi.y + t || lo.z > bhi.z + t || blo.z > hi.z + t;

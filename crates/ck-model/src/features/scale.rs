@@ -15,8 +15,8 @@
 //! cylinder or cone stretched along its own axis (and by one factor across it) stays one; a sphere or torus under a
 //! uniform factor stays one; B-spline faces and edges map their control points; a circle becomes an ellipse where the
 //! section is stretched. What cannot be kept exact is refused as `invalidValue` with a `detail` and a `hint`, and
-//! the body is left as it was: a cylinder or cone stretched across its axis (an elliptic cylinder), a sphere or torus
-//! under a non-uniform factor, and a revolution, extrusion or screw surface (uniform or not, not yet), and an offset surface under a non-uniform factor.
+//! the body is left as it was: a cylinder or cone stretched across its axis (an elliptic cylinder), a torus
+//! under a non-uniform factor, a sphere trimmed along a slanted curve under one, and a revolution, extrusion or screw surface (uniform or not, not yet), and an offset surface under a non-uniform factor.
 
 use super::move_body::{select, vec3};
 use super::Brep;
@@ -163,10 +163,19 @@ fn map_pcurve(c: &Curve2, uv: &Uv, lam: f64) -> Result<Curve2, FeatureError> {
     Ok(match c {
         Curve2::Line { o, d } => Curve2::Line { o: uv.apply(*o), d: uv.apply(*d) * (1.0 / lam) },
         Curve2::BSpline(s) if lam == 1.0 => Curve2::BSpline(s.map(|q| uv.apply(q))),
-        Curve2::Circle { c, x, r, ccw } if lam == 1.0 => {
-            let k = uv.similarity().ok_or_else(bad)?;
-            Curve2::Circle { c: uv.apply(*c), x: *x, r: r * k, ccw: *ccw }
-        }
+        Curve2::Circle { c, x, r, ccw } if lam == 1.0 => match uv.similarity() {
+            Some(k) => Curve2::Circle { c: uv.apply(*c), x: *x, r: r * k, ccw: *ccw },
+            None => {
+                // unequal factors in the face: the image is the ellipse whose axes are the images of the circle's two
+                // radii, when those stay square (the 3D edge is the matching ellipse, read at the same angle)
+                let y = if *ccw { x.perp() } else { -x.perp() };
+                let (xi, yi) = (uv.apply(*x), uv.apply(y));
+                if xi.dot(yi).abs() > 1e-9 * xi.len() * yi.len() {
+                    return Err(bad());
+                }
+                Curve2::Ellipse { c: uv.apply(*c), x: xi * (1.0 / xi.len()), a: r * xi.len(), b: r * yi.len(), ccw: *ccw }
+            }
+        },
         Curve2::Ellipse { c, x, a, b, ccw } if lam == 1.0 => {
             let k = uv.similarity().ok_or_else(bad)?;
             Curve2::Ellipse { c: uv.apply(*c), x: *x, a: a * k, b: b * k, ccw: *ccw }
@@ -237,16 +246,56 @@ fn map_surface(s: &Surface, m: &Map) -> Result<(Surface, Uv), FeatureError> {
     })
 }
 
+/// A sphere face under unequal factors becomes an ellipsoid: the sphere as its exact rational B-spline patch (poles kept,
+/// corner and knot parameters equal to the sphere's angles), then the control net is mapped. Only when every pcurve of the
+/// face is an iso line at a knot of the net (the seam, the equator, a pole, a cut along a knot circle), so the face's
+/// trims stay where they are; any other trim (a slanted cut) is refused rather than moved.
+fn sphere_as_nurbs(b: &Body, f: FaceId, m: &Map) -> Result<Option<Surface>, FeatureError> {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let sph = &b.face(f).surface;
+    if !matches!(sph, Surface::Sphere { .. }) || m.uniform.is_some() {
+        return Ok(None);
+    }
+    let n = ck_geom::convert::surface_to_nurbs(sph, (0.0, TAU), (-FRAC_PI_2, FRAC_PI_2)).map_err(|e| refuse(&format!("a sphere face could not be written as a B-spline patch: {e}"), HINT_ACROSS))?;
+    let on_knots = |knots: &[f64], v: f64, period: Option<f64>| {
+        let v = match period {
+            Some(p) => v.rem_euclid(p),
+            None => v,
+        };
+        knots.iter().any(|k| (k - v).abs() < 1e-9) || period.is_some_and(|p| (v - p).abs() < 1e-9)
+    };
+    for &l in &b.face(f).loops {
+        for &c in &b.lp(l).coedges {
+            let ok = match &b.coedge(c).pcurve {
+                Some(Curve2::Line { o, d }) if d.x.abs() < 1e-12 => on_knots(&n.knots_u, o.x, Some(TAU)),
+                Some(Curve2::Line { o, d }) if d.y.abs() < 1e-12 => on_knots(&n.knots_v, o.y, None),
+                _ => false,
+            };
+            if !ok {
+                return Err(refuse(
+                    "a sphere face is trimmed along a curve that is not a meridian or a parallel through a knot of its B-spline form, so the trim cannot be carried to an ellipsoid",
+                    "cut the sphere along its equator or a meridian a quarter turn apart before the non-uniform scale, or scale the ball first and cut afterwards",
+                ));
+            }
+        }
+    }
+    Ok(Some(Surface::BSpline(Box::new(n))))
+}
+
 /// Scale the entities of whole lumps (every vertex, edge and face of `faces` belongs to them alone). All is checked
 /// before anything changes: a refused face leaves the body as it was.
 fn scale_faces(b: &mut Body, faces: &[FaceId], m: &Map) -> Result<(), FeatureError> {
     let mut vs = vec![false; b.vertices.len()];
     let mut es: Vec<Option<(Curve, f64)>> = vec![None; b.edges.len()];
     let mut surfaces = Vec::with_capacity(faces.len());
+    let mut converted: Vec<bool> = Vec::with_capacity(faces.len());
     let mut coedges: Vec<(CoedgeId, FaceId, Curve2)> = vec![];
     let mut edge_ids: Vec<EdgeId> = vec![];
     for &f in faces {
-        surfaces.push(map_surface(&b.face(f).surface, m)?);
+        let conv = sphere_as_nurbs(b, f, m)?;
+        converted.push(conv.is_some());
+        let src = conv.unwrap_or_else(|| b.face(f).surface.clone());
+        surfaces.push(map_surface(&src, m)?);
         for &l in &b.face(f).loops.clone() {
             for &c in &b.lp(l).coedges.clone() {
                 let e = b.coedge(c).edge;
@@ -261,11 +310,32 @@ fn scale_faces(b: &mut Body, faces: &[FaceId], m: &Map) -> Result<(), FeatureErr
         }
     }
     // pcurves, now that every edge's parameter factor is known
-    for (&f, (_, uv)) in faces.iter().zip(&surfaces) {
+    for (k, (&f, (sf, uv))) in faces.iter().zip(&surfaces).enumerate() {
         for &l in &b.face(f).loops.clone() {
             for &c in &b.lp(l).coedges.clone() {
                 let Some(pc) = &b.coedge(c).pcurve else { continue };
                 let lam = es[b.coedge(c).edge.idx()].as_ref().map_or(1.0, |e| e.1);
+                if converted[k] {
+                    // the sphere's angles are not the rational patch's parameters between knots: the edge's pcurve is
+                    // found again on the patch (a pole edge, a single point, keeps its iso line)
+                    let ed = b.edge(b.coedge(c).edge);
+                    let (cv, _) = es[b.coedge(c).edge.idx()].as_ref().unwrap();
+                    let (a0, a1) = (ed.t0 * lam, ed.t1 * lam);
+                    if cv.eval(a0).dist(cv.eval(0.5 * (a0 + a1))) > 1e-9 {
+                        let pc2 = ck_geom::pcurve::pcurve_of(sf, cv, a0, a1, 1e-9)
+                            .map_err(|e| refuse(&format!("a trim of the sphere could not be found again on its B-spline form: {e}"), HINT_ACROSS))?;
+                        // a seam is two coedges of one edge: each keeps its own turn of u (0 or 2 pi) from the old pcurve
+                        let u_old = pc.eval(a0 / lam).x;
+                        let turn = ((u_old - pc2.eval(a0).x) / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+                        let pc2 = match pc2 {
+                            Curve2::BSpline(sp) => Curve2::BSpline(sp.map(|q| Vec2::new(q.x + turn, q.y))),
+                            Curve2::Line { o, d } => Curve2::Line { o: Vec2::new(o.x + turn, o.y), d },
+                            other => other,
+                        };
+                        coedges.push((c, f, pc2));
+                        continue;
+                    }
+                }
                 if uv.is_identity() && lam == 1.0 {
                     continue;
                 }

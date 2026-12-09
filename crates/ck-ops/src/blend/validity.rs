@@ -91,6 +91,9 @@ fn fail(detail: String) -> BlendError {
 pub(super) struct EdgeInfo {
     len: f64,
     pub(super) alpha: f64,
+    /// the largest turning angle along the edge: `alpha` except on a whole ellipse ring (the rim of a plane cutting a cylinder
+    /// obliquely), where the angle between the faces changes round the ring and the section is widest where it is largest
+    pub(super) alpha_max: f64,
     pub(super) convex: bool,
     /// radius of the edge curve (infinite for a line, NaN for a curve that is not a circle)
     bend: f64,
@@ -132,7 +135,22 @@ pub(super) fn edge_info(b: &Body, e: EdgeId) -> Option<EdgeInfo> {
     // the outward normals. A region on the far side of a bending edge has more volume than the straight sweep.
     let bis = (n1 + n2).try_normalize().unwrap_or(Vec3::ZERO);
     let far = if convex { -bis.dot(u) } else { bis.dot(u) };
-    Some(EdgeInfo { len: b.edge_length(e), alpha, convex, bend, far, verts: [ed.v0, ed.v1] })
+    let alpha_max = if matches!(ed.curve, Curve::Ellipse { .. }) && ed.v0 == ed.v1 {
+        (0..=32)
+            .map(|i| {
+                let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 32.0);
+                let n = |f| {
+                    let sf = &b.face(f).surface;
+                    let (u, v) = sf.closest_param(p);
+                    b.outward_normal(f, u, v).normalize()
+                };
+                n(fs[0]).dot(n(fs[1])).clamp(-1.0, 1.0).acos()
+            })
+            .fold(alpha, f64::max)
+    } else {
+        alpha
+    };
+    Some(EdgeInfo { len: b.edge_length(e), alpha, alpha_max, convex, bend, far, verts: [ed.v0, ed.v1] })
 }
 
 /// The picked edges and everything a blend propagates to: edges that continue a picked one tangentially at a
@@ -231,7 +249,7 @@ pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> 
     for e in sel.iter().copied() {
         let info = edge_info(b, e)?;
         // tangent edges (alpha ~ 0) still remove a sliver; read them as a right angle
-        let alpha = info.alpha.max(std::f64::consts::FRAC_PI_2).min(std::f64::consts::PI - 0.05);
+        let alpha = info.alpha_max.max(std::f64::consts::FRAC_PI_2).min(std::f64::consts::PI - 0.05);
         let area = match spec {
             Spec::Fillet(..) => r * r * ((alpha * 0.5).tan() - alpha * 0.5),
             _ => 0.5 * d1 * d2,

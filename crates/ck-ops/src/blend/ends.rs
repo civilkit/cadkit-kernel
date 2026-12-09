@@ -342,8 +342,9 @@ fn dbg_clip(why: &str) {
 /// the wall's height). The blend wedge on the continued supports is then still the right tool: cut from the body it takes the
 /// part of the wedge that lies in the body, which is what the removed region is. True when the contact leaves `f` over an edge
 /// whose far face turns away from the leg (a cliff), or a plane the leg runs into (the floor under a pocket wall: the wall is
-/// continued below it). A curved wall that rises there (a boss) is not this: the tool ends on it.
-pub(super) fn leaves_over_convex_edge(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb: (Vec3, Vec3), tol: f64) -> bool {
+/// continued below it). A curved wall that rises there (a boss) is not this: the tool ends on it. `Some((true, far edge))` for
+/// the cliff, `Some((false, far edge))` for the floor plane, `None` when neither.
+pub(super) fn leaves_over_convex_edge(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t: Vec3, bb: (Vec3, Vec3), tol: f64) -> Option<(bool, EdgeId)> {
     use crate::boolean::classify::{point_in_face, Where};
     let on_f = |q: Vec3| match &b.face(f).surface {
         Surface::Plane { .. } => q,
@@ -351,11 +352,11 @@ pub(super) fn leaves_over_convex_edge(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t
     };
     let inside = |s: f64| point_in_face(b, f, on_f(a + (t - a) * s), tol) != Where::Out;
     const N: usize = 64;
-    let Some(k) = (1..=N).find(|&k| !inside(k as f64 / N as f64)) else { if super::diag::on() { eprintln!("cliff: no (1)"); } return false };
+    let Some(k) = (1..=N).find(|&k| !inside(k as f64 / N as f64)) else { if super::diag::on() { eprintln!("cliff: no (1)"); } return None };
     let (mut lo, mut hi) = ((k - 1) as f64 / N as f64, k as f64 / N as f64);
     if !inside(lo) {
         if super::diag::on() { eprintln!("cliff: no (lo)"); }
-        return false;
+        return None;
     }
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
@@ -376,12 +377,12 @@ pub(super) fn leaves_over_convex_edge(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t
             (x, crate::boolean::imprint::dist_in_range(&ed.curve, (ed.t0.min(ed.t1), ed.t0.max(ed.t1)), q).1)
         })
         .min_by(|x, y| x.1.total_cmp(&y.1));
-    let Some((e2, d)) = far else { if super::diag::on() { eprintln!("cliff: no (2)"); } return false };
+    let Some((e2, d)) = far else { if super::diag::on() { eprintln!("cliff: no (2)"); } return None };
     if d > 1e-4 * (1.0 + size) {
         if super::diag::on() { eprintln!("cliff: no (dist {d:e})"); }
-        return false;
+        return None;
     }
-    let Some(g) = b.edge_faces(e2).into_iter().find(|&x| x != f) else { if super::diag::on() { eprintln!("cliff: no (3)"); } return false };
+    let Some(g) = b.edge_faces(e2).into_iter().find(|&x| x != f) else { if super::diag::on() { eprintln!("cliff: no (3)"); } return None };
     let (nf, ng) = (nrm_at(b, f, q), nrm_at(b, g, q));
     let leg = t - a;
     let leg = (leg - nf * leg.dot(nf)).normalize();
@@ -391,10 +392,16 @@ pub(super) fn leaves_over_convex_edge(b: &Body, f: FaceId, e: EdgeId, a: Vec3, t
     // the fallbacks that handle it
     // (nor over a blend face: rounds that cross, or a round on an earlier round, have their own builders and refusals)
     if matches!(b.face(g).name.role, Role::Blend(_)) {
-        return false;
+        return None;
     }
     let d = ng.dot(leg);
-    d > 1e-6 || (d < -1e-6 && matches!(b.face(g).surface, Surface::Plane { .. }))
+    if d > 1e-6 {
+        Some((true, e2))
+    } else if d < -1e-6 && matches!(b.face(g).surface, Surface::Plane { .. }) {
+        Some((false, e2))
+    } else {
+        None
+    }
 }
 
 /// The outward normal of face `f` at its point nearest `p`.
@@ -1067,6 +1074,57 @@ pub(super) fn spring_line_end(b: &Body, v: ck_topo::body::VertexId, faces: &[Fac
         return Some(if n.dot(od) < 0.0 { n } else { -n });
     }
     None
+}
+
+/// The exact joint of a straight round (radius `r`, between the planes `faces`, `convex` or not) with the round that goes on from
+/// it along the tangent chain past its end `v`, where one of the planes goes on tangentially into an earlier round's cylinder
+/// across a spring line through `v` that is not square to the edge ([`spring_line_end`]'s case, when the chain is picked on: the
+/// foot of a drafted tower on a drafted wall, the tower's bottom round meeting the wall in an elliptical arc). The ball that
+/// rolls along the edge touches the spring line where its centre is `r` from both planes and its foot on that plane lies on the
+/// spring line; there it touches the cylinder too, and the round of the arc goes on from that section. The two rounds meet in
+/// that circular section, square to the edge. Returns (a point of the joint's plane: the ball centre there, the plane's normal
+/// pointing back along the edge, the side the straight round keeps).
+pub(super) fn spring_line_junction(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], od: Vec3, r: f64, convex: bool) -> Option<(Vec3, Vec3)> {
+    spring_line_end(b, v, faces, od)?;
+    if faces.len() != 2 {
+        return None;
+    }
+    let pv = b.vertex(v).p;
+    let od = od.normalize();
+    let normal = |f: FaceId| {
+        let (u, w) = b.face(f).surface.closest_param(pv);
+        b.outward_normal(f, u, w).try_normalize()
+    };
+    let (n0, n1) = (normal(faces[0])?, normal(faces[1])?);
+    let at: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v).collect();
+    // the spring line: the straight edge at `v` between one of the planes and a cylinder the plane goes on into
+    let (s, nt) = at.iter().find_map(|&x| {
+        let fs = b.edge_faces(x);
+        if fs.len() != 2 || !matches!(b.edge(x).curve, Curve::Line { .. }) {
+            return None;
+        }
+        let (i, t) = if faces.contains(&fs[0]) { (fs[0], fs[1]) } else { (fs[1], fs[0]) };
+        if !faces.contains(&i) || faces.contains(&t) || !matches!(b.face(t).surface, Surface::Cylinder { .. }) {
+            return None;
+        }
+        let ex = b.edge(x);
+        Some(((b.vertex(ex.v1).p - b.vertex(ex.v0).p).normalize(), if i == faces[0] { n0 } else { n1 }))
+    })?;
+    let m = s.cross(nt).try_normalize()?;
+    let k = if convex { -r } else { r };
+    // centre: k off both planes, in the plane through the spring line square to the plane it leaves
+    let rows = [n0, n1, m];
+    let rhs = [n0.dot(pv) + k, n1.dot(pv) + k, m.dot(pv)];
+    let det = rows[0].dot(rows[1].cross(rows[2]));
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let c = (rows[1].cross(rows[2]) * rhs[0] + rows[2].cross(rows[0]) * rhs[1] + rows[0].cross(rows[1]) * rhs[2]) / det;
+    // (within a radius of the vertex along the edge: further off, the spring line is not this edge's end)
+    if (c - pv).dot(od).abs() > r {
+        return None;
+    }
+    Some((c, -od))
 }
 
 /// The end of a concave straight blend at vertex `v` (the edge runs on in direction `od` past it) where the face that ends the

@@ -24,6 +24,11 @@ pub fn is_new_body_op(s: &str) -> bool {
     matches!(s, "newBody" | "new" | "separate")
 }
 
+/// Wire values of `op` that mean "keep only the volume the tool shares with the body".
+pub fn is_intersect_op(s: &str) -> bool {
+    matches!(s, "intersect" | "common")
+}
+
 pub const BODY_NAME_CONFLICT: &str = "bodyNameConflict";
 pub const AMBIGUOUS_BODY: &str = "ambiguousBody";
 
@@ -41,20 +46,29 @@ pub fn body_name(raw: &Json) -> Result<Option<String>, FeatureError> {
 }
 
 /// Feature types that take `op: "newBody"`.
-const NEW_BODY_TYPES: &[&str] = &["extrude", "revolve", "loft", "sweep", "sphere", "box", "torus", "pipe", "coil", "boundingSolid", "subd"];
+const NEW_BODY_TYPES: &[&str] = &["extrude", "revolve", "loft", "sweep", "sphere", "box", "torus", "pipe", "coil", "boundingSolid", "subd", "surfacePatch"];
+
+/// Feature types that take `op: "intersect"` (every type that takes `newBody` and builds its tool from its own fields;
+/// `boundingSolid` is always a new body).
+const INTERSECT_TYPES: &[&str] = &["extrude", "revolve", "loft", "sweep", "sphere", "box", "torus", "pipe", "coil", "subd", "surfacePatch"];
 
 /// Up-front checks of a feature's operation and `body` name, before it runs: `newBody` on a feature that does not
 /// support it, and a `body` name on an extrude / revolve / loft / sweep that is not `newBody`, are `invalidValue`.
 /// Features without `op: newBody` and without `body` pass untouched.
 pub fn check_feature(f: &crate::Feature) -> Result<(), FeatureError> {
     let t = f.type_name.as_str();
-    if t == "combine" || t == "bodyBoolean" || t == "moveBody" {
+    if t == "combine" || t == "bodyBoolean" || t == "moveBody" || t == "sweepBody" {
         return Ok(());
     }
     let new_body = f.raw.get("op").and_then(|v| v.as_str()).is_some_and(is_new_body_op);
     if new_body && !NEW_BODY_TYPES.contains(&t) {
         return Err(invalid(&format!("operation newBody is not supported by {t}"))
             .with("hint", Json::Str("newBody is accepted by extrude, revolve, loft and sweep; build the solid with one of them (op newBody), then use combine, moveBody or a pattern".into())));
+    }
+    let intersect = f.raw.get("op").and_then(|v| v.as_str()).is_some_and(is_intersect_op);
+    if intersect && (NEW_BODY_TYPES.contains(&t) || t == "wrap") && !INTERSECT_TYPES.contains(&t) {
+        return Err(invalid(&format!("operation intersect is not supported by {t}"))
+            .with("hint", Json::Str("intersect is accepted by extrude, revolve, loft, sweep and the solid primitives; build the tool with one of them, or use combine with op intersect".into())));
     }
     if NEW_BODY_TYPES.contains(&t) && f.raw.get("body").is_some_and(|b| !matches!(b, Json::Null)) {
         body_name(&f.raw)?;

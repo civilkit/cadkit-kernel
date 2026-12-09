@@ -158,4 +158,16 @@ describe('builder document metadata', () => {
     assert.deepEqual(q.toJSON().expect, [{ kind: 'volume', min: 10 }]);
     assert.equal(q.seq, p.seq);
   });
+  it('patterns write a skip list only when it is not empty', () => {
+    const p = new Part('P');
+    p.lpattern({ seeds: ['F1'], spacing: 20, count: 5, skip: [2, 4] });
+    p.lpattern({ seeds: ['F1'], spacing: 20, count: 5, skip: [] });
+    p.cpattern({ seeds: ['F1'], count: 6, skip: [1] });
+    p.cpattern({ seeds: ['F1'], count: 6 });
+    const f = p.features as unknown as Record<string, unknown>[];
+    assert.deepEqual(f[0].skip, [2, 4]);
+    assert.equal('skip' in f[1], false);
+    assert.deepEqual(f[2].skip, [1]);
+    assert.equal('skip' in f[3], false);
+  });
 });

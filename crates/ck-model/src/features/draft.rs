@@ -86,6 +86,20 @@ pub fn exec_draft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         Ok(b) => b,
         // a face that shrinks to nothing or turns over: the largest angle that drafts (same sign as asked)
         Err(e) if e.code == "draftTooLarge" => {
+            // `closing: true`: a convex body of planes drafted until faces close over each other is what lies under all the
+            // drafted planes (a face that is consumed is gone); lifted from cadrs convex_chamfer.rs a257230, see ck-ops heal_polytope
+            // (opt-in). A body of planes that is not convex (an L, a T) is the union of its convex pieces, each drafted that
+            // way.
+            if crate::sketch::jtruthy(f.raw.get("closing")) {
+                let a = angle * 0.017453292519943295;
+                let valid = |b: Option<Body>| b.filter(|b| ck_check::validate(b, super::TOL).is_empty());
+                let closed = valid(ck_ops::heal_polytope::draft_convex(body, fr.o, dir, &ids, a))
+                    .or_else(|| valid(ck_ops::heal_polytope::draft_planar_union(body, fr.o, dir, &ids, a, super::TOL)));
+                if let Some(out) = closed {
+                    br.body = Some(out);
+                    return Ok(());
+                }
+            }
             // a size counts as building only when the result is no less valid than the body
             let before = ck_check::validate(body, super::TOL).len();
             let max = super::max_size::largest_that_builds(angle.abs(), None, |a| {

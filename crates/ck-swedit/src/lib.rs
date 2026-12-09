@@ -180,6 +180,12 @@ impl Outcome {
         self.fallback.is_none() && self.verify.as_ref().map_or(false, |v| v.close)
     }
 
+    /// The steps of the editable prefix that are close, not exact: each gives the file's solid after its feature only within
+    /// the file's own fit of that solid's free-form faces (`prefix::Check::close`); empty for an exact prefix.
+    pub fn prefix_close(&self) -> Vec<usize> {
+        (0..self.prefix.min(self.checks.len())).filter(|&i| self.checks[i].close).collect()
+    }
+
     /// The file has an editable history: rebuilt to the end (exact or close) or an editable prefix and the remainder.
     pub fn editable(&self) -> bool {
         self.exact() || self.close() || self.prefix > 0
@@ -232,6 +238,7 @@ impl Outcome {
             .put("close", self.close())
             .put("fallback", self.fallback.as_deref().map_or(Json::Null, |x| Json::Str(x.into())))
             .put("prefix", self.prefix as f64)
+            .put("prefixClose", Json::Arr(self.prefix_close().into_iter().map(|i| Json::Num(i as f64)).collect()))
             .put("remainder", self.remainder.as_ref().map_or(Json::Null, |r| r.json()))
             .put("checks", Json::Arr(self.checks.iter().map(|c| c.json()).collect()))
             .put("steps", Json::Arr(steps))
@@ -267,6 +274,8 @@ pub enum Class {
     EdgeFlange,
     /// A swept flange of a sheet metal part (`sheet.rs`: a rolled wall; its `Sweptbend1_` feature after it is skipped).
     SweptFlange,
+    /// A body cut in two by a plane (`Split` by a plane, both bodies kept): our `split`.
+    Split,
     Unsupported(String),
 }
 
@@ -286,7 +295,7 @@ pub fn classify(f: &SwFeature) -> Class {
     if sheet::is_edge_flange(f) {
         return Class::EdgeFlange;
     }
-    if sheet::is_edge_bend(f) || sheet::is_swept_bend(f) {
+    if sheet::is_edge_bend(f) || sheet::is_swept_bend(f) || sheet::is_mirror_bend(f) {
         return Class::Skip;
     }
     if sheet::is_swept_flange(f) {
@@ -306,6 +315,7 @@ pub fn classify(f: &SwFeature) -> Class {
         // (a hole wizard feature named for its result: `M5 Clearance Slot`, `Ø15.0 (15) Diameter Slot`, `M5 Clearance Hole`)
         _ if k.ends_with(" Slot") || k.ends_with(" Hole") => Class::Hole,
         "Shell" => Class::Shell,
+        "Split" => Class::Split,
         "Rib" => Class::Rib,
         "Revolve" | "RevCut" | "Revolution" | "Revolve-Cut" | "Cut-Revolve" => {
             if name.contains("Thin") || k.contains("Thin") {
@@ -588,8 +598,18 @@ fn rebuild_history_listed(t: &Tagged) -> Outcome {
     } else {
         // (the sketches counted are those of the read that is kept: a read that wrote none of the file's sketches is the read
         // without them, whatever the wider read before it wrote, and is not made a second time)
+        // (the wider read stays when it keeps the longer prefix: a sketch wider than the faces' profile is the file's own
+        // outline where a later feature filled part of what the cut took)
+        let b0 = before;
         before = written();
-        rebuild_history_with(t)
+        let narrow = rebuild_history_with(t);
+        let score = |o: &Outcome| if o.exact() { (3, 0) } else if o.close() { (2, 0) } else { (1, o.prefix) };
+        if score(&wide) > score(&narrow) {
+            before = b0;
+            wide
+        } else {
+            narrow
+        }
     };
     sketch_profile::wider(prev_wider);
     let used = written() > before;
@@ -916,7 +936,10 @@ pub(crate) fn read_class(
     holes: &mut Option<Vec<ck_recog::holes::Hole>>,
     start: Option<&undo::Start>,
 ) -> Result<String, String> {
-match class {
+if sheet::read_early_done(f.id) {
+        return Ok("cut before the mirror of the sheet that copies it (the file rebuilds it there)".into());
+    }
+    match class {
         Class::Extrude { cut } => match if *cut { sheet::cut(cx, f, &faces) } else { None } {
             Some(r) => r,
             None => draft::plain_or_drafted(cx, f, &faces, *cut),
@@ -964,6 +987,7 @@ match class {
             }
         }
         Class::Shell => shell::shell(cx, f, &faces),
+        Class::Split => split_body(cx, &faces),
         Class::Rib => rib::rebuild(cx, f, &faces),
         Class::BaseFlange => sheet::base_flange(cx, f, &faces),
         Class::EdgeFlange => sheet::edge_flange(cx, f, &faces, features),
@@ -972,16 +996,128 @@ match class {
         // (a thread that made faces of its own is modelled: swept along a helix, `thread.rs`)
         Class::Cosmetic => cosmetic(cx, f, &faces).or_else(|e| thread::rebuild(cx, f, &faces).map_err(|w| format!("{e}; {w}"))),
         // (after an imported starting body a mirror is undone only as a mirror of the whole body)
+        // (a mirror of the whole sheet: joined to the sheet at the free end of a flange)
+        Class::Unsupported(why) if start.is_none() && f.kind == "Mirror" && cx.tree.feats.iter().any(|j| j.get_str("type") == Some("baseFlange")) => {
+            sheet_mirror(cx, f, features).unwrap_or_else(|| Err(format!("{why}; no plane mirrors the sheet onto the mirror's faces")))
+        }
         Class::Unsupported(why) if start.is_some() && f.kind == "Mirror" => body_mirror(cx, f, &start.expect("checked").src).unwrap_or_else(|| Err(format!("{why}; no plane mirrors the body onto the mirror's faces"))),
         Class::Unsupported(why) => match pattern::rebuild(cx, f, &faces, &pattern::Env { groups: groups, made: made, features: features })
             .or_else(|| loft::rebuild(cx, f, &faces))
             .or_else(|| sweep::rebuild(cx, f, &faces))
         {
+            // (a mirror whose faces are the image of the whole body, joined to it across the plane: a mirror of the body)
+            Some(Err(e)) if f.kind == "Mirror" && start.is_none() => whole_mirror(cx, f).unwrap_or(Err(e)),
+            None if f.kind == "Mirror" && start.is_none() => whole_mirror(cx, f).unwrap_or_else(|| Err(why.clone())),
             Some(r) => r,
             None => Err(why.clone()),
         },
         Class::Skip | Class::Draft | Class::SheetRules => unreachable!(),
     }
+}
+
+/// A `Split` that cuts the one body of the part in two by a plane and keeps both: the faces it made are the cut faces
+/// of the two halves, one plane facing both ways. Written as our `split` in that plane (the plane as a standard plane
+/// offset or a plane feature, `Cx::frame`); the cut faces take the names the rebuilt document gives them. Only a part
+/// that is one body at that point, or of one body of several: that body by its name (the one holding the cut).
+fn split_body(cx: &mut Cx, faces: &[FaceId]) -> Result<String, String> {
+    let m = cx.m;
+    if faces.is_empty() {
+        return Err("no cut face of the split on the file's solid".into());
+    }
+    let Kind::Plane { n: n0, d: d0 } = m.kind(faces[0]).clone() else { return Err("a cut face of the split is not planar".into()) };
+    for &g in faces {
+        match m.kind(g) {
+            Kind::Plane { n, d } if ((*n - n0).len() < 1e-7 && (d - d0).abs() < 1e-6 * (1.0 + d0.abs())) || ((*n + n0).len() < 1e-7 && (d + d0).abs() < 1e-6 * (1.0 + d0.abs())) => {}
+            _ => return Err("the cut faces of the split do not lie on one plane".into()),
+        }
+    }
+    let before = cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b);
+    let lumps = before.as_ref().map(|b| b.lump_ids().count());
+    // a split of one body of several: the body named, the one that holds a point inside a cut face
+    let mut target: Option<String> = None;
+    if let (Some(b), Some(k)) = (before.as_ref(), lumps) {
+        if k > 1 {
+            let pts = face_points(m, faces[0]);
+            let mean = pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / pts.len().max(1) as f64);
+            let inside = |q: Vec3| matches!(ck_ops::boolean::classify::point_in_face(m.b, faces[0], q, 1e-6), ck_ops::boolean::classify::Where::In);
+            let at = std::iter::once(mean).chain(pts.iter().map(|&p| p + (mean - p) * 0.01)).find(|&q| inside(q));
+            let hold: Vec<_> = at
+                .map(|q| {
+                    b.lump_ids()
+                        .filter(|&l| {
+                            let one = ck_ops::interference::extract_lump(b, l);
+                            ck_ops::contain::Containment::new(&one, 1e-6).classify_point(q, 1e-6) == ck_ops::contain::Loc::In
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // (an unnamed body made as a new body by one feature: that feature names it)
+            let origin = |l| ck_topo::mass::lump_faces(b, l).into_iter().map(|g| b.face_id_str(g).split('.').next().unwrap_or("").to_string()).find(|o| !o.is_empty());
+            target = match hold.as_slice() {
+                [l] => b.lump(*l).name.clone().or_else(|| {
+                    let o = origin(*l)?;
+                    let one_lump = b.lump_ids().filter(|&x| origin(x).as_deref() == Some(o.as_str())).count() == 1;
+                    let j = cx.tree.feats.iter_mut().find(|j| j.get_str("id") == Some(o.as_str()) && j.get_str("op") == Some("newBody")).filter(|_| one_lump)?;
+                    let name = format!("body {o}");
+                    j.set("body", name.as_str());
+                    Some(name)
+                }),
+                _ => None,
+            };
+            if target.is_none() {
+                return Err(format!("a split of one body of several ({k} bodies before it): no one body named or made as a new body holds the cut"));
+            }
+        }
+    }
+    if lumps.is_none() {
+        return Err("a split with no body before it".into());
+    }
+    // (the plane's normal along a principal axis's positive direction, so that a standard plane offset serves)
+    let (n, d) = match principal(n0) {
+        Some((_, sg)) if sg < 0.0 => (-n0, -d0),
+        _ => (n0, d0),
+    };
+    let plane = cx.frame(n, n * d).plane;
+    let id = cx.tree.ids.next();
+    let mut o = Obj::new().put("type", "split").put("id", id.as_str()).put("plane", plane);
+    if let Some(t) = &target {
+        o = o.put("target", Obj::new().put("body", t.as_str()).build());
+    }
+    cx.tree.push(o.build());
+    // the cut faces, and the faces the plane cut in two (their old names now stand for two pieces), by the rebuilt
+    // document's names: the face of the same surface under a point of each
+    if let Ok((Some(b), _)) = cx.sess.borrow_mut().rebuild(&cx.tree.feats) {
+        let mb = Model::new(&b);
+        let live: std::collections::HashSet<String> = mb.faces.iter().map(|&h| b.face_id_str(h)).collect();
+        // (only the cut faces: the faces the plane cut in two keep their old names, which select the piece under a
+        // point, `{face, at}`; SolidWorks keeps a face's id on one piece, so a piece name carried by the tags could be
+        // the other piece's)
+        let _ = &live;
+        let stale: Vec<FaceId> = faces.to_vec();
+        for g in stale {
+            let kg = m.kind(g).clone();
+            let pts = face_points(m, g);
+            // (the piece holding most of the face's boundary points: the pieces of a face cut in two share the points on
+            // the cut)
+            let hit = mb
+                .faces
+                .iter()
+                .copied()
+                .filter(|&h| crate::blend::same_surface(&kg, mb.kind(h)))
+                .map(|h| (h, pts.iter().filter(|&&p| !matches!(ck_ops::boolean::classify::point_in_face(&b, h, p, 1e-6), ck_ops::boolean::classify::Where::Out)).count()))
+                .filter(|&(_, k)| k == pts.len())
+                .map(|(h, _)| h)
+                .next();
+            if std::env::var("SW_SPLIT_DEBUG").is_ok() {
+                let c = pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / pts.len().max(1) as f64);
+                eprintln!("SPLIT {} {:?} at {:?} -> {:?}", m.b.face_id_str(g), cx.names.get(&g), c, hit.map(|h| b.face_id_str(h)));
+            }
+            if let Some(h) = hit {
+                cx.names.insert(g, b.face_id_str(h));
+            }
+        }
+    }
+    Ok(format!("split in the plane n=({:.4}, {:.4}, {:.4}) at {:.4}, both bodies kept", n.x, n.y, n.z, d))
 }
 
 /// A mirror of the whole body after an imported starting body (`unmirror.rs`), as our `mirror` with `body: true`.
@@ -991,6 +1127,74 @@ fn body_mirror(cx: &mut Cx, f: &SwFeature, src: &std::collections::HashSet<i64>)
     let id = cx.tree.ids.next();
     cx.tree.push(Obj::new().put("type", "mirror").put("id", id.as_str()).put("seeds", Json::Arr(vec![])).put("plane", plane).put("body", true).build());
     Some(Ok(format!("mirror of the body in the plane n=({:.4}, {:.4}, {:.4}) at {:.4}", fd.n.x, fd.n.y, fd.n.z, fd.c)))
+}
+
+/// A `Mirror` of the whole sheet of a sheet metal part: the plane that carries every face the mirror made onto a face
+/// of the sheet before it, our `mirror` of the body there (the kernel joins the image to the sheet at the free end of
+/// a flange that reaches the plane). The final body shows such a flange's leg merged with its image, so its outline
+/// is cut back to the plane first.
+///
+/// A hole the file cuts before the mirror though its feature is listed after it (the mirror copies it) is cut in the
+/// image here, read from the copy's own faces.
+/// A `Mirror` of the whole solid (its faces the images of faces of every earlier feature, those across the plane joined
+/// with their seeds), as our `mirror` with `body: true`.
+fn whole_mirror(cx: &mut Cx, f: &SwFeature) -> Option<Result<String, String>> {
+    let src: std::collections::HashSet<i64> = cx.tags.iter().flatten().map(|t| t.0).filter(|&id| id != f.id).collect();
+    // (a face of the image whose seed a later step changed has no image on the final body: one in eight may miss, the
+    // step's checks hold the plane to the rest)
+    let n = cx.m.faces.iter().filter(|&&g| cx.tags.get(g.idx()).is_some_and(|v| v.iter().any(|t| t.0 == f.id))).count();
+    let fd = unmirror::find_loose(cx.m, cx.tags, f.id, &src, 64, true, Some(1 + n / 8))?;
+    let plane = cx.frame(fd.n, fd.n * fd.c).plane;
+    let id = cx.tree.ids.next();
+    cx.tree.push(Obj::new().put("type", "mirror").put("id", id.as_str()).put("seeds", Json::Arr(vec![])).put("plane", plane).put("body", true).build());
+    Some(Ok(format!("mirror of the body in the plane n=({:.4}, {:.4}, {:.4}) at {:.4}", fd.n.x, fd.n.y, fd.n.z, fd.c)))
+}
+
+fn sheet_mirror(cx: &mut Cx, f: &SwFeature, features: &[SwFeature]) -> Option<Result<String, String>> {
+    let src: std::collections::HashSet<i64> = cx.tags.iter().flatten().map(|t| t.0).filter(|&id| id != f.id).collect();
+    let fd = unmirror::find_among(cx.m, cx.tags, f.id, &src, 64, true)?;
+    // (a refusal leaves the features read so far as they were)
+    let (saved, ids) = (cx.tree.feats.clone(), cx.tree.ids.0);
+    let r = sheet_mirror_in(cx, f, features, &fd);
+    if r.is_err() {
+        cx.tree.feats = saved;
+        cx.tree.ids.0 = ids;
+    }
+    Some(r)
+}
+
+fn sheet_mirror_in(cx: &mut Cx, f: &SwFeature, features: &[SwFeature], fd: &unmirror::Found) -> Result<String, String> {
+    let cut = match sheet::clip_legs(cx, fd.n, fd.c, -fd.side) {
+        Ok(k) => k,
+        Err(e) => return Err(e),
+    };
+    let mut note = format!("mirror of the sheet in the plane n=({:.4}, {:.4}, {:.4}) at {:.4}; {cut} flange leg(s) cut back to the plane", fd.n.x, fd.n.y, fd.n.z, fd.c);
+    // a hole or cut listed after the mirror whose walls the mirror copied: the file cuts it before the mirror, so it is
+    // read here (a sheet cut is drawn in the flat layout, where the image's plate is not under its 3D place)
+    let x = ck_core::xform::Xform::mirror(&ck_core::linalg::Plane::new(fd.n * fd.c, fd.n));
+    let copies: Vec<FaceId> = cx.m.faces.iter().copied().filter(|&p| cx.tags.get(p.idx()).is_some_and(|v| v.iter().any(|t| t.0 == f.id)) && matches!(cx.m.kind(p), Kind::Cyl { .. })).collect();
+    for g in features.iter().skip_while(|g| g.id != f.id).skip(1).filter(|g| g.kind.contains("Hole") || g.kind.starts_with("Cut")) {
+        let own: Vec<FaceId> = cx.m.faces.iter().copied().filter(|&s| cx.tags.get(s.idx()).is_some_and(|v| v.iter().any(|t| t.0 == g.id))).collect();
+        let seeds: Vec<FaceId> = own.iter().copied().filter(|&s| copies.iter().any(|&p| cx.m.kind(s).name() == cx.m.kind(p).name() && pattern::face_img(cx.m, s, &x, p))).collect();
+        if seeds.is_empty() {
+            continue;
+        }
+        if seeds.len() != own.len() {
+            return Err(format!("{note}; {} of the {} faces of {} the mirror copies (the rest not)", seeds.len(), own.len(), g.name));
+        }
+        match sheet::cut(cx, g, &own) {
+            Some(Ok(h)) => {
+                sheet::read_early(g.id);
+                note = format!("{note}; {} cut before the mirror (the file rebuilds it there, the mirror copies it): {h}", g.kind);
+            }
+            Some(Err(e)) => return Err(format!("{note}; {} before the mirror: {e}", g.kind)),
+            None => return Err(format!("{note}; {} before the mirror: no cut through the sheet", g.kind)),
+        }
+    }
+    let plane = cx.frame(fd.n, fd.n * fd.c).plane;
+    let id = cx.tree.ids.next();
+    cx.tree.push(Obj::new().put("type", "mirror").put("id", id.as_str()).put("seeds", Json::Arr(vec![])).put("plane", plane).put("body", true).build());
+    Ok(note)
 }
 
 /// [`full_regen_in`] for a candidate order of the steps: the features are run a step at a time and the run stops at
@@ -1137,20 +1341,51 @@ pub(crate) fn keep_prefix_by(t: &Tagged, out: &mut Outcome, sess: &std::cell::Re
                         }
                     }
                 }
+                let verdict = match (body, file.as_ref()) {
+                    (Some(b), Some(s)) => Some(oracle::mass_match(b, s)),
+                    _ => None,
+                };
                 let volume = match (body, file) {
-                    (Some(b), Some(s)) if !oracle::same_mass(b, &s) => Some(format!("volume {:.3}, the file's solid after the feature has {:.3} (or the centre of mass differs)", vol.unwrap_or(0.0), s.volume)),
+                    (Some(_), Some(s)) if verdict == Some(oracle::MassMatch::Differs) => Some(format!("volume {:.3}, the file's solid after the feature has {:.3} (or the centre of mass differs)", vol.unwrap_or(0.0), s.volume)),
                     (None, Some(s)) if out.ranges[i].1 > out.ranges[i].0 => Some(format!("no body, the file's solid after the feature has {:.3}", s.volume)),
                     _ => None,
                 };
-                prefix::Check { regen, settled: None, volume, faces: (0, 0), vol }
+                // (close: the volume agrees only within the file's fit of the state's free-form faces)
+                prefix::Check { regen, settled: None, volume, faces: (0, 0), vol, close: verdict == Some(oracle::MassMatch::Close) }
             })
             .collect(),
         None => prefix::check_steps(&prefix::Input { body: t.body, tags: &t.tags, features: t.features, steps: &out.steps, snaps: &snaps, errs: &errs }),
     };
     let mut k = checks.iter().take_while(|c| c.ok()).count();
+    let mut area_why: Option<String> = None;
+    // every step passes its volume checks against the file's states, yet the whole does not verify: the first step whose
+    // body misses the area of the file's solid after it (a round whose corners differ) ends the prefix
+    if k >= out.steps.len() {
+        if let Some(backs) = state_backs {
+            let area_miss = (0..k.min(snaps.len())).find_map(|i| {
+                let (Some(b), Some(s)) = (snaps.get(i).and_then(|b| b.as_ref()), backs.get(i).copied().flatten().and_then(|back| oracle::state(t.body, back)).filter(|s| s.sound)) else { return None };
+                let (a0, a1) = (ck_topo::mass::mass_props(&s.body).area, ck_topo::mass::mass_props(b).area);
+                ((a0 - a1).abs() > 1e-6 * a0.abs().max(1e-9)).then(|| (i, format!("area {a1:.3}, the file's solid after the feature has {a0:.3}")))
+            });
+            match area_miss {
+                Some((i, why)) => {
+                    k = i;
+                    area_why = Some(why);
+                }
+                // (no step misses the file's state by volume, centre of mass or area: the last step, the one the whole
+                // is not checked beyond, goes to the remainder)
+                None if (1..k).rev().any(|i| out.steps[i].status == Status::Rebuilt) => {
+                    k = (1..k).rev().find(|&i| out.steps[i].status == Status::Rebuilt).unwrap_or(k);
+                    area_why = Some(format!("every step gives the file's solid after it, but the whole does not verify ({}): the last step is left to the remainder", out.fallback.clone().unwrap_or_default()));
+                }
+                None => {}
+            }
+        }
+    }
     // the step that ends the prefix: the first to fail its checks, else the first not read back
     let fail = k;
     let reason = match checks.get(k) {
+        Some(_) if area_why.is_some() => area_why.clone().unwrap_or_default(),
         Some(c) => c.failure().unwrap_or_default(),
         None => out.fallback.clone().unwrap_or_default(),
     };
@@ -1178,6 +1413,10 @@ pub(crate) fn keep_prefix_by(t: &Tagged, out: &mut Outcome, sess: &std::cell::Re
     let next = out.features.iter().filter_map(|f| f.get_str("id").and_then(|i| i.strip_prefix('F')).and_then(|n| n.parse::<usize>().ok())).max().unwrap_or(0) + 1;
     out.features.push(rem.feature(&format!("F{next}")));
     out.prefix = k;
+    let close: Vec<&str> = out.prefix_close().into_iter().map(|i| out.steps[i].name.as_str()).collect();
+    if !close.is_empty() {
+        out.notes.push(format!("prefix close, not exact: {} give(s) the file's solid after the feature only within the file's fit of its free-form faces", close.join(", ")));
+    }
     out.remainder = Some(rem);
     out.body = None;
 }

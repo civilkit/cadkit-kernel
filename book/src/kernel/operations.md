@@ -66,12 +66,12 @@ The usual remedies are in the hints: move the tool by a small amount (0.01 mm), 
 
 ## Blends: fillets and chamfers
 
-A blend is built as a boolean with a *tool*, not by editing faces in place. For each edge, a tool solid (the corner prism between the two faces, with the rolling-ball profile as one face) is made and then cut from the body for a convex edge or united for a concave edge. The tool's profile face becomes the blend face `B<k>` of the feature. Straight edges between planes give a cylinder (fillet) or a plane (chamfer); circular edges between coaxial planes, cylinders and cones use a revolved profile; free-form edges (B-spline or revolution faces, spline intersection curves) are handled by a rolling-ball construction that fits a spline tool (`blend::freeform`).
+A blend is built as a boolean with a *tool*, not by editing faces in place. For each edge, a tool solid (the corner prism between the two faces, with the rolling-ball profile as one face) is made and then cut from the body for a convex edge or united for a concave edge. The tool's profile face becomes the blend face `B<k>` of the feature. Straight edges between planes give a cylinder (fillet) or a plane (chamfer); circular edges between coaxial planes, cylinders, cones and spheres centred on the axis use a revolved profile (against a sphere, the profile is solved in the meridian plane: a rolling ball for a fillet, chords and a cast angle for a chamfer); free-form edges (B-spline or revolution faces, spline intersection curves) are handled by a rolling-ball construction that fits a spline tool (`blend::freeform`).
 
 | feature options | result |
 |---|---|
 | `fillet` `radius` | Circular profile, constant radius. A pick may carry its own `radius`; unequal radii at a vertex give a mitre and the warning `cornerNotTangent` with the largest normal jump (`deviation`, degrees). |
-| `filletType: "variable"` with `radii: [near, far]` | The radius changes along each picked edge. An end radius of 0 is built with the smallest positive end radius that works (warning `filletRadiusApproximated`). |
+| `filletType: "variable"` with `radii: [near, far]` | The radius changes along each picked edge. An end radius of 0 (a round closing to a sharp corner) is refused with `blendUnsupported`; give a small positive end radius. |
 | `filletType: "fullRound"` with `side1`, `center`, `side2` | A ball tangent to three planar faces; the center face vanishes. |
 | `profile: "conic"` (`rho` in (0, 1)), `"chord"`, `"curvature"` (`shape` in [0.1, 1]) | Other section shapes. |
 | `chamfer` `chamferType: "equal"` | Equal distance. |

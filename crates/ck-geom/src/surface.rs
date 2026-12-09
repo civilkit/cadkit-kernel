@@ -278,8 +278,38 @@ impl Surface {
     /// noise leaves seam parameters a few 1e-6 rad short of the exact pole).
     pub fn is_pole(&self, u: f64, v: f64) -> bool {
         let Some(per) = self.periods().0 else { return false };
+        if self.surely_off_pole(u, v) {
+            return false;
+        }
         let (a, b) = (self.eval(u, v), self.eval(u + 0.5 * per, v));
         a.dist(b) <= 1e-5 * (1.0 + a.len())
+    }
+
+    /// A cheap sufficient condition for [`Surface::is_pole`] to be false on a cylinder, cone, sphere or torus, without its two
+    /// evaluations: their distance is `2 |rho|` (rho: the iso-v circle's radius) times at least the smallest singular value of the
+    /// frame's (x, y) pair, and |a| is at most |o| + |rho| s_max + |h| |z| (h: the height along the axis). When that lower bound
+    /// clears twice the pole test's threshold, with a margin far above any rounding of the two evaluations, the test is false.
+    /// Anything else (another surface, a large or non-finite parameter, a margin that is not clear) answers `false` here and the
+    /// caller makes the exact test, so the answer of `is_pole` is unchanged.
+    fn surely_off_pole(&self, u: f64, v: f64) -> bool {
+        let (frame, rho, h) = match self {
+            Surface::Cylinder { frame, r } => (frame, *r, v),
+            Surface::Cone { frame, r, semi_angle } => (frame, r + v * semi_angle.tan(), v),
+            Surface::Sphere { frame, r } => (frame, r * v.cos(), r * v.sin()),
+            Surface::Torus { frame, major, minor } => (frame, major + minor * v.cos(), minor * v.sin()),
+            _ => return false,
+        };
+        if !(u.abs() < 1e6) {
+            return false;
+        }
+        let (g11, g22, g12) = (frame.x.dot(frame.x), frame.y.dot(frame.y), frame.x.dot(frame.y));
+        let (mean, dev) = (0.5 * (g11 + g22), (0.25 * (g11 - g22) * (g11 - g22) + g12 * g12).sqrt());
+        let (s_min, s_max) = ((mean - dev).max(0.0).sqrt(), (mean + dev).sqrt());
+        let reach = frame.o.len() + rho.abs() * s_max + h.abs() * frame.z.len();
+        // the true distance is 2 |rho| s_min |sin(d / 2)| with d the rounded half period (|sin| > 0.999 for |u| < 1e6); the
+        // evaluations are off by a few ulps of `reach` at most
+        let low = 2.0 * rho.abs() * s_min * 0.999 - 1e-12 * reach;
+        low > 2.0 * 1e-5 * (1.0 + 2.0 * reach)
     }
 
     /// Periods in (u, v).
@@ -1371,6 +1401,47 @@ mod tests {
     use super::*;
     use crate::frame_from;
     use crate::testutil::*;
+
+    /// `is_pole` with its early out gives the answer of the plain two-evaluation test everywhere: at the poles and apexes, next
+    /// to them, far along the axis, on tiny and huge surfaces far from the origin, and on a skewed (not orthonormal) frame.
+    #[test]
+    fn is_pole_early_out_keeps_the_answer() {
+        let plain = |s: &Surface, u: f64, v: f64| {
+            let per = s.periods().0.unwrap();
+            let (a, b) = (s.eval(u, v), s.eval(u + 0.5 * per, v));
+            a.dist(b) <= 1e-5 * (1.0 + a.len())
+        };
+        let skew = Frame { o: Vec3::new(3.0, -1.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.9, 0.1, 0.0), z: Vec3::new(0.0, 0.0, 1.0) };
+        let mut surfs = vec![];
+        for (o, k) in [(Vec3::ZERO, 1.0), (Vec3::new(1e6, -2e6, 5e5), 1.0), (Vec3::new(0.3, 0.1, -0.2), 1e-6), (Vec3::new(10.0, 0.0, 0.0), 1e4)] {
+            let f = Frame { o, ..fr() };
+            surfs.push(Surface::Cylinder { frame: f, r: 2.0 * k });
+            surfs.push(Surface::Cylinder { frame: f, r: 1e-9 * k });
+            surfs.push(Surface::Cone { frame: f, r: 2.0 * k, semi_angle: 0.4 });
+            surfs.push(Surface::Cone { frame: f, r: 0.0, semi_angle: 1.2 });
+            surfs.push(Surface::Sphere { frame: f, r: 3.0 * k });
+            surfs.push(Surface::Torus { frame: f, major: 5.0 * k, minor: 1.5 * k });
+            surfs.push(Surface::Torus { frame: f, major: 1.0 * k, minor: 1.0 * k });
+        }
+        surfs.push(Surface::Cylinder { frame: skew, r: 0.5 });
+        surfs.push(Surface::Sphere { frame: skew, r: 0.5 });
+        let half = std::f64::consts::FRAC_PI_2;
+        let mut vs: Vec<f64> = vec![0.0, 1e-7, -1e-7, 1.0, -3.0, 1e5, -1e7, half, -half, std::f64::consts::PI];
+        for k in 1..40 {
+            let d = 10f64.powi(-k / 3);
+            vs.extend([half - d, -half + d, d, -d, std::f64::consts::PI - d, -2.0 / 0.4f64.tan() + d, -2.0 / 0.4f64.tan() - d]);
+        }
+        let mut n = 0;
+        for s in &surfs {
+            for &v in &vs {
+                for u in [0.0, 0.7, -2.5, std::f64::consts::TAU, 1e5, 3e7, -1e9] {
+                    assert_eq!(s.is_pole(u, v), plain(s, u, v), "{s:?} u {u} v {v}");
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 20_000);
+    }
 
     fn fr() -> Frame {
         frame_from(Vec3::new(1., -2., 0.5), Vec3::new(0.3, 0.4, 1.0), Vec3::X)

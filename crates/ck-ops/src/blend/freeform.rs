@@ -145,14 +145,27 @@ thread_local! {
     /// Chain ends (their vertices) where the round goes on along a tangent edge that another tool of the same feature has
     /// already rounded (the arc where a corner round meets a floor, between the floor rounds on either side, `mixed.rs`). With
     /// a plane `(o, n)` (`n` towards the chain): the tool runs on a little past the end and is cut by that plane, where the
-    /// other tool was cut (the plane through the corner round's spring line square to the wall). Without one: the tool ends
-    /// flush in its own end section.
+    /// other tool was cut (the exact joint, `ends::spring_line_junction`: the straight round's section square to its edge where
+    /// the ball touches the corner round's spring line; or the plane through that spring line square to the wall). Without
+    /// one: the tool ends flush in its own end section.
     pub(super) static FLUSH_SECTION_ENDS: std::cell::RefCell<Vec<(Vec3, Option<(Vec3, Vec3)>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The [`FLUSH_SECTION_ENDS`] entry of the chain end at `p`: `None` when it is not one, `Some(plane)` when it is.
 fn flush_section_end(p: Vec3) -> Option<Option<(Vec3, Vec3)>> {
     FLUSH_SECTION_ENDS.with(|c| c.borrow().iter().find(|(q, _)| q.dist(p) <= 1e-6 * (1.0 + p.len())).map(|x| x.1))
+}
+
+thread_local! {
+    /// The ball's feet are looked for on the faces of the station's link and its neighbours only (set by `mixed.rs` for the
+    /// whole concave chain round a tower foot).
+    pub(super) static LOCAL_FEET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// `trim_tool` cuts a strip at every crossing of the plane, not the first only (set with [`LOCAL_FEET`] for a tower
+    /// foot's chain).
+    pub(super) static MULTI_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -426,11 +439,31 @@ impl<'a> Ctx<'a> {
             None => (t, p),
         };
         let r = self.r;
+        // (LOCAL_FEET: the feet only on the faces of this link and the links next to it, not on a face of the chain's
+        // skin that lies nearer across the part: a tower foot's chain wall-side, arc, wall-bottom)
+        let (loc1, loc2);
+        let (set1, set2): (&[FaceId], &[FaceId]) = if LOCAL_FEET.with(|c| c.get()) {
+            let near = |side: usize| -> Vec<FaceId> {
+                let mut v: Vec<FaceId> = vec![];
+                for j in li.saturating_sub(1)..(li + 2).min(self.links.len()) {
+                    let f = if side == 0 { self.links[j].f1 } else { self.links[j].f2 };
+                    if !v.contains(&f) {
+                        v.push(f);
+                    }
+                }
+                v
+            };
+            loc1 = near(0);
+            loc2 = near(1);
+            (&loc1, &loc2)
+        } else {
+            (&self.set1, &self.set2)
+        };
         let mut c = match guess {
             Some(c) => c,
             None => {
-                let (_, n1) = foot_set(self.b, &self.set1, p).ok_or_else(|| failed("normal 1"))?;
-                let (_, n2) = foot_set(self.b, &self.set2, p).ok_or_else(|| failed("normal 2"))?;
+                let (_, n1) = foot_set(self.b, set1, p).ok_or_else(|| failed("normal 1"))?;
+                let (_, n2) = foot_set(self.b, set2, p).ok_or_else(|| failed("normal 2"))?;
                 let c12 = n1.dot(n2);
                 // the two planes formula p + (n1+n2) r/(1+n1·n2) blows up where the faces are
                 // near-opposite (a shallow dihedral, common at a blade root): fall back to the
@@ -445,14 +478,14 @@ impl<'a> Ctx<'a> {
             }
         };
         for it in 0..80 {
-            let (q1, n1) = match foot_set(self.b, &self.set1, c) {
+            let (q1, n1) = match foot_set(self.b, set1, c) {
                 Some(x) => x,
                 None => {
                     dbg(&format!("foot 1 miss: li={li} s={s:.4} {}", explain_foot(self.b, &self.set1, c)));
                     return Err(failed_hint("foot 1", BALL_HINT));
                 }
             };
-            let (q2, n2) = match foot_set(self.b, &self.set2, c) {
+            let (q2, n2) = match foot_set(self.b, set2, c) {
                 Some(x) => x,
                 None => {
                     dbg(&format!("foot 2 miss: li={li} s={s:.4} {}", explain_foot(self.b, &self.set2, c)));
@@ -997,7 +1030,78 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
             ));
         }
     }
+    if let Ok(out) = &whole {
+        if let Some(e) = ran_over_ellipse_rim(b, out, edges, feature, tol) {
+            return Err(e);
+        }
+    }
     whole
+}
+
+/// A convex round on an ellipse rim (the end of a straight extrusion cut by a tilted plane) that is wider than a face beside it:
+/// the round runs over that face's other edge, which is not picked (the inner rim of a thin wall's tilted end, 1.03 mm wide along
+/// the slope, under a round that touches the end 2.14 r from the outer rim where the faces meet at 50 degrees). Built on the
+/// faces continued, the result is not the part asked for (or not a valid solid): refused as an overflow, so that the size search
+/// offers the largest radius that stays on the face. Only picks that are a whole ellipse ring are judged here, against the
+/// other whole rings of their faces.
+fn ran_over_ellipse_rim(b: &Body, out: &Body, edges: &[(String, String, Vec3)], feature: &str, tol: f64) -> Option<BlendError> {
+    let picks: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    let pick_verts: Vec<_> = picks.iter().flat_map(|&e| [b.edge(e).v0, b.edge(e).v1]).collect();
+    for (k, (fa, fb, at)) in edges.iter().enumerate() {
+        let Some(e) = find_edge(b, fa, fb, *at) else { continue };
+        // (a whole ring: the rim of an extrusion's tilted end; an open piece of an ellipse ends at corners whose patches may
+        // take small edges of the faces beside it as they should)
+        if !matches!(b.edge(e).curve, Curve::Ellipse { .. }) || b.edge(e).v0 != b.edge(e).v1 || !super::validity::edge_info(b, e).is_some_and(|i| i.convex) {
+            continue;
+        }
+        for f in b.edge_faces(e) {
+            // the rounds of two picked rims of one face (the two rims of a thin wall's tilted end) that together are wider than
+            // the face: they cross and use the face up (a knife edge where the end was)
+            if super::find::faces_named(out, &b.face_id_str(f)).is_empty() {
+                super::diag::dbg_fail(&format!("edge {k} ({fa} | {fb}): the face {} is used up", b.face_id_str(f)));
+                return Some(BlendError {
+                    code: "blendOverflow".into(),
+                    detail: Some(format!("{feature}.B{k}: the rounds of the picked edges together are wider than the face {} between them, and use it up", b.face_id_str(f))),
+                    params: vec![("hint".into(), "use a smaller size: the rounds must stay on the faces beside their edges".into())],
+                });
+            }
+            for x in b.face_edges(f) {
+                let xd = b.edge(x);
+                // (only another whole ring of the face: the other rim of a thin wall's end)
+                if picks.contains(&x) || b.is_seam(x) || xd.v0 != xd.v1 || pick_verts.contains(&xd.v0) {
+                    continue;
+                }
+                let fs = b.edge_faces(x);
+                if fs.len() != 2 {
+                    continue;
+                }
+                let (na, nb) = (b.face_id_str(fs[0]), b.face_id_str(fs[1]));
+                // every sample of the edge must still lie on an edge between the same two faces
+                let lim = 10.0 * tol + 1e-6 * (1.0 + b.vertex(xd.v0).p.len());
+                let gone = (0..16).map(|i| xd.curve.eval(xd.t0 + (xd.t1 - xd.t0) * (i as f64 + 0.5) / 16.0)).find(|&p| {
+                    find_edge(out, &na, &nb, p).is_none_or(|y| {
+                        let yd = out.edge(y);
+                        crate::boolean::imprint::dist_in_range(&yd.curve, (yd.t0, yd.t1), p).1 > lim
+                    })
+                });
+                if let Some(p) = gone {
+                    super::diag::dbg_fail(&format!("edge {k} ({fa} | {fb}): its round runs over the edge between {na} and {nb} near ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+                    return Some(BlendError {
+                        code: "blendOverflow".into(),
+                        detail: Some(format!(
+                            "{feature}.B{k}: the round of the edge between {fa} and {fb} is wider than the face {} beside it: it runs over that face's edge between {na} and {nb} near ({:.3}, {:.3}, {:.3})",
+                            b.face_id_str(f),
+                            p.x,
+                            p.y,
+                            p.z
+                        )),
+                        params: vec![("hint".into(), "use a smaller size: the round must stay on the faces beside the edge".into())],
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The words of the refusal of a free-form blend whose end runs into a curved face of joined material (see `end_into_curved`).
@@ -1964,7 +2068,12 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     let ring_m = ring_split.clamp(1, secs.len().saturating_sub(2).max(1));
     let halves: Option<[Fit; 2]> = if closed { Some([fit_cols(&secs[..=ring_m], &ps[..=ring_m])?, fit_cols(&secs[ring_m..], &ps[ring_m..])?]) } else { None };
     let mut tool = build_tool(&fit, &secs, feature, k, plane_caps, b, &ctx.links, &end_info, tol, closed, ring_m, halves.as_ref())?;
-    for &(o, n) in &trims {
+    for (i, &(o, n)) in trims.iter().enumerate() {
+        // (both ends of a chain trimmed by one plane, a wall's top at both ends of a tower foot's chain: the second cut is the
+        // first again, and a cut along the cap it left does not close; only there: other chains keep every cut as before)
+        if MULTI_CUT.with(|c| c.get()) && trims[..i].iter().any(|&(o2, n2)| n2.dot(n) > 1.0 - 1e-12 && (o2 - o).dot(n).abs() < 1e-9 * (1.0 + o.len())) {
+            continue;
+        }
         tool = trim_tool(&tool, o, n, &FaceName::blend(feature, k))?;
     }
     for (c, up, major, minor, name) in &torus_clips {
@@ -2488,17 +2597,18 @@ fn trim_tool(tool: &Body, o: Vec3, n: Vec3, blend: &FaceName) -> Result<Body, Bl
     let prof = Profile::new(Frame { o, x, y, z }, vec![ProfileRegion { outer: lp, holes: vec![] }]);
     let half = extrude("Fh", &prof, ExtrudeOpts { s0: 0.0, s1: size, dir: None, draft: 0.0 }).map_err(|e| failed(&format!("half space: {e}")))?;
     let cap = half.face_ids().find(|&f| half.face_id_str(f) == "Fh.C0").ok_or_else(|| failed("half space cap"))?;
-    // plane x strip: for samples across v, the u where the strip crosses the plane, joined into a curve
+    // plane x strip: for samples across v, the u where the strip crosses the plane, joined into a curve (one curve per
+    // crossing: a chain that goes down from a wall's top and up to it again crosses the plane at both ends)
     let cut_of = |f: FaceId| -> Vec<Curve> {
         let Surface::BSpline(bs) = &tool.face(f).surface else { return vec![] };
         let ((u0, u1), (v0, v1)) = bs.domain();
         let nvs = 24;
-        let mut pts: Vec<Vec3> = vec![];
+        let mut rows: Vec<Vec<Vec3>> = vec![];
         for j in 0..=nvs {
             let v = v0 + (v1 - v0) * j as f64 / nvs as f64;
             let g = |u: f64| (bs.eval(u, v) - o).dot(n);
             let nus = 96;
-            let mut found = None;
+            let mut found: Vec<f64> = vec![];
             let mut prev = (u0, g(u0));
             for i in 1..=nus {
                 let u = u0 + (u1 - u0) * i as f64 / nus as f64;
@@ -2516,31 +2626,41 @@ fn trim_tool(tool: &Body, o: Vec3, n: Vec3, blend: &FaceName) -> Result<Body, Bl
                             glo = gm;
                         }
                     }
-                    found = Some(0.5 * (lo + hi));
-                    break;
+                    found.push(0.5 * (lo + hi));
+                    if !MULTI_CUT.with(|c| c.get()) {
+                        break;
+                    }
                 }
                 prev = (u, gu);
             }
-            match found {
-                Some(u) => pts.push(bs.eval(u, v)),
-                None => return vec![],
+            if found.is_empty() {
+                return vec![];
+            }
+            rows.push(found.iter().map(|&u| bs.eval(u, v)).collect());
+        }
+        // (a strip that crosses the plane a different number of times across v: the first crossing only, as before)
+        let m = rows[0].len();
+        let m = if rows.iter().all(|r| r.len() == m) { m } else { 1 };
+        let mut out = vec![];
+        for k in 0..m {
+            let pts: Vec<Vec3> = rows.iter().map(|r| r[k]).collect();
+            let mut t = vec![0.0; pts.len()];
+            for i in 1..pts.len() {
+                t[i] = t[i - 1] + pts[i].dist(pts[i - 1]).max(1e-9);
+            }
+            let tot = t[pts.len() - 1];
+            for x in &mut t {
+                *x /= tot;
+            }
+            let last = t.len() - 1;
+            t[last] = 1.0;
+            let ku = averaged_knots(&t, 3);
+            match interpolate_with(&pts, 3, &t, ku) {
+                Ok(c) => out.push(Curve::BSpline(c)),
+                Err(_) => return vec![],
             }
         }
-        let mut t = vec![0.0; pts.len()];
-        for i in 1..pts.len() {
-            t[i] = t[i - 1] + pts[i].dist(pts[i - 1]).max(1e-9);
-        }
-        let tot = t[pts.len() - 1];
-        for x in &mut t {
-            *x /= tot;
-        }
-        let last = t.len() - 1;
-        t[last] = 1.0;
-        let ku = averaged_knots(&t, 3);
-        match interpolate_with(&pts, 3, &t, ku) {
-            Ok(c) => vec![Curve::BSpline(c)],
-            Err(_) => vec![],
-        }
+        out
     };
     let hook = |f: FaceId, g: FaceId| -> Option<Vec<Curve>> {
         if g == cap {

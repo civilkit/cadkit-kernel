@@ -1,0 +1,11 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "draft/box-top-drafted-away",
+  "description": "A box 30 x 10 x 10, its four sides drafted 30 degrees about the floor (pull +z), the top consumed.",
+  "features": [
+    {"type": "sketch", "id": "F1", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "p0", "x": 0, "y": 0}, {"id": "p1", "x": 30, "y": 0}, {"id": "p2", "x": 30, "y": 10}, {"id": "p3", "x": 0, "y": 10}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F2", "op": "add", "sketch": "F1", "end": "blind", "depth": 10},
+    {"type": "draft", "id": "F3", "neutral": {"kind": "std", "id": "front"}, "faces": ["F2.S.e1", "F2.S.e2", "F2.S.e3", "F2.S.e4"], "angle": 30, "closing": true}
+  ]
+}

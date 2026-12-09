@@ -12,8 +12,10 @@
 //!   `tslot {s, slot, lip, inner, depth, bore}`. `id` and `label` are carried through to the cut list. The section is centred on
 //!   the line (its box centre); its local y axis is the skeleton sketch's normal (a sketch3d / world line: world Z, or world Y for
 //!   a vertical member), turned by `rotate` (deg) about the member.
-//! - `corner`: `mitre` (default) or `butt`. `members`: per-member overrides `[{segment, profile?, rotate?}]`. `joints`:
-//!   `[{segments: [a, b], corner, through?}]` per corner (`through` = the member that runs on in a butt; default the first in order).
+//! - `corner`: `mitre` (default), `butt` or `cope`. `members`: per-member overrides `[{segment, profile?, rotate?}]`. `joints`:
+//!   `[{segments: [a, b, ..], corner, through?}]` per corner, or per node of three or more ends (`through` = the member that
+//!   runs on; default the first in order, at a two-member cope the larger section). An end cut against a round member, or at a
+//!   `cope` corner, is coped: cut by that member's outside (book: format/features-solids.md#frame).
 //!
 //! - `hardware`: `{joint, cap, foot}` parts placed at the joints and free ends (L brackets with T-nuts and screws, gussets, end caps,
 //!   levelling feet), `joints[].connector` overrides one joint; see `frame/hw.rs`. The reply's frame entry then has `hardware`.
@@ -21,7 +23,8 @@
 //! The regen result lists the cut list under `frames`: `[{id, members: [{segment, body, profile, label, length, angles: [a0, a1],
 //! ends: [e0, e1], volume}]}]`, `length` the stock length (long point to long point), `angles` the cut angle of each end from square
 //! (deg), `ends` one of `free`, `mitre`, `butt` (cut against the member that runs through a corner), `through` (runs past the corner),
-//! `tee` (cut against the side of a member it ends on), `inline` (meets a member running on in line).
+//! `tee` (cut against the side of a member it ends on), `inline` (meets a member running on in line), `cope` (cut by the outside of
+//! the member it meets). With a coped end the member also has `copes: [c0, c1]`, `null` or `{on, d?, angle, offset, phase}`.
 //! Errors: `frameInvalid {detail}` (no segment, a bad section, a corner too sharp), `booleanFailed` / invalid member solids.
 
 use super::extrude::Combine;
@@ -42,6 +45,9 @@ pub const FRAME_INVALID: &str = "frameInvalid";
 const NODE_TOL: f64 = 1e-4;
 /// Smallest angle between two members at a mitre (deg): sharper corners need a cut longer than the stock is wide.
 const MIN_MITRE_DEG: f64 = 10.0;
+/// Clearance of a cope on a round member (mm): the cut is this much outside the tube it meets, so that the two bodies never
+/// share a surface (a fit no fabricator could hold; it keeps the cut clear of the tangent points of two equal tubes).
+const COPE_GAP: f64 = 0.01;
 
 fn invalid(detail: impl Into<String>) -> FeatureError {
     FeatureError::new(FRAME_INVALID).with("detail", Json::Str(detail.into()))
@@ -59,6 +65,8 @@ enum Hull {
 pub struct Section {
     pub regions: Vec<ProfileRegion>,
     hull: Vec<Hull>,
+    /// Outer radius of a round section (`roundTube`, `roundBar`): an end that meets such a member is coped.
+    round: Option<f64>,
 }
 
 impl Section {
@@ -215,7 +223,7 @@ pub fn section(state: &RegenState, p: &Json) -> Result<Section, FeatureError> {
                 }
                 holes.push(hole(rounded_rect("i", w - 2.0 * t, h - 2.0 * t, (r - t).max(0.0)).0));
             }
-            Section { regions: vec![ProfileRegion { outer, holes }], hull }
+            Section { regions: vec![ProfileRegion { outer, holes }], hull, round: None }
         }
         "roundTube" | "roundBar" => {
             let d = pos(dim(state, p, "d", None)?, "d")?;
@@ -228,7 +236,7 @@ pub fn section(state: &RegenState, p: &Json) -> Result<Section, FeatureError> {
                 }
                 holes.push(hole(ProfileLoop::new(vec![ProfileSeg::circle("i1", Vec2::ZERO, d / 2.0 - t)])));
             }
-            Section { regions: vec![ProfileRegion { outer, holes }], hull: vec![Hull::Disc(Vec2::ZERO, d / 2.0)] }
+            Section { regions: vec![ProfileRegion { outer, holes }], hull: vec![Hull::Disc(Vec2::ZERO, d / 2.0)], round: Some(d / 2.0) }
         }
         "angle" | "channel" => {
             let w = pos(dim(state, p, "w", None)?, "w")?;
@@ -252,7 +260,7 @@ pub fn section(state: &RegenState, p: &Json) -> Result<Section, FeatureError> {
                 rounded_poly("e", &[(v2(-a, -b), 0.0), (v2(a, -b), 0.0), (v2(a, -b + tf), 0.0), (v2(-a + tw, -b + tf), r), (v2(-a + tw, b - tf), r), (v2(a, b - tf), 0.0), (v2(a, b), 0.0), (v2(-a, b), 0.0)])?
             };
             let hull = if kind == "angle" { vec![Hull::Pt(v2(-a, -b)), Hull::Pt(v2(a, -b)), Hull::Pt(v2(a, -b + t)), Hull::Pt(v2(-a + t, b)), Hull::Pt(v2(-a, b))] } else { [v2(-a, -b), v2(a, -b), v2(a, b), v2(-a, b)].iter().map(|p| Hull::Pt(*p)).collect() };
-            Section { regions: vec![ProfileRegion { outer, holes: vec![] }], hull }
+            Section { regions: vec![ProfileRegion { outer, holes: vec![] }], hull, round: None }
         }
         "ibeam" => {
             // an I or H section: flanges `w` wide and `tf` thick at the top and bottom of the depth `h`, a web `tw` thick, root radius `r`
@@ -270,7 +278,7 @@ pub fn section(state: &RegenState, p: &Json) -> Result<Section, FeatureError> {
                 (v2(a, b), 0.0), (v2(-a, b), 0.0), (v2(-a, b - tf), 0.0), (v2(-c, b - tf), r), (v2(-c, -b + tf), r), (v2(-a, -b + tf), 0.0),
             ];
             let hull = [v2(-a, -b), v2(a, -b), v2(a, b), v2(-a, b)].iter().map(|p| Hull::Pt(*p)).collect();
-            Section { regions: vec![ProfileRegion { outer: rounded_poly("e", &pts)?, holes: vec![] }], hull }
+            Section { regions: vec![ProfileRegion { outer: rounded_poly("e", &pts)?, holes: vec![] }], hull, round: None }
         }
         "tslot" => {
             // a simplified T-slot extrusion: square `s`, one T slot in the middle of each side (opening `slot`, neck `lip` deep,
@@ -297,7 +305,7 @@ pub fn section(state: &RegenState, p: &Json) -> Result<Section, FeatureError> {
             }
             let holes = if bore > 1e-6 { vec![hole(ProfileLoop::new(vec![ProfileSeg::circle("i1", Vec2::ZERO, bore / 2.0)]))] } else { vec![] };
             let hull = [v2(-a, -a), v2(a, -a), v2(a, a), v2(-a, a)].iter().map(|p| Hull::Pt(*p)).collect();
-            Section { regions: vec![ProfileRegion { outer: poly("e", &pts), holes }], hull }
+            Section { regions: vec![ProfileRegion { outer: poly("e", &pts), holes }], hull, round: None }
         }
         other => return Err(invalid(format!("unknown profile kind `{other}` (rectTube, rect, roundTube, roundBar, angle, channel, ibeam, tslot)"))),
     };
@@ -381,6 +389,11 @@ enum End {
     Square { t: f64 },
     /// Cut on a plane: material kept where (x - p).n >= 0.
     Plane { p: Vec3, n: Vec3 },
+    /// Coped onto member `j` (a saddle or fish-mouth cut): cut on the plane through `j`'s axis (material kept where
+    /// (x - q).n >= 0, `q` on that axis), then by `j`'s outer section filled in, run on along its axis (a round section
+    /// grown by [`COPE_GAP`]). `sq`: the member instead ends square at that t, where its whole section is inside the cutting
+    /// section (a round member no wider than the one it meets, crossing its axis): the cope alone then shapes the end.
+    Cope { q: Vec3, n: Vec3, j: usize, sq: Option<f64> },
 }
 
 /// A member: segment, section frame, section, the two ends.
@@ -405,8 +418,8 @@ impl Member {
     /// Axial range of the material at an end: (lowest, highest) t.
     fn end_range(&self, e: End) -> (f64, f64) {
         match e {
-            End::Square { t } => (t, t),
-            End::Plane { p, n } => {
+            End::Square { t } | End::Cope { sq: Some(t), .. } => (t, t),
+            End::Plane { p, n } | End::Cope { q: p, n, .. } => {
                 let dn = self.d.dot(n);
                 let c = (p - self.seg.a).dot(n);
                 let lo = (c - self.reach(n)) / dn;
@@ -422,7 +435,7 @@ impl Member {
     fn angle(&self, k: usize) -> f64 {
         match self.ends[k] {
             End::Square { .. } => 0.0,
-            End::Plane { n, .. } => self.d.dot(n).abs().clamp(0.0, 1.0).acos().to_degrees(),
+            End::Plane { n, .. } | End::Cope { n, .. } => self.d.dot(n).abs().clamp(0.0, 1.0).acos().to_degrees(),
         }
     }
 }
@@ -462,8 +475,8 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     let base_prof = f.raw.get("profile").filter(|p| !matches!(p, Json::Null)).ok_or_else(|| invalid("the frame needs a `profile`"))?;
     let base_rot = state.num(f, "rotate", 0.0)?;
     let corner = f.raw.get_str("corner").unwrap_or("mitre");
-    if !matches!(corner, "mitre" | "miter" | "butt") {
-        return Err(invalid(format!("corner `{corner}`: mitre or butt")));
+    if !matches!(corner, "mitre" | "miter" | "butt" | "cope") {
+        return Err(invalid(format!("corner `{corner}`: mitre, butt or cope")));
     }
     let overrides = f.raw.get_arr("members").unwrap_or(&[]);
     let mut ms: Vec<Member> = vec![];
@@ -497,45 +510,108 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             s.len() == 2 && ((s[0] == a && s[1] == b) || (s[0] == b && s[1] == a))
         })
     };
+    // the `joints` entry for a node of three or more ends: one whose segments (two or more) all meet at the node
+    let node_joint = |ms: &Vec<Member>, cl: &[(usize, usize)]| {
+        joints.iter().find(|j| {
+            let s = str_list(j.get("segments"));
+            s.len() >= 2 && s.iter().all(|x| cl.iter().any(|c| ms[c.0].seg.key == *x))
+        })
+    };
+    // the member that runs through a node of three or more ends: the node's joint `through`, else the first in order
+    let node_through = |ms: &Vec<Member>, cl: &[(usize, usize)]| -> Result<usize, FeatureError> {
+        match node_joint(ms, cl).and_then(|j| j.get_str("through")) {
+            Some(t) => cl.iter().find(|c| ms[c.0].seg.key == t).map(|c| c.0).ok_or_else(|| invalid(format!("joint through `{t}` does not meet the node"))),
+            None => Ok(cl.iter().map(|c| c.0).min().unwrap()),
+        }
+    };
     // the end point of each member end, and the direction into the member from it
     let at = |m: &Member, k: usize| if k == 0 { m.seg.a } else { m.seg.b };
     let into = |m: &Member, k: usize| if k == 0 { m.d } else { -m.d };
     // the t of a square end `s` beyond the end point (outwards)
     let square = |m: &Member, k: usize, s: f64| End::Square { t: if k == 0 { -s } else { m.len + s } };
     let n = ms.len();
+    // the member (not in `skip`) whose segment holds point `p` strictly between its ends: an end landing there is a tee on it
+    let host_of = |ms: &Vec<Member>, p: Vec3, skip: &[usize]| {
+        (0..n).filter(|j| !skip.contains(j)).find(|&j| {
+            let m = &ms[j];
+            let s = (p - m.seg.a).dot(m.d);
+            s > NODE_TOL && s < m.len - NODE_TOL && (m.seg.a + m.d * s).dist(p) < NODE_TOL
+        })
+    };
+    // how far member `t` must run on past a node to cover member `j` that leaves it along `uj` (`u`: into `t`)
+    let cover = |ms: &Vec<Member>, t: usize, u: Vec3, j: usize, uj: Vec3| {
+        let sin = (1.0 - u.dot(uj).powi(2)).max(0.0).sqrt();
+        let (Some(w), Some(wt)) = ((-u - uj * (-u).dot(uj)).try_normalize(), (uj - u * uj.dot(u)).try_normalize()) else { return ms[j].reach(-u) };
+        if sin < 0.2 {
+            return ms[j].reach(-u);
+        }
+        ms[j].reach(w) / sin + ms[t].reach(wt) * (u.dot(uj).abs() / sin)
+    };
     let mut ends: Vec<[(End, &'static str); 2]> = ms.iter().map(|m| [(m.ends[0], "free"), (m.ends[1], "free")]).collect();
+    // the member each end is a tee on (for the hardware)
+    let mut hosts: Vec<[Option<usize>; 2]> = vec![[None; 2]; n];
+    // ends cut against one member at one node: (node, that member, member, end), trimmed against each other afterwards
+    let mut attached: Vec<(Vec3, usize, usize, usize)> = vec![];
     for i in 0..n {
         for k in 0..2 {
             let p = at(&ms[i], k);
             let u = into(&ms[i], k);
             let others: Vec<(usize, usize)> = (0..n).filter(|&j| j != i).flat_map(|j| (0..2).map(move |kk| (j, kk))).filter(|&(j, kk)| at(&ms[j], kk).dist(p) < NODE_TOL).collect();
-            // butt this end against member `t` (the through member): cut on the plane of its face
-            let butt = |ms: &Vec<Member>, t: usize| -> End {
+            let here: Vec<usize> = std::iter::once(i).chain(others.iter().map(|o| o.0)).collect();
+            // cut this end against member `t`: a cope when the corner asks for one or `t` is round, else on the plane of `t`'s
+            // face (square to this member: no boolean)
+            let attach = |t: usize, c: &str, kind: &'static str| -> (End, &'static str) {
                 let ut = ms[t].d;
-                let w = u - ut * u.dot(ut);
-                let Some(w) = w.try_normalize() else { return End::Square { t: if k == 0 { 0.0 } else { ms[i].len } } };
-                let e = ms[t].reach(w);
-                let q = p + w * e;
+                let Some(w) = (u - ut * u.dot(ut)).try_normalize() else { return (End::Square { t: if k == 0 { 0.0 } else { ms[i].len } }, kind) };
+                let q = ms[t].seg.a + ut * (p - ms[t].seg.a).dot(ut);
+                if c == "cope" || ms[t].sec.round.is_some() {
+                    // where this member's axis meets the plane through `t`'s axis: when the section there lies inside `t`'s
+                    // (grown) round section, end square there and let the cope alone cut it
+                    let m = &ms[i];
+                    let tc = (q - m.seg.a).dot(w) / m.d.dot(w);
+                    let x = m.seg.a + m.d * tc - q;
+                    let sq = ms[t].sec.round.filter(|r| (x - ut * x.dot(ut)).len() + m.sec.radius() < r + COPE_GAP - 1e-6).map(|_| tc);
+                    return (End::Cope { q, n: w, j: t, sq }, "cope");
+                }
+                let qf = q + w * ms[t].reach(w);
                 if (w.dot(u) - 1.0).abs() < 1e-9 {
-                    // square to this member: no boolean
-                    let s = (q - ms[i].seg.a).dot(ms[i].d);
-                    End::Square { t: s }
+                    (End::Square { t: (qf - ms[i].seg.a).dot(ms[i].d) }, kind)
                 } else {
-                    End::Plane { p: q, n: w }
+                    (End::Plane { p: qf, n: w }, kind)
                 }
             };
+            let corner_with = |t: usize| joint_of(&ms[i].seg.key, &ms[t].seg.key).and_then(|j| j.get_str("corner")).unwrap_or(corner);
+            // a tee: the end (and any others at the same point) lands inside another member's segment. Checked before the
+            // corner rules: two ends meeting on the side of a third member are both tees on it, not a corner with each other.
+            if let Some(j) = host_of(&ms, p, &here) {
+                if ms[j].d.cross(u).len() < 1e-6 {
+                    return Err(invalid(format!("segment {} ends inside segment {} along it", ms[i].seg.key, ms[j].seg.key)));
+                }
+                ends[i][k] = attach(j, corner_with(j), "tee");
+                hosts[i][k] = Some(j);
+                attached.push((p, j, i, k));
+                continue;
+            }
             if others.is_empty() {
-                // a tee: the end lies inside another member's segment
-                let tee = (0..n).filter(|&j| j != i).find(|&j| {
-                    let m = &ms[j];
-                    let s = (p - m.seg.a).dot(m.d);
-                    s > NODE_TOL && s < m.len - NODE_TOL && (m.seg.a + m.d * s).dist(p) < NODE_TOL
-                });
-                if let Some(j) = tee {
-                    if ms[j].d.cross(u).len() < 1e-6 {
-                        return Err(invalid(format!("segment {} ends inside segment {} along it", ms[i].seg.key, ms[j].seg.key)));
-                    }
-                    ends[i][k] = (butt(&ms, j), "tee");
+                // an end beside another member (its centre line misses that member's, its section does not): a tee on the
+                // member it reaches into, the nearest by how deep it reaches
+                let beside = (0..n)
+                    .filter(|&j| j != i && ms[j].d.cross(u).len() > 1e-6)
+                    .filter_map(|j| {
+                        let m = &ms[j];
+                        let s = (p - m.seg.a).dot(m.d);
+                        if s <= NODE_TOL || s >= m.len - NODE_TOL {
+                            return None;
+                        }
+                        let v = p - (m.seg.a + m.d * s);
+                        let vh = v.try_normalize()?;
+                        let reach = m.reach(vh) + ms[i].reach(-vh);
+                        (v.len() < reach - 1e-6).then_some((v.len() / reach, j))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|x| x.1);
+                if let Some(j) = beside {
+                    ends[i][k] = attach(j, corner_with(j), "tee");
                 }
                 continue;
             }
@@ -543,29 +619,33 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
                 let (j, kk) = others[0];
                 let uj = into(&ms[j], kk);
                 let jo = joint_of(&ms[i].seg.key, &ms[j].seg.key);
-                let c = jo.and_then(|j| j.get_str("corner")).unwrap_or(corner);
+                let mut c = jo.and_then(|j| j.get_str("corner")).unwrap_or(corner);
                 if u.dot(uj) < -1.0 + 1e-9 {
                     ends[i][k] = (square(&ms[i], k, 0.0), "inline");
                     continue;
                 }
                 let theta = u.dot(uj).clamp(-1.0, 1.0).acos().to_degrees();
-                if c == "butt" {
+                // round tubes of two sizes cannot meet on one mitre plane (the two cut ellipses differ): the smaller is coped
+                if (c == "mitre" || c == "miter") && matches!((ms[i].sec.round, ms[j].sec.round), (Some(a), Some(b)) if (a - b).abs() > 1e-6) {
+                    c = "cope";
+                }
+                if c == "butt" || c == "cope" {
                     let through = match jo.and_then(|j| j.get_str("through")) {
                         Some(t) if t == ms[i].seg.key => i,
                         Some(t) if t == ms[j].seg.key => j,
                         Some(t) => return Err(invalid(format!("joint through `{t}` is neither of its segments"))),
+                        // a cope: the larger section runs through
+                        None if c == "cope" && (ms[i].sec.radius() - ms[j].sec.radius()).abs() > 1e-9 => {
+                            if ms[i].sec.radius() > ms[j].sec.radius() { i } else { j }
+                        }
                         None => i.min(j),
                     };
                     if through == i {
                         // run on past the corner until the end covers the other member: its reach across this one, plus the
                         // slant of an oblique corner
-                        let w = (-u - uj * (-u).dot(uj)).normalize();
-                        let sin = (1.0 - u.dot(uj).powi(2)).sqrt().max(1e-9);
-                        let wt = (uj - u * uj.dot(u)).normalize();
-                        let s = ms[j].reach(w) / sin + ms[i].reach(wt) * (u.dot(uj).abs() / sin);
-                        ends[i][k] = (square(&ms[i], k, s), "through");
+                        ends[i][k] = (square(&ms[i], k, cover(&ms, i, u, j, uj)), "through");
                     } else {
-                        ends[i][k] = (butt(&ms, through), "butt");
+                        ends[i][k] = attach(through, c, "butt");
                     }
                 } else if c == "mitre" || c == "miter" {
                     if theta < MIN_MITRE_DEG {
@@ -574,17 +654,45 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
                     let nrm = (u - uj).normalize();
                     ends[i][k] = (End::Plane { p, n: nrm }, "mitre");
                 } else {
-                    return Err(invalid(format!("joint corner `{c}`: mitre or butt")));
+                    return Err(invalid(format!("joint corner `{c}`: mitre, butt or cope")));
                 }
                 continue;
             }
-            // three or more members at one node: the first in order runs through, the others butt against it
-            let through = others.iter().map(|o| o.0).chain([i]).min().unwrap();
+            // three or more members at one node: one runs through (the node's joint `through`, else the first in order), the
+            // others are cut against it and, where they would overlap each other, against each other
+            let cl: Vec<(usize, usize)> = std::iter::once((i, k)).chain(others.iter().copied()).collect();
+            let through = node_through(&ms, &cl)?;
             if through == i {
-                let s = others.iter().map(|&(j, _)| ms[j].reach(-u)).fold(0.0, f64::max);
+                let s = others.iter().map(|&(j, kk)| cover(&ms, i, u, j, into(&ms[j], kk))).fold(0.0, f64::max);
                 ends[i][k] = (square(&ms[i], k, s), "through");
             } else {
-                ends[i][k] = (butt(&ms, through), "butt");
+                let c = joint_of(&ms[i].seg.key, &ms[through].seg.key).or_else(|| node_joint(&ms, &cl)).and_then(|j| j.get_str("corner")).unwrap_or(corner);
+                let c = if c == "cope" { "cope" } else { "butt" };
+                ends[i][k] = attach(through, c, "butt");
+                attached.push((p, through, i, k));
+            }
+        }
+    }
+    // ends cut against the same member at one node that would still overlap each other (two stays on a seat tube, chain stays
+    // at a bottom bracket) are also cut on the plane that bisects them
+    let mut trims: Vec<Vec<(Vec3, Vec3)>> = vec![vec![]; n];
+    for x in 0..attached.len() {
+        for y in x + 1..attached.len() {
+            let ((p, t, a, ka), (p2, t2, b, kb)) = (attached[x], attached[y]);
+            if t != t2 || a == b || p.dist(p2) >= NODE_TOL {
+                continue;
+            }
+            let (ua, ub) = (into(&ms[a], ka), into(&ms[b], kb));
+            let Some(nrm) = (ua - ub).try_normalize() else { return Err(invalid(format!("segments {} and {} lie on each other", ms[a].seg.key, ms[b].seg.key))) };
+            let cos = ua.dot(ub);
+            for (m, km, um, uo, nn) in [(a, ka, ua, ub, nrm), (b, kb, ub, ua, -nrm)] {
+                // the material nearest the node, measured along the member from it; a point s along it at offset r from its
+                // axis is on the other's side of the bisector when s (1 - cos) < r.uo
+                let (lo, hi) = ms[m].end_range(ends[m][km].0);
+                let s0 = if km == 0 { lo } else { ms[m].len - hi };
+                if s0 * (1.0 - cos) < ms[m].reach(uo - um * cos) - 1e-6 {
+                    trims[m].push((p, nn));
+                }
             }
         }
     }
@@ -595,12 +703,23 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     // the joints (pairs of members meeting at a node, or a member ending on another) for the hardware
     let mut jl: Vec<hw::JointAt> = vec![];
     let mut nodes3: Vec<hw::Node3> = vec![];
+    let tee_at = |j: usize, i: usize, k: usize, p: Vec3| {
+        let s = (p - ms[j].seg.a).dot(ms[j].d);
+        hw::JointAt { a: j, b: i, u1: ms[j].d, u2: into(&ms[i], k), node: p, corner: "tee", room: [ms[j].len - s, ms[i].len], alt: Some((-ms[j].d, s)), node3: None }
+    };
     for i in 0..n {
         for k in 0..2 {
             let p = at(&ms[i], k);
             let cl: Vec<(usize, usize)> = (0..n).flat_map(|j| (0..2).map(move |kk| (j, kk))).filter(|&(j, kk)| at(&ms[j], kk).dist(p) < NODE_TOL).collect();
-            if cl.len() >= 2 && cl[0] == (i, k) {
-                let through = cl.iter().map(|c| c.0).min().unwrap();
+            if cl.len() >= 2 && cl[0] == (i, k) && hosts[i][k].is_some() {
+                // several ends landing on the side of one member: a tee each
+                for &(j, kk) in &cl {
+                    if let Some(h) = hosts[j][kk] {
+                        jl.push(tee_at(h, j, kk, p));
+                    }
+                }
+            } else if cl.len() >= 2 && cl[0] == (i, k) {
+                let through = if cl.len() >= 3 { node_through(&ms, &cl)? } else { cl.iter().map(|c| c.0).min().unwrap() };
                 let first = *cl.iter().find(|c| c.0 == through).unwrap();
                 let pairs: Vec<((usize, usize), (usize, usize))> = if cl.len() == 2 { vec![(cl[0], cl[1])] } else { cl.iter().filter(|c| c.0 != through).map(|c| (first, *c)).collect() };
                 // three members at right angles: a 3-way node (the through member first)
@@ -623,21 +742,19 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
                     let corner = if ends[ja][ka].1 == "mitre" && ends[jb][kb].1 == "mitre" { "mitre" } else { "butt" };
                     jl.push(hw::JointAt { a: ja, b: jb, u1, u2, node: p, corner, room: [ms[ja].len, ms[jb].len], alt: None, node3 });
                 }
-            } else if cl.len() == 1 && ends[i][k].1 == "tee" {
-                if let Some(j) = (0..n).filter(|&j| j != i).find(|&j| {
-                    let s = (p - ms[j].seg.a).dot(ms[j].d);
-                    s > NODE_TOL && s < ms[j].len - NODE_TOL && (ms[j].seg.a + ms[j].d * s).dist(p) < NODE_TOL
-                }) {
-                    let s = (p - ms[j].seg.a).dot(ms[j].d);
-                    jl.push(hw::JointAt { a: j, b: i, u1: ms[j].d, u2: into(&ms[i], k), node: p, corner: "tee", room: [ms[j].len - s, ms[i].len], alt: Some((-ms[j].d, s)), node3: None });
+            } else if cl.len() == 1 {
+                if let Some(j) = hosts[i][k] {
+                    jl.push(tee_at(j, i, k, p));
                 }
             }
         }
     }
-    // build each member: the section extruded over the whole axial range, then the plane ends cut off
+    // build each member: the section extruded over the whole axial range, then the plane ends cut off, the copes cut and the
+    // trims against neighbours at a shared node
     let hw_out = hw::place(state, f, &ms, &jl, &nodes3)?;
     let mut list = vec![];
     let mut tools: Vec<Body> = vec![];
+    let square_cap = |m: &Member, n: Vec3| (m.d.dot(n).abs() - 1.0).abs() < 1e-9;
     for (idx, m) in ms.iter().enumerate() {
         let tag = format!("{}.M{}", f.id, idx + 1);
         let (lo0, _) = m.end_range(m.ends[0]);
@@ -649,7 +766,8 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         let margin = 1.0 + 0.05 * m.sec.radius();
         let ext = |e: End, lo: f64, hi: f64| match e {
             End::Square { .. } => (lo, hi),
-            End::Plane { .. } => (lo - margin, hi + margin),
+            End::Cope { n, sq, .. } if sq.is_some() || square_cap(m, n) => (lo, hi),
+            End::Plane { .. } | End::Cope { .. } => (lo - margin, hi + margin),
         };
         let (a0, _) = ext(m.ends[0], s0, s0);
         let (_, a1) = ext(m.ends[1], s1, s1);
@@ -657,23 +775,47 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         let prof = Profile::new(fr, m.sec.regions.clone()).normalized();
         let mut body = extrude(&tag, &prof, ExtrudeOpts { s0: a0, s1: a1, dir: None, draft: 0.0 }).map_err(|e| invalid(format!("member {}: {e}", m.seg.key)))?;
         let big = 4.0 * (m.len + (a1 - a0) + m.sec.radius());
+        let cut = |body: &Body, tool: &Body, what: String| -> Result<Body, FeatureError> {
+            ck_ops::boolean::boolean(body, tool, ck_ops::boolean::Op::Cut, super::TOL)
+                .map(|o| o.body)
+                .map_err(|e| FeatureError::new("booleanFailed").with("detail", Json::Str(format!("member {} {what}: {e}", m.seg.key))))
+        };
         for (k, e) in m.ends.iter().enumerate() {
-            let End::Plane { p, n } = *e else { continue };
             // keep (x - p).n >= 0 at the start end; at the far end the member lies on the side the plane normal points to as well
+            let (p, n) = match *e {
+                End::Plane { p, n } => (p, n),
+                End::Cope { q, n, sq: None, .. } if !square_cap(m, n) => (q, n),
+                _ => continue,
+            };
             let tool = half_space(&format!("{tag}.T{k}"), p, n, big)?;
-            let out = ck_ops::boolean::boolean(&body, &tool, ck_ops::boolean::Op::Cut, super::TOL).map_err(|e| {
-                FeatureError::new("booleanFailed").with("detail", Json::Str(format!("member {} end {k}: {e}", m.seg.key)))
-            })?;
-            body = out.body;
+            body = cut(&body, &tool, format!("end {k}"))?;
+        }
+        for (k, e) in m.ends.iter().enumerate() {
+            let End::Cope { q, j, .. } = *e else { continue };
+            let t = &ms[j];
+            // the member it meets, filled in (no bore), over the length this end can touch
+            let regions: Vec<ProfileRegion> = match t.sec.round {
+                Some(r) => vec![ProfileRegion { outer: ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::ZERO, r + COPE_GAP)]), holes: vec![] }],
+                None => t.sec.regions.iter().map(|g| ProfileRegion { outer: g.outer.clone(), holes: vec![] }).collect(),
+            };
+            // run on along `t` only as far as this member can lie within its section (an over-long tool can stall the boolean)
+            let sin = m.d.cross(t.d).len().max(0.05);
+            let half = 2.0 * (t.sec.radius() + m.sec.radius()) / sin + t.sec.radius() + m.sec.radius() + margin;
+            let at = (q - t.seg.a).dot(t.d);
+            let tprof = Profile::new(Frame { o: t.seg.a, x: t.sx, y: t.sy, z: t.d }, regions).normalized();
+            let tool = extrude(&format!("{tag}.C{k}"), &tprof, ExtrudeOpts { s0: at - half, s1: at + half, dir: None, draft: 0.0 }).map_err(|e| invalid(format!("cope tool: {e}")))?;
+            body = cut(&body, &tool, format!("cope {k}"))?;
+        }
+        for (k, &(p, n)) in trims[idx].iter().enumerate() {
+            let tool = half_space(&format!("{tag}.B{k}"), p, n, big)?;
+            body = cut(&body, &tool, format!("trim {k}"))?;
         }
         // holes drilled for bolted hardware
         let mut holes = 0.0;
         if let Some((_, drills, _)) = &hw_out {
             for (k, d) in drills.iter().enumerate().filter(|(_, d)| d.member == idx) {
                 let tool = d.tool(&format!("{tag}.D{k}"))?;
-                body = ck_ops::boolean::boolean(&body, &tool, ck_ops::boolean::Op::Cut, super::TOL)
-                    .map_err(|e| FeatureError::new("booleanFailed").with("detail", Json::Str(format!("member {} hole {k}: {e}", m.seg.key))))?
-                    .body;
+                body = cut(&body, &tool, format!("hole {k}"))?;
                 holes += 1.0;
             }
         }
@@ -688,17 +830,54 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         }
         let vol = ck_topo::mass::mass_props(&body).volume;
         let r = |x: f64| (x * 1e6).round() / 1e6;
+        let coped = m.ends.iter().any(|e| matches!(e, End::Cope { .. }));
+        // stock length: long point to long point; a coped end's long point is read off the cut body
+        let stock = if coped {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for e in body.edge_ids().collect::<Vec<_>>() {
+                for q in body.sample_edge(e, 1e-4) {
+                    let t = (q - m.seg.a).dot(m.d);
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+            }
+            hi - lo
+        } else {
+            m.stock()
+        };
+        // what a fabricator needs to cut each cope: the tube it fits (diameter when round), the angle between the two axes
+        // (90: square), how far the axes pass apart, and the turn of the cut about this member (deg, from its section x axis)
+        let copes: Vec<Json> = m
+            .ends
+            .iter()
+            .map(|e| match *e {
+                End::Cope { j, .. } => {
+                    let t = &ms[j];
+                    let c = m.d.cross(t.d);
+                    let offset = c.try_normalize().map_or(0.0, |cn| (m.seg.a - t.seg.a).dot(cn).abs());
+                    Obj::new()
+                        .put("on", t.seg.key.as_str())
+                        .put_opt("d", t.sec.round.map(|x| r(2.0 * x)))
+                        .put("angle", r(m.d.dot(t.d).abs().clamp(0.0, 1.0).acos().to_degrees()))
+                        .put("offset", r(offset))
+                        .put("phase", r(t.d.dot(m.sy).atan2(t.d.dot(m.sx)).to_degrees()))
+                        .build()
+                }
+                _ => Json::Null,
+            })
+            .collect();
         list.push(
             Obj::new()
                 .put("segment", m.seg.key.as_str())
                 .put("body", name.as_str())
                 .put("profile", m.prof.get_str("id").unwrap_or(m.prof.get_str("kind").unwrap_or("")))
                 .put("label", m.prof.get_str("label").unwrap_or(""))
-                .put("length", r(m.stock()))
+                .put("length", r(stock))
                 .put("angles", Json::Arr(vec![Json::Num(r(m.angle(0))), Json::Num(r(m.angle(1)))]))
                 .put("ends", Json::Arr(m.kinds.iter().map(|k| Json::Str(k.to_string())).collect()))
                 .put("volume", r(vol))
                 .put_opt("holes", (holes > 0.0).then_some(holes))
+                .put_opt("copes", coped.then(|| Json::Arr(copes)))
                 .build(),
         );
         tools.push(body);

@@ -44,6 +44,9 @@ pub struct Check {
     /// Final-body faces checked (full, surface only) and the snapshot's volume.
     pub faces: (usize, usize),
     pub vol: Option<f64>,
+    /// The step passes, but is close rather than exact: its body is the file's solid after the feature only within the
+    /// file's own fit of that solid's free-form faces (`oracle::STATE_FIT`), not to 1e-6 of the volume.
+    pub close: bool,
 }
 
 impl Check {
@@ -64,6 +67,7 @@ impl Check {
             .put("facesChecked", self.faces.0 as f64)
             .put("facesSurfaceOnly", self.faces.1 as f64)
             .put("vol", self.vol.map_or(Json::Null, Json::Num))
+            .put("close", self.close)
             .build()
     }
 }
@@ -346,7 +350,7 @@ pub fn check_steps(inp: &Input) -> Vec<Check> {
     let mut out = vec![];
     let mut prev_vol = 0.0;
     for (j, st) in inp.steps.iter().enumerate() {
-        let mut c = Check { regen: None, settled: None, volume: None, faces: (0, 0), vol: None };
+        let mut c = Check { regen: None, settled: None, volume: None, faces: (0, 0), vol: None, close: false };
         if st.status == Status::Unsupported {
             break;
         }

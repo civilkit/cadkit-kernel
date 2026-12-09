@@ -344,6 +344,13 @@ fn spun_torus(sf: &ck_geom::surface::Surface) -> Option<(Vec3, Vec3, f64, f64)> 
     Some((*axis_o + a * us, a, ur, r))
 }
 
+/// `f` is the strip of a round of radius `r` on its own (two tangent supports that are not part of it): the image of a
+/// seed fillet's face in a pattern or mirror copy.
+pub(crate) fn lone_round(cx: &Cx, f: FaceId, r: f64) -> bool {
+    let own: HashSet<FaceId> = [f].into_iter().collect();
+    matches!(fillet_pick(cx, f, &own, None), Ok(Some(p)) if (p.param - r).abs() < 1e-6 * (1.0 + r))
+}
+
 fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -> Result<Option<Pick>, String> {
     let m = cx.m;
     // (a torus the file keeps as a spun arc reads as the torus it is)

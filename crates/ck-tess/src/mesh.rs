@@ -453,7 +453,11 @@ fn tessellate_impl(body: &Body, tol: &Tol, memo: bool) -> Tess {
     for f in body.face_ids() {
         let key = if memo { Some(face_key(body, f, &edges, tol)) } else { None };
         if let Some(k) = &key {
-            if let Some(hit) = FACE_CACHE.with(|c| c.borrow_mut().get(k)) {
+            if let Some((hit, reason)) = FACE_CACHE.with(|c| c.borrow_mut().get(k)) {
+                // (a face that did not mesh comes back with its reason, as meshing it again would give)
+                if let Some(e) = reason {
+                    why.insert(outs.len(), e.to_string());
+                }
                 outs.push(hit);
                 continue;
             }
@@ -466,9 +470,12 @@ fn tessellate_impl(body: &Body, tol: &Tol, memo: bool) -> Tess {
         if let Err(e) = &r {
             why.insert(outs.len(), e.clone());
         }
+        let reason: Option<Rc<str>> = r.as_ref().err().map(|e| Rc::from(e.as_str()));
         let out = r.ok().map(|fm| Rc::new(assemble_face(body, f, fm)));
-        if let Some(k) = key {
-            FACE_CACHE.with(|c| c.borrow_mut().put(k, out.clone()));
+        // a face whose refinement a caller's time limit cut short is coarser than the face meshed without one: not kept
+        // (asked without counting work or reading the clock, so that asking changes nothing)
+        if let (Some(k), false) = (key, ck_core::budget::ran_out()) {
+            FACE_CACHE.with(|c| c.borrow_mut().put(k, out.clone(), reason));
         }
         outs.push(out);
     }
@@ -702,8 +709,11 @@ pub struct FaceCacheStats {
     pub evicted: u64,
 }
 
+/// A cached face: its mesh (`None`: it did not mesh, for the reason given) and its last-used tick.
+type FaceEntry = (Option<Rc<FaceOut>>, u64, Option<Rc<str>>);
+
 struct FaceCache {
-    map: HashMap<FaceKey, (Option<Rc<FaceOut>>, u64)>,
+    map: HashMap<FaceKey, FaceEntry>,
     /// last_used tick -> key, oldest first
     lru: BTreeMap<u64, FaceKey>,
     tick: u64,
@@ -719,7 +729,7 @@ impl Default for FaceCache {
 }
 
 impl FaceCache {
-    fn get(&mut self, k: &FaceKey) -> Option<Option<Rc<FaceOut>>> {
+    fn get(&mut self, k: &FaceKey) -> Option<(Option<Rc<FaceOut>>, Option<Rc<str>>)> {
         self.stats.lookups += 1;
         self.tick += 1;
         let t = self.tick;
@@ -728,20 +738,20 @@ impl FaceCache {
         e.1 = t;
         self.lru.insert(t, k.clone());
         self.stats.hits += 1;
-        Some(e.0.clone())
+        Some((e.0.clone(), e.2.clone()))
     }
-    fn put(&mut self, k: FaceKey, v: Option<Rc<FaceOut>>) {
+    fn put(&mut self, k: FaceKey, v: Option<Rc<FaceOut>>, why: Option<Rc<str>>) {
         if self.map.contains_key(&k) {
             return;
         }
         self.tick += 1;
         self.bytes += k.words.len() * 8 + v.as_ref().map_or(64, |o| o.bytes());
         self.lru.insert(self.tick, k.clone());
-        self.map.insert(k, (v, self.tick));
+        self.map.insert(k, (v, self.tick, why));
         while self.bytes > self.cap && self.map.len() > 1 {
             let Some((&t, _)) = self.lru.iter().next() else { break };
             let key = self.lru.remove(&t).unwrap();
-            if let Some((o, _)) = self.map.remove(&key) {
+            if let Some((o, _, _)) = self.map.remove(&key) {
                 self.bytes -= key.words.len() * 8 + o.as_ref().map_or(64, |o| o.bytes());
                 self.stats.evicted += 1;
             }

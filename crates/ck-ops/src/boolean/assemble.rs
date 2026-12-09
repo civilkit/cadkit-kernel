@@ -197,6 +197,24 @@ pub fn group(arr: &Arrangement, s: &Surface, sense: bool, cycles: Vec<Vec<He>>) 
         .collect();
     let areas: Vec<f64> = polys.iter().zip(&cycles).map(|(p, c)| if seam_cycle(c) { poly_area(p).abs() } else { poly_area(p) * sg }).collect();
     super::bool_dbg!("group: {} cycles, areas {:?}", cycles.len(), areas);
+    for (i, c) in cycles.iter().enumerate() {
+        super::bool_dbg!("group:   cycle {i} area {:.6}: {:?}", areas[i], c);
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var("CK_BOOL_DBG").is_ok() {
+            let pl = &polys[i];
+            let step = (pl.len() / 14).max(1);
+            let pts: Vec<(f64, f64)> = pl.iter().step_by(step).map(|q| ((q.x * 1e3).round() / 1e3, (q.y * 1e3).round() / 1e3)).collect();
+            super::bool_dbg!("group:   cycle {i} polygon ({} pts): {:?}", pl.len(), pts);
+            let pcs = pieces(arr, c);
+            let adv = super::classify::loop_u_advance(s, &pcs, sense);
+            super::bool_dbg!("group:   cycle {i} advance {:.4} first {:?} last {:?}", adv, pl.first(), pl.last());
+            for (k, h) in c.iter().enumerate() {
+                let (cv, ta, tb) = pcs[k];
+                let (ua, ub) = (s.closest_param(cv.eval(ta)), s.closest_param(cv.eval(tb)));
+                super::bool_dbg!("group:     he {:?} t[{:.3},{:.3}] uv {:?} -> {:?}", h, ta, tb, ua, ub);
+            }
+        }
+    }
     let mut frags: Vec<Vec<Vec<He>>> = vec![];
     let mut outer_of: Vec<usize> = vec![]; // cycle index of each fragment's outer
     for (i, c) in cycles.iter().enumerate() {
@@ -1094,6 +1112,15 @@ fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<Out
 }
 
 pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
+    let mut b = build_unlumped(arr, faces);
+    ck_topo::region::rebuild_lumps(&mut b);
+    b
+}
+
+/// [`build`] without the final `rebuild_lumps`: every face in one shell of one lump. The boolean uses it to skip the
+/// lump rebuild (a signed volume per component, a full quadrature for an open one) on an assembly that cannot pass
+/// its topology check anyway.
+pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
     let (arr2, faces2) = join_collinear(arr, faces);
     let (arr, faces) = (&arr2, &faces2[..]);
     let tol = arr.tol;
@@ -1155,6 +1182,9 @@ pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
             // only of seam twins is the whole parameter boundary and is handled below.
             let twin_only = !l.is_empty() && l.iter().all(|&(e, r)| l.contains(&(e, !r)));
             let forced = if twin_only { vec![] } else { super::classify::seam_spike_u(&of.surface, &pieces(arr, l), of.sense) };
+            // (the pcurves before a spike move onto its copy only in a loop that opens on a free seam traversal or on a pole, as
+            // the polygon in `classify::loop_polygon_adv`)
+            let opens_unanchored = forced.iter().any(|x| x.is_some()) && super::classify::opens_unanchored(&of.surface, &pieces(arr, l), &forced);
             for (k, &(ei, rev)) in l.iter().enumerate() {
                 let ae = &arr.edges[ei];
                 let eid = match emap[ei] {
@@ -1183,6 +1213,24 @@ pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
                     let mut pc = pc;
                     if let Some(target) = forced.get(k).copied().flatten() {
                         let du = pu.map_or(0.0, |p| ((target - pc.eval(ta).x) / p).round() * p);
+                        // The first traversal of a spike met after coedges placed by continuity alone (a loop that opens on a
+                        // seam traversal that is no part of a spike): the copy it is pinned to may be a period off the one the
+                        // chain reached it on. The coedges before it move by whole periods onto the spike's copy, or the
+                        // loop's image jumps a period there and closes on the wrong side of the seam (the face integrates
+                        // as a sliver: ring-of-balls, a ball cut by a circle round one pole and by a cap against the other).
+                        if let (Some(prev), Some(p)) = (prev_end, pu) {
+                            if opens_unanchored && k > 0 && forced[k - 1].is_none() && forced.get(k + 1).copied().flatten().is_some() {
+                                let lift = ((pc.eval(ta).x + du - prev.x) / p).round() * p;
+                                if lift != 0.0 {
+                                    let cs = b.lp(lp).coedges.clone();
+                                    for &c in &cs {
+                                        if let Some(q) = b.coedges[c.idx()].pcurve.clone() {
+                                            b.coedges[c.idx()].pcurve = Some(shift2(&q, Vec2::new(lift, 0.0)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // (the forced copy fixes u; v still follows the chain: a sphere's meridian runs v a period off)
                         let dv = match (prev_end, chain_pv) {
                             (Some(prev), Some(p)) => ((prev.y - pc.eval(ta).y) / p).round() * p,
@@ -1274,7 +1322,6 @@ pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
         }
     }
     split_pinch_vertices(&mut b);
-    ck_topo::region::rebuild_lumps(&mut b);
     b
 }
 

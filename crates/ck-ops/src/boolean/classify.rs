@@ -162,7 +162,55 @@ fn samples_fine(c: &Curve, ta: f64, tb: f64) -> usize {
 pub fn loop_polygon(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -> Vec<Vec2> {
     // fine circle sampling: a chord sag of 0.9% of the radius (24 chords)
     // misclassifies points near a large rim (flange annulus holes)
-    loop_polygon_with(s, pieces, sense, samples_fine)
+    loop_polygon_fine(s, pieces, sense).0
+}
+
+/// [`loop_polygon_adv`] with the fine sampling, memoised by the exact bits of its inputs (the surface, the sense, every
+/// piece's curve and range). One boolean asks for the polygon of every fragment loop several times (grouping the cycles,
+/// then a sample point inside each fragment), and each attempt of the tolerance ladder asks again for the loops it imprints
+/// alike; the polygon was the larger part of the classification. A repeat returns the very polygon (a pure function of
+/// those inputs) and counts the same work ([`ck_core::budget::tick`]: the closest-point searches inside are the only
+/// work it counts, a fixed amount per search, and nothing in it polls a limit), so nothing downstream can tell.
+fn loop_polygon_fine(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -> (Vec<Vec2>, Option<f64>) {
+    type Entry = std::rc::Rc<(Vec<Vec2>, Option<f64>, u64, u8)>;
+    thread_local! {
+        static MEMO: std::cell::RefCell<(ck_core::fxhash::FxHashMap<Box<[u64]>, Entry>, usize)> = std::cell::RefCell::new(Default::default());
+    }
+    /// words of keys and polygons kept before the table is emptied (a bound on memory, never on correctness)
+    const CAP_WORDS: usize = 1 << 21;
+    let mut key: Vec<u64> = Vec::with_capacity(32 + 24 * pieces.len());
+    ck_topo::facekey::key_surface(&mut key, s);
+    key.extend([sense as u64, pieces.len() as u64]);
+    for &(c, ta, tb) in pieces {
+        // (each curve's words prefixed with their count, so two different piece lists never give the same words)
+        let at = key.len();
+        key.push(0);
+        c.push_key(&mut key);
+        key[at] = (key.len() - at - 1) as u64;
+        key.extend([ta.to_bits(), tb.to_bits()]);
+    }
+    if let Some(e) = MEMO.with(|m| m.borrow().0.get(&key[..]).cloned()) {
+        ck_core::budget::tick(e.2);
+        pole_trace(e.3);
+        return (e.0.clone(), e.1);
+    }
+    let work0 = ck_core::budget::work();
+    let trace0 = take_pole_trace();
+    let (poly, end_u) = loop_polygon_adv(s, pieces, sense, samples_fine);
+    let trace = take_pole_trace();
+    pole_trace(trace0 | trace);
+    let e = std::rc::Rc::new((poly.clone(), end_u, ck_core::budget::work() - work0, trace));
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let words = key.len() + 2 * poly.len() + 8;
+        if m.1 + words > CAP_WORDS {
+            m.0.clear();
+            m.1 = 0;
+        }
+        m.1 += words;
+        m.0.insert(key.into_boxed_slice(), e);
+    });
+    (poly, end_u)
 }
 
 /// `c` is a circle on the axis of the revolution surface `s` (cylinder, cone, torus): its uv image is a
@@ -175,6 +223,35 @@ fn coaxial_circle(s: &Surface, c: &Curve) -> bool {
     };
     let d = cf.o - sf.o;
     cf.z.cross(sf.z).len() < 1e-12 && d.cross(sf.z).len() < 1e-9 * (1.0 + d.len())
+}
+
+/// The loop's start has no u of its own, so the copy its chain was placed on was taken by chance: the loop opens on a pole
+/// (a disc or cone face whose loop runs from the apex out along the seam, round the rim and back: the first sample's u is
+/// whatever the projection gave at the apex, half a period from the seam, and the rim after it may land a period off the
+/// spike's copy), or its first piece runs along the u seam (every sample off a pole has u = 0 mod the period) and is no
+/// part of a seam spike (`forced`, from [`seam_spike_u`], leaves it free). Only then may the pieces before a later spike be
+/// moved onto the spike's copy. A loop that opens on another piece off the poles (a pointed cone's whole-domain loop: base
+/// circle, then the seam to the apex and back) is anchored by that piece's own u and is left as the chain placed it.
+pub(crate) fn opens_unanchored(s: &Surface, pieces: &[(&Curve, f64, f64)], forced: &[Option<f64>]) -> bool {
+    let (Some(per), Some(&(c, ta, tb))) = (s.periods().0, pieces.first()) else { return false };
+    let (u0, v0) = s.closest_param(c.eval(ta));
+    if s.is_pole(u0, v0) {
+        return true;
+    }
+    if forced.first().copied().flatten().is_some() {
+        return false;
+    }
+    for t in [ta, 0.5 * (ta + tb), tb] {
+        let (u, v) = s.closest_param(c.eval(t));
+        if s.is_pole(u, v) {
+            continue;
+        }
+        let m = u.rem_euclid(per);
+        if m.min(per - m) > 1e-6 * per {
+            return false;
+        }
+    }
+    true
 }
 
 /// For each piece of a loop that is a seam edge walked both ways ("a seam
@@ -293,7 +370,7 @@ fn loop_polygon_with(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nf
 /// sample. A loop that closes in the parameter plane (or through a seam spike) advances 0; one that goes once round the
 /// axis without crossing a seam edge advances plus or minus a period.
 pub fn loop_u_advance(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -> f64 {
-    let (poly, end_u) = loop_polygon_adv(s, pieces, sense, samples_fine);
+    let (poly, end_u) = loop_polygon_fine(s, pieces, sense);
     match (poly.first(), end_u) {
         (Some(p), Some(e)) => e - p.x,
         _ => 0.0,
@@ -359,6 +436,30 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
                 });
             if let Some(q) = q {
                 let d = target - q.x;
+                // A spike met after pieces placed by continuity alone (the loop began on a seam traversal that is not
+                // part of a spike, as a face cut by a circle that crosses its seam once: seam up, the hole's arcs,
+                // the pole spike, seam down, circle): the copy the spike is pinned to may be a period off the copy
+                // the chain reached it on. The chain before it is then moved by whole periods onto the spike's copy,
+                // or the polygon jumps a period at the spike and closes on the wrong side of the seam.
+                // Only such a loop, or one that opens on a pole (a hole's floor disc: apex, seam out, rim, seam back; the apex
+                // sample's u is arbitrary and the rim may follow it a period off). One that opens on another piece (a pointed
+                // cone's whole-domain loop, base circle then the seam spike to the apex) was placed by continuity from a point of
+                // its own and is left as it was (lifted, the drill tip of a hole a later cut swallows lost its region and the cut
+                // removed nothing: NIST CTC 02). See `opens_unanchored`.
+                let per = s.periods().0.unwrap_or(0.0);
+                let before = if start > 0 && forced[i - 1].is_none() && opens_unanchored(s, pieces, &forced) { out.get(start - 1).copied() } else { None };
+                let lift = match before {
+                    Some(a) if per > 0.0 && forced[(i + 1) % pieces.len()].is_some() => {
+                        let first = out[start].x + d;
+                        ((first - a.x) / per).round() * per
+                    }
+                    _ => 0.0,
+                };
+                if lift != 0.0 {
+                    for p in &mut out[..start] {
+                        p.x += lift;
+                    }
+                }
                 for p in &mut out[start..] {
                     p.x += d;
                 }
@@ -384,8 +485,66 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
         (Some(&(c, _, tb)), Some(_)) => Some(uv_near_fp(s, fp, c.eval(tb), prev).x),
         _ => None,
     };
-    close_pole_spikes(s, &mut out, end_u);
+    let end_u = reseat_after_pole(s, &mut out, end_u, sense);
+    close_pole_spikes(s, &mut out, end_u, sense);
     (out, end_u)
+}
+
+/// A loop that passes through a pole of a periodic surface and leaves it along a different meridian than it came in on
+/// (a great circle through both poles, the cap or lune of a partial revolve, a circle that cuts the cap through its pole):
+/// the u after the pole is a free choice (the pole is a whole line in uv) and the unwrapping took the nearer copy, which
+/// may be a period off (the descent of a 270 degree cap at 2 pi instead of 0: the polygon bounds the missing wedge). At
+/// each such pole the part after it is moved by whole periods onto the copy that runs the pole line the way that keeps the
+/// face on the loop's region side (left when `sense`): -u with the face below the pole, +u with it above, by less than a
+/// period; the pole line is then walked across to it (without it the polygon cuts the corner between the two meridians).
+/// Each pole is placed on its own, so a loop through both poles (the lune of a partial revolve of a half disc) is placed
+/// right at both. A loop that starts on the pole takes the u it leaves the pole along (its first sample's u is whatever
+/// the projection gave there). A spike (out along the meridian it came in on) is left to `close_pole_spikes`.
+fn reseat_after_pole(s: &Surface, out: &mut Vec<Vec2>, end_u: Option<f64>, sense: bool) -> Option<f64> {
+    let Some(per) = s.periods().0 else { return end_u };
+    let pole = |q: &Vec2| s.is_pole(q.x, q.y);
+    if out.first().is_some_and(pole) {
+        if let Some(d) = out.iter().find(|q| !pole(q)).copied() {
+            out[0].x = d.x;
+        }
+    }
+    let mut moved = 0.0;
+    let mut i = 1;
+    while i < out.len() {
+        if !pole(&out[i]) || pole(&out[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let Some(j) = (i..out.len()).find(|&j| !pole(&out[j])) else { break };
+        let (a, p, d) = (out[i - 1], out[i], out[j]);
+        let line = d.x - a.x;
+        let below = a.y < p.y && d.y < p.y;
+        let above = a.y > p.y && d.y > p.y;
+        if line.abs() < 1e-6 * per || !(below || above) {
+            i = j;
+            continue;
+        }
+        // the copy of the departure whose pole line runs the wanted way, by at most a period
+        let eps = 1e-6 * per;
+        let k = if below == sense {
+            let k = -(line / per).ceil();
+            if line + k * per > -eps { k - 1.0 } else { k }
+        } else {
+            let k = -(line / per).floor();
+            if line + k * per < eps { k + 1.0 } else { k }
+        };
+        let shift = k * per;
+        if shift != 0.0 {
+            pole_trace(1);
+            for q in &mut out[j..] {
+                q.x += shift;
+            }
+            moved += shift;
+        }
+        out.insert(j, Vec2::new(d.x + shift, p.y));
+        i = j + 1;
+    }
+    end_u.map(|e| e + moved)
 }
 
 /// A loop that reaches a pole of a periodic surface along a seam and comes
@@ -396,7 +555,15 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
 /// line: insert the pole line (u runs one period back to the loop's start)
 /// and carry the descent along the start seam. The polygon becomes the
 /// strip `[u0, u0 + period] x [circle, pole]`.
-fn close_pole_spikes(s: &Surface, poly: &mut Vec<Vec2>, end_u: Option<f64>) {
+///
+/// The same holds for a loop that reaches the pole up one meridian and leaves it down another (the cap of a partial
+/// revolve: arc, meridian up at the end angle, meridian down at the start angle). The u after the pole is arbitrary
+/// and is unwrapped against the u carried through it, which can put the descent a period off (at 2 pi instead of 0):
+/// the polygon then bounds the missing wedge instead of the face. When the loop so advances a period, the descent is
+/// moved back a period if that runs the pole line the way that keeps the face on the loop's region side (`sense`).
+/// (`reseat_after_pole` runs first and places such a descent by the same rule, pole line included, so the loop no longer
+/// advances a period and this branch is only a fallback.)
+fn close_pole_spikes(s: &Surface, poly: &mut Vec<Vec2>, end_u: Option<f64>, sense: bool) {
     let Some(per) = s.periods().0 else { return };
     let n = poly.len();
     if n < 4 {
@@ -408,18 +575,23 @@ fn close_pole_spikes(s: &Surface, poly: &mut Vec<Vec2>, end_u: Option<f64>) {
     // the strip and hides its corner — points near the pole then classify
     // by the sampling (In / Out flips with the circle's chord count)
     if s.is_pole(poly[0].x, poly[0].y) {
+        pole_trace(2);
         poly.push(Vec2::new(poly[n - 1].x, poly[0].y));
+        return;
+    }
+    // the pole is the loop's last sample (circle, seam up to the apex, seam down: a pointed cone's side; or the cap of a
+    // partial revolve of a triangle, arc, line up to the apex, line down): the samples of the line down stop at the
+    // pole, so the closing edge would run from the pole across the strip to the loop's start. Run the pole line back to
+    // the start's u instead; the closing edge is then the line down.
+    if s.is_pole(poly[n - 1].x, poly[n - 1].y) {
+        if (poly[n - 1].x - poly[0].x).abs() > 1e-9 {
+            pole_trace(4);
+            poly.push(Vec2::new(poly[0].x, poly[n - 1].y));
+        }
         return;
     }
     let adv = end_u.unwrap_or(poly[n - 1].x) - poly[0].x;
     if (adv.abs() - per).abs() > 1e-6 * per {
-        return;
-    }
-    // the pole is the loop's last sample (circle, seam up to the apex, seam down: a pointed cone's side): the
-    // samples of the seam down stop at the pole, so the closing edge would run from the pole across the strip to
-    // the loop's start. Run the pole line back to the start's u instead; the closing edge is then the seam down.
-    if s.is_pole(poly[n - 1].x, poly[n - 1].y) {
-        poly.push(Vec2::new(poly[0].x, poly[n - 1].y));
         return;
     }
     for i in 1..n - 1 {
@@ -427,16 +599,46 @@ fn close_pole_spikes(s: &Surface, poly: &mut Vec<Vec2>, end_u: Option<f64>) {
         if !s.is_pole(p.x, p.y) {
             continue;
         }
-        if (prev.x - next.x).abs() > 1e-6 * per {
-            continue; // a pole crossing, not a spike
-        }
         let shift = -adv.signum() * per;
+        let spike = (prev.x - next.x).abs() <= 1e-6 * per;
+        if !spike {
+            // two different meridians: the pole line after the shift must run the way that keeps the face on the
+            // loop's region side (left when `sense`): -u with the face below the pole, +u with it above
+            let line = next.x + shift - p.x;
+            let below = prev.y < p.y && next.y < p.y;
+            let above = prev.y > p.y && next.y > p.y;
+            let want_neg = if below { sense } else if above { !sense } else { continue };
+            if line.abs() <= 1e-6 * per || line.abs() > per * (1.0 + 1e-9) || (line < 0.0) != want_neg {
+                continue;
+            }
+        }
+        pole_trace(if spike { 8 } else { 16 });
         for q in poly[i + 1..].iter_mut() {
             q.x += shift;
         }
-        poly.insert(i + 1, Vec2::new(p.x + shift, p.y));
+        let line_u = if spike { p.x + shift } else { poly[i + 1].x };
+        poly.insert(i + 1, Vec2::new(line_u, p.y));
         return;
     }
+}
+
+// Which pole repairs a polygon went through (tests only): 1 `reseat_after_pole` moved the part after the pole; in
+// `close_pole_spikes` 2 the loop starts on the pole, 4 it ends on it, 8 a spike, 16 two meridians.
+#[cfg(test)]
+thread_local! { static POLE_TRACE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+#[inline]
+fn pole_trace(_bit: u8) {
+    #[cfg(test)]
+    POLE_TRACE.with(|t| t.set(t.get() | _bit));
+}
+
+/// The pole repairs recorded so far, cleared (0 outside tests).
+#[inline]
+fn take_pole_trace() -> u8 {
+    #[cfg(test)]
+    return POLE_TRACE.with(|t| t.replace(0));
+    #[cfg(not(test))]
+    0
 }
 
 /// Shoelace area (positive = counter-clockwise in uv).
@@ -989,6 +1191,36 @@ mod tests {
     use super::*;
     use crate::boolean::tests::{box_body, cyl_body};
 
+    fn meridian(u: f64, r: f64) -> Curve {
+        let x = Vec3::new(u.cos(), u.sin(), 0.0);
+        Curve::Circle { frame: ck_geom::Frame { o: Vec3::ZERO, x, y: Vec3::Z, z: x.cross(Vec3::Z) }, r }
+    }
+
+    /// (name, surface, [(theta, loop pieces CCW in uv)], uv area per radian of theta)
+    #[allow(clippy::type_complexity)]
+    fn pole_cases() -> Vec<(&'static str, Surface, Vec<(f64, Vec<(Curve, f64, f64)>)>, f64)> {
+        use std::f64::consts::FRAC_PI_2 as H;
+        let r = 5.0;
+        let sph = Surface::Sphere { frame: ck_geom::Frame::identity(), r };
+        let eq = || Curve::Circle { frame: ck_geom::Frame::identity(), r };
+        let thetas = [H, 2.0 * H, 3.0 * H];
+        let north = thetas.iter().map(|&t| (t, vec![(eq(), 0.0, t), (meridian(t, r), 0.0, H), (meridian(0.0, r), H, 0.0)])).collect();
+        let south = thetas.iter().map(|&t| (t, vec![(eq(), t, 0.0), (meridian(0.0, r), 0.0, -H), (meridian(t, r), -H, 0.0)])).collect();
+        let lune = thetas.iter().map(|&t| (t, vec![(meridian(t, r), -H, H), (meridian(0.0, r), H, -H)])).collect();
+        let lune_split = thetas.iter().map(|&t| (t, vec![(meridian(0.0, r), 0.0, -H), (meridian(t, r), -H, H), (meridian(0.0, r), H, 0.0)])).collect();
+        // cone: radius 5 at v = 0 (z = 0), 45 degrees, apex at v = -5 (z = -5)
+        let cone = Surface::Cone { frame: ck_geom::Frame::identity(), r, semi_angle: std::f64::consts::FRAC_PI_4 };
+        let apex = Vec3::new(0.0, 0.0, -5.0);
+        let base = |u: f64| Vec3::new(r * u.cos(), r * u.sin(), 0.0);
+        let cone_cases = thetas
+            .iter()
+            .map(|&t| {
+                (t, vec![(Curve::Line { o: apex, d: base(t) - apex }, 0.0, 1.0), (eq(), t, 0.0), (Curve::Line { o: apex, d: base(0.0) - apex }, 1.0, 0.0)])
+            })
+            .collect();
+        vec![("north", sph.clone(), north, H), ("south", sph.clone(), south, H), ("lune", sph.clone(), lune, 2.0 * H), ("lune_split", sph, lune_split, 2.0 * H), ("cone", cone, cone_cases, 5.0)]
+    }
+
     #[test]
     fn faces_and_solids() {
         let a = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
@@ -1008,6 +1240,120 @@ mod tests {
             assert_eq!(point_in_face(&c, s, p, 1e-6), Where::In, "{ang}");
         }
         assert_eq!(point_in_face(&c, s, Vec3::new(25.0, 12.0, -10.0), 1e-6), Where::Out);
+    }
+
+    /// The cap of a 270 degree revolve of a quarter disc: arc along the equator, meridian up at 270 degrees, meridian down at 0.
+    /// The descent's u after the pole is unwrapped against the u carried through it (2 pi, not 0): the polygon must still be
+    /// the face (u in [0, 3 pi / 2]), not the missing quarter, either way round the loop.
+    #[test]
+    fn partial_sphere_cap_through_the_pole_is_the_face() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let s = Surface::Sphere { frame: ck_geom::Frame::identity(), r: 5.0 };
+        let eq = Curve::Circle { frame: ck_geom::Frame::identity(), r: 5.0 };
+        let up = Curve::Circle { frame: ck_geom::Frame { o: Vec3::ZERO, x: -Vec3::Y, y: Vec3::Z, z: -Vec3::X }, r: 5.0 };
+        let down = Curve::Circle { frame: ck_geom::Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Z, z: -Vec3::Y }, r: 5.0 };
+        let want = 1.5 * PI * FRAC_PI_2;
+        for sense in [true, false] {
+            let mut pieces = vec![(&eq, 0.0, 1.5 * PI), (&up, 0.0, FRAC_PI_2), (&down, FRAC_PI_2, 0.0)];
+            if !sense {
+                pieces = pieces.into_iter().rev().map(|(c, a, b)| (c, b, a)).collect();
+            }
+            let poly = loop_polygon(&s, &pieces, sense);
+            let area = poly_area(&poly);
+            assert!((area.abs() - want).abs() < 1e-2 * want && (area > 0.0) == sense, "sense {sense}: area {area} vs {want}");
+            for (u, v) in [(0.47, 0.1), (0.47, 1.4), (2.36, 0.3), (4.24, 1.0), (4.6, 0.05)] {
+                assert!(in_polygon(&s, Vec2::new(u, v), &poly), "sense {sense}: ({u}, {v}) on the face");
+            }
+            for (u, v) in [(5.0, 0.3), (6.0, 1.2), (5.5, 0.01)] {
+                assert!(!in_polygon(&s, Vec2::new(u, v), &poly), "sense {sense}: ({u}, {v}) in the missing quarter");
+            }
+        }
+    }
+
+    /// Loops through a pole of every kind a partial revolve (90, 180, 270 degrees) gives: the north and south caps of a
+    /// quarter disc (arc, meridian to the pole, meridian back), the lune of a half disc (both poles; whole meridians, and
+    /// the start meridian split at the equator), a pointed cone (lines to the apex), each both ways round (`sense`) and
+    /// started at every piece. Expected values are closed forms: the uv face is the rectangle u in [0, theta] by the
+    /// latitude span (pi / 2, pi; the cone's 5), so the polygon's area is theta times that, positive when `sense`; points at
+    /// longitudes inside the turn are on it, points in the missing wedge are not, near the pole included.
+    #[test]
+    fn partial_revolve_loops_through_a_pole_bound_the_face() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let mut both = vec![];
+        for (name, s, cases, span) in pole_cases() {
+            // v of the rim and of the pole
+            let (rim, pole) = match name {
+                "north" => (0.0, FRAC_PI_2),
+                "south" => (0.0, -FRAC_PI_2),
+                "cone" => (0.0, -5.0),
+                _ => (-FRAC_PI_2, FRAC_PI_2),
+            };
+            for (theta, pieces) in cases {
+                for sense in [true, false] {
+                    let mut ps: Vec<(&Curve, f64, f64)> = pieces.iter().map(|(c, a, b)| (c, *a, *b)).collect();
+                    if !sense {
+                        ps = ps.into_iter().rev().map(|(c, a, b)| (c, b, a)).collect();
+                    }
+                    for rot in 0..ps.len() {
+                        let mut r = ps.clone();
+                        r.rotate_left(rot);
+                        let at = format!("{name} {:.0} sense {sense} start {rot}", theta.to_degrees());
+                        POLE_TRACE.with(|t| t.set(0));
+                        let poly = loop_polygon(&s, &r, sense);
+                        let tr = POLE_TRACE.with(|t| t.get());
+                        if tr & 1 != 0 && tr & !1 != 0 {
+                            both.push(at.clone());
+                        }
+                        let (area, want) = (poly_area(&poly), theta * span);
+                        assert!((area.abs() - want).abs() < 1e-6 * want && (area > 0.0) == sense, "{at}: area {area} vs {want}");
+                        for f in [0.02, 0.5, 0.98, 0.999] {
+                            let v = rim + f * (pole - rim);
+                            for g in [0.02, 0.5, 0.98] {
+                                let u = g * theta;
+                                assert!(in_polygon(&s, Vec2::new(u, v), &poly), "{at}: ({u}, {v}) on the face");
+                                let u = theta + g * (TAU - theta);
+                                assert!(!in_polygon(&s, Vec2::new(u, v), &poly), "{at}: ({u}, {v}) in the missing wedge");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the lune of a 180 or 270 degree turn runs through both poles: the one it starts on is closed by
+        // `close_pole_spikes`, the other moved by `reseat_after_pole`
+        for at in ["lune 180 sense true start 0", "lune 270 sense false start 1"] {
+            assert!(both.iter().any(|b| b == at), "{at}: both pole repairs, got {both:?}");
+        }
+    }
+
+    /// The memoised polygon of a loop is the very polygon [`loop_polygon_adv`] makes, with the same end, the same work
+    /// counted and the same pole repairs recorded, on the first call (computed) and on a repeat (from the memo).
+    #[test]
+    fn loop_polygon_memo_repeats_the_computation() {
+        let mut hits = 0;
+        for (name, s, cases, _) in pole_cases() {
+            for (_, pieces) in cases {
+                for sense in [true, false] {
+                    let mut ps: Vec<(&Curve, f64, f64)> = pieces.iter().map(|(c, a, b)| (c, *a, *b)).collect();
+                    if !sense {
+                        ps = ps.into_iter().rev().map(|(c, a, b)| (c, b, a)).collect();
+                    }
+                    let run = |memo: bool| {
+                        POLE_TRACE.with(|t| t.set(0));
+                        let w0 = ck_core::budget::work();
+                        let (p, e) = if memo { loop_polygon_fine(&s, &ps, sense) } else { loop_polygon_adv(&s, &ps, sense, samples_fine) };
+                        let bits: Vec<u64> = p.iter().flat_map(|q| [q.x.to_bits(), q.y.to_bits()]).collect();
+                        (bits, e.map(f64::to_bits), ck_core::budget::work() - w0, POLE_TRACE.with(|t| t.get()))
+                    };
+                    let plain = run(false);
+                    for _ in 0..2 {
+                        assert_eq!(run(true), plain, "{name} sense {sense}");
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(hits > 20);
     }
 
     /// `near_hull` only rejects points that the closest-point test rejects too (an ellipse arc).

@@ -118,6 +118,100 @@ pub struct Rule {
     /// Optional bend table: the k-factor by inside radius over thickness (and by bend angle). `k_factor` stays the value
     /// of a rule without one.
     pub bend_table: Option<BendTable>,
+    /// The fabrication process (`kind` on the wire): metal bends (the default, every document without `kind`) or printed hinges.
+    pub process: Process,
+}
+
+/// The fabrication process of a sheet rule (`sheetRules.kind`). The panel tree, the fold transforms, the flat pattern and the
+/// exports are shared; only the bend builder differs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Process {
+    /// `metal`: bends with a bend allowance `(r + k t) a`.
+    #[default]
+    Metal,
+    /// `printedHinge`: a plate printed flat and folded along hinge lines (a groove leaves a thin web).
+    PrintedHinge(HingeSpec),
+}
+
+/// Shape of the groove of a printed hinge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HingeShape {
+    /// The web bends round a sharp inside corner (inside radius 0 by default); above it the groove is a V whose faces meet flush
+    /// at the target angle.
+    VShape,
+    /// A living hinge: the web bends round an inside radius of `thickness - hingeThickness` by default (no V above it).
+    Round,
+}
+
+impl HingeShape {
+    pub fn parse(s: &str) -> Option<HingeShape> {
+        match s {
+            "vShape" => Some(HingeShape::VShape),
+            "round" => Some(HingeShape::Round),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HingeShape::VShape => "vShape",
+            HingeShape::Round => "round",
+        }
+    }
+}
+
+/// The numbers of a printed-hinge rule (lengths in mm).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HingeSpec {
+    /// `hingeThickness`: the web left under the groove.
+    pub web: f64,
+    pub shape: HingeShape,
+    /// `hingeRadius`: inside radius of the web at the target angle (default 0 for `vShape`, `thickness - web` for `round`).
+    pub radius: f64,
+    /// `minHinge`: the thinnest web the printer makes reliably (a foldability hint below it).
+    pub min_web: f64,
+    /// `layerHeight`: the print layer height (printability hints).
+    pub layer: f64,
+}
+
+/// The geometry of one printed hinge of target angle `a` (radians, above 0): the web bends round `radius` with its mid-surface
+/// keeping its length, so the zone (the web's flat length) is `w = a (radius + web / 2)`; above the centre of that bend the groove
+/// is a V of half-angle `a / 2` on each side, reaching `reach` into each panel at the face the groove opens on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HingeGeo {
+    pub w: f64,
+    pub radius: f64,
+    pub web: f64,
+    /// Height of the V: `thickness - web - radius`, at least 0.
+    pub v_height: f64,
+    /// How far the V reaches into each panel at the face the groove opens on.
+    pub reach: f64,
+}
+
+impl HingeSpec {
+    /// The hinge of plate thickness `t` and target angle `a` (radians, `0 < a <= pi`). `Err`: no groove can make it.
+    pub fn geo(&self, t: f64, a: f64) -> Result<HingeGeo, String> {
+        let v_height = (t - self.web - self.radius).max(0.0);
+        let reach = if v_height <= 0.0 {
+            0.0
+        } else {
+            let half = a * 0.5;
+            if half >= std::f64::consts::FRAC_PI_2 - 1e-6 {
+                return Err(format!(
+                    "a V-groove for {:.1} degrees would be infinitely wide (its faces meet flush only below 180 degrees)",
+                    a.to_degrees()
+                ));
+            }
+            v_height * half.tan()
+        };
+        Ok(HingeGeo { w: a * (self.radius + self.web * 0.5), radius: self.radius, web: self.web, v_height, reach })
+    }
+}
+
+impl HingeGeo {
+    /// Area of the groove's section: the zone above the web, and the two triangles of the V.
+    pub fn groove_area(&self, t: f64) -> f64 {
+        self.w * (t - self.web) + self.v_height * self.reach
+    }
 }
 
 /// One row of a bend table: the k-factor for an inside radius of `ratio` x thickness, for bends of `angle` degrees when given.
@@ -308,6 +402,15 @@ impl Rule {
             hem_gap: 0.01,
             gap: t,
             bend_table: None,
+            process: Process::Metal,
+        }
+    }
+
+    /// The printed-hinge numbers of the rule (`None` for metal).
+    pub fn hinge(&self) -> Option<&HingeSpec> {
+        match &self.process {
+            Process::PrintedHinge(h) => Some(h),
+            Process::Metal => None,
         }
     }
 
@@ -325,6 +428,18 @@ impl Rule {
     }
 
     pub fn to_json(&self) -> Json {
+        if let Process::PrintedHinge(h) = &self.process {
+            return Obj::new()
+                .put("name", self.name.as_str())
+                .put("kind", "printedHinge")
+                .put("thickness", self.thickness)
+                .put("hingeThickness", h.web)
+                .put("hingeShape", h.shape.as_str())
+                .put("hingeRadius", h.radius)
+                .put("minHinge", h.min_web)
+                .put("layerHeight", h.layer)
+                .build();
+        }
         let o = Obj::new()
             .put("name", self.name.as_str())
             .put("thickness", self.thickness)
@@ -783,6 +898,48 @@ pub struct FlatPattern {
     pub zones: Vec<[f64; 4]>,
     /// The body is shown unfolded (`unfold` feature).
     pub unfolded: bool,
+    /// A printed-hinge sheet: the bends are hinges, `hinges` holds their grooves (empty and `false` for metal).
+    pub printed: bool,
+    pub hinges: Vec<HingeRow>,
+}
+
+/// A printed hinge in the flat pattern (row `bend` of `bends`): its line (the middle of the web), the web and the groove.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HingeRow {
+    pub bend: usize,
+    pub feature: String,
+    /// Valley: the panels turn towards the face the groove opens on (the cap face of the base).
+    pub valley: bool,
+    /// Target angle in degrees (above 0).
+    pub angle: f64,
+    pub start: P,
+    pub end: P,
+    pub length: f64,
+    pub geo: HingeGeo,
+    pub shape: HingeShape,
+}
+
+impl HingeRow {
+    pub fn to_json(&self, t: f64) -> Json {
+        let sign = if self.valley { 1.0 } else { -1.0 };
+        Obj::new()
+            .put("hinge", self.bend as f64)
+            .put("role", format!("B{}", self.bend))
+            .put("feature", self.feature.as_str())
+            .put("direction", if self.valley { "valley" } else { "mountain" })
+            .put("angleDeg", sign * self.angle)
+            .put("start", pt(self.start))
+            .put("end", pt(self.end))
+            .put("length", self.length)
+            .put("shape", self.shape.as_str())
+            .put("webWidth", self.geo.w)
+            .put("webThickness", self.geo.web)
+            .put("webRadius", self.geo.radius)
+            .put("grooveDepth", t - self.geo.web)
+            .put("grooveWidth", self.geo.w + 2.0 * self.geo.reach)
+            .put("grooveFace", if self.valley { "back" } else { "front" })
+            .build()
+    }
 }
 
 fn pt(p: P) -> Json {
@@ -816,6 +973,8 @@ impl FlatPattern {
             bends,
             zones,
             unfolded: false,
+            printed: false,
+            hinges: vec![],
         }
     }
 
@@ -838,6 +997,19 @@ impl FlatPattern {
                 o.put("length", b.length).put("start", pt(b.start)).put("end", pt(b.end)).build()
             })
             .collect();
+        if self.printed {
+            return Obj::new()
+                .put("rule", self.rule.as_str())
+                .put("process", "printedHinge")
+                .put("thickness", self.thickness)
+                .put("flatSize", Json::Arr(self.size.iter().map(|v| Json::Num(*v)).collect()))
+                .put("outline", Json::Arr(self.outline.iter().map(|l| Json::Arr(l.iter().map(|p| pt(*p)).collect())).collect()))
+                .put("bends", Json::Arr(bends))
+                .put("bendZones", Json::Arr(self.zones.iter().map(|z| Json::Arr(z.iter().map(|v| Json::Num(*v)).collect())).collect()))
+                .put("hinges", Json::Arr(self.hinges.iter().map(|h| h.to_json(self.thickness)).collect()))
+                .put("unfolded", self.unfolded)
+                .build();
+        }
         Obj::new()
             .put("rule", self.rule.as_str())
             .put("thickness", self.thickness)

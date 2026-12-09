@@ -1,0 +1,14 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/ball-on-plate-root-round-deleted",
+  "description": "A plate (cylinder of radius 8, z -2..0) and a ball of radius 3 about (0, 0, 1) added, their concave edge rounded to radius 1; the round deleted. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "plane", "id": "F1", "mode": "frame", "origin": [0, 0, -2], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F2", "plane": {"kind": "feature", "id": "F1"}, "points": [{"id": "c0", "x": 0, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 8}], "constraints": []},
+    {"type": "extrude", "id": "F3", "op": "add", "sketch": "F2", "end": "blind", "depth": 2},
+    {"type": "sphere", "id": "F4", "op": "add", "center": [0, 0, 1], "radius": 3},
+    {"type": "fillet", "id": "F5", "radius": 1, "edges": [{"faces": ["F3.C1", "F4.S.e1"], "at": [2.8284271247461903, 0, 0]}]},
+    {"type": "deleteFace", "id": "F6", "faces": ["F5.B0"], "mode": "heal"}
+  ]
+}

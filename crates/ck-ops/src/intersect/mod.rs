@@ -14,6 +14,7 @@
 pub mod cc;
 pub mod certified;
 pub mod cs;
+pub mod family;
 pub mod patch;
 pub mod ss;
 

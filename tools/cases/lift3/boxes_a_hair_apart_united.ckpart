@@ -1,0 +1,13 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "tangent/boxes-a-hair-apart-united",
+  "description": "A block and a second block, each face moved by a hair, added.",
+  "features": [
+    {"type": "sketch", "id": "F1", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "p0", "x": 0, "y": 0}, {"id": "p1", "x": 10, "y": 0}, {"id": "p2", "x": 10, "y": 6}, {"id": "p3", "x": 0, "y": 6}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F2", "op": "add", "sketch": "F1", "end": "blind", "depth": 4},
+    {"type": "plane", "id": "F3", "mode": "frame", "origin": [0, 0, -1e-05], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F4", "plane": {"kind": "feature", "id": "F3"}, "points": [{"id": "p0", "x": -1e-07, "y": 2e-07}, {"id": "p1", "x": 10.000001, "y": 2e-07}, {"id": "p2", "x": 10.000001, "y": 5.99999999}, {"id": "p3", "x": -1e-07, "y": 5.99999999}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F5", "op": "add", "sketch": "F4", "end": "blind", "depth": 4.000010049999999}
+  ]
+}

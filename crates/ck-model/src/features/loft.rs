@@ -34,6 +34,10 @@
 //! [`check_centre_line`] and ck-ops `loft::centre` (a moving frame carries the sections; a straight chain is a
 //! no-op). Refusals: `loftCentreLineInvalid`, `Kink`, `Reach`, `Tight`, `Apex`, `Guides`, each with `detail` + `hint`.
 //!
+//! A `sketches` entry may also be a flat body face, `{"kind":"face","id":"F2.C1"}`: its outline is the section (see
+//! [`face_section`], [`check_face_pair`]). `twist` (degrees or `"auto"`, see [`twist_of`]) builds the spiral loft of ck-ops
+//! `loft::spiral`, which returns a body only when its measured volume matches the integral of the section area.
+//!
 //! Wire: `markers[] = [id, {loops, starts, guided, tension}]` with `loops`
 //! = per sketch, 16 samples per profile piece in sketch order
 //! (`{p: [x,y,z], f: arc fraction}`), `starts` = the matched start point of
@@ -47,6 +51,7 @@ use crate::Feature;
 use ck_geom::{Frame, Vec3};
 use ck_json::Json;
 use ck_ops::loft::{loft, LoftError, LoftOpts, ProfileIn, SegIn};
+
 use ck_topo::make::curve2_to_3d;
 
 pub const LOFT_PROFILE: &str = "loftProfile";
@@ -120,6 +125,88 @@ fn profile_of(sk: &SketchResult, surface: bool) -> Result<(ProfileIn, Vec<Seg>),
     }
     let chain = open_chain(&sk.sketch).ok_or_else(|| FeatureError::new(LOFT_PROFILE))?;
     Ok((ProfileIn { frame: sk.frame, closed: false, segs: segs_in(sk, &chain)? }, chain))
+}
+
+/// One `sketches` entry: a sketch id (string), or a planar body face `{"kind":"face","id":"F2.C1"}` (an `at` point picks the
+/// piece of a face a later feature cut in two, as elsewhere).
+enum Section {
+    Sketch(SketchResult),
+    Face { id: String, profile: ProfileIn },
+}
+
+fn bad_face(id: &str, detail: String, hint: &str) -> FeatureError {
+    FeatureError::new(LOFT_PROFILE).with("face", Json::Str(id.into())).with("detail", Json::Str(detail)).with("hint", Json::Str(hint.into()))
+}
+
+/// The outline of a planar body face as a loft section: its outer loop in loop order (counter-clockwise about the face's
+/// outward normal, which is the section frame's `z`). Refused: a face that does not exist (`missingReference`), that is not
+/// a plane (`loftProfileNotPlanar`), that has holes or an edge curve the loft cannot take (`loftProfile`).
+fn face_section(br: &Brep, entry: &Json) -> Result<(String, ProfileIn), FeatureError> {
+    let id = entry.get_str("id").unwrap_or("").to_string();
+    let missing = || FeatureError::new(codes::MISSING_REFERENCE).with("field", Json::Str("sketches".into())).with("name", Json::Str(id.clone()));
+    let at = entry.get("at").and_then(|a| a.as_arr()).filter(|a| a.len() == 3).and_then(|a| Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)));
+    let body = br.body.as_ref().ok_or_else(missing)?;
+    let (fid, _) = super::extrude::resolve_face(body, &id, at).ok_or_else(missing)?;
+    let face = body.face(fid);
+    let ck_geom::surface::Surface::Plane { frame } = &face.surface else {
+        return Err(FeatureError::new(ck_ops::loft::PROFILE_NOT_PLANAR)
+            .with("face", Json::Str(id.clone()))
+            .with("detail", Json::Str(format!("the face {id} is not flat")))
+            .with("hint", Json::Str("pick a flat face, or sketch the section on a plane".into())));
+    };
+    let loops: Vec<_> = face.loops.iter().copied().filter(|&l| body.lp(l).alive).collect();
+    if loops.len() != 1 {
+        return Err(bad_face(&id, format!("the face {id} has {} hole(s); a face section takes its outline only", loops.len().saturating_sub(1)), "pick a face without holes, or sketch the outline on the face and loft the sketch"));
+    }
+    let mut segs = vec![];
+    for (i, &c) in body.lp(loops[0]).coedges.iter().enumerate() {
+        let ce = body.coedge(c);
+        let e = body.edge(ce.edge);
+        if ck_ops::loft::stations::geom_of(&e.curve, e.t0, e.t1, ce.rev).is_none() {
+            return Err(bad_face(&id, format!("an edge of the face {id} is a kind of curve a loft section cannot take"), "pick a face bounded by lines, arcs, circles, ellipses or splines, or sketch the outline on the face"));
+        }
+        segs.push(SegIn { tag: format!("e{}", i + 1), curve: e.curve.clone(), t0: e.t0, t1: e.t1, rev: ce.rev });
+    }
+    if segs.is_empty() {
+        return Err(bad_face(&id, format!("the face {id} has no edges"), "pick a face with an outline"));
+    }
+    let z = body.planar_normal(fid);
+    let x = (frame.x - z * frame.x.dot(z)).normalize();
+    Ok((id, ProfileIn { frame: Frame { o: frame.o, x, y: z.cross(x), z }, closed: true, segs }))
+}
+
+/// Face sections next to each other must stand apart: neither may touch or cross the other (one of them lies wholly on one
+/// side of the other's plane), they must not be the same face, and for a loft that adds material each face must look toward
+/// the other (its outward normal points at the other section), else the loft would run back through its own solid.
+fn check_face_pair(a: (&ProfileIn, Option<&str>), b: (&ProfileIn, Option<&str>), adds: bool) -> Result<(), FeatureError> {
+    let (sa, sb) = (ck_ops::loft::marker_samples(a.0), ck_ops::loft::marker_samples(b.0));
+    let name = |s: Option<&str>, p: &ProfileIn| s.map(|s| format!("the face {s}")).unwrap_or_else(|| format!("the section at {:.3?}", [p.frame.o.x, p.frame.o.y, p.frame.o.z]));
+    let (na, nb) = (name(a.1, a.0), name(b.1, b.0));
+    let face = a.1.or(b.1).unwrap_or("");
+    if a.1.is_some() && a.1 == b.1 {
+        return Err(bad_face(face, format!("{na} is picked twice in a row"), "pick two different faces"));
+    }
+    let size = sa.iter().chain(sb.iter()).fold(0.0f64, |m, (p, _)| m.max(p.dist(sa[0].0)));
+    let tol = 1e-6 * size.max(1.0);
+    let apart = |pts: &[(Vec3, f64)], pl: &ProfileIn| {
+        let ds: Vec<f64> = pts.iter().map(|(p, _)| (*p - pl.frame.o).dot(pl.frame.z)).collect();
+        ds.iter().all(|&d| d > tol) || ds.iter().all(|&d| d < -tol)
+    };
+    if !apart(&sa, b.0) && !apart(&sb, a.0) {
+        return Err(bad_face(face, format!("{na} and {nb} touch or cross each other; a loft needs a gap between its sections"), "pick faces that stand apart, with space between them for the loft"));
+    }
+    if adds {
+        let mean = |pts: &[(Vec3, f64)]| pts.iter().fold(Vec3::new(0.0, 0.0, 0.0), |m, (p, _)| m + *p) / pts.len().max(1) as f64;
+        let (ca, cb) = (mean(&sa), mean(&sb));
+        for (s, p, me, other) in [(a.1, a.0, ca, cb), (b.1, b.0, cb, ca)] {
+            if let Some(s) = s {
+                if (other - me).dot(p.frame.z) <= tol {
+                    return Err(bad_face(s, format!("the face {s} looks away from the other section, so the loft would run back through its own solid"), "pick the face on the side that looks toward the other section"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The inner loops of the section's region (the `region.holes` of
@@ -221,7 +308,16 @@ fn guides_of(state: &RegenState, f: &Feature) -> Result<Vec<ck_ops::loft::guides
         let sk = state.sketch(id).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
         let chain = open_chain(&sk.sketch).ok_or_else(|| bad("the guide sketch is not one open chain of curves"))?;
         let mut pts: Vec<Vec3> = vec![];
-        for s in segs_in(sk, &chain)? {
+        let all = segs_in(sk, &chain)?;
+        // one spline: its exact curve goes along with the polyline (a two-section loft builds its rails from it)
+        let exact = match all.as_slice() {
+            [one] => match &one.curve {
+                ck_geom::curve::Curve::BSpline(b) if !b.is_rational() => Some(b.segment(one.t0, one.t1)),
+                _ => None,
+            },
+            _ => None,
+        };
+        for s in all {
             let Some(g) = ck_ops::loft::stations::geom_of(&s.curve, s.t0, s.t1, s.rev) else { return Err(bad("unsupported guide curve")) };
             // a polyline fine enough that the fit points of a long spline lie on it to far less than the miss tolerance
             // (1e-4 of the longest profile piece): 32 samples of a 240 mm spline sag 0.07 mm at a bend, the chord now stays below 0.5 mm
@@ -233,7 +329,7 @@ fn guides_of(state: &RegenState, f: &Feature) -> Result<Vec<ck_ops::loft::guides
                 pts.push(g.at(k as f64 / n as f64));
             }
         }
-        out.push(ck_ops::loft::guides::GuideIn { pts });
+        out.push(ck_ops::loft::guides::GuideIn { pts, exact });
     }
     Ok(out)
 }
@@ -382,29 +478,75 @@ fn put_marker(state: &mut RegenState, id: &str, marker: Json) {
     state.result.markers.push(Json::Arr(vec![Json::Str(id.to_string()), marker]));
 }
 
+/// `twist`: degrees (0 or missing = no twist), or `"auto"`: the twisted (spiral) loft with the turn that pairs each corner of
+/// the first section with the nearest corner of the second (the smallest turn), for two straight-sided sections that are
+/// turned against each other. Anything else is `invalidValue {field: "twist"}`.
+fn twist_of(f: &Feature) -> Result<Option<f64>, FeatureError> {
+    match f.raw.get("twist") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) if s == "auto" => Ok(Some(0.0)),
+        Some(Json::Num(t)) if t.is_finite() => Ok((*t != 0.0).then(|| t.to_radians())),
+        Some(_) => Err(FeatureError::new(codes::INVALID_VALUE)
+            .with("field", Json::Str("twist".into()))
+            .with("detail", Json::Str("the twist is not a number of degrees or \"auto\"".into()))
+            .with("hint", Json::Str("give the twist in degrees (for example 90), or \"auto\" for the smallest turn that matches the corners".into()))),
+    }
+}
+
 /// `loft`.
 pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let FeatureKind::Loft { op, sketches, surface } = &f.kind else { unreachable!() };
-    let mut sks = vec![];
-    for r in sketches {
-        sks.push(state.sketch(r.as_str()).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?.clone());
+    let FeatureKind::Loft { op, surface, .. } = &f.kind else { unreachable!() };
+    let entries: Vec<Json> = f.raw.get("sketches").and_then(|v| v.as_arr()).map(|a| a.to_vec()).unwrap_or_default();
+    let mut secs = vec![];
+    let mut sketches: Vec<String> = vec![];
+    for e in &entries {
+        match e {
+            Json::Str(id) => {
+                secs.push(Section::Sketch(state.sketch(id).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?.clone()));
+                sketches.push(id.clone());
+            }
+            e if e.get_str("kind") == Some("face") => {
+                if *surface {
+                    return Err(bad_face(e.get_str("id").unwrap_or(""), "a surface loft takes sketch sections only".into(), "loft solid sections between faces, or sketch the outlines"));
+                }
+                let (id, profile) = face_section(br, e)?;
+                sketches.push(id.clone());
+                secs.push(Section::Face { id, profile });
+            }
+            _ => {}
+        }
     }
-    if sks.len() < 2 {
+    if secs.len() < 2 {
         return Err(FeatureError::new(ck_ops::loft::PROFILES));
     }
     let mut profiles = vec![];
     let mut loops = vec![];
-    for sk in &sks {
-        let (p, _segs) = profile_of(sk, *surface)?;
+    for sec in &secs {
+        let p = match sec {
+            Section::Sketch(sk) => profile_of(sk, *surface)?.0,
+            Section::Face { profile, .. } => profile.clone(),
+        };
         loops.push(loop_samples(&p));
         profiles.push(p);
+    }
+    let face_of = |i: usize| match &secs[i] {
+        Section::Face { id, .. } => Some(id.as_str()),
+        Section::Sketch(_) => None,
+    };
+    for i in 1..secs.len() {
+        if (face_of(i - 1).is_some() || face_of(i).is_some()) && !profiles[i - 1].segs.is_empty() && !profiles[i].segs.is_empty() {
+            check_face_pair((&profiles[i - 1], face_of(i - 1)), (&profiles[i], face_of(i)), matches!(op, Op::Add | Op::NewBody))?;
+        }
     }
     // inner loops (solid only): every section with a region carries the same ones, else the
     // loft of the outer loops alone would silently fill the holes (#1184)
     let mut holes: Vec<Vec<ProfileIn>> = vec![];
     if !*surface {
-        for sk in &sks {
-            holes.push(hole_profiles_of(sk)?);
+        for sec in &secs {
+            holes.push(match sec {
+                Section::Sketch(sk) => hole_profiles_of(sk)?,
+                Section::Face { .. } => vec![],
+            });
         }
         let k = holes.iter().map(Vec::len).max().unwrap_or(0);
         if k > 0 {
@@ -427,7 +569,7 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             }
         }
     }
-    if !*surface && *op == Op::Cut && br.body.is_none() {
+    if !*surface && matches!(op, Op::Cut | Op::Intersect) && br.body.is_none() {
         return Err(crate::messages::no_body());
     }
     let guides = guides_of(state, f)?;
@@ -453,7 +595,7 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     }
     let start_normal = conds[0].map(|c| c.weight).or_else(|| tension(f, "startNormal"));
     let end_normal = conds[1].map(|c| c.weight).or_else(|| tension(f, "endNormal"));
-    let opts = LoftOpts { surface: *surface, guides, start_normal, end_normal, start_angle: conds[0].map(|c| c.angle), end_angle: conds[1].map(|c| c.angle), connectors, apex_tangent: f.raw.get("apexTangent").and_then(|v| v.as_f64()).filter(|t| t.is_finite()), centre, rails: f.raw.get("railSmoothing").and_then(|v| v.as_str()).and_then(ck_ops::loft::RailSmoothing::parse).unwrap_or_default() };
+    let opts = LoftOpts { surface: *surface, guides, start_normal, end_normal, start_angle: conds[0].map(|c| c.angle), end_angle: conds[1].map(|c| c.angle), connectors, apex_tangent: f.raw.get("apexTangent").and_then(|v| v.as_f64()).filter(|t| t.is_finite()), centre, rails: f.raw.get("railSmoothing").and_then(|v| v.as_str()).and_then(ck_ops::loft::RailSmoothing::parse).unwrap_or_default(), developable: matches!(f.raw.get("developable"), Some(Json::Bool(true))), twist: twist_of(f)? };
     let out = loft(&f.id, &profiles, &opts).map_err(err)?;
     // never silent: a solid that leaves the sections' boxes (a smooth loft through uneven sections bulges past the widest
     // middle one) is reported, with how far and what to change
@@ -481,6 +623,11 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     // hollow: subtract the loft of the inner loops from the loft of the outlines
     let mut tool = out.body;
     let k = holes.iter().map(Vec::len).max().unwrap_or(0);
+    if k > 0 && (opts.developable || opts.twist.is_some()) {
+        return Err(FeatureError::new(ck_ops::loft::FAILED)
+            .with("detail", Json::Str(if opts.twist.is_some() { "a twisted loft takes sections without holes" } else { "a developable loft takes sections without holes" }.into()))
+            .with("hint", Json::Str(if opts.twist.is_some() { "remove the inner loops, or clear the twist" } else { "remove the inner loops, or turn the developable mode off" }.into())));
+    }
     if k > 0 {
         let hole_opts = LoftOpts {
             surface: false,
@@ -493,6 +640,8 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             apex_tangent: opts.apex_tangent,
             centre: opts.centre.clone(),
             rails: opts.rails,
+            developable: false,
+            twist: None,
         };
         for j in 0..k {
             let mut hp: Vec<ProfileIn> = vec![];

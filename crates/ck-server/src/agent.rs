@@ -173,6 +173,16 @@ pub fn sheet_bend_table(cx: &mut Cx) -> Result<Json, String> {
     cx.query("sheetBendTable")
 }
 
+/// `{type:"sheetSvg", flatPattern}`: the flat pattern as SVG, one group per layer (stateless).
+pub fn sheet_svg(cx: &mut Cx) -> Result<Json, String> {
+    cx.query("sheetSvg")
+}
+
+/// `{type:"sheetFold", flatPattern}`: the crease pattern in the FOLD format (stateless).
+pub fn sheet_fold(cx: &mut Cx) -> Result<Json, String> {
+    cx.query("sheetFold")
+}
+
 /// `{type:"subdMesh", cage, creases?, corners?, steps?}`: the limit surface of a SubD cage as a triangle mesh, no B-rep
 /// (stateless; features/subd.rs).
 pub fn subd_mesh(cx: &mut Cx) -> Result<Json, String> {

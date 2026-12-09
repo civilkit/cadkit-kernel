@@ -238,3 +238,68 @@ fn chamfer_distance() {
     assert!(v > 5.0 && v <= 10.0 + 1e-9, "{v}");
     assert!(c(v).is_empty(), "builds at {v}");
 }
+
+/// The top long edge of the box (as in `fillet_radius`), a feature `body` (its JSON fields) with size `d` in `{d}`.
+fn on_top_edge(fields: &str) -> Vec<regen::RegenError> {
+    run(&with_box(&format!(r#"{{"id":"F90",{fields},"edges":[{{"faces":["F2.C1","F2.S.e1"],"at":[20,0,10]}}]}}"#)))
+}
+
+#[test]
+fn chamfer_two_distances() {
+    // without distance2 the second leg follows the first: 30 on the 20 wide top and on the 10 high wall runs off both faces;
+    // the offer is a `distance` that moves both legs, and it builds
+    let c = |d: f64| on_top_edge(&format!(r#""type":"chamfer","chamferType":"distances","distance":{d}"#));
+    assert!(c(5.0).is_empty());
+    let (param, v, unit, _) = max_size(&c(30.0));
+    assert_eq!((param.as_str(), unit.as_str()), ("distance", "mm"));
+    assert!(v > 5.0 && v <= 10.0 + 1e-9, "{v}");
+    assert!(c(v).is_empty(), "builds at {v}");
+    // a given distance2 stays: with 30 on the wall no `distance` builds, and none is offered
+    let c = |d: f64| on_top_edge(&format!(r#""type":"chamfer","chamferType":"distances","distance":{d},"distance2":30"#));
+    no_max_size(&c(30.0));
+    // with 2 on the wall, 30 on the top runs off the top only and builds (with the warning)
+    assert!(on_top_edge(r#""type":"chamfer","chamferType":"distances","distance":30,"distance2":2"#).is_empty());
+}
+
+#[test]
+fn chamfer_angle_distance() {
+    let c = |d: f64| on_top_edge(&format!(r#""type":"chamfer","chamferType":"angle","distance":{d},"angle":30"#));
+    assert!(c(5.0).is_empty());
+    let (param, v, unit, _) = max_size(&c(40.0));
+    assert_eq!((param.as_str(), unit.as_str()), ("distance", "mm"));
+    assert!(v > 5.0 && v < 40.0, "{v}");
+    assert!(c(v).is_empty(), "builds at {v}");
+}
+
+#[test]
+fn fillet_two_distances() {
+    let c = |d: f64| on_top_edge(&format!(r#""type":"fillet","filletType":"distances","distance":{d},"distance2":3"#));
+    assert!(c(5.0).is_empty());
+    let (param, v, unit, _) = max_size(&c(30.0));
+    assert_eq!((param.as_str(), unit.as_str()), ("distance", "mm"));
+    assert!(v > 5.0 && v <= 20.0 + 1e-9, "{v}");
+    assert!(c(v).is_empty(), "builds at {v}");
+}
+
+#[test]
+fn fillet_curvature_radius() {
+    // the smooth (curvature) fillet names its own limit `max`; `maxSize` is a radius at or under it that builds
+    let c = |r: f64| on_top_edge(&format!(r#""type":"fillet","profile":"curvature","shape":0.5,"radius":{r}"#));
+    assert!(c(2.0).is_empty());
+    let e = c(30.0);
+    let (param, v, unit, _) = max_size(&e);
+    assert_eq!((param.as_str(), unit.as_str()), ("radius", "mm"));
+    assert!(v > 1.0 && v < 30.0, "{v}");
+    assert!(c(v).is_empty(), "builds at {v}");
+}
+
+#[test]
+fn vertex_chamfer_distance() {
+    // the corner (40, 20, 10) of the box: its edges are 40, 20 and 10 long; a distance of 15 is longer than the 10 mm edge
+    let c = |d: f64| run(&with_box(&format!(r#"{{"type":"chamfer","id":"F90","chamferType":"vertex","distance":{d},"at":[40,20,10]}}"#)));
+    assert!(c(3.0).is_empty());
+    let (param, v, unit, _) = max_size(&c(15.0));
+    assert_eq!((param.as_str(), unit.as_str()), ("distance", "mm"));
+    assert!(v > 3.0 && v < 10.0, "{v}");
+    assert!(c(v).is_empty(), "builds at {v}");
+}

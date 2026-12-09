@@ -121,6 +121,7 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
     let body = br.body.clone().ok_or_else(|| crate::messages::no_body())?;
     let hint = "convert a bent plate of constant thickness: planar panels and cylindrical bends";
     let mut rule = rule_of(br, f)?;
+    super::sheet_features::metal_only(&rule, "sheetConvert")?;
     let faces: Vec<FaceId> = body.face_ids().collect();
     let planes: Vec<Pf> = faces.iter().filter_map(|&x| planar(&body, x)).collect();
     // thickness: given, or the smallest gap between facing planar faces. With outward normals the two faces of a panel give

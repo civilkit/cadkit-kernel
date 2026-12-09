@@ -1,0 +1,12 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/box-every-round-deleted",
+  "description": "A box 20 x 16 x 12, every edge rounded to radius 2 in one fillet; all twenty rounds (twelve cylinders, eight corner balls) deleted together. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "sketch", "id": "F1", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "p0", "x": 0, "y": 0}, {"id": "p1", "x": 20, "y": 0}, {"id": "p2", "x": 20, "y": 16}, {"id": "p3", "x": 0, "y": 16}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F2", "op": "add", "sketch": "F1", "end": "blind", "depth": 12},
+    {"type": "fillet", "id": "F3", "radius": 2, "edges": [{"faces": ["F2.C0", "F2.S.e1"], "at": [10, 0, 0]}, {"faces": ["F2.C0", "F2.S.e2"], "at": [20, 8, 0]}, {"faces": ["F2.C0", "F2.S.e3"], "at": [10, 16, 0]}, {"faces": ["F2.C0", "F2.S.e4"], "at": [0, 8, 0]}, {"faces": ["F2.C1", "F2.S.e1"], "at": [10, 0, 12]}, {"faces": ["F2.C1", "F2.S.e2"], "at": [20, 8, 12]}, {"faces": ["F2.C1", "F2.S.e3"], "at": [10, 16, 12]}, {"faces": ["F2.C1", "F2.S.e4"], "at": [0, 8, 12]}, {"faces": ["F2.S.e1", "F2.S.e4"], "at": [0, 0, 6]}, {"faces": ["F2.S.e1", "F2.S.e2"], "at": [20, 0, 6]}, {"faces": ["F2.S.e3", "F2.S.e2"], "at": [20, 16, 6]}, {"faces": ["F2.S.e3", "F2.S.e4"], "at": [0, 16, 6]}]},
+    {"type": "deleteFace", "id": "F4", "faces": ["F3.B0", "F3.B1", "F3.B2", "F3.B3", "F3.B4", "F3.B5", "F3.B6", "F3.B7", "F3.B8", "F3.B9", "F3.B10", "F3.B11", "F3.V0", "F3.V1", "F3.V2", "F3.V3", "F3.V4", "F3.V5", "F3.V6", "F3.V7"], "mode": "heal"}
+  ]
+}

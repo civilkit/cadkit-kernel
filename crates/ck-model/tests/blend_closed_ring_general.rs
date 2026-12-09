@@ -197,8 +197,10 @@ fn cases() -> Vec<Case> {
     add("rounded-rect boss/box base: boss rim r4", rb.clone(), ("E2.C1", "E2.S"), 4.0, Expect::Ok(Analytic), "");
     // ellipse boss
     let eb = stack(&box_base, &ellipse("S2", FACE1, 50.0, 40.0, 25.0, 15.0), None);
-    add("ellipse boss/box base: junction r1", eb.clone(), ("E1.C1", "E2.S"), 1.0, Expect::Ok(Freeform), "");
-    add("ellipse boss/box base: boss rim r1", eb.clone(), ("E2.C1", "E2.S"), 1.0, Expect::Ok(Freeform), "");
+    // (the rim builder takes an ellipse on an extruded ellipse wall since lift3; the volumes are checked against the tube formula
+    // in `ellipse_boss_rings_by_the_tube_formula`)
+    add("ellipse boss/box base: junction r1", eb.clone(), ("E1.C1", "E2.S"), 1.0, Expect::Ok(SplineRim), "");
+    add("ellipse boss/box base: boss rim r1", eb.clone(), ("E2.C1", "E2.S"), 1.0, Expect::Ok(SplineRim), "");
     // boss on a boss (spline on spline on spline)
     let bb = stack(&sp_base, &spline("S2", FACE1, 0.0, 0.0, 1.0), Some(&spline("S3", FACE2, 0.0, 0.0, 0.8)));
     add("boss on a boss (spline): top boss rim r1", bb.clone(), ("E3.C1", "E3.S"), 1.0, Expect::Ok(SplineRim), "");
@@ -234,9 +236,10 @@ fn cases() -> Vec<Case> {
     add("spline boss/box base: junction r12 (boss 10 mm tall)", spb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Refused("blendTooLarge", SplineRim), "the spline builder refuses a size above the wall height, with the size that fits (a circle boss at r12 builds on the analytic path: the two builders differ here)");
     add("spline boss/box base: boss rim r12 (boss 10 mm tall)", spb.clone(), ("E2.C1", "E2.S"), 12.0, Expect::Refused("blendTooLarge", SplineRim), "the round would be taller than the 10 mm wall: refused with the size that fits");
     // path disagreement survey (a round the other builders take where the spline rim builder refuses, or the reverse): pinned so
-    // that a change on either side shows by name. The circle and ellipse bosses build at every size below, past the wall height too
-    add("ellipse boss/box base: junction r3", eb.clone(), ("E1.C1", "E2.S"), 3.0, Expect::Ok(Freeform), "");
-    add("ellipse boss/box base: junction r12 (boss 10 mm tall)", eb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Ok(Freeform), "");
+    // that a change on either side shows by name. The circle boss builds at every size below, past the wall height too; the ellipse
+    // boss, now on the rim builder, is refused past the wall height as the spline boss is
+    add("ellipse boss/box base: junction r3", eb.clone(), ("E1.C1", "E2.S"), 3.0, Expect::Ok(SplineRim), "");
+    add("ellipse boss/box base: junction r12 (boss 10 mm tall)", eb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Refused("blendTooLarge", SplineRim), "the rim builder refuses a round taller than the 10 mm wall, with the size that fits (it was built on the free-form path before lift3, unchecked)");
     add("circle boss/box base: boss rim r12 (boss 10 mm tall)", cb.clone(), ("E2.C1", "E2.S"), 12.0, Expect::Ok(Analytic), "");
     add("rounded-rect boss/box base: junction r12 (boss 10 mm tall)", rb.clone(), ("E1.C1", "E2.S"), 12.0, Expect::Ok(Analytic), "");
     add("rounded-rect boss/box base: boss rim r12 (boss 10 mm tall)", rb.clone(), ("E2.C1", "E2.S"), 12.0, Expect::Refused("blendOverflow", Analytic), "the round is taller than the wall and wider than the boss: the analytic builder refuses it");
@@ -323,4 +326,31 @@ fn sharp_corner_junction_refuses_fast() {
     assert_eq!(code, "blendUnsupported");
     assert!(text.contains("sharp corner in the outline"), "{text}");
     assert!(!text.contains("maxSize"), "no size is offered for a corner that no size fixes: {text}");
+}
+
+/// The ellipse boss (semi-axes 25 and 15) rounded on the rim builder, against the tube formula worked out by hand: a section of area
+/// `A = r^2 (1 - pi/4)` and first moment `m = r^3 (5/6 - pi/4)` about the wall swept along the ellipse (perimeter `L`, by the
+/// midpoint rule, which converges geometrically on the periodic integrand) changes the volume by `A L - 2 pi m` inside the outline
+/// (the boss's top rim, taken away) and by `A L + 2 pi m` outside it (the junction with the base top, added).
+#[test]
+fn ellipse_boss_rings_by_the_tube_formula() {
+    use std::f64::consts::PI;
+    let n = 200_000;
+    let l = (0..n).map(|k| {
+        let t = 2.0 * PI * (k as f64 + 0.5) / n as f64;
+        (625.0 * t.sin().powi(2) + 225.0 * t.cos().powi(2)).sqrt()
+    }).sum::<f64>() * 2.0 * PI / n as f64;
+    // L = 127.634994317, so: junction r1 +27.691889751, boss rim r1 -27.089518640, junction r3 +254.648347753
+    let tube = |r: f64, outside: bool| {
+        let (a, m) = (r * r * (1.0 - PI / 4.0), r.powi(3) * (5.0 / 6.0 - PI / 4.0));
+        if outside { a * l + 2.0 * PI * m } else { -(a * l - 2.0 * PI * m) }
+    };
+    let want = [("ellipse boss/box base: junction r1", tube(1.0, true)), ("ellipse boss/box base: boss rim r1", tube(1.0, false)), ("ellipse boss/box base: junction r3", tube(3.0, true))];
+    let all = cases();
+    for (name, w) in want {
+        let c = all.iter().find(|c| c.name == name).unwrap();
+        let o = outcome(c);
+        assert!(o.built && o.valid, "{name}: {o:?}");
+        assert!((o.dvol - w).abs() < 1e-6 * w.abs(), "{name}: volume change {} vs {w} by the tube formula (off {:.3e})", o.dvol, o.dvol - w);
+    }
 }

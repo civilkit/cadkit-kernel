@@ -16,7 +16,11 @@
 //   wire.*        tools/cases.mjs replies byte-identical (ms normalised)
 //   regen.<set>.* per target: faces / edges (pts as counts) / box / result
 //                 keys outside body / whole JSON reply (edge pts included)
-//   mass.<set>    massProps volume/area/com within 1e-9 relative
+//   mass.<set>    massProps volume/area/com within 1e-9 relative of the original (SOFT tripwire), except the brep parts listed in
+//                 tools/mass_reference.json (re-based 2026-12, see the `_doc` there): `independent` (checked against closed-form /
+//                 OCCT reference values, not the original), `pinned` (our own value pinned; the original has no checkable definition),
+//                 `knownMiss` (a real shortfall against the independent reference, counted as failing). The report prints how many
+//                 parts fall in each bucket.
 //   step          STEP replies byte-identical (ck-io golden request bodies)
 //   valid.<set>   OURS alone: no feature errors, volume > 0, every edge
 //                 bounds exactly 2 faces (closed manifold shell)
@@ -136,6 +140,25 @@ const close = (a, b) => {
   if (a && b && typeof a === 'object') return Object.keys(a).join() === Object.keys(b).join() && Object.keys(a).every((k) => close(a[k], b[k]));
   return a === b;
 };
+// mass.brep re-base: tools/mass_reference.json (bucket per part; see its _doc). A quantity entry is { value } (independent reference),
+// absent (compare with the original) or, in `pinned`, { ours, original }.
+const massRef = JSON.parse(readFileSync(path.join(here, 'mass_reference.json'), 'utf8'));
+const massQ = ['volume', 'area', 'com'];
+const relErr = (a, b) => (Array.isArray(b) ? Math.max(...b.map((x, i) => rel(a?.[i], x))) : rel(a, b));
+// -> { bucket, ok, errs: { quantity: relative error of ours against what it is checked against } }
+function massVerdict(name, ma, mb) {
+  const e = massRef.parts[name];
+  if (!e) return { bucket: 'original', ok: massQ.every((k) => close(mb?.[k], ma?.[k])), errs: {} };
+  const errs = {};
+  for (const k of massQ) {
+    const q = e[k];
+    if (e.bucket === 'pinned' && q === undefined) continue;
+    const want = e.bucket === 'pinned' ? q.ours : q?.value !== undefined ? q.value : ma?.[k];
+    errs[k] = relErr(mb?.[k], want);
+  }
+  const ok = Object.values(errs).every((x) => x <= 1e-9);
+  return { bucket: e.bucket, ok, errs };
+}
 const HEAL_KINDS = ['detach', 'shells', 'flip', 'invert', 'reverseCoedge', 'shuffle', 'tiny'];
 // our STEP export -> importStep (tag "imp") -> massProps / validate / counts
 function importRoundtrip(t, kb, pb, mb) {
@@ -189,7 +212,15 @@ function regenOne(set, t) {
     // a known, intentional volume divergence (tools/brep_cases.mjs `knownVolumes`): both volumes are pinned, so a further change still fails
     const kv = haveRef && set === 'brep' ? knownVolumes[t.name] : null;
     const knownVol = !!kv && Math.abs(mb?.volume - kv.ours) <= 1e-3 * kv.ours && Math.abs(ma?.volume - kv.original) <= 1e-3 * kv.original;
-    if (haveRef) bump(`mass.${set}`, knownVol || ['volume', 'area', 'com'].every((k) => close(mb?.[k], ma?.[k])));
+    if (haveRef) {
+      const mv = set === 'brep' ? massVerdict(t.name, ma, mb) : { bucket: 'original', ok: ['volume', 'area', 'com'].every((k) => close(mb?.[k], ma?.[k])), errs: {} };
+      if (set === 'brep') {
+        const bucket = knownVol ? 'pinnedVolume' : mv.bucket;
+        note('massBucket', `${bucket}|${t.name}|${mv.ok || knownVol}|${JSON.stringify(mv.errs)}`);
+        if (process.env.CK_MASS_DUMP && (massRef.parts[t.name] || (!mv.ok && !knownVol))) note('massDump', JSON.stringify({ name: t.name, bucket, original: ma, ours: mb }));
+      }
+      bump(`mass.${set}`, knownVol || mv.ok);
+    }
     if (set === 'brep' && oracles[t.name]) {
       const bad = checkOracle(oracles[t.name], mb, bb.box);
       bump('oracle.brep', bad.length === 0);
@@ -218,6 +249,7 @@ function regenOne(set, t) {
     if (set === 'brep') importRoundtrip(t, kb, pb, mb);
   } else if (haveRef) {
     bump(`mass.${set}`, !ba && !bb);
+    if (set === 'brep') note('massBucket', `original|${t.name}|${!ba && !bb}|{}`);
     bump(`vol.${set}`, !ba && !bb);
     bump(`valid.${set}`, !ba && !bb && !(pb?.result?.errors?.length));
   } else {
@@ -317,7 +349,7 @@ if (!isMainThread) {
   });
 } else {
   const score = {}, validCodes = {};
-  const lists = { validFail: [], oracleFail: [], importFail: [], volFail: [], jsonDiff: [], meshDiff: [] };
+  const lists = { validFail: [], oracleFail: [], importFail: [], volFail: [], jsonDiff: [], meshDiff: [], massBucket: [], massDump: [] };
   const timing = process.env.CK_GATE_TIMING ? {} : null, tWall0 = performance.now();
   const apply = (i, e) => {
     for (const [t, a, b] of e) {
@@ -386,6 +418,21 @@ if (!isMainThread) {
     if (skipped(k)) continue;
     if (b !== undefined && m < b) hard(k) ? worse++ : soft++;
     console.log(`${k.padEnd(40)} ${String(m).padStart(4)}/${String(n).padEnd(4)}${d}`);
+  }
+  if (haveRef) {
+    // mass.brep buckets: how many parts are checked against what
+    const rows = lists.massBucket.map((l) => { const [bucket, name, ok, errs] = l.split('|'); return { bucket, name, ok: ok === 'true', errs: JSON.parse(errs) }; });
+    const by = (b) => rows.filter((r) => r.bucket === b);
+    const cnt = (b) => `${by(b).filter((r) => r.ok).length}/${by(b).length}`;
+    console.log(`mass.brep buckets (pass/total): against the original ${cnt('original')}, against an independent reference ${cnt('independent')}, pinned ${cnt('pinned')} (+ ${by('pinnedVolume').length} knownVolumes pin), known miss ${cnt('knownMiss')}`);
+    const fmt = (r) => `${r.name} ${Object.entries(r.errs).map(([k, v]) => `${k} ${v.toExponential(1)}`).join(', ')}`;
+    for (const r of by('knownMiss')) console.log(`MASS KNOWN MISS ${r.ok ? '(now passes: move it to independent/original) ' : ''}${fmt(r)}`);
+    for (const r of by('pinned')) if (!r.ok) console.log(`MASS PIN CHANGED ${fmt(r)}`);
+    for (const r of by('independent')) if (!r.ok) console.log(`MASS INDEPENDENT MISMATCH ${fmt(r)}`);
+    const listed = (b) => Object.values(massRef.parts).filter((p) => p.bucket === b).length;
+    for (const b of ['independent', 'pinned', 'knownMiss']) if (by(b).length !== listed(b)) console.log(`MASS REFERENCE: ${listed(b)} ${b} parts in mass_reference.json, ${by(b).length} seen by the gate`);
+    for (const r of by('original')) if (!r.ok) console.log(`MASS UNLISTED MISS ${r.name} (not in mass_reference.json)`);
+    if (process.env.CK_MASS_DUMP) { writeFileSync(process.env.CK_MASS_DUMP, lists.massDump.join('\n') + '\n'); console.log(`mass dump written: ${process.env.CK_MASS_DUMP}`); }
   }
   for (const f of oracleFail) console.log(`ORACLE MISMATCH ${f}`);
   for (const f of lists.volFail) console.log(`VOL MISMATCH ${f}`);

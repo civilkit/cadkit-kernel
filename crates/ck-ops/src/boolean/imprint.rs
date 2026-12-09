@@ -919,6 +919,34 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
 /// is replaced. Either way the curve is refitted so it really ends on the
 /// shared rail. Unlike clustering endpoints in the vertex pool, this changes
 /// the curve geometry, so the fragment walk sees the edge on the face boundary.
+/// `cs::intersect` of a face's boundary edge with the other face's surface, memoised by the exact inputs. Every open marched
+/// curve of a face pair asks it for each edge near one of its ends, again for each curve of the pair and again in each
+/// attempt of a boolean's ladder; with a free-form surface (a line against a B-spline net) one query is a scan of the net.
+/// A pure function of its inputs; a search cut short by the budget (it then finds nothing) is not recorded.
+fn edge_surface_hits(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> cs::CsResult {
+    thread_local! {
+        static MEMO: std::cell::RefCell<std::collections::HashMap<Vec<u64>, cs::CsResult>> = std::cell::RefCell::new(Default::default());
+    }
+    let mut key = Vec::with_capacity(40);
+    c.push_key(&mut key);
+    s.push_key(&mut key);
+    key.extend([r.0.to_bits(), r.1.to_bits(), tol.to_bits()]);
+    if let Some(hit) = MEMO.with(|m| m.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let res = cs::intersect(c, r, s, tol);
+    if !ck_core::budget::expired() {
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= 4096 {
+                m.clear();
+            }
+            m.insert(key, res.clone());
+        });
+    }
+    res
+}
+
 fn extend_to_face_boundary(c: &mut ss::SsCurve, faces: &[(&Body, FaceId)], tol: f64, max_gap: f64) {
     let (pts, curve, closed) = match c {
         ss::SsCurve::Exact(_) => return,
@@ -958,7 +986,7 @@ fn extend_to_face_boundary(c: &mut ss::SsCurve, faces: &[(&Body, FaceId)], tol: 
                     continue;
                 }
                 super::bool_dbg!("extend: edge {:?} kind {:?} contains p0={} p1={}", e, ed.curve.kind(), eb.contains(p0), eb.contains(p1));
-                let res = cs::intersect(&ed.curve, (ed.t0, ed.t1), sg, tol);
+                let res = edge_surface_hits(&ed.curve, (ed.t0, ed.t1), sg, tol);
                 for h in res.hits {
                     let d0 = h.p.dist(p0);
                     let d1 = h.p.dist(p1);

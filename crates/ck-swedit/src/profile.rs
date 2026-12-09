@@ -8,7 +8,7 @@
 use crate::{dim_note, face_points, Cx, Fr, TOL};
 use ck_geom::curve::Curve;
 use ck_geom::Vec3;
-use ck_json::Obj;
+use ck_json::{Json, Obj};
 use ck_recog::emit::{n, Sk};
 use ck_recog::model::{comp, principal, Kind, Model, PlaneSpec};
 use ck_sldprt::meta::SwFeature;
@@ -1521,9 +1521,19 @@ fn close_free(
         let (ei, ej) = (ends[i].1, ends[j].1);
         let lc = [ends[i].0, ends[j].0].iter().filter(|&&g| matches!(groups[g].0, Trace::Line { .. })).map(|&g| length[g]).fold(0.0, f64::max).max(dist2(ei, ej));
         let mut found = None;
+        // a boss set into the corner of a pocket (its straight chord is not safe): its two hidden sides run on from the
+        // ends, each parallel to the other end's side (or along its own), to the corner where they meet, lying in the
+        // pocket's walls (just outside them the earlier material) with the boss's material inside them on the final body
+        let mut corner = None;
         for &s in steps {
             if s > 0.0 && dirs[i].is_none() && dirs[j].is_none() {
                 continue;
+            }
+            if s > 0.0 && !cut && corner.is_none() {
+                corner = dirs[i].zip(dirs[j]).and_then(|(di, dj)| hidden_corner(ei, ej, di, dj, &levels, &at, &in_prior, &in_final));
+                if corner.is_some() {
+                    break;
+                }
             }
             let ext = |e: P2, d: Option<P2>| d.map_or(e, |d| (e.0 + d.0 * s * lc, e.1 + d.1 * s * lc));
             let (pi, pj) = (ext(ei, dirs[i]), ext(ej, dirs[j]));
@@ -1556,6 +1566,21 @@ fn close_free(
                 break;
             }
         }
+        if let Some(c) = corner {
+            taken[i] = true;
+            taken[j] = true;
+            let (la, lb) = (dist2(ei, c), dist2(c, ej));
+            groups.push((Trace::Line { p: ei, d: ((c.0 - ei.0) / la, (c.1 - ei.1) / la) }, vec![]));
+            length.push(la);
+            let ga = groups.len() - 1;
+            groups.push((Trace::Line { p: c, d: ((ej.0 - c.0) / lb, (ej.1 - c.1) / lb) }, vec![]));
+            length.push(lb);
+            let gb = groups.len() - 1;
+            links.push((ends[i].0, ga, ei));
+            links.push((ga, gb, c));
+            links.push((gb, ends[j].0, ej));
+            continue;
+        }
         let Some((pi, pj)) = found else { continue };
         taken[i] = true;
         taken[j] = true;
@@ -1580,6 +1605,59 @@ fn close_free(
         taken[j] = true;
         links.push((ends[i].0, ends[j].0, lerp2(ends[i].1, ends[j].1, 0.5)));
     }
+}
+
+/// The corner `c` of [`close_free`]'s boss in a pocket corner: `ei + s u = ej + t v` with `s, t > 0` for `(u, v)` =
+/// `(dj, di)` (the parallelogram) or `(di, dj)` (both run on along their own sides), when the triangle `ei c ej` is
+/// in the final body and the two hidden sides `ei c`, `c ej` have the earlier material just outside them.
+#[allow(clippy::too_many_arguments)]
+fn hidden_corner(
+    ei: P2,
+    ej: P2,
+    di: P2,
+    dj: P2,
+    levels: &[f64],
+    at: &dyn Fn(P2, f64) -> Vec3,
+    in_prior: &dyn Fn(Vec3) -> ck_ops::contain::Loc,
+    in_final: &dyn Fn(Vec3) -> ck_ops::contain::Loc,
+) -> Option<P2> {
+    use ck_ops::contain::Loc;
+    let meet = |u: P2, v: P2| -> Option<P2> {
+        let den = u.0 * v.1 - u.1 * v.0;
+        if den.abs() < 1e-6 {
+            return None;
+        }
+        let w = (ej.0 - ei.0, ej.1 - ei.1);
+        let s = (w.0 * v.1 - w.1 * v.0) / den;
+        let t = (w.0 * u.1 - w.1 * u.0) / den;
+        (s > 1e-6 && t > 1e-6).then(|| (ei.0 + u.0 * s, ei.1 + u.1 * s))
+    };
+    let ok = |c: P2| -> bool {
+        let g = ((ei.0 + ej.0 + c.0) / 3.0, (ei.1 + ej.1 + c.1) / 3.0);
+        let size = dist2(ei, c).max(dist2(c, ej));
+        let off = (0.02 * size).min(0.1);
+        let inside = [(0.2, 0.2), (0.6, 0.2), (0.2, 0.6), (0.33, 0.33), (0.1, 0.45), (0.45, 0.1)]
+            .iter()
+            .map(|&(a, b)| (c.0 + a * (ei.0 - c.0) + b * (ej.0 - c.0), c.1 + a * (ei.1 - c.1) + b * (ej.1 - c.1)))
+            .all(|q| levels.iter().all(|&h| in_final(at(q, h)) != Loc::Out));
+        let walls = [(ei, c), (c, ej)].iter().all(|&(a, b)| {
+            (1..6).all(|k| {
+                let q = lerp2(a, b, k as f64 / 6.0);
+                let o = (q.0 - g.0, q.1 - g.1);
+                let d = (b.0 - a.0, b.1 - a.1);
+                let l = d.0.hypot(d.1);
+                // (outward: the side's normal pointing away from the triangle's centre)
+                let mut nrm = (-d.1 / l, d.0 / l);
+                if nrm.0 * o.0 + nrm.1 * o.1 < 0.0 {
+                    nrm = (-nrm.0, -nrm.1);
+                }
+                let out = (q.0 + nrm.0 * off, q.1 + nrm.1 * off);
+                levels.iter().all(|&h| in_prior(at(out, h)) == Loc::In)
+            })
+        });
+        inside && walls
+    };
+    [meet(dj, di), meet(di, dj)].into_iter().flatten().find(|&c| ok(c))
 }
 
 fn orient2(p: P2, q: P2) -> f64 {
@@ -2769,7 +2847,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
         o = o.put("flip", true);
     }
     if let Some(n) = target {
-        o = o.put("target", n.as_str());
+        o = o.put("target", n);
     }
     cx.tree.push(o.build());
     // sides the profile did not touch (a cap outline names only the sides at its rim) still belong to this extrude:
@@ -2885,7 +2963,7 @@ fn cut_outside(cx: &Cx, loops: &[Loop2], fr: &Fr, span: (f64, f64)) -> Option<Lo
 ///
 /// A boss is a body of its own when its faces are a whole body of the file's solid, or when a cap of it lies against an
 /// earlier feature's face (the same plane, facing the other way, a point of the cap on it) and stayed a face of the file.
-pub(crate) fn body_scope(cx: &Cx, f: &SwFeature, sides: &[FaceId], caps: &[FaceId], cut: bool) -> (bool, Option<String>) {
+pub(crate) fn body_scope(cx: &Cx, f: &SwFeature, sides: &[FaceId], caps: &[FaceId], cut: bool) -> (bool, Option<Json>) {
     let m = cx.m;
     let many = m.b.lump_ids().count() > 1;
     let mut lumps: Vec<_> = sides.iter().chain(caps.iter()).map(|&g| m.b.face_lump(g)).collect();
@@ -2912,7 +2990,20 @@ pub(crate) fn body_scope(cx: &Cx, f: &SwFeature, sides: &[FaceId], caps: &[FaceI
             // (the face of the earliest feature of the body: the least likely to be consumed by what comes between)
             let mut cand: Vec<(i64, FaceId)> = m.faces.iter().copied().filter(|&g| m.b.face_lump(g) == l).filter_map(|g| cx.tags.get(g.idx()).filter(|v| !v.is_empty() && v.iter().all(|t| t.0 != f.id)).map(|v| (v.iter().map(|t| t.0).max().unwrap_or(0), g))).collect();
             cand.sort_by_key(|c| c.0);
-            target = cand.iter().find_map(|&(_, g)| cx.lookup(g));
+            // the face by its name and a point inside it, as the file has it at this step: after a split the name may be
+            // that of a face the plane cut in pieces, and the point picks the piece (the body) it stands for
+            target = cand.iter().find_map(|&(_, g)| {
+                let name = cx.lookup(g)?;
+                let pts = crate::face_points(m, g);
+                let mean = pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / pts.len().max(1) as f64);
+                let inside = |q: Vec3| matches!(ck_ops::boolean::classify::point_in_face(m.b, g, q, 1e-6), ck_ops::boolean::classify::Where::In);
+                // (the mean of the boundary points, else a boundary midpoint pulled a little toward it)
+                let at = std::iter::once(mean).chain(pts.iter().map(|&p| p + (mean - p) * 0.01)).find(|&q| inside(q));
+                Some(match at {
+                    Some(q) => Obj::new().put("face", name.as_str()).put("at", Json::Arr(vec![Json::Num(q.x), Json::Num(q.y), Json::Num(q.z)])).build(),
+                    None => Json::Str(name),
+                })
+            });
         }
     }
     (separate, target)

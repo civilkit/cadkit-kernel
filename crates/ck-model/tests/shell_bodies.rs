@@ -65,7 +65,10 @@ fn truncated_cone_shelled_open_at_the_top_and_closed() {
 #[test]
 fn cylinder_with_a_box_on_top() {
     passes(fixture!("cyl_box"), 2861.024);
-    passes(fixture!("cyl_box_open_cyl_top"), 2648.429);
+    // open at the cylinder's top beside the box: the box's walls stay whole (1.5 thick all the way down to the cylinder's top
+    // plane) and the cavity runs up into the box: (pi 10^2 20 + 10^3) - (pi 8.5^2 18.5 + 7^2 8.5) = 2667.55. (An earlier
+    // value, 2648.43, had the cavity's overshoot past the opened plane cut a quarter wall into the box's walls: 51 x 0.375 mm3 too much.)
+    passes(fixture!("cyl_box_open_cyl_top"), 2667.554);
 }
 
 #[test]

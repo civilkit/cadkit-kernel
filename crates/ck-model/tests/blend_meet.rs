@@ -612,16 +612,23 @@ fn slab_all_edges_near_the_tie() {
 #[test]
 fn slab_all_edges_at_the_tie_is_refused() {
     let base = prism(50.0, 10.0, 50.0, 0.0);
-    refused("slab all 12 r=5", &base, &[fillet("F3", 5.0, &slab_all())], "F3");
     refused("slab all 12 chamfer 5", &base, &[chamfer("F3", 5.0, &slab_all())], "F3");
 }
 
+/// All 12 slab edges rounded at r = half the thickness: the flat core is built directly (half cylinders along the sides,
+/// sphere lunes at the corners, blend::polytope `build_flat_rounded`).
 #[test]
-#[ignore = "all 12 slab edges at r = d = half the thickness are refused today (the thickness edges vanish at the corners); the oracle for a future build"]
+fn slab_all_edges_at_the_tie_rounded() {
+    let base = prism(50.0, 10.0, 50.0, 0.0);
+    let o = built("slab all 12 r=5", &base, &[fillet("F3", 5.0, &slab_all())], v_all_rounded(50.0, 50.0, 10.0, 5.0));
+    assert!(o.issues.is_empty());
+}
+
+#[test]
+#[ignore = "all 12 slab edges chamfered at d = half the thickness are refused today (the thickness edges vanish at the corners); the oracle for a future build"]
 fn slab_all_edges_at_the_tie_built() {
     let base = prism(50.0, 10.0, 50.0, 0.0);
     for (tag, feat, want) in [
-        ("slab all 12 r=5", fillet("F3", 5.0, &slab_all()), v_all_rounded(50.0, 50.0, 10.0, 5.0)),
         ("slab all 12 chamfer 5", chamfer("F3", 5.0, &slab_all()), v_all_chamfered_mitre(25.0, 25.0, 5.0, 5.0)),
     ] {
         let o = built(tag, &base, &[feat], want);

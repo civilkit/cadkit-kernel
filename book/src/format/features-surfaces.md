@@ -899,7 +899,7 @@ The reply lists each 3D sketch in `sketches3` as `[id, {sketch}]`, normalised li
 Run result: no errors; no solid body. `sketches3` holds the solved sketch: `b` moved from (10, 1, 1) to (12, 0, 0).
 
 
-As a sweep path, a sketch may hold exactly one open `spline` (plus points and lines that give its end tangents through `tangent` constraints). The profile is carried along by a rotation-minimising frame. The profile must be normal to the spline's start direction, which a tangent line can fix:
+As a sweep path, a 3D sketch holds an open chain of `line` and `arc` entities joined end to end, tangent at every joint that involves an arc (see [sweep](features-solids.md#sweep): a tube bent in space), or exactly one open `spline` (plus points and lines that give its end tangents through `tangent` constraints). The profile is carried along by a rotation-minimising frame. The profile must be normal to the spline's start direction, which a tangent line can fix:
 
 ```json
 {

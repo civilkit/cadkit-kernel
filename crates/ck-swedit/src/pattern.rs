@@ -74,6 +74,9 @@ struct Found {
 fn run(cx: &mut Cx, f: &SwFeature, fp: &[FaceId], env: &Env, kind: Pat) -> Result<String, String> {
     let first = run_faces(cx, f, fp, env, kind);
     let Err(why) = first else { return first };
+    if let Some(done) = with_rounds(cx, f, fp, env, kind) {
+        return Ok(done);
+    }
     // The copies may carry holes whose seed is a hole feature that comes later in the tree (the file's order is not
     // the order of the solid): pattern what the earlier features explain, then cut the copies' holes as a hole feature.
     let holes = ck_recog::holes::find_holes_in(cx.m, &mut HashSet::new(), Some(&fp.iter().copied().collect()));
@@ -90,6 +93,59 @@ fn run(cx: &mut Cx, f: &SwFeature, fp: &[FaceId], env: &Env, kind: Pat) -> Resul
         Err(e) => {
             cx.tree.feats.truncate(mark);
             Err(format!("{why}; the copies' holes: {e}"))
+        }
+    }
+}
+
+/// The copies may carry the rounds of a seed fillet (the kernel patterns features that make a tool body, not rounds):
+/// pattern what the earlier extrudes explain, then round the copies' edges as a fillet of the same radius. Only
+/// cylinders of a radius an earlier fillet made, each a strip with two tangent supports of its own, are taken so.
+fn with_rounds(cx: &mut Cx, f: &SwFeature, fp: &[FaceId], env: &Env, kind: Pat) -> Option<String> {
+    let mut radii: Vec<f64> = vec![];
+    for g in env.features {
+        if g.id == f.id {
+            break;
+        }
+        if g.kind != "Fillet" {
+            continue;
+        }
+        for &h in env.groups.get(&g.id).map(|v| v.as_slice()).unwrap_or(&[]) {
+            if let Kind::Cyl { r, .. } = cx.m.kind(h) {
+                radii.push(*r);
+            }
+        }
+    }
+    if radii.is_empty() {
+        return None;
+    }
+    let rounds: Vec<FaceId> = fp
+        .iter()
+        .copied()
+        .filter(|&g| match cx.m.kind(g) {
+            Kind::Cyl { r, .. } => {
+                let r = *r;
+                radii.iter().any(|&q| (q - r).abs() < 1e-6 * (1.0 + r)) && crate::blend::lone_round(cx, g, r)
+            }
+            _ => false,
+        })
+        .collect();
+    let rest: Vec<FaceId> = fp.iter().copied().filter(|g| !rounds.contains(g)).collect();
+    if rounds.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let mark = cx.tree.feats.len();
+    let note = match run_faces(cx, f, &rest, env, kind) {
+        Ok(n) => n,
+        Err(_) => {
+            cx.tree.feats.truncate(mark);
+            return None;
+        }
+    };
+    match crate::blend::blend(cx, f, &rounds, false) {
+        Ok(b) => Some(format!("{note}; the copies' rounds as a fillet ({b})")),
+        Err(_) => {
+            cx.tree.feats.truncate(mark);
+            None
         }
     }
 }

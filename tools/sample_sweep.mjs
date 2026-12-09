@@ -5,6 +5,10 @@
 //   node tools/sample_sweep.mjs --wasm <wasm> --dir <samples dir> --out run.json [--only name,name]
 //   node tools/sample_sweep.mjs --compare before.json after.json [--slower 3] [--min-slower 5] [--vol 1e-6]
 //                                [--max-load 8] [--accepted tools/ci/sweep_volume_accepted.json]
+//   node tools/sample_sweep.mjs --update-baseline run.json baseline.json
+//     Replace the baseline with an accepted run: lists every sample whose volume, validity or errors differ from the old
+//     baseline, keeps the old file next to it as baseline.json.prev, then writes the run as the new baseline. Refuses a run
+//     with a sample that has errors or is invalid unless the old baseline had the same problem.
 //
 // Times are CPU seconds of the process. Compare exit code 1 when a sample that is in both files
 //  - errors (and did not before), or turns invalid,
@@ -24,6 +28,27 @@ const args = process.argv.slice(2);
 const opt = (f, d = null) => { const i = args.indexOf(f); return i < 0 ? d : args[i + 1]; };
 const here = path.dirname(fileURLToPath(import.meta.url));
 const near = (x, y, tol = 1e-6) => Math.abs(x - y) <= tol * Math.max(Math.abs(y), 1e-12);
+
+if (args.includes('--update-baseline')) {
+  const [fr, fbase] = args.slice(args.indexOf('--update-baseline') + 1, args.indexOf('--update-baseline') + 3);
+  if (!fr || !fbase) { console.error('usage: --update-baseline run.json baseline.json'); process.exit(2); }
+  const R = JSON.parse(readFileSync(fr, 'utf8'));
+  const old = existsSync(fbase) ? JSON.parse(readFileSync(fbase, 'utf8')) : {};
+  let bad = 0, changed = 0;
+  for (const name of Object.keys(R).filter((k) => !k.startsWith('_'))) {
+    const r = R[name], o = old[name];
+    if (!o) { console.log(`${name}: new`); continue; }
+    const dv = Math.abs(r.volume - o.volume) / Math.max(Math.abs(o.volume), 1e-12);
+    if (!(dv <= 1e-12)) { changed++; console.log(`${name}: volume ${o.volume} -> ${r.volume} (${dv.toExponential(2)})`); }
+    if (r.valid !== o.valid) console.log(`${name}: valid ${o.valid} -> ${r.valid}`);
+    if ((r.errors.length && JSON.stringify(r.errors) !== JSON.stringify(o.errors)) || (r.valid === false && o.valid !== false)) { bad++; console.log(`${name}: NOT ACCEPTABLE as a baseline (new errors or invalid)`); }
+  }
+  if (bad) { console.error(`refused: ${bad} samples got worse; the baseline is unchanged`); process.exit(1); }
+  if (existsSync(fbase)) writeFileSync(fbase + '.prev', readFileSync(fbase));
+  writeFileSync(fbase, readFileSync(fr));
+  console.log(`baseline ${fbase} replaced by ${fr}: ${changed} volume changes${existsSync(fbase + '.prev') ? ` (old kept as ${fbase}.prev)` : ''}`);
+  process.exit(0);
+}
 
 if (args.includes('--compare')) {
   const [fa, fb] = args.slice(args.indexOf('--compare') + 1, args.indexOf('--compare') + 3);

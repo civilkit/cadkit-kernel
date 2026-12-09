@@ -41,7 +41,7 @@ pub fn curve_is_circle_like(c: &ck_geom::curve::Curve, t0: f64, t1: f64) -> bool
 }
 pub use super::cross::{take_rounds_cross, RoundsCross};
 pub use super::model::{BlendOpts, ChamferLeg, FilletProfile, SetbackReport, Spec};
-pub use super::corner_g1::CornerStyleGuard;
+pub use super::corner_g1::{smooth_corner_patches, CornerStyleGuard};
 pub use super::rounds::blend_edges;
 
 /// Sets [`BLEND_OPTS`] (partial-edge start/end offsets and explicit corner setback) for its lifetime.
@@ -89,6 +89,12 @@ pub fn chamfer_with_opts(b: &Body, edges: &[(String, String, Vec3)], d: f64, opt
 /// IN-PLACE arena layout ([`in_place_layout`]), so wire `#n` keep the
 /// input's numbers.
 pub fn fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, feature: &str, tol: f64) -> Result<Body, BlendError> {
+    // every edge of a convex polytope rounded where no three-ball corner rule covers it (an octahedron, a pyramid's apex)
+    if super::rounds::blend_opts() == BlendOpts::default() && EDGE_RADII.with(|c| c.borrow().is_none()) {
+        if let Some(res) = super::polytope::round_all_edges(b, edges, r, feature, tol) {
+            return res;
+        }
+    }
     blend_edges(b, edges, Spec::Fillet(r, FilletProfile::Circular), feature, tol)
 }
 

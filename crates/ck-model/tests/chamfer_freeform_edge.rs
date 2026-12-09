@@ -86,8 +86,20 @@ fn equal_distance_chamfer_on_one_spline_cap_edge_builds() {
     assert!((removed - want).abs() < 1e-5 * want, "removed {removed}, analytic {want}");
 }
 
+/// Two distances on the same edge: the spline rim builder (which since the partial-rim work takes a round or chamfer on part of
+/// a sharp-cornered rim) builds it in place. The wall stands square to the cap and the Bezier has no net turning, so the removed
+/// volume is `d1 d2 L / 2` whichever face takes which distance (the turning term vanishes as for the equal chamfer).
 #[test]
-fn two_distance_chamfer_on_the_spline_cap_edge_is_still_refused() {
-    let (_, r) = chamfer(r#""chamferType":"distances","distance":2.5,"distance2":1.5"#);
-    assert!(r.is_err(), "a two-distance chamfer was not expected to build here");
+fn two_distance_chamfer_on_the_spline_cap_edge_builds() {
+    let (d1, d2) = (2.5, 1.5);
+    let (b0, r) = chamfer(&format!(r#""chamferType":"distances","distance":{d1},"distance2":{d2}"#));
+    let b1 = r.unwrap_or_else(|e| panic!("the chamfer was refused: {e:?}"));
+    let issues = ck_check::validate(&b1, ck_model::features::TOL);
+    assert!(issues.is_empty(), "invalid result: {:?}", issues.iter().map(|i| format!("{} {}", i.code, i.detail)).collect::<Vec<_>>());
+    assert_eq!(b1.num_faces(), 7, "one chamfer face added");
+    let v = |b: &Body| ck_topo::mass::mass_props(b).volume;
+    let removed = v(&b0) - v(&b1);
+    let want = d1 * d2 * bezier_len() / 2.0;
+    eprintln!("removed {removed:.6}, analytic {want:.6}, diff {:.3e}", removed - want);
+    assert!((removed - want).abs() < 1e-5 * want, "removed {removed}, analytic {want}");
 }

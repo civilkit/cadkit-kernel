@@ -1,0 +1,14 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/open-slot-deleted",
+  "description": "A block 20 x 10 x 10, a slot (two lines and a half circle of radius 2 about (10, 5), sketched below the block) cut through it; the slot's three faces deleted. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "sketch", "id": "F1", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "p0", "x": 0, "y": 0}, {"id": "p1", "x": 20, "y": 0}, {"id": "p2", "x": 20, "y": 10}, {"id": "p3", "x": 0, "y": 10}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F2", "op": "add", "sketch": "F1", "end": "blind", "depth": 10},
+    {"type": "plane", "id": "F3", "mode": "frame", "origin": [0, 0, -1], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F4", "plane": {"kind": "feature", "id": "F3"}, "points": [{"id": "a", "x": 8, "y": -1}, {"id": "b", "x": 12, "y": -1}, {"id": "c", "x": 12, "y": 5}, {"id": "o", "x": 10, "y": 5}, {"id": "d", "x": 8, "y": 5}], "entities": [{"type": "line", "id": "e1", "p1": "a", "p2": "b"}, {"type": "line", "id": "e2", "p1": "b", "p2": "c"}, {"type": "arc", "id": "e3", "c": "o", "p1": "c", "p2": "d"}, {"type": "line", "id": "e4", "p1": "d", "p2": "a"}], "constraints": []},
+    {"type": "extrude", "id": "F5", "op": "cut", "sketch": "F4", "end": "blind", "depth": 12, "flip": true},
+    {"type": "deleteFace", "id": "F6", "faces": ["F5.S.e2", "F5.S.e3", "F5.S.e4"], "mode": "heal"}
+  ]
+}

@@ -2,7 +2,15 @@
 // The legend maps chip numbers to persistent face names (the mapping the
 // viewer and agents share); chips are drawn on the image, names live in data.
 import type { MeshData } from './mesh.js';
-import { PALETTE, renderTriangles, type FitBox, type RGB, type ViewName } from './raster.js';
+import {
+  ISO_ELEVATION_DEG as ISO_ELEVATION_DEG_LOCAL, PALETTE, cameraAt, renderTriangles, turntableFit,
+  type CameraAngles, type FitBox, type RGB, type ViewFit, type ViewName,
+} from './raster.js';
+
+export {
+  cameraAt, cameraFor, ISO_ELEVATION_DEG, turntableFit,
+  type CameraAngles, type FitBox, type ViewFit, type ViewName,
+} from './raster.js';
 import { encodePng } from './png.js';
 
 // 3x5 digit glyphs.
@@ -42,11 +50,14 @@ function drawNumber(rgb: Uint8Array, w: number, h: number, n: number, x: number,
 export interface RenderOpts {
   width?: number;
   height?: number;
-  view?: ViewName;
+  /** a named view, or camera angles (see cameraAt); default 'iso' */
+  view?: ViewName | CameraAngles;
   /** persistent face ids to highlight (unknown ids are ignored) */
   highlights?: string[];
   /** frame this world box instead of the whole mesh (a close-up) */
   fitBox?: FitBox;
+  /** fixed framing (centre + span); overrides fitBox and the mesh fit */
+  viewFit?: ViewFit;
 }
 
 export interface LegendEntry {
@@ -74,7 +85,7 @@ export function renderMesh(mesh: MeshData, opts: RenderOpts = {}): RenderResult 
     colors.set(fi, color);
     legend.push({ n: legend.length + 1, face: id, color });
   }
-  const frame = renderTriangles(mesh, opts.view ?? 'iso', w, h, colors, opts.fitBox);
+  const frame = renderTriangles(mesh, opts.view ?? 'iso', w, h, colors, opts.fitBox, opts.viewFit);
 
   // Legend strip along the bottom: chip + number per highlight.
   if (legend.length) {
@@ -100,4 +111,69 @@ export function renderMesh(mesh: MeshData, opts: RenderOpts = {}): RenderResult 
     });
   }
   return { png: encodePng(w, h, frame.rgb), width: w, height: h, legend };
+}
+
+export interface TurntableOpts extends Omit<RenderOpts, 'view' | 'viewFit'> {
+  /** number of frames in one full turn; an integer >= 1 */
+  frames: number;
+  /** camera elevation for every frame, -90..90 (default: the iso elevation) */
+  elevationDeg?: number;
+  /** azimuth of frame 0 (default 45, the iso azimuth) */
+  startAzimuthDeg?: number;
+  /** 'ccw' (default): the camera azimuth increases, i.e. the camera orbits
+   *  counter-clockwise seen from above and the model appears to turn
+   *  clockwise. 'cw' the reverse. */
+  direction?: 'ccw' | 'cw';
+}
+
+export interface TurntableFrame extends RenderResult {
+  /** frame index, 0..frames-1 */
+  index: number;
+  /** camera azimuth of this frame, normalised to [0, 360) */
+  azimuthDeg: number;
+  elevationDeg: number;
+  /** the framing shared by every frame of the sequence */
+  fit: ViewFit;
+}
+
+/** Azimuths of a turntable: frame k is start +- 360*k/frames, so the loop
+ *  has no duplicate end frame (frame `frames` would repeat frame 0). */
+export function turntableAzimuths(opts: Pick<TurntableOpts, 'frames' | 'startAzimuthDeg' | 'direction'>): number[] {
+  const { frames } = opts;
+  if (typeof frames !== 'number' || !Number.isInteger(frames) || frames < 1) {
+    throw new RangeError(`turntable: frames must be an integer >= 1, got ${String(frames)}`);
+  }
+  const start = opts.startAzimuthDeg ?? 45;
+  if (typeof start !== 'number' || !Number.isFinite(start)) {
+    throw new RangeError(`turntable: startAzimuthDeg must be a finite number, got ${String(start)}`);
+  }
+  const dir = opts.direction ?? 'ccw';
+  if (dir !== 'ccw' && dir !== 'cw') {
+    throw new RangeError(`turntable: direction must be 'ccw' or 'cw', got ${String(dir)}`);
+  }
+  const sign = dir === 'ccw' ? 1 : -1;
+  const out: number[] = [];
+  for (let k = 0; k < frames; k++) {
+    const a = (start + (sign * 360 * k) / frames) % 360;
+    out.push(a < 0 ? a + 360 : a);
+  }
+  return out;
+}
+
+/** Render a 360-degree spin about +Z. The framing is computed once
+ *  (turntableFit) so scale and centre are identical in every frame. All
+ *  input is validated before any frame is drawn. */
+export function renderTurntable(mesh: MeshData, opts: TurntableOpts): TurntableFrame[] {
+  const elevationDeg = opts.elevationDeg ?? ISO_ELEVATION_DEG_LOCAL;
+  cameraAt({ azimuthDeg: 0, elevationDeg }); // validates elevation
+  const azimuths = turntableAzimuths(opts);
+  const fit = turntableFit(mesh, elevationDeg, opts.fitBox);
+  const { frames: _f, elevationDeg: _e, startAzimuthDeg: _s, direction: _d, ...base } = opts;
+  return azimuths.map((azimuthDeg, index) => ({
+    ...renderMesh(mesh, { ...base, view: { azimuthDeg, elevationDeg }, viewFit: fit }),
+    index,
+    azimuthDeg,
+    elevationDeg,
+    fit,
+  }));
 }

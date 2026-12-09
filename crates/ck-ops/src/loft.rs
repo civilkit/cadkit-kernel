@@ -28,8 +28,10 @@
 //! `loftFailed`, and with a centre line `loftCentreLineReach` / `Tight` / `Apex` / `Guides`.
 
 pub mod centre;
+pub mod developable;
 pub mod guides;
 pub mod smooth;
+pub mod spiral;
 pub mod stations;
 
 use ck_geom::curve::Curve;
@@ -86,6 +88,11 @@ pub struct LoftOpts {
     pub centre: Option<centre::Spine>,
     /// How the rails run between three or more sections, see [`RailSmoothing`].
     pub rails: RailSmoothing,
+    /// The developable loft between two convex sections on parallel planes (the hull of the two): see [`developable`].
+    pub developable: bool,
+    /// Radians: two polygon sections one above the other joined on spiral rails that turn the second by this angle about the
+    /// axis through their centres: see [`spiral`].
+    pub twist: Option<f64>,
 }
 
 /// The rails of a loft through three or more sections (`railSmoothing` on the feature).
@@ -297,8 +304,9 @@ fn chains_of(profiles: &[ProfileIn], opts: &LoftOpts) -> Result<Vec<Chain>, Loft
         if opts.surface {
             return Err(fail("a point section needs a solid loft"));
         }
-        if !opts.guides.is_empty() {
-            return Err(fail("guide curves are not supported with a point section"));
+        // exact guide curves can close at the apex (a two-section loft only): see `guides::guided_stations`
+        if !opts.guides.is_empty() && !(k == 2 && opts.guides.iter().all(|g| g.exact.as_ref().is_some_and(|c| !c.is_rational()))) {
+            return Err(fail("guide curves are not supported with a point section unless they are single splines in a two-section loft"));
         }
     }
     let mut chains: Vec<Option<Chain>> = vec![];
@@ -453,6 +461,10 @@ pub fn loft(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts) -> Result<Lo
 /// hull lofts that match the reference exactly) overshoot by up to 9 % on this measure, so natural stays the default; the
 /// bottle that prompted this overshoots by 10 to 12 %.
 pub const OVERSHOOT_REL: f64 = 0.06;
+
+/// The largest relative difference between a twisted loft's measured volume and the integral of its section area
+/// ([`spiral::Spiral::volume`]) for which the body is returned.
+pub const SPIRAL_VOLUME_REL: f64 = 1e-6;
 
 /// The local rails stand in only for plain lofts: natural rails with end tangents, a point (apex) end, guides and a
 /// centre line keep their own constructions.
@@ -629,7 +641,26 @@ fn loft_once(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts, strat: Stra
             return Err(LoftError::new(PROFILE_NOT_PLANAR));
         }
     }
-    let (mut st, grails) = if opts.guides.is_empty() {
+    if opts.twist.is_some() && (opts.developable || profiles.len() != 2 || !opts.guides.is_empty() || opts.centre.is_some() || opts.surface || opts.start_normal.is_some() || opts.end_normal.is_some()) {
+        return Err(LoftError::failed(
+            "a twisted loft joins exactly two sections and takes no guides, centre line, end tension or developable mode",
+            "remove the guides, centre line and end conditions, or clear the twist",
+        ));
+    }
+    if opts.developable && (profiles.len() != 2 || !opts.guides.is_empty() || opts.centre.is_some() || opts.surface || opts.start_normal.is_some() || opts.end_normal.is_some()) {
+        return Err(LoftError::failed(
+            "a developable loft joins exactly two sections and takes no guides, centre line or end tension",
+            "remove the guides, centre line and end conditions, or turn the developable mode off",
+        ));
+    }
+    let mut spiral_volume = None;
+    let (mut st, grails) = if let Some(tw) = opts.twist {
+        let sp = spiral::stations(chains, tw)?;
+        spiral_volume = Some(sp.volume);
+        (sp.st, sp.rails)
+    } else if opts.developable {
+        (developable::stations(chains)?, vec![])
+    } else if opts.guides.is_empty() {
         (stations::match_chains_strategy(chains, &opts.connectors, strat), vec![])
     } else {
         let g = guides::guided_stations(chains, &opts.guides)?;
@@ -735,6 +766,16 @@ fn loft_once(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts, strat: Stra
     // through them take no end derivative of their own
     let build_ends = if centre_radial.is_some() { Ends { d0: None, d1: None, ..ends } } else { ends };
     let body = build(feature, &st, profiles, opts.surface, &grails, build_ends)?;
+    // a twisted loft returns a body only when its measured volume is the integral of its section area
+    if let Some(want) = spiral_volume {
+        let got = ck_topo::mass::mass_props(&body).volume;
+        if !((got - want).abs() <= SPIRAL_VOLUME_REL * want) {
+            return Err(LoftError::failed(
+                &format!("the twisted solid came out with the volume {got:.3} mm3 where its sections give {want:.3} mm3, so it is not built"),
+                "reduce the twist, or loft in two steps with a middle section",
+            ));
+        }
+    }
     Ok(LoftOut { body, starts, ends, end_centroids: [cen[0], cen[k - 1]], centre_radial, overshoot: 0.0, overshoot_tol: f64::INFINITY, local_rails: false })
 }
 
@@ -1084,13 +1125,41 @@ fn blend_surface(cs: &[BSplineCurve], ts: &[f64], ends: Ends) -> Result<Surface,
 /// interpolated by a bicubic B-spline (the same representation as
 /// [`blend_surface`]); `lf` / `rf` give the left / right rail at the loft
 /// parameter `v`.
-fn gordon_side(st: &Stations, j: usize, lf: &dyn Fn(f64) -> Vec3, rf: &dyn Fn(f64) -> Vec3, ends: Ends) -> Result<Side, LoftError> {
+/// The two rails of a side as exact B-splines over the loft parameter, when the side is ruled between them exactly: two
+/// sections, a straight piece in each, both rails guide curves (or a straight rail beside a guide curve), non-rational.
+fn exact_rails(st: &Stations, j: usize, jn: usize, total: f64, rails: &[(Curve, f64, f64)], guided: &dyn Fn(usize) -> bool) -> Option<(BSplineCurve, BSplineCurve)> {
+    if st.chains.len() != 2 || st.is_dense(0) || st.is_dense(1) || !(0..2).all(|q| st.chains[q].pieces.get(j).is_some_and(|p| p.g.is_line())) {
+        return None;
+    }
+    let one = |i: usize| -> Option<BSplineCurve> {
+        let (c, t0, t1) = rails.get(i)?;
+        match c {
+            Curve::BSpline(b) if guided(i) && !b.is_rational() => Some(b.clone()),
+            Curve::Line { .. } => BSplineCurve::new(1, vec![0.0, 0.0, total, total], vec![c.eval(*t0), c.eval(*t1)]).ok(),
+            _ => None,
+        }
+    };
+    Some((one(j)?, one(jn)?))
+}
+
+fn gordon_side(st: &Stations, j: usize, lf: &dyn Fn(f64) -> Vec3, rf: &dyn Fn(f64) -> Vec3, ends: Ends, exact: Option<(BSplineCurve, BSplineCurve)>) -> Result<Side, LoftError> {
     let k = st.chains.len();
     let pieces: Vec<&Geom3> = st.chains.iter().filter_map(|c| c.pieces.get(j).map(|p| &p.g)).collect();
     if k < 2 || pieces.len() != k || st.ts.len() != k {
         return Err(LoftError::failed("a section has no piece to match", "redraw the sections with the same number of points"));
     }
     let cs = compat(pieces.iter().map(|g| g.to_nurbs()).collect())?;
+    if let Some((l, r)) = exact {
+        // straight station pieces whose ends lie on the rails: the Gordon sum is the ruled surface between the rails
+        let rs = compat(vec![l, r])?;
+        let nv = rs[0].ctrl.len();
+        let mut ctrl = Vec::with_capacity(2 * nv);
+        for c in &rs {
+            ctrl.extend(c.ctrl.iter().copied());
+        }
+        let surf = BSplineSurface::new(1, rs[0].degree, vec![0.0, 0.0, 1.0, 1.0], rs[0].knots.clone(), 2, nv, ctrl, None).map_err(|_| failed_at("gordon_side", 7))?;
+        return Ok(Side { surface: Surface::BSpline(Box::new(surf)), cs, plane: None });
+    }
     let ts = &st.ts;
     let spans = ck_geom::nurbs::basis::distinct_knots(&cs[0].knots).len().saturating_sub(1).max(1);
     let n = 24 * spans + 1;
@@ -1395,7 +1464,8 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
         .map(|j| {
             let jn = if closed { (j + 1) % n } else { j + 1 };
             if guided_rail(j) || guided_rail(jn) {
-                gordon_side(st, j, &|v| rail_at(j, v), &|v| rail_at(jn, v), ends)
+                let exact = exact_rails(st, j, jn, total, &rail_curves, &guided_rail);
+                gordon_side(st, j, &|v| rail_at(j, v), &|v| rail_at(jn, v), ends, exact)
             } else {
                 side(st, j, ends)
             }
@@ -1421,12 +1491,32 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
         let f1 = (!pt1).then(|| b.add_face(shell, Surface::Plane { frame: fr1 }, true, FaceName::cap(feature, 1, None)));
         Some((f0, f1, fr0, fr1))
     };
+    // a piece collapsed to a point (a corner of a developable loft) has no edge: its two end vertices are one
+    let degenerate = |s: usize, j: usize| -> bool {
+        let g = &st.chains[s].pieces[j].g;
+        let p = g.start();
+        g.end().dist(p) <= 1e-12 * (1.0 + p.len()) && g.at(0.5).dist(p) <= 1e-12 * (1.0 + p.len()) && g.at(0.25).dist(p) <= 1e-12 * (1.0 + p.len())
+    };
     let ends_of = |b: &mut Body, s: usize, pt: bool| -> Vec<VertexId> {
         if pt {
             let v = b.add_vertex(vp(s, 0));
             vec![v; nv]
         } else {
-            (0..nv).map(|i| b.add_vertex(vp(s, i))).collect()
+            let mut v: Vec<VertexId> = (0..nv).map(|i| b.add_vertex(vp(s, i))).collect();
+            for j in 0..n {
+                if degenerate(s, j) {
+                    let jn = if closed { (j + 1) % n } else { j + 1 };
+                    let keep = v[j.min(jn)];
+                    // every vertex of the run takes the first one's id
+                    let old = v[j.max(jn)];
+                    for x in v.iter_mut() {
+                        if *x == old {
+                            *x = keep;
+                        }
+                    }
+                }
+            }
+            v
         }
     };
     let v0: Vec<VertexId> = ends_of(&mut b, 0, pt0);
@@ -1458,11 +1548,11 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
     };
     let mut e0 = vec![];
     for j in 0..n {
-        e0.push((!pt0).then(|| cap_edge(&mut b, 0, j, v0[j], v0[(j + 1) % nv.max(1)])));
+        e0.push((!pt0 && !degenerate(0, j)).then(|| cap_edge(&mut b, 0, j, v0[j], v0[(j + 1) % nv.max(1)])));
     }
     let mut e1 = vec![];
     for j in 0..n {
-        e1.push((!pt1).then(|| cap_edge(&mut b, k - 1, j, v1[j], v1[(j + 1) % nv.max(1)])));
+        e1.push((!pt1 && !degenerate(k - 1, j)).then(|| cap_edge(&mut b, k - 1, j, v1[j], v1[(j + 1) % nv.max(1)])));
     }
     // side loops
     for j in 0..n {
@@ -1534,7 +1624,7 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
         if let Some(f0) = f0 {
             let l0 = b.add_loop(f0);
             for j in (0..n).rev() {
-                let e = e0[j].as_ref().unwrap();
+                let Some(e) = e0[j].as_ref() else { continue };
                 b.add_coedge(l0, e.0, true, pc(&fr0, &e.1));
             }
             let a = ck_topo::orient::loop_uv_area(&b, l0);
@@ -1543,7 +1633,7 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
         if let Some(f1) = f1 {
             let l1 = b.add_loop(f1);
             for j in 0..n {
-                let e = e1[j].as_ref().unwrap();
+                let Some(e) = e1[j].as_ref() else { continue };
                 b.add_coedge(l1, e.0, false, pc(&fr1, &e.1));
             }
             let a = ck_topo::orient::loop_uv_area(&b, l1);
@@ -1701,7 +1791,7 @@ mod tests {
     fn guided_loft_follows_the_guide() {
         use crate::loft::guides::GuideIn;
         let profiles = [square_profile(0.0, 10.0), square_profile(30.0, 5.0)];
-        let line = GuideIn { pts: (0..=8).map(|i| Vec3::new(10.0 - 5.0 * i as f64 / 8.0, 30.0 * i as f64 / 8.0, 0.0)).collect() };
+        let line = GuideIn::polyline((0..=8).map(|i| Vec3::new(10.0 - 5.0 * i as f64 / 8.0, 30.0 * i as f64 / 8.0, 0.0)).collect());
         let out = loft("F5", &profiles, &LoftOpts { surface: false, guides: vec![line], ..Default::default() }).unwrap();
         assert_eq!(out.body.num_faces(), 7);
         assert_eq!(out.body.edge_ids().count(), 15);
@@ -1715,6 +1805,7 @@ mod tests {
                     Vec3::new(10.0 - 5.0 * y / 30.0 + 4.0 * (std::f64::consts::PI * y / 30.0).sin(), y, 0.0)
                 })
                 .collect(),
+            exact: None,
         };
         let out = loft("F5", &profiles, &LoftOpts { surface: false, guides: vec![bulge.clone()], ..Default::default() }).unwrap();
         assert!(ck_topo::check::check(&out.body, 1e-6).is_empty(), "closed manifold");
@@ -1922,7 +2013,7 @@ mod tests {
         let e = loft("F4", &[sq(0.0, 10.0), point_profile(30.0)], &with_centre(arc_spine([0.0, 0.0], [5.0, 15.0], [0.0, 30.0]))).unwrap_err();
         assert_eq!(e.code, centre::APEX);
         // guides
-        let line = guides::GuideIn { pts: (0..=8).map(|i| Vec3::new(10.0 - 5.0 * i as f64 / 8.0, 30.0 * i as f64 / 8.0, 0.0)).collect() };
+        let line = guides::GuideIn::polyline((0..=8).map(|i| Vec3::new(10.0 - 5.0 * i as f64 / 8.0, 30.0 * i as f64 / 8.0, 0.0)).collect());
         let e = loft("F4", &profiles, &LoftOpts { guides: vec![line.clone()], ..with_centre(arc_spine([0.0, 0.0], [5.0, 15.0], [0.0, 30.0])) }).unwrap_err();
         assert_eq!(e.code, centre::GUIDES);
         // a straight centre line with guides is the guided loft

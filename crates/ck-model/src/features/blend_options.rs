@@ -16,6 +16,8 @@
 //!   the equal-distance chamfer have a builder for the rim of an extruded closed spline (`spline_rim.rs`); it takes the
 //!   two-distance and distance-and-angle chamfers there too (when every pick is an edge of such a rim: not together with the
 //!   profile's vertical edges).
+//! * `cornerStyle` (not an option: a setting of the fillet, answered in the `fillet` group as `cornerStyle: {ok, reason?}`) is
+//!   ok only for the rim of an extruded free-form profile with a sharp corner (`corner_style_unsupported`).
 //! * `FilletFullRound` is `exec_full_round`: two straight edges that run along the two sides of one flat face, each between that
 //!   face and one other flat face (the two side faces differ).
 //!
@@ -95,6 +97,16 @@ const CURVED: &str = "Not available on elliptical or free-form edges yet.";
 const CONIC_ADJACENT: &str = "Conic needs a single edge or edges that are not next to each other.";
 const CURVATURE_ADJACENT: &str = "Curvature continuous needs a single edge or edges that are not next to each other.";
 const FULL_ROUND: &str = "Full round needs two straight edges on opposite sides of one flat face.";
+
+const CORNER_STYLE: &str = "Corner style applies only to the top or bottom edges of a profile with curved and straight sides; at other corners the fillets already meet in a rounded ball or a crease.";
+
+/// `None` when the fillet's `cornerStyle` (`"smooth"`) can change the result for these picks, else the reason. The smooth corner
+/// is built by the rim builder of an extruded free-form profile (`spline_rim.rs` with `corner_g1.rs`) at the sharp corners of its
+/// rim: every pick an edge of such a rim, and the rim not a closed smooth ring (that has no corner). Anywhere else the rounds meet
+/// in the rolling-ball corner or a mitre whatever the style, and `exec_fillet` warns `cornerStyleIgnored`.
+pub fn corner_style_unsupported(f: &Facts) -> Option<&'static str> {
+    (!f.spline_rim || f.closed_smooth_ring).then_some(CORNER_STYLE)
+}
 
 /// The facts of picks already resolved to `(face, face, point)` as the features resolve them.
 pub fn facts(body: &Body, sel: &[(String, String, Vec3)]) -> Facts {
@@ -219,7 +231,17 @@ pub fn reply_for(body: &Body, sel: &[(String, String, Vec3)], kind: Option<&str>
         .put("adjacent", f.adjacent)
         .put("closedSmoothRing", f.closed_smooth_ring);
     if kind != Some("chamfer") {
-        out = out.put("fillet", group(&BlendOpt::FILLET));
+        // (not an option of the table: the corner style is a setting beside the profile, `{ok, reason?}` like the options)
+        let mut g = Obj::new();
+        for &x in &BlendOpt::FILLET {
+            g = g.put(x.key(), entry(x));
+        }
+        let cs = corner_style_unsupported(&f);
+        let mut e = Obj::new().put("ok", cs.is_none());
+        if let Some(r) = cs {
+            e = e.put("reason", r);
+        }
+        out = out.put("fillet", g.put("cornerStyle", e.build()).build());
     }
     if kind != Some("fillet") {
         out = out.put("chamfer", group(&BlendOpt::CHAMFER));

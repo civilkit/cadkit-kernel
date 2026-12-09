@@ -50,6 +50,19 @@ pub(super) fn smooth() -> bool {
     SMOOTH.with(|c| c.get())
 }
 
+/// The blend number of the patch at the corner vertex `v` (`FaceName::blend(feature, PATCH_BASE + v)`): above every pick's number.
+pub const PATCH_BASE: u32 = 1_000_000;
+
+/// How many smooth corner patches of `feature` the body has (a `cornerStyle: "smooth"` that took effect made at least one).
+pub fn smooth_corner_patches(b: &Body, feature: &str) -> usize {
+    b.face_ids()
+        .filter(|&f| {
+            let n = &b.face(f).name;
+            n.feature == feature && matches!(n.role, ck_topo::body::Role::Blend(k) if k >= PATCH_BASE)
+        })
+        .count()
+}
+
 /// One link's end at a smooth corner.
 pub(super) struct End {
     pub wall_edge: EdgeId,
@@ -187,7 +200,7 @@ pub(super) fn finish(b: &mut Body, shell: ShellId, feature: &str, corner: Vertex
         pieces.push(pe);
     }
     // 2. the patch face
-    let k = 1_000_000 + corner.idx() as u32;
+    let k = PATCH_BASE + corner.idx() as u32;
     let fid = b.add_face(shell, Surface::BSpline(Box::new(surf)), true, FaceName::blend(feature, k));
     let lp = b.add_loop(fid);
     let vv = if flipped { 1.0 } else { 0.0 };

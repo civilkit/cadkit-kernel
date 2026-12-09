@@ -425,10 +425,10 @@ pub fn normal(state: &RegenState, f: &Feature, flip: bool) -> Result<Frame, Feat
             (o, t, sk.frame.z.reject(t).try_normalize().unwrap_or_else(|| up_frame_x(t)))
         }
         None => {
-            // a sketch3d spline path: no sketch plane, the "up = Y" frame rule
+            // a sketch3d path (one spline, or a chain of lines and arcs in space): no sketch plane, the "up = Y" frame rule
             let j = state.result.sketches3.iter().find(|s| s.0 == id).map(|s| &s.1).ok_or_else(|| err(MISSING_PATH))?;
             let chain = crate::features::sweep::sketch3_path(j)?;
-            let seg = chain.first().ok_or_else(|| err(MISSING_PATH))?;
+            let seg = if at_end { chain.last() } else { chain.first() }.ok_or_else(|| err(MISSING_PATH))?;
             let (o, t) = end_state(seg, at_end).ok_or_else(|| err(MISSING_PATH))?;
             (o, t, up_frame_x(t))
         }

@@ -67,7 +67,7 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         let id = body.find_face(r.as_str()).ok_or_else(|| crate::refs::missing_face([body], r.as_str()))?;
         // an opened face that is neither flat nor free-form is refused before any work: a round (blend face), cone or
         // cylinder wall has no opening the shell can build yet
-        if !matches!(body.face(id).surface, ck_geom::surface::Surface::Plane { .. } | ck_geom::surface::Surface::BSpline(_)) && !(!*outward && (ck_ops::shell::is_through_hole_wall(body, id) || ck_ops::shell::is_convex_cap(body, id))) {
+        if !matches!(body.face(id).surface, ck_geom::surface::Surface::Plane { .. } | ck_geom::surface::Surface::BSpline(_)) && !((!*outward && ck_ops::shell::is_through_hole_wall(body, id)) || ck_ops::shell::is_convex_cap(body, id) || ck_ops::shell::is_convex_cylinder_side(body, id)) {
             let name = body.face_id_str(id);
             if !*outward && ck_ops::shell::is_blind_hole_wall(body, id) {
                 return Err(FeatureError::new("shellUnsupported")
@@ -123,7 +123,19 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         })?;
         over.push((id, *v));
     }
-    let shelled = if over.is_empty() { ck_ops::shell::shell(target, &open, t, *outward, super::TOL) } else { ck_ops::shell::shell_per_face(target, &open, t, &over, super::TOL) };
+    let consumed = if *outward { None } else { consumed_rounds_shell(target, &open, t, &over) };
+    let shelled = match consumed {
+        Some(r) => r,
+        None if over.is_empty() => ck_ops::shell::shell(target, &open, t, *outward, super::TOL),
+        None => ck_ops::shell::shell_per_face(target, &open, t, &over, super::TOL),
+    };
+    // a closed inward shell of a convex turned body that the shell refuses (a ball tip or a round the wall passes): its cavity
+    // is the body shrunk by the wall, which for a body with no concave edge is the moved faces run on until they meet; built
+    // from the half-section (offsetBody's turned path) and cut from the body
+    let shelled = match shelled {
+        Err(e) if !*outward && open.is_empty() && over.is_empty() => turned_closed_shell(target, t).map_or(Err(e), Ok),
+        r => r,
+    };
     let out = shelled.map_err(|e| {
         if !over.is_empty() {
             // the limit the offset named is for one wall of `t`: with own walls it would mislead, so only the cause is kept
@@ -215,6 +227,198 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         None => br.body = Some(out),
     }
     Ok(())
+}
+
+/// The convex rounds turned about an axis (a quarter torus round on the rim of a puck or a frustum) that an inward wall of
+/// at least their tube radius consumes: the torus moved in by the wall turns inside out, and the faces it runs tangent into,
+/// turned about the same axis (planes square to it, cylinders and cones on it), run on to meet sharply.
+fn vanishing_ring_rounds(src: &Body, wall: &dyn Fn(ck_topo::body::FaceId) -> f64) -> Vec<ck_topo::body::FaceId> {
+    use ck_geom::surface::Surface;
+    src.face_ids()
+        .filter(|&f| {
+            let face = src.face(f);
+            let Surface::Torus { frame, minor, major } = &face.surface else { return false };
+            let w = wall(f);
+            if !face.sense || !(w > 0.0) || w + 1e-9 < *minor || *major <= *minor {
+                return false;
+            }
+            let (o, z) = (frame.o, frame.z);
+            let mut n = 0;
+            for e in src.face_edges(f) {
+                let fs = src.edge_faces(e);
+                // (the round's own seam)
+                let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+                let ok = match &src.face(g).surface {
+                    Surface::Plane { frame: pf } => pf.z.cross(z).len() < 1e-9,
+                    Surface::Cylinder { frame: cf, .. } | Surface::Cone { frame: cf, .. } => cf.z.cross(z).len() < 1e-9 && (cf.o - o).cross(z).len() < 1e-9 * (1.0 + major),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                n += 1;
+            }
+            n >= 2
+        })
+        .collect()
+}
+
+/// The closed inward shell of a turned body none of whose edges is concave, its cavity the body shrunk by `t` from the
+/// half-section (see the call), checked: the cavity lies inside, its volume is the body's less the shell's and every sampled
+/// point of the cavity's wall is `t` from the outside. `None` when the body is not such a body or a check fails.
+fn turned_closed_shell(target: &Body, t: f64) -> Option<Body> {
+    if !ck_ops::offset_turned::is_turned(target) {
+        return None;
+    }
+    for e in target.edge_ids() {
+        if super::offset_body::edge_convex(target, e) == Some(false) {
+            // a concave edge: not smooth (tangent faces count as neither)
+            let fs = target.edge_faces(e);
+            let m = target.edge_mid(e);
+            if fs.len() == 2 && super::offset_body::normal_at(target, fs[0], m).dot(super::offset_body::normal_at(target, fs[1], m)) < 1.0 - 1e-6 {
+                return None;
+            }
+        }
+    }
+    let cavity = ck_ops::offset_turned::turned_offset(target, -t, "S").ok()?;
+    let v_body = ck_topo::mass::mass_props(target).volume;
+    let v_cav = ck_topo::mass::mass_props(&cavity).volume;
+    if !(v_cav > 0.0 && v_cav < v_body) {
+        return None;
+    }
+    // the cavity's wall is t from the body's outside
+    let cs = ck_ops::contain::Containment::new(target, super::TOL);
+    let mesh = ck_tess::mesh::tessellate(&cavity).mesh;
+    let n = mesh.positions.len() / 3;
+    for i in (0..n).step_by((n / 500).max(1)) {
+        let p = ck_geom::Vec3::new(mesh.positions[3 * i] as f64, mesh.positions[3 * i + 1] as f64, mesh.positions[3 * i + 2] as f64);
+        let (dist, _, _) = cs.nearest(p)?;
+        if (dist - t).abs() > 2e-3 * t + 1e-6 {
+            return None;
+        }
+    }
+    let out = ck_ops::boolean::boolean(target, &cavity, ck_ops::boolean::Op::Cut, super::TOL).ok()?;
+    let v_out = ck_topo::mass::mass_props(&out.body).volume;
+    if out.mismatch.is_some() || ((v_body - v_cav) - v_out).abs() > 1e-9 * v_body || !ck_check::validate(&out.body, super::TOL).is_empty() {
+        return None;
+    }
+    // (and it meshes closed for display, as offsetBody's results must)
+    if super::move_face::mesh_open(&out.body) > super::move_face::mesh_open(target) {
+        return None;
+    }
+    Some(out.body)
+}
+
+fn consumed_failed(detail: String) -> ck_ops::shell::ShellError {
+    ck_ops::shell::ShellError { code: "shellFailed".into(), detail: Some(detail), limit: None }
+}
+
+/// Inward shell of a body with straight convex rounds whose wall is at least their radius (a plate with rounded corners shelled
+/// thicker than the rounds, shell/round-consumed, round-shrunk-to-an-edge). The cavity is the inward offset of the faces; a
+/// round moved in by its radius or more is no face of it, the walls on either side run on and meet in a sharp edge. That
+/// cavity is the offset of the body with those rounds deleted and their neighbours meeting sharply (`deleteFace` heal): the
+/// rounds' other edges are convex, so they stay sharp in the offset. The cavity is cut from the body as it is.
+///
+/// `None` when no round is consumed (the ordinary shell). Otherwise the hollowed body or a refusal; never a body that fails the
+/// check: the volume the cavity takes from the body, and the area it changes, must be those it takes from the healed body
+/// when that is shelled the ordinary way (the same cavity, cut by a separate boolean from a body without the rounds).
+fn consumed_rounds_shell(target: &Body, open: &[ck_topo::body::FaceId], t: f64, over: &[(ck_topo::body::FaceId, f64)]) -> Option<Result<Body, ck_ops::shell::ShellError>> {
+    use ck_topo::body::FaceId;
+    let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(t, |&(_, v)| v);
+    let mut rounds = ck_ops::offset::vanishing_rounds(target, &|f| if open.contains(&f) { 0.0 } else { -wall(f) });
+    rounds.extend(vanishing_ring_rounds(target, &|f| if open.contains(&f) { 0.0 } else { wall(f) }));
+    if rounds.is_empty() {
+        return None;
+    }
+    let names = || rounds.iter().map(|&f| target.face_id_str(f)).collect::<Vec<_>>().join(", ");
+    // every edge of a round other than its two tangent sides is convex (it stays sharp when the faces move in), and no face
+    // beside a round is opened
+    for &f in &rounds {
+        for e in target.face_edges(f) {
+            let fs = target.edge_faces(e);
+            let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+            let m = target.edge_mid(e);
+            let tangent = super::offset_body::normal_at(target, f, m).dot(super::offset_body::normal_at(target, g, m)) > 1.0 - 1e-6;
+            if tangent && open.contains(&g) {
+                return Some(Err(consumed_failed(format!(
+                    "the round {} runs tangent into the opened face {} and the wall ({}) is at least its radius: an opening whose rim is a round the wall consumes is not built; shell first and round the rim afterwards, or use a wall thinner than the round",
+                    target.face_id_str(f),
+                    target.face_id_str(g),
+                    wall(f)
+                ))));
+            }
+            if !tangent && super::offset_body::edge_convex(target, e) != Some(true) {
+                return Some(Err(consumed_failed(format!(
+                    "the round {} is consumed by the wall ({}) but its edge with {} is not convex: the cavity there is not the sharp corner of its neighbours, which is not built; use a wall thinner than the round",
+                    target.face_id_str(f),
+                    wall(f),
+                    target.face_id_str(g)
+                ))));
+            }
+        }
+    }
+    let sharp = match super::delete_face_heal::heal_faces(target, &rounds) {
+        Ok(b) => b,
+        Err(e) => {
+            return Some(Err(consumed_failed(format!(
+                "the wall consumes the rounds {} (radius at most the wall), so the cavity has sharp corners there, but the rounds could not be removed to build it: {}; use a wall thinner than the rounds",
+                names(),
+                e.detail
+            ))))
+        }
+    };
+    // faces of the healed body by name: the opened faces and the faces with their own wall
+    let find = |f: FaceId| sharp.find_face(&target.face_id_str(f));
+    let mut sharp_open = vec![];
+    for &f in open {
+        match find(f) {
+            Some(g) => sharp_open.push(g),
+            None => return Some(Err(consumed_failed(format!("the opened face {} was lost removing the consumed rounds {}", target.face_id_str(f), names())))),
+        }
+    }
+    let mut sharp_over = vec![];
+    for &(f, v) in over {
+        match find(f) {
+            Some(g) => sharp_over.push((g, v)),
+            None => return Some(Err(consumed_failed(format!("the face {} was lost removing the consumed rounds {}", target.face_id_str(f), names())))),
+        }
+    }
+    let sharp_wall = |g: FaceId| sharp_over.iter().find(|(h, _)| *h == g).map_or(t, |&(_, v)| v);
+    let out = match ck_ops::shell::shell_with_cavity_of(target, &sharp, &sharp_open, &sharp_wall, super::TOL) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    // check: the ordinary shell of the healed body (no round to consume) takes the same cavity out of it
+    let reference = if sharp_over.is_empty() {
+        ck_ops::shell::shell_once(&sharp, &sharp_open, t, false, super::TOL)
+    } else {
+        ck_ops::shell::shell_per_face(&sharp, &sharp_open, t, &sharp_over, super::TOL)
+    };
+    let reference = match reference {
+        Ok(b) => b,
+        Err(e) => {
+            return Some(Err(consumed_failed(format!(
+                "the wall consumes the rounds {}; the body without them does not shell to check the cavity against ({}{}), so the result is not returned",
+                names(),
+                e.code,
+                e.detail.map(|d| format!(": {d}")).unwrap_or_default()
+            ))))
+        }
+    };
+    let m = |b: &Body| ck_topo::mass::mass_props(b);
+    let (m0, m1, s0, s1) = (m(target), m(&out), m(&sharp), m(&reference));
+    let (dv, dv_ref) = (m0.volume - m1.volume, s0.volume - s1.volume);
+    let (da, da_ref) = (m1.area - m0.area, s1.area - s0.area);
+    if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
+        eprintln!("consumed rounds {}: volume {} area {} (removed {dv} vs {dv_ref}, area change {da} vs {da_ref})", names(), m1.volume, m1.area);
+    }
+    if !(dv > 0.0) || (dv - dv_ref).abs() > 1e-9 * m0.volume.abs() || (da - da_ref).abs() > 1e-9 * m0.area.abs() {
+        return Some(Err(consumed_failed(format!(
+            "the wall consumes the rounds {}; the cavity cut from the body (volume {dv:.9}, area change {da:.9}) does not match the same cavity cut from the body without them (volume {dv_ref:.9}, area change {da_ref:.9}), so the result is not returned",
+            names()
+        ))));
+    }
+    Some(Ok(out))
 }
 
 /// `detail` with the number after its last "use at most" replaced by `m` (a thickness that was built).

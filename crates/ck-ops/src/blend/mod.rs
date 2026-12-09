@@ -43,6 +43,7 @@
 mod analytic;
 mod apply;
 pub mod build;
+pub mod chamfer_var;
 mod chain;
 mod concave_vertex;
 pub mod corner;
@@ -64,6 +65,7 @@ mod layout;
 pub mod mixed;
 mod model;
 pub mod overhang;
+pub mod polytope;
 mod rim_reflex;
 pub mod spline_rim;
 mod spline_vertical;

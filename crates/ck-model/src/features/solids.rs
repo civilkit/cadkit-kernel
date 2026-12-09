@@ -13,11 +13,15 @@
 //!   (also `tubeRadius`) the tube radius, below the major radius. One toroidal face `<id>.S.e1`.
 //! * `pipe`: a tube of circular section along `path` (`{kind:"sketch"|"curve", id}`, an open chain, as for a sweep):
 //!   `radius` is the outer radius, `wall` (optional, below the radius) makes it hollow with that wall thickness.
-//!   The section is built at the start of the path, normal to it; the sweep is the `sweep` code.
+//!   The section is built at the start of the path, normal to it (along a helix: normal to the helix tangent, rise
+//!   included); the sweep is the `sweep` code.
 //! * `coil`: a wire of circular section (`wireRadius`) wound as a helix of `radius` (the distance from the axis to the
 //!   middle of the wire) about `axis` through `center`. `pitch` and `revolutions` (or `height`, which gives the
-//!   revolutions) define it; `leftHand`. The pitch must exceed the wire diameter (turns would overlap) and the
-//!   radius must exceed the wire radius. At most 500 revolutions.
+//!   revolutions) define it; `leftHand`. The wire is round: its section is a circle square to the helix (normal to the
+//!   helix tangent, rise included), so the volume is pi wireRadius^2 * helix length, helix length = revolutions *
+//!   sqrt((2 pi radius)^2 + pitch^2). The pitch must exceed the height the wire takes along the axis (the wire
+//!   diameter over the cosine of the lead angle; turns would overlap) and the radius must exceed the wire radius.
+//!   At most 500 revolutions.
 //! * `boundingSolid`: the axis-aligned box around the selected bodies (`bodies`, selected as for `moveBody`; none
 //!   given: every solid body), grown by `padding` (default 0) on each side. Always a new body (`op`, when given,
 //!   must be `newBody`). A box with no thickness on an axis needs a `padding`.
@@ -25,7 +29,7 @@
 //!   (negative: a dimple cut into the body), spherical; `elliptical: true` would be a quarter ellipse of semi-axes
 //!   radius and height (not built yet: `notImplemented {what: "elliptical dome"}`). Any other face is `invalidValue`.
 //!
-//! The first four take `op` (`add`, `cut`, `newBody`; `boundingSolid` and `dome` as described). Errors:
+//! The first four take `op` (`add`, `cut`, `newBody`, `intersect`; `boundingSolid` and `dome` as described). Errors:
 //! `invalidValue {detail}`, `missingPath`, `missingReference`, `nothingToCut`.
 
 use super::extrude::{Combine, Recipe, Tool};
@@ -64,7 +68,7 @@ fn len(state: &RegenState, f: &Feature, keys: &[&str]) -> Result<f64, FeatureErr
 
 fn combine_of(f: &Feature, has_body: bool) -> Result<Combine, FeatureError> {
     let c = Combine::of(super::op(&f.raw));
-    if c == Combine::Cut && !has_body {
+    if c.needs_body() && !has_body {
         return Err(crate::messages::no_body());
     }
     Ok(c)
@@ -151,7 +155,8 @@ pub fn exec_pipe(br: &Brep, state: &RegenState, f: &Feature) -> Result<Tool, Fea
     let segs = super::sweep::path_segs(br, state, path.as_ref())?;
     let combine = combine_of(f, br.body.is_some())?;
     let first = segs.first().ok_or_else(|| FeatureError::new(super::sweep::PATH_INVALID))?;
-    let d = first.start_dir().ok_or_else(|| FeatureError::new(super::sweep::PATH_INVALID))?;
+    // square to the path, the rise of a helix included (a round tube, not a section kept in the axial plane)
+    let d = first.start_tangent().ok_or_else(|| FeatureError::new(super::sweep::PATH_INVALID))?;
     let profile = round_section(first.start(), d, perp(d), r, wall);
     let body = ck_ops::sweep::sweep_joined(&f.id, &profile, &segs, 0.0, super::sweep::path_join_tol(&segs)).map_err(|e| FeatureError::new(&e))?;
     Ok(Tool { body, combine, recipe: None })
@@ -196,9 +201,22 @@ pub fn exec_coil(state: &RegenState, f: &Feature, has_body: bool) -> Result<Tool
     };
     let h = ck_ops::helix::helix(&frame, c, radius, &hp).map_err(|e| FeatureError::new(&e))?;
     let seg = PathSeg::Helix { h, rev: false };
-    let d = seg.start_dir().ok_or_else(|| bad("degenerate helix"))?;
-    // the wire section lies in the axial plane at the start of the helix
+    // a round wire: the section is a circle square to the helix (normal to its tangent, rise included), carried by the
+    // helix's screw motion, so every cut square to the wire is that circle; volume = wire area * helix length
+    let d = seg.start_tangent().ok_or_else(|| bad("degenerate helix"))?;
     let profile = round_section(seg.start(), d, perp_in(d, a), wire, None);
+    // a wire square to a tilted helix is taller along the axis than its diameter (about 2 wire / cos(lead angle))
+    let Some(ck_ops::sweep::Motion::Screw { o: so, a: sa, angle, rise }) = ck_ops::sweep::path_motion(std::slice::from_ref(&seg)) else {
+        return Err(bad("degenerate helix"));
+    };
+    let (sa, angle, rise) = if angle < 0.0 { (-sa, -angle, -rise) } else { (sa, angle, rise) };
+    let sec = ck_ops::sweep::screw_section(&profile, so, sa, angle, rise);
+    if sec.zeta_range >= pitch * (1.0 - 1e-9) {
+        return Err(bad(&format!(
+            "the pitch exceeds the height the wire takes along the axis ({:.4}, the wire diameter over the cosine of the lead angle; the turns would overlap)",
+            sec.zeta_range
+        )));
+    }
     let body = ck_ops::sweep::sweep(&f.id, &profile, &[seg], 0.0).map_err(|e| FeatureError::new(&e))?;
     Ok(Tool { body, combine, recipe: None })
 }

@@ -432,7 +432,7 @@ impl Writer {
     }
 }
 
-fn layer_set(o: &DxfOptions) -> Vec<Layer> {
+fn layer_set(o: &DxfOptions, printed: bool) -> Vec<Layer> {
     if o.layers == LayerMode::Single {
         return vec![Layer { name: "0", color: 7, ltype: "Continuous" }];
     }
@@ -448,6 +448,11 @@ fn layer_set(o: &DxfOptions) -> Vec<Layer> {
         Layer { name: "BEND_DOWN", color: 5, ltype: "DASHED" },
         Layer { name: "BEND_TANGENT", color: 3, ltype: "DASHED" },
     ];
+    if printed {
+        // a printed-hinge plate: the bend lines are hinge lines, valley (towards the groove face) and mountain
+        v[3] = Layer { name: "HINGE_VALLEY", color: 1, ltype: "DASHED" };
+        v[4] = Layer { name: "HINGE_MOUNTAIN", color: 5, ltype: "DASHED" };
+    }
     if o.bend_notes {
         v.push(Layer { name: "BEND_NOTES", color: 8, ltype: "Continuous" });
     }
@@ -480,7 +485,7 @@ pub struct DxfOut {
 /// The flat pattern as a DXF file.
 pub fn flat_pattern_dxf(fp: &FlatPattern, o: &DxfOptions) -> DxfOut {
     let s = o.units.scale();
-    let layers = layer_set(o);
+    let layers = layer_set(o, fp.printed);
     let single = o.layers == LayerMode::Single;
     let name = |role: &'static str| -> &'static str {
         if single {
@@ -523,6 +528,12 @@ pub fn flat_pattern_dxf(fp: &FlatPattern, o: &DxfOptions) -> DxfOut {
     for b in &fp.bends {
         let lb = if single {
             "0"
+        } else if fp.printed {
+            if b.up {
+                "HINGE_VALLEY"
+            } else {
+                "HINGE_MOUNTAIN"
+            }
         } else if b.up {
             "BEND_UP"
         } else {
@@ -551,7 +562,11 @@ pub fn flat_pattern_dxf(fp: &FlatPattern, o: &DxfOptions) -> DxfOut {
             let (ct, st) = (th.to_radians().cos(), th.to_radians().sin());
             let mid = [(b.start[0] + b.end[0]) * 0.5, (b.start[1] + b.end[1]) * 0.5];
             let at = [mid[0] - st * o.note_height * 0.5, mid[1] + ct * o.note_height * 0.5];
-            let txt = format!("B{} {} {}%%d R{}", b.index, if b.up { "UP" } else { "DOWN" }, short(b.angle), short(b.radius * s));
+            let txt = if fp.printed {
+                format!("H{} {} {}%%d", b.index, if b.up { "VALLEY" } else { "MOUNTAIN" }, short(b.angle))
+            } else {
+                format!("B{} {} {}%%d R{}", b.index, if b.up { "UP" } else { "DOWN" }, short(b.angle), short(b.radius * s))
+            };
             w.text(name("notes"), at, o.note_height, th, &txt, s);
         }
     }
@@ -941,6 +956,8 @@ pub fn flat_pattern_from_json(j: &Json) -> Result<FlatPattern, String> {
     }
     let mut bends = vec![];
     let mut per_bend_k = false;
+    // a printed-hinge pattern has no k-factor (its zones are the webs of the hinges)
+    let printed = j.get_str("process") == Some("printedHinge");
     for b in j.get_arr("bends").unwrap_or(&[]) {
         let g = |k: &str| b.get_f64(k).ok_or_else(|| bad(&format!("a bend has no `{k}`")));
         bends.push(BendRow {
@@ -955,6 +972,7 @@ pub fn flat_pattern_from_json(j: &Json) -> Result<FlatPattern, String> {
                     per_bend_k = true;
                     k
                 }
+                None if printed => 0.0,
                 None => num("kFactor")?,
             },
             length: g("length")?,
@@ -974,13 +992,15 @@ pub fn flat_pattern_from_json(j: &Json) -> Result<FlatPattern, String> {
     Ok(FlatPattern {
         rule: j.get_str("rule").unwrap_or("").to_string(),
         thickness: num("thickness")?,
-        k_factor: num("kFactor")?,
+        k_factor: if printed { j.get_f64("kFactor").unwrap_or(0.0) } else { num("kFactor")? },
         bend_table: per_bend_k,
         size,
         outline,
         bends,
         zones,
         unfolded: super::b(j, "unfolded"),
+        printed,
+        hinges: vec![],
     })
 }
 
@@ -1061,6 +1081,9 @@ pub fn dxf_reply(msg: &Json) -> Result<Json, String> {
 pub fn bend_table_reply(msg: &Json) -> Result<Json, String> {
     let who = "sheetBendTable";
     let fp = flat_of(msg, who)?;
+    if fp.printed {
+        return Err(format!("{who}: a printed-hinge plate has no bend table (no k-factor, no allowance); its hinges are in the flatPattern's `hinges`"));
+    }
     let body = msg.get_str("body").unwrap_or("Body1");
     let format = msg.get_str("format").unwrap_or("csv");
     let text = match format {
@@ -1069,6 +1092,240 @@ pub fn bend_table_reply(msg: &Json) -> Result<Json, String> {
         _ => return Err(format!("{who}: format must be csv or json, got `{format}`")),
     };
     Ok(Obj::new().put("format", format).put("text", text).put("bends", fp.bends.len() as f64).build())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SVG and FOLD: the flat pattern of a printed-hinge plate (any flat pattern works)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The layer of a bend line: hinge layers for a printed-hinge plate, bend layers for metal.
+fn bend_layer(fp: &FlatPattern, up: bool) -> &'static str {
+    match (fp.printed, up) {
+        (true, true) => "HINGE_VALLEY",
+        (true, false) => "HINGE_MOUNTAIN",
+        (false, true) => "BEND_UP",
+        (false, false) => "BEND_DOWN",
+    }
+}
+
+/// The flat pattern as SVG (millimetres, y up as in the sketch): one `<g id>` per layer, the DXF's names (`CUT_OUTER`,
+/// `CUT_INNER`, `HINGE_VALLEY` / `HINGE_MOUNTAIN` or `BEND_UP` / `BEND_DOWN`), every layer present also when empty.
+/// Returns the text and the element count per layer.
+pub fn flat_pattern_svg(fp: &FlatPattern) -> (String, Vec<(String, usize)>) {
+    let b = bounds(fp);
+    let m = 1.0;
+    let (x0, y0, w, h) = (b[0] - m, b[1] - m, b[2] - b[0] + 2.0 * m, b[3] - b[1] + 2.0 * m);
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}mm\" height=\"{}mm\" viewBox=\"{} {} {} {}\">\n<g transform=\"scale(1,-1)\">\n",
+        short(w),
+        short(h),
+        short(x0),
+        short(-(y0 + h)),
+        short(w),
+        short(h)
+    );
+    let path = |l: &[P]| -> String {
+        let mut d = String::new();
+        for (i, p) in l.iter().enumerate() {
+            d.push_str(&format!("{}{} {} ", if i == 0 { "M" } else { "L" }, short(p[0]), short(p[1])));
+        }
+        d.push('Z');
+        d
+    };
+    let mut counts = vec![];
+    let names = if fp.printed { ["HINGE_VALLEY", "HINGE_MOUNTAIN"] } else { ["BEND_UP", "BEND_DOWN"] };
+    let mut group = |out: &mut String, id: &str, stroke: &str, dash: bool, items: Vec<String>| {
+        out.push_str(&format!(
+            "<g id=\"{id}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"0.1\"{}>\n",
+            if dash { " stroke-dasharray=\"2 1\"" } else { "" }
+        ));
+        for it in &items {
+            out.push_str(it);
+            out.push('\n');
+        }
+        out.push_str("</g>\n");
+        counts.push((id.to_string(), items.len()));
+    };
+    let outer: Vec<String> = fp.outline.first().map(|l| vec![format!("<path d=\"{}\"/>", path(l))]).unwrap_or_default();
+    let inner: Vec<String> = fp.outline.iter().skip(1).map(|l| format!("<path d=\"{}\"/>", path(l))).collect();
+    group(&mut out, "CUT_OUTER", "#000000", false, outer);
+    group(&mut out, "CUT_INNER", "#00a0a0", false, inner);
+    for (k, up) in [(0, true), (1, false)] {
+        let items: Vec<String> = fp
+            .bends
+            .iter()
+            .filter(|bd| bd.up == up)
+            .map(|bd| {
+                format!(
+                    "<line id=\"B{}\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/>",
+                    bd.index,
+                    short(bd.start[0]),
+                    short(bd.start[1]),
+                    short(bd.end[0]),
+                    short(bd.end[1])
+                )
+            })
+            .collect();
+        debug_assert_eq!(names[k], bend_layer(fp, up));
+        group(&mut out, names[k], if up { "#ff0000" } else { "#0000ff" }, true, items);
+    }
+    out.push_str("</g>\n</svg>\n");
+    (out, counts)
+}
+
+/// The crease pattern of a flat pattern in the FOLD format (file_spec 1.1): `vertices_coords`, `edges_vertices`,
+/// `edges_assignment` (`B` boundary, `V` valley, `M` mountain), `edges_foldAngle` (degrees, valley positive, mountain
+/// negative, 0 on the boundary) and `faces_vertices` (counterclockwise). The creases are the bend lines; a crease end on
+/// the outline splits the outline edge there. A plate with holes is refused (FOLD faces are simple polygons).
+pub fn flat_pattern_fold(fp: &FlatPattern) -> Result<Json, String> {
+    if fp.outline.len() > 1 {
+        return Err("the plate has holes or cut-outs; a FOLD crease pattern has simple faces only (export DXF or SVG instead)".into());
+    }
+    let outer = fp.outline.first().ok_or("the flat pattern has no outline")?;
+    // segments: (a, b, assignment, angle)
+    let mut segs: Vec<(P, P, char, f64)> = vec![];
+    let n = outer.len();
+    for i in 0..n {
+        let (a, b) = (outer[i], outer[(i + 1) % n]);
+        if norm(sub(b, a)) > 1e-9 {
+            segs.push((a, b, 'B', 0.0));
+        }
+    }
+    for b in &fp.bends {
+        segs.push((b.start, b.end, if b.up { 'V' } else { 'M' }, if b.up { b.angle } else { -b.angle }));
+    }
+    // vertices (merged within 1e-7), every segment split at the vertices on it and at crossings
+    let tol = 1e-7;
+    let mut verts: Vec<P> = vec![];
+    let vid = |p: P, verts: &mut Vec<P>| -> usize {
+        if let Some(k) = verts.iter().position(|q| norm(sub(*q, p)) < tol) {
+            return k;
+        }
+        verts.push(p);
+        verts.len() - 1
+    };
+    for (a, b, _, _) in &segs {
+        vid(*a, &mut verts);
+        vid(*b, &mut verts);
+    }
+    for i in 0..segs.len() {
+        for j in i + 1..segs.len() {
+            let (a, b, c, d) = (segs[i].0, segs[i].1, segs[j].0, segs[j].1);
+            let (r, q) = (sub(b, a), sub(d, c));
+            let den = cross(r, q);
+            if den.abs() < 1e-12 {
+                continue;
+            }
+            let t = cross(sub(c, a), q) / den;
+            let u = cross(sub(c, a), r) / den;
+            if t > 1e-9 && t < 1.0 - 1e-9 && u > -1e-9 && u < 1.0 + 1e-9 {
+                vid([a[0] + r[0] * t, a[1] + r[1] * t], &mut verts);
+            }
+        }
+    }
+    let mut edges: Vec<(usize, usize, char, f64)> = vec![];
+    for (a, b, asg, ang) in &segs {
+        let r = sub(*b, *a);
+        let l2 = dot(r, r);
+        let mut on: Vec<(f64, usize)> = verts
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| {
+                let t = dot(sub(*p, *a), r) / l2;
+                let foot = [a[0] + r[0] * t, a[1] + r[1] * t];
+                (t > -1e-9 && t < 1.0 + 1e-9 && norm(sub(foot, *p)) < tol).then_some((t, k))
+            })
+            .collect();
+        on.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for w in on.windows(2) {
+            if w[0].1 != w[1].1 && !edges.iter().any(|e| (e.0 == w[0].1 && e.1 == w[1].1) || (e.0 == w[1].1 && e.1 == w[0].1)) {
+                edges.push((w[0].1, w[1].1, *asg, *ang));
+            }
+        }
+    }
+    // faces: walk the half-edges, turning as far clockwise as possible at every vertex (the face on the left)
+    let mut out_of: Vec<Vec<(f64, usize)>> = vec![vec![]; verts.len()];
+    for (e, (u, v, _, _)) in edges.iter().enumerate() {
+        let d = sub(verts[*v], verts[*u]);
+        out_of[*u].push((d[1].atan2(d[0]), 2 * e));
+        out_of[*v].push(((-d[1]).atan2(-d[0]), 2 * e + 1));
+    }
+    for o in out_of.iter_mut() {
+        o.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let ends = |h: usize| -> (usize, usize) {
+        let (u, v, _, _) = edges[h / 2];
+        if h % 2 == 0 {
+            (u, v)
+        } else {
+            (v, u)
+        }
+    };
+    let mut used = vec![false; edges.len() * 2];
+    let mut faces: Vec<Vec<usize>> = vec![];
+    for h0 in 0..edges.len() * 2 {
+        if used[h0] {
+            continue;
+        }
+        let mut f = vec![];
+        let mut h = h0;
+        let mut guard = 0;
+        while !used[h] && guard <= edges.len() * 2 {
+            guard += 1;
+            used[h] = true;
+            let (u, v) = ends(h);
+            f.push(u);
+            // the twin of h, as an outgoing half-edge of v, and the one before it in counterclockwise order
+            let twin = h ^ 1;
+            let o = &out_of[v];
+            let k = o.iter().position(|x| x.1 == twin).ok_or("crease pattern: broken vertex")?;
+            h = o[(k + o.len() - 1) % o.len()].1;
+        }
+        let area: f64 = (0..f.len()).map(|i| cross(verts[f[i]], verts[f[(i + 1) % f.len()]])).sum::<f64>() * 0.5;
+        if area > 1e-9 {
+            faces.push(f);
+        }
+    }
+    let want = {
+        let n = outer.len();
+        ((0..n).map(|i| cross(outer[i], outer[(i + 1) % n])).sum::<f64>() * 0.5).abs()
+    };
+    let got: f64 = faces.iter().map(|f| (0..f.len()).map(|i| cross(verts[f[i]], verts[f[(i + 1) % f.len()]])).sum::<f64>() * 0.5).sum();
+    if (got - want).abs() > 1e-6 * want.max(1.0) {
+        return Err(format!("crease pattern: the faces cover {got:.6} mm2 of the plate's {want:.6} (a crease does not reach the outline)"));
+    }
+    let nums = |v: &[f64]| Json::Arr(v.iter().map(|x| Json::Num(*x)).collect());
+    Ok(Obj::new()
+        .put("file_spec", 1.1)
+        .put("file_creator", "cadkit")
+        .put("file_classes", Json::Arr(vec![Json::Str("singleModel".into())]))
+        .put("frame_classes", Json::Arr(vec![Json::Str("creasePattern".into())]))
+        .put("frame_attributes", Json::Arr(vec![Json::Str("2D".into())]))
+        .put("frame_unit", "mm")
+        .put("vertices_coords", Json::Arr(verts.iter().map(|p| nums(p)).collect()))
+        .put("edges_vertices", Json::Arr(edges.iter().map(|e| nums(&[e.0 as f64, e.1 as f64])).collect()))
+        .put("edges_assignment", Json::Arr(edges.iter().map(|e| Json::Str(e.2.to_string())).collect()))
+        .put("edges_foldAngle", Json::Arr(edges.iter().map(|e| Json::Num(e.3)).collect()))
+        .put("faces_vertices", Json::Arr(faces.iter().map(|f| nums(&f.iter().map(|x| *x as f64).collect::<Vec<_>>())).collect()))
+        .build())
+}
+
+/// `{type:"sheetSvg", flatPattern}`: `{svg, layers:{name: count}}`.
+pub fn svg_reply(msg: &Json) -> Result<Json, String> {
+    let fp = flat_of(msg, "sheetSvg")?;
+    let (svg, counts) = flat_pattern_svg(&fp);
+    let mut c = Obj::new();
+    for (k, v) in &counts {
+        c = c.put(k, *v as f64);
+    }
+    Ok(Obj::new().put("svg", svg).put("layers", c.build()).build())
+}
+
+/// `{type:"sheetFold", flatPattern}`: `{fold}` (the FOLD object), or an error naming why there is none.
+pub fn fold_reply(msg: &Json) -> Result<Json, String> {
+    let fp = flat_of(msg, "sheetFold")?;
+    let fold = flat_pattern_fold(&fp).map_err(|e| format!("sheetFold: {e}"))?;
+    Ok(Obj::new().put("fold", fold).build())
 }
 
 #[cfg(test)]

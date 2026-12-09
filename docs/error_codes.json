@@ -20,6 +20,7 @@
       {"cause":"The thickness and bend radius aren't in the bend table.","action":"Use a size from the bend table, or enter a K-factor."}
     ]},
     "blendCorner": {"severity": "error", "rows": [
+      {"when":"chordal round","cause":"Chordal fillets of different sizes meet at this corner, so it can't be filled in.","action":"Use a circular fillet here, or fillet the edges at this corner separately."},
       {"cause":"The fillet can't turn this corner.","action":"Fillet the two edges separately, or use a smaller radius."}
     ]},
     "blendFailed": {"severity": "error", "rows": [
@@ -27,6 +28,7 @@
       {"when":"no blend face","cause":"This fillet runs into an earlier one, or doesn't fit the faces here.","action":"Make this one first, or use a smaller size."},
       {"when":"rounds cross","cause":"Two fillets cross each other here.","action":"Fillet the edges in separate features, or use a smaller radius."},
       {"when":"in-place corner","cause":"The fillet can't turn this corner.","action":"Fillet the edges at the corner in separate features."},
+      {"when":"the chamfer line","cause":"At this angle the chamfer never meets the face on the other side of the edge.","action":"Use another angle or distance."},
       {"cause":"This fillet or chamfer can't be built on the selected edges.","action":"Use a smaller size, or select fewer edges at once."}
     ]},
     "blendG2TooLargeMax": {"severity": "error", "rows": [
@@ -39,6 +41,7 @@
     "blendOverflow": {"severity": "error", "rows": [
       {"needs":"max","cause":"The fillet or chamfer is wider than the face next to it.","action":"Use a size of {max} or less.","fields":["radius","distance"]},
       {"when":"blends overlap","cause":"This fillet runs into one on a neighbouring edge.","action":"Make this fillet first, or leave the shared corner edges out of one of them."},
+      {"when":"reaches the axis of the edge","cause":"The chamfer reaches the centre of the face next to the edge.","action":"Use a smaller distance."},
       {"cause":"The fillet or chamfer is wider than the face next to it.","action":"Use a smaller size."}
     ]},
     "blendRanOffFace": {"severity": "warning", "rows": [
@@ -87,6 +90,7 @@
       {"cause":"The size is too large for these edges.","action":"Use a smaller size."}
     ]},
     "blendUnsupported": {"severity": "error", "rows": [
+      {"when":"radius of 0 at an end","cause":"A variable fillet can't close to a sharp corner (radius 0 at an end).","action":"Give the end a small positive radius instead."},
       {"when":"closed-spline wall","cause":"A fillet can't follow the outer edge of this thickened curve.","action":"Fillet the sketch corners before the extrude and thicken."},
       {"when":"closed smooth","cause":"A fillet can't follow this smooth closed curve in the body as it is now.","action":"Fillet this edge before adding the feature that cuts or joins it, or give the outline a corner."},
       {"when":"concave chain end","cause":"This fillet ends on a curved face, such as an earlier fillet.","action":"Make this fillet first, or leave the edges that run into the curved face out."},
@@ -99,6 +103,8 @@
       {"when":"in-place corner","cause":"A fillet can't turn this corner.","action":"Fillet the edges at the corner in separate features."},
       {"when":"could not be built at radius","cause":"The corner where the fillets meet can't be built at this radius.","action":"Use a smaller radius, or fillet the top edges and the wall edges in separate features."},
       {"when":"curved face or edge","cause":"Three fillets meet at a corner with a curved face.","action":"Fillet the top edges and the wall edges in separate features."},
+      {"when":"angle measured from a ball","cause":"A chamfer angle can't be measured from a ball face.","action":"Measure the angle from the flat or conical face, or use two distances."},
+      {"when":"chamfer against the ball cannot be cut here","cause":"Other parts of the body sit too close to this chamfer on a ball.","action":"Chamfer the edge before adding the nearby features, or use a fillet."},
       {"cause":"A fillet or chamfer can't follow this edge or corner.","action":"Select fewer edges at once, or treat the edges one at a time."}
     ]},
     "blendVolumeMismatch": {"severity": "error", "rows": [
@@ -165,6 +171,9 @@
     ]},
     "cornerNotTangent": {"severity": "warning", "rows": [
       {"cause":"The faces at this corner don't meet smoothly.","action":"Check the corner."}
+    ]},
+    "cornerStyleIgnored": {"severity": "warning", "rows": [
+      {"cause":"Smooth corners apply only where curved and straight sides of an extruded profile meet, so nothing changed.","action":"Use Crease (mitre) here, or pick the top edges of such a profile."}
     ]},
     "curvesNotPlanar": {"severity": "error", "rows": [
       {"cause":"The curves don't lie in one plane.","action":"Pick curves that lie in a plane."}
@@ -308,9 +317,6 @@
     "fillNotClosed": {"severity": "error", "rows": [
       {"cause":"The edges around the hole don't form a closed loop.","action":"Pick all the edges around the hole."}
     ]},
-    "filletRadiusApproximated": {"severity": "warning", "rows": [
-      {"cause":"The fillet radius was approximated on part of the edge.","action":"Check the fillet."}
-    ]},
     "filletRho": {"severity": "error", "rows": [
       {"cause":"The conic ratio must be between 0 and 1.","action":"Enter a value between 0 and 1."}
     ]},
@@ -319,6 +325,9 @@
     ]},
     "flangeHeightTooLow": {"severity": "error", "rows": [
       {"cause":"The flange is too low for the bend.","action":"Raise the flange height."}
+    ]},
+    "foldCollision": {"severity": "error", "rows": [
+      {"cause":"Two panels run into each other when the plate is folded.","action":"Shorten or move one of the panels, or change the hinge angles."}
     ]},
     "frameInvalid": {"severity": "error", "rows": [
       {"cause":"A frame setting is out of range.","action":"Check the profile size and the path."}
@@ -355,6 +364,15 @@
     ]},
     "hiddenSkipped": {"severity": "warning", "rows": [
       {"cause":"Hidden bodies were left out.","action":"Show them if you want them included."}
+    ]},
+    "hingeCheckFailed": {"severity": "error", "rows": [
+      {"cause":"The folded plate failed its check, so no solid was made.","action":"Report the part."}
+    ]},
+    "hingeMeetsCutout": {"severity": "error", "rows": [
+      {"cause":"A hole or cut-out meets the hinge.","action":"Keep holes clear of the hinge line, or move the hinge."}
+    ]},
+    "hingeTooWide": {"severity": "error", "rows": [
+      {"cause":"The hinge groove doesn't fit the panel next to it.","action":"Move the hinge, make the panel deeper, or use a round hinge."}
     ]},
     "holeCboreInvalid": {"severity": "error", "rows": [
       {"needs":"max","cause":"The counterbore is as deep as the hole.","action":"Use a counterbore depth of {max} or less."},
@@ -407,9 +425,18 @@
     "insertPartMissing": {"severity": "error", "rows": [
       {"cause":"The part to insert is missing.","action":"Pick the part again."}
     ]},
+    "intersectNoOverlap": {"severity": "error", "rows": [
+      {"cause":"The intersect leaves nothing: the new shape and the body share no volume.","action":"Move or flip the profile so it overlaps the body, or pick another body."}
+    ]},
     "invalidValue": {"severity": "error", "rows": [
       {"when":"radius law","cause":"A variable fillet's radius can change only in a straight line or smoothly.","action":"Set the radius law to linear or smooth.","fields":["radiusLaw"]},
       {"when":"radius point","cause":"A radius point of this variable fillet is off the edge, out of order, or not above 0.","action":"Give each point a position between 0 and 1, in order, and a radius above 0.","fields":["points"]},
+      {"when":"is the seed itself","cause":"Copy 0 is the seed, and the seed always stays, so it is not a copy to leave out.","action":"Remove 0 from the copies to leave out.","fields":["skip"]},
+      {"when":"makes no copies","cause":"The pattern makes no copies, so there is no copy to leave out.","action":"Raise the count, or clear the copies to leave out.","fields":["skip","count"]},
+      {"when":"no copy numbered","cause":"A copy to leave out has a number outside the copies of this pattern.","action":"Use copy numbers from 1 to {last}.","fields":["skip"]},
+      {"when":"listed twice in skip","cause":"A copy is listed twice in the copies to leave out.","action":"List each copy once.","fields":["skip"]},
+      {"when":"whole copy number","cause":"The copies to leave out must be whole copy numbers.","action":"Use whole numbers from 1 to {last}.","fields":["skip"]},
+      {"when":"whole copy number","cause":"The copies to leave out must be whole copy numbers.","action":"Use whole numbers, counting the copies from 1.","fields":["skip"]},
       {"cause":"The value for {field} is out of range.","action":"Enter a value the field accepts."},
       {"cause":"A value in this feature is out of range.","action":"Check the values in the feature's fields."}
     ]},
@@ -499,6 +526,30 @@
     "loftTangentEdges": {"severity": "error", "rows": [
       {"cause":"A tangent or curvature end condition isn't available for this loft.","action":"Set the end condition to free."}
     ]},
+    "matchDegenerateEdge": {"severity": "error", "rows": [
+      {"cause":"The edge, or the row of points next to it, has collapsed or runs along the edge.","action":"Pick another edge, or rebuild the surface first."}
+    ]},
+    "matchFailed": {"severity": "error", "rows": [
+      {"cause":"The moved surface came out wrong, so it was not used.","action":"Ask for a lower level, or pick another edge."}
+    ]},
+    "matchNeedsMoreFreedom": {"severity": "error", "rows": [
+      {"cause":"The surface has too few control points along or across the edge to meet the other one this smoothly.","action":"Rebuild the surface with the degree and spans shown, or ask for a lower level."}
+    ]},
+    "matchNotReached": {"severity": "error", "rows": [
+      {"cause":"The surface can't be made to meet the other one this smoothly here.","action":"Ask for a lower level, or bring the two surfaces closer first."}
+    ]},
+    "matchReferenceCorner": {"severity": "error", "rows": [
+      {"cause":"The other surface has a sharp corner along this edge, so it can't be met smoothly.","action":"Split the edge at the corner, or only close the gap."}
+    ]},
+    "matchTargetNotSpline": {"severity": "error", "rows": [
+      {"cause":"Only a control-point surface can be moved to meet another one.","action":"Rebuild the face as a control-point surface first."}
+    ]},
+    "matchTargetShared": {"severity": "error", "rows": [
+      {"cause":"The surface to move is joined to other faces along its edges.","action":"Match the surface before joining it to its neighbours."}
+    ]},
+    "matchTrimmedTarget": {"severity": "error", "rows": [
+      {"cause":"The picked edge is not a whole side of the surface, such as a trimmed edge.","action":"Pick an untrimmed side of the surface."}
+    ]},
     "mateCenterNotParallel": {"severity": "error", "rows": [
       {"cause":"The two faces of a pair are not parallel.","action":"Pick two parallel faces for the reference and two parallel faces for the part."}
     ]},
@@ -579,6 +630,12 @@
     ]},
     "nothingToCut": {"severity": "error", "rows": [
       {"cause":"There is no body for this feature to work on.","action":"Create a solid first, or move this feature below one."}
+    ]},
+    "offsetBodyInexact": {"severity": "error", "rows": [
+      {"cause":"The rounded offset does not match the solid it should be the offset of.","action":"Use a different distance, or set the corners to sharp."}
+    ]},
+    "offsetBodyRoundFailed": {"severity": "error", "rows": [
+      {"cause":"The corners of the offset can't be rounded.","action":"Use a smaller distance, or set the corners to sharp."}
     ]},
     "offsetCurveCorner": {"severity": "error", "rows": [
       {"cause":"The curve has a corner, so its offset would leave a gap.","action":"Round the corner, or offset a smooth curve."}
@@ -812,6 +869,12 @@
     ]},
     "surfaceModel": {"severity": "warning", "rows": [
       {"cause":"The result is a surface model, not a solid.","action":null}
+    ]},
+    "sweepBodyFailed": {"severity": "error", "rows": [
+      {"cause":"The swept solid could not be built.","action":"Nudge the motion slightly, use a shorter one, or split the turn into two sweeps."}
+    ]},
+    "sweepBodyUnsupported": {"severity": "error", "rows": [
+      {"cause":"This body can't be swept yet.","action":"Sweep flat faces, a drum or a ball, or build the sweep from a sketch."}
     ]},
     "sweepFailed": {"severity": "error", "rows": [
       {"cause":"The profile can't follow this path.","action":"Put the profile at the start of the path and smooth any sharp kinks."}

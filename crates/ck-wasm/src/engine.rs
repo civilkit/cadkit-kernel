@@ -166,7 +166,7 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
         let mut resume = None;
         let mut rec = None;
         if use_cache && run_n > 0 {
-            let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal };
+            let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal, fold: (opts.fold_fraction, opts.fold_union) };
             let keys = regen_cache::chain_keys(part_json, &ko, run_n);
             final_key = keys.last().copied();
             // a stored state is served only to a request whose time limits its build would have met (docs/kernel-interface.md)
@@ -1326,6 +1326,8 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "sketchFreedoms" => crate::sketch_q::freedoms_q(cx),
         "sheetDxf" => ck_model::features::sheet_export::dxf_reply(cx.msg),
         "sheetBendTable" => ck_model::features::sheet_export::bend_table_reply(cx.msg),
+        "sheetSvg" => ck_model::features::sheet_export::svg_reply(cx.msg),
+        "sheetFold" => ck_model::features::sheet_export::fold_reply(cx.msg),
         "subdMesh" => ck_model::features::subd::mesh_reply(cx.msg),
         "textMetrics" => ck_model::sketch::text::metrics_reply(cx.msg),
         "textOutline" => ck_model::sketch::text::outline_reply(cx.msg),
@@ -1647,7 +1649,7 @@ fn match_edges_hook(part_json: &Json, cx: &mut Cx) -> Result<Json, String> {
         let mut resume = None;
         let run_n = regen::run_len(&part, &opts);
         if use_cache && run_n > 0 {
-            let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None };
+            let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false) };
             let keys = regen_cache::chain_keys(part_json, &ko, run_n);
             if let Some(h) = regen_cache::with(|c| c.lookup(&keys)) {
                 ex.brep.load(&h.snap);

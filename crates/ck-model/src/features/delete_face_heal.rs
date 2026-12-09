@@ -33,6 +33,7 @@
 
 use super::{move_face, TOL};
 use crate::regen::FeatureError;
+use ck_geom::curve::Curve;
 use ck_geom::surface::Surface;
 use ck_json::Json;
 use ck_topo::body::{Body, CoedgeId, EdgeId, FaceId, LoopId, VertexId};
@@ -289,8 +290,27 @@ fn glue_runs(b: &mut Body, a: &[CoedgeId], c: &[CoedgeId], fa: &FaceId, fc: &Fac
     Ok(())
 }
 
-/// Heal the gap left by deleting `del` from the closed solid `src`.
+/// Heal the gap left by deleting `del` from the closed solid `src`. When the pairwise closing refuses, a convex polytope of
+/// planes is closed as a whole (`ck_ops::heal_polytope`, lifted from cadrs convex_chamfer.rs a257230).
 pub fn heal_faces(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
+    match heal_pairwise(src, del) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            if let Some(out) = ck_ops::heal_polytope::close_convex(src, del) {
+                let gap = |d: String| HealError::gap(d, vec![]);
+                // material is only added by running faces on: the polytope holds the whole old body
+                if let Ok(out) = check_healed(out, src, &gap) {
+                    if move_face::volume(&out) >= move_face::volume(src) - 1e-9 * move_face::volume(src).abs() {
+                        return Ok(out);
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn heal_pairwise(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
     if src.edge_ids().any(|e| src.edge_coedges(e).len() == 1) {
         return Err(HealError::unsupported("the body is already open, so there is nothing to close the gap against"));
     }
@@ -509,6 +529,15 @@ fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Bo
     if plans.iter().all(|g| matches!(g.plan[0], Plan::DropLoops)) {
         return check_healed(cand.clone(), src, &gap);
     }
+    // rings glued between faces turned about one axis (a round deleted from the rim of a puck or a post): the
+    // faces meet in a circle found in their common half-section, exactly
+    if plans.iter().all(|g| matches!(g.plan[0], Plan::DropLoops | Plan::Band)) {
+        if let Some(out) = close_coaxial_bands(cand, src, plans) {
+            if let Ok(out) = check_healed(out, src, &gap) {
+                return Ok(out);
+            }
+        }
+    }
     let unrolled = ck_ops::offset::single_lap_body(cand);
     let mut out = ck_ops::offset::offset_body(&unrolled, &|_| 0.0).map_err(|e| {
         gap(format!(
@@ -519,6 +548,197 @@ fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Bo
     // the old pcurves only pick the lap on a periodic face (a seam's second side sits one period over)
     move_face::restore_pcurves(&mut out, &unrolled);
     check_healed(out, src, &gap)
+}
+
+/// A face's surface as a curve in the half-section of a surface of revolution about the axis `(o, z)`: `(ρ, h)` with `ρ`
+/// the distance from the axis and `h` the height along it. `None` when the surface is not turned about that axis.
+#[derive(Clone, Copy, Debug)]
+enum Meridian {
+    /// The points `p + t d`.
+    Line { p: (f64, f64), d: (f64, f64) },
+    Circle { c: (f64, f64), r: f64 },
+}
+
+fn meridian(s: &Surface, o: ck_geom::Vec3, z: ck_geom::Vec3, eps: f64) -> Option<Meridian> {
+    let on_axis = |fo: ck_geom::Vec3, fz: ck_geom::Vec3| fz.cross(z).len() < 1e-9 && (fo - o).cross(z).len() < eps;
+    let h = |fo: ck_geom::Vec3| (fo - o).dot(z);
+    match s {
+        Surface::Plane { frame } if frame.z.cross(z).len() < 1e-9 => Some(Meridian::Line { p: (0.0, h(frame.o)), d: (1.0, 0.0) }),
+        Surface::Cylinder { frame, r } if on_axis(frame.o, frame.z) => Some(Meridian::Line { p: (*r, 0.0), d: (0.0, 1.0) }),
+        Surface::Cone { frame, r, semi_angle } if on_axis(frame.o, frame.z) => {
+            Some(Meridian::Line { p: (*r, h(frame.o)), d: (semi_angle.tan(), frame.z.dot(z).signum()) })
+        }
+        Surface::Torus { frame, major, minor } if on_axis(frame.o, frame.z) => Some(Meridian::Circle { c: (*major, h(frame.o)), r: *minor }),
+        _ => None,
+    }
+}
+
+/// Where two half-section curves cross (`ρ > 0` only).
+fn meridian_crossings(a: Meridian, b: Meridian) -> Vec<(f64, f64)> {
+    use Meridian::*;
+    let line_circle = |p: (f64, f64), d: (f64, f64), c: (f64, f64), r: f64| -> Vec<(f64, f64)> {
+        let (fx, fy) = (p.0 - c.0, p.1 - c.1);
+        let (qa, qb, qc) = (d.0 * d.0 + d.1 * d.1, 2.0 * (fx * d.0 + fy * d.1), fx * fx + fy * fy - r * r);
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < -1e-12 * (qb * qb).max(1.0) {
+            return vec![];
+        }
+        let s = disc.max(0.0).sqrt();
+        [(-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa)].iter().map(|&t| (p.0 + t * d.0, p.1 + t * d.1)).collect()
+    };
+    let pts = match (a, b) {
+        (Line { p: p1, d: d1 }, Line { p: p2, d: d2 }) => {
+            let det = d1.0 * (-d2.1) - d1.1 * (-d2.0);
+            if det.abs() < 1e-12 {
+                vec![]
+            } else {
+                let (rx, ry) = (p2.0 - p1.0, p2.1 - p1.1);
+                let t = (rx * (-d2.1) - ry * (-d2.0)) / det;
+                vec![(p1.0 + t * d1.0, p1.1 + t * d1.1)]
+            }
+        }
+        (Line { p, d }, Circle { c, r }) | (Circle { c, r }, Line { p, d }) => line_circle(p, d, c, r),
+        (Circle { c: c1, r: r1 }, Circle { c: c2, r: r2 }) => {
+            let (dx, dy) = (c2.0 - c1.0, c2.1 - c1.1);
+            let dd = (dx * dx + dy * dy).sqrt();
+            if dd < 1e-12 || dd > r1 + r2 + 1e-12 || dd < (r1 - r2).abs() - 1e-12 {
+                vec![]
+            } else {
+                let a = (r1 * r1 - r2 * r2 + dd * dd) / (2.0 * dd);
+                let hh = (r1 * r1 - a * a).max(0.0).sqrt();
+                let (mx, my) = (c1.0 + a * dx / dd, c1.1 + a * dy / dd);
+                vec![(mx - hh * dy / dd, my + hh * dx / dd), (mx + hh * dy / dd, my - hh * dx / dd)]
+            }
+        }
+    };
+    pts.into_iter().filter(|p| p.0 > 1e-9).collect()
+}
+
+/// Close every glued ring of `plans` exactly when the two faces it joins are turned about the ring's own axis: their
+/// half-sections cross at the corner the ring must move to (the crossing nearest the two old rings), the ring's edges
+/// become that circle, and the seams and other edges that end on it are run on or cut back to it. `None` when a ring is
+/// not of that kind (the offset machinery then closes it).
+fn close_coaxial_bands(cand: &Body, src: &Body, plans: &[Group]) -> Option<Body> {
+    let mut out = cand.clone();
+    let mut moved: Vec<(VertexId, ck_geom::Vec3)> = vec![];
+    let mut rings: Vec<EdgeId> = vec![];
+    for g in plans {
+        if !matches!(g.plan[0], Plan::Band) {
+            continue;
+        }
+        let (fa, fb) = (g.loops[0].faces[0], g.loops[1].faces[0]);
+        // (a ball keeps its own poles: a ring moved off them leaves a loop its parameters do not close, so a ball's ring is
+        // left to the offset machinery)
+        if fa == fb || [fa, fb].iter().any(|&f| matches!(cand.face(f).surface, Surface::Sphere { .. })) {
+            return None;
+        }
+        // the old rings, for the crossing nearest to them
+        let ring_of = |l: &GapLoop| -> Option<ck_geom::Vec3> {
+            let e = src.edge(src.coedge(l.coedges[0]).edge);
+            let Curve::Circle { frame, r } = &e.curve else { return None };
+            Some(frame.o + frame.x * *r)
+        };
+        let glued: Vec<EdgeId> = cand.edge_ids().filter(|&e| {
+            let fs = cand.edge_faces(e);
+            fs.len() == 2 && fs.contains(&fa) && fs.contains(&fb)
+        }).collect();
+        let Curve::Circle { frame: f0, .. } = &cand.edge(*glued.first()?).curve else { return None };
+        let (o, z) = (f0.o, f0.z);
+        let eps = 1e-7 * (1.0 + cand.edge(glued[0]).curve.eval(0.0).dist(o));
+        if glued.iter().any(|&e| match &cand.edge(e).curve {
+            Curve::Circle { frame, .. } => frame.z.cross(z).len() > 1e-9 || (frame.o - o).cross(z).len() > eps,
+            _ => true,
+        }) {
+            return None;
+        }
+        let (ma, mb) = (meridian(&cand.face(fa).surface, o, z, eps)?, meridian(&cand.face(fb).surface, o, z, eps)?);
+        let half = |p: ck_geom::Vec3| ((p - o).cross(z).len(), (p - o).dot(z));
+        let (pa, pb) = (half(ring_of(&g.loops[0])?), half(ring_of(&g.loops[1])?));
+        let mid = (0.5 * (pa.0 + pb.0), 0.5 * (pa.1 + pb.1));
+        let reach = (pa.0 - pb.0).hypot(pa.1 - pb.1);
+        let best = meridian_crossings(ma, mb)
+            .into_iter()
+            .min_by(|p, q| (p.0 - mid.0).hypot(p.1 - mid.1).total_cmp(&(q.0 - mid.0).hypot(q.1 - mid.1)))?;
+        // the faces must meet near where the deleted faces were, not across the part
+        if (best.0 - mid.0).hypot(best.1 - mid.1) > 4.0 * reach + eps {
+            return None;
+        }
+        for &e in &glued {
+            let ed = out.edges[e.idx()].clone();
+            let Curve::Circle { frame, .. } = ed.curve else { unreachable!() };
+            let mut nf = frame;
+            nf.o = o + z * best.1;
+            let curve = Curve::Circle { frame: nf, r: best.0 };
+            for (v, t) in [(ed.v0, ed.t0), (ed.v1, ed.t1)] {
+                let p = curve.eval(t);
+                match moved.iter().find(|(w, _)| *w == v) {
+                    Some((_, q)) if q.dist(p) > eps => return None,
+                    Some(_) => {}
+                    None => moved.push((v, p)),
+                }
+            }
+            out.edges[e.idx()].curve = curve;
+            rings.push(e);
+        }
+    }
+    if rings.is_empty() {
+        return None;
+    }
+    for &(v, p) in &moved {
+        out.vertices[v.idx()].p = p;
+    }
+    // every other edge that ends on a moved corner runs on (or back) along its own curve to it
+    for e in out.edge_ids().collect::<Vec<_>>() {
+        if rings.contains(&e) {
+            continue;
+        }
+        let ed = out.edge(e).clone();
+        let at0 = moved.iter().find(|(v, _)| *v == ed.v0).map(|x| x.1);
+        let at1 = moved.iter().find(|(v, _)| *v == ed.v1).map(|x| x.1);
+        if at0.is_none() && at1.is_none() {
+            continue;
+        }
+        let param = |p: ck_geom::Vec3, near: f64| -> Option<f64> {
+            match &ed.curve {
+                Curve::Line { o, d } => Some((p - *o).dot(*d) / d.len2()),
+                Curve::Circle { frame, r } => {
+                    let q = p - frame.o;
+                    if q.dot(frame.z).abs() > 1e-7 * (1.0 + r) || (q.len() - r).abs() > 1e-7 * (1.0 + r) {
+                        return None;
+                    }
+                    let a = q.dot(frame.y).atan2(q.dot(frame.x));
+                    let tau = std::f64::consts::TAU;
+                    Some(a + ((near - a) / tau).round() * tau)
+                }
+                _ => None,
+            }
+        };
+        let mut nt = (ed.t0, ed.t1);
+        if let Some(p) = at0 {
+            nt.0 = param(p, ed.t0)?;
+        }
+        if let Some(p) = at1 {
+            nt.1 = param(p, ed.t1)?;
+        }
+        if !(nt.1 > nt.0) {
+            return None;
+        }
+        let ed2 = &mut out.edges[e.idx()];
+        ed2.t0 = nt.0;
+        ed2.t1 = nt.1;
+        if ed2.curve.eval(nt.0).dist(out.vertices[ed.v0.idx()].p) > 1e-7 || out.edges[e.idx()].curve.eval(nt.1).dist(out.vertices[ed.v1.idx()].p) > 1e-7 {
+            return None;
+        }
+    }
+    // the pcurves of edges that moved are found again (the old ones only pick the lap on a periodic face)
+    for c in 0..out.coedges.len() {
+        let ed = out.edge(out.coedges[c].edge);
+        if moved.iter().any(|(v, _)| *v == ed.v0 || *v == ed.v1) {
+            out.coedges[c].pcurve = None;
+        }
+    }
+    move_face::restore_pcurves(&mut out, cand);
+    Some(out)
 }
 
 /// The checks every healed body passes: edges that did not collapse, two faces at every edge, valid, closed when meshed, a
@@ -541,7 +761,8 @@ fn check_healed(out: Body, src: &Body, gap: &dyn Fn(String) -> HealError) -> Res
         let i = &issues[0];
         return Err(gap(format!("the healed body is not valid ({} {})", i.code, i.entity)));
     }
-    let m = ck_tess::mesh::tessellate(&out).mesh;
+    // (memoised per face, bit-identical: the result's faces are meshed again for the view)
+    let m = ck_tess::mesh::tessellate_memo(&out).mesh;
     if !ck_check::tessellation::check_mesh_why(&out, &m.positions, &m.tri_face, &m.failed, &m.failed_why).is_empty() {
         return Err(gap("the healed faces do not close into a solid".into()));
     }

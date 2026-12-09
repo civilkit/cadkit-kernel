@@ -112,7 +112,7 @@ pub fn interior_point(b: &Body, f: FaceId, tol: f64) -> Option<(Vec3, Vec3)> {
 /// Plane branch of f2867: rotate the face plane about its intersection with
 /// the neutral plane (`q`, pull direction `d`) by `ang`. `Err(())` when the
 /// face normal is parallel to the pull direction.
-fn draft_plane(fr: &Frame, sense: bool, d: Vec3, q: Vec3, ang: f64) -> Result<Surface, ()> {
+pub(crate) fn draft_plane(fr: &Frame, sense: bool, d: Vec3, q: Vec3, ang: f64) -> Result<Surface, ()> {
     let (sn, cs) = (ck_topo::trig::sin(ang), ck_topo::trig::cos(ang));
     let s = if sense { 1.0 } else { -1.0 };
     let nx = (fr.x.y * fr.y.z - fr.x.z * fr.y.y) * s;

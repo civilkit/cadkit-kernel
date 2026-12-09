@@ -34,7 +34,12 @@ fn size_refusal(
 ) -> FeatureError {
     // a spline rim that names its own limit (the wall's height, the tightest bend): one build just under it answers where the
     // search below would spend up to a few seconds; when that size does not build, the search runs as usual
-    let bound = e.params.iter().find(|(k, _)| k == ck_ops::blend::spline_rim::RIM_BOUND).and_then(|(_, v)| v.parse::<f64>().ok());
+    // (a smooth (curvature) fillet's refusal names the largest radius whose contacts stay on their faces, `max`: tried the same way)
+    let bound = e
+        .params
+        .iter()
+        .find(|(k, _)| k == ck_ops::blend::spline_rim::RIM_BOUND || (e.code == "blendG2TooLargeMax" && k == "max"))
+        .and_then(|(_, v)| v.parse::<f64>().ok());
     let rim_refusal = e.params.iter().any(|(k, _)| k == ck_ops::blend::spline_rim::RIM_REFUSAL);
     let mut e = e;
     e.params.retain(|(k, _)| k != ck_ops::blend::spline_rim::RIM_BOUND && k != ck_ops::blend::spline_rim::RIM_REFUSAL);
@@ -51,7 +56,7 @@ fn size_refusal(
     let clock = super::max_size::SearchClock::new();
     let near_ok = near.is_some_and(|c| search_on && (!big || budget.allow()) && builds_clean(&mut build, c, before, &clock));
     // (a refusal that names a corner the builder does not take is not about the size: no size is offered)
-    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
+    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge" | "blendG2TooLargeMax") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
     // a round the kernel's tolerance cannot tell from the sharp edge: its result holds no blend face. The size is too SMALL,
     // so "the largest radius that builds" would send the user the wrong way: name a size that builds above the asked one.
     // Only for a size under 1 % of the body (`scale` = its bounding box diagonal): the same symptom of a normal-sized round
@@ -90,6 +95,22 @@ fn size_refusal(
         }
     }
     fe
+}
+
+/// [`size_refusal`] for a builder whose `blendTooLarge` is a quick closed-form check (a variable or two-distance fillet's contact
+/// leaving its face, a vertex chamfer's distance longer than its edge): searched like the other size refusals, without the
+/// verification sweep (the general `blendTooLarge` is left to the builders that name their own bound, see `spline_rim`).
+fn quick_size_refusal(
+    mut e: ck_ops::blend::BlendError,
+    asked: f64,
+    body: &ck_topo::body::Body,
+    param: &str,
+    build: impl FnMut(f64) -> Result<ck_topo::body::Body, ck_ops::blend::BlendError>,
+) -> FeatureError {
+    if e.code == "blendTooLarge" {
+        e.params.push((ck_ops::blend::spline_rim::RIM_REFUSAL.into(), "1".into()));
+    }
+    size_refusal(e, asked, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), param, build)
 }
 
 /// Whether `build(size)` gives a body no less valid than the input (`before` issues) WITHOUT a blend running off a face
@@ -232,7 +253,7 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
         Some(a) if a.len() == 2 => a.iter().map(|x| crate::expr::eval_field(Some(x), &state.vars, f64::NAN).unwrap_or(f64::NAN)).collect(),
         _ => return Err(FeatureError::new("invalidValue")),
     };
-    // (ours, not in the oracle) one end may be 0: the round closes to the corner. See the retry below.
+    // (ours, not in the oracle) one end may be 0 here so that it is refused below with its own reason.
     if radii.iter().any(|r| !(*r >= 0.0) || !r.is_finite()) || (radii[0] == 0.0 && radii[1] == 0.0) {
         return Err(FeatureError::new("invalidValue")
             .with("field", Json::Str("radii".into()))
@@ -297,39 +318,15 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
         br.body = Some(out);
         return Ok(());
     }
-    // (ours) a radius of 0 at one end, where the round closes to the corner, is not built exactly. Try the smallest
-    // positive end radius the builder accepts (a fraction of the larger radius) and say which one was used.
+    // (ours) a radius of 0 at one end, where the round closes to a sharp corner, is refused: the builder needs a
+    // positive radius along the whole edge (the round would end in a point, not an arc), and a stand-in end radius
+    // would change the volume without the user asking for it.
     if per_pick.iter().any(|p| p[0] == 0.0 || p[1] == 0.0) {
-        let big = per_pick.iter().flat_map(|p| p.iter().copied()).fold(0.0f64, f64::max);
-        let mut last = None;
-        let mut tried = vec![];
-        for frac in ZERO_END_FRACTIONS {
-            let eps = frac * big;
-            tried.push(eps);
-            let fix = |r: f64| if r == 0.0 { eps } else { r };
-            let pp: Vec<[f64; 2]> = per_pick.iter().map(|p| [fix(p[0]), fix(p[1])]).collect();
-            let sp = ck_ops::blend::interp::VarSpec { radii: [fix(radii[0]), fix(radii[1])], profile, rhos };
-            match ck_ops::blend::interp::variable_fillet_laws(body, &sel, &laws_for(&pp), sp, &f.id, super::TOL) {
-                Ok(out) => {
-                    corner_warnings(state, &f.id, &out);
-                    state.result.warnings.push(crate::regen::RegenError {
-                        feature: f.id.clone(),
-                        error: FeatureError::new("filletRadiusApproximated")
-                            .with("requested", Json::Str("end radius 0".into()))
-                            .with("used", Json::Num(eps))
-                            .with("detail", Json::Str(format!("a fillet radius of 0 at one end is not built exactly; the end radius {eps} (the smallest the builder accepted) was used")))
-                            .with("hint", Json::Str("give a small positive end radius yourself to control the result".into())),
-                    });
-                    br.body = Some(out);
-                    return Ok(());
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        let e = blend_error(last.expect("at least one attempt"));
-        return Err(e
-            .with("detail", Json::Str(format!("a radius of 0 at one end could not be built, nor an end radius of {:?}", tried)))
-            .with("hint", Json::Str("use a positive end radius, or a constant radius fillet".into())));
+        return Err(blend_error(ck_ops::blend::BlendError {
+            detail: Some("a variable fillet radius of 0 at an end (a round that closes to a sharp corner) is unsupported".into()),
+            params: vec![("hint".into(), "give the end a small positive radius instead, e.g. radii [4, 0.5]".into())],
+            ..ck_ops::blend::BlendError::code("blendUnsupported")
+        }));
     }
     // (the builder takes straight edges between flat faces only: say so for a round, not in the words of a chamfer)
     {
@@ -421,6 +418,13 @@ fn exec_two_distance_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, 
     {
         use super::blend_options::{facts, unsupported, BlendOpt};
         if let Some(reason) = unsupported(&facts(body, &sel), BlendOpt::FilletVariable) {
+            // the whole rim of a smooth closed edge on a cylinder or extruded wall (a circle or ellipse): the rim builder's elliptic round
+            if let Some(res) = ck_ops::blend::spline_rim::try_rim_distances(body, &sel, d1, d2, &f.id, super::TOL) {
+                let out = res.map_err(blend_error)?;
+                corner_warnings(state, &f.id, &out);
+                br.body = Some(out);
+                return Ok(());
+            }
             return Err(blend_error(ck_ops::blend::BlendError {
                 detail: Some(reason.to_string()),
                 params: vec![("hint".into(), "a two-distance fillet takes straight edges between two flat faces; use a constant radius or a conic fillet here".into())],
@@ -429,17 +433,21 @@ fn exec_two_distance_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, 
         }
     }
     br.spans.push(Span::leaf(format!("{}: Fillet({d1:?}, {d2:?}) of {} edge{}", f.id, sel.len(), if sel.len() == 1 { "" } else { "s" })));
-    let spec = ck_ops::blend::interp::VarSpec { radii: [d1, d1], profile: P::Distances(d2 / d1), rhos: [0.5, 0.5] };
-    let laws: Vec<ck_ops::blend::interp::SizeLaw> =
-        sel.iter().map(|_| ck_ops::blend::interp::SizeLaw { law: ck_ops::blend::interp::RadiusLaw::Linear, stations: vec![(0.0, d1), (1.0, d1)] }).collect();
-    let out = ck_ops::blend::interp::variable_fillet_laws(body, &sel, &laws, spec, &f.id, super::TOL).map_err(blend_error)?;
+    // `distance` at `d` (and `distance2` with it when it is not given)
+    let own2 = f.raw.get("distance2").is_some();
+    let build = |d: f64| {
+        let d2 = if own2 { d2 } else { d };
+        let spec = ck_ops::blend::interp::VarSpec { radii: [d, d], profile: P::Distances(d2 / d), rhos: [0.5, 0.5] };
+        let laws: Vec<ck_ops::blend::interp::SizeLaw> =
+            sel.iter().map(|_| ck_ops::blend::interp::SizeLaw { law: ck_ops::blend::interp::RadiusLaw::Linear, stations: vec![(0.0, d), (1.0, d)] }).collect();
+        ck_ops::blend::interp::variable_fillet_laws(body, &sel, &laws, spec, &f.id, super::TOL)
+    };
+    ck_ops::blend::dispatch::reset_last_blend_ms();
+    let out = build(d1).map_err(|e| quick_size_refusal(e, d1, body, "distance", build))?;
     corner_warnings(state, &f.id, &out);
     br.body = Some(out);
     Ok(())
 }
-
-/// End radii tried for a variable fillet that closes to 0, as fractions of the larger radius, smallest first.
-const ZERO_END_FRACTIONS: [f64; 6] = [0.05, 0.1, 0.15, 0.25, 0.4, 0.6];
 
 /// `fillet.profile`: `circular` (default), `conic` (`rho` in (0, 1), default 0.5: `filletRho`),
 /// `chord` (the radius is the chord width) or `curvature` (`shape` in [0.1, 1], default 0.5:
@@ -560,7 +568,8 @@ fn corner_style_smooth(f: &Feature) -> Result<bool, FeatureError> {
 /// types fail `unsupported {what:"chamfer <type>"}` before anything else.
 pub fn exec_chamfer(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Chamfer { chamfer_type, edges, .. } = &f.kind else { unreachable!() };
-    if corner_style_smooth(f)? {
+    let flat_corners = f.raw.get("cornerStyle").and_then(|v| v.as_str()) == Some("flat");
+    if !flat_corners && corner_style_smooth(f)? {
         return Err(FeatureError::new("unsupported").with("what", Json::Str("cornerStyle smooth on a chamfer (its faces are not tangent to the walls); use mitre".into())));
     }
     let opts = parse_blend_opts(state, f, false)?;
@@ -595,6 +604,17 @@ pub fn exec_chamfer(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
     let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
     ck_ops::blend::build::take_ran_off();
     ck_ops::blend::dispatch::reset_last_blend_ms();
+    if flat_corners {
+        // `cornerStyle: "flat"`: the corners where every edge is picked get one flat face (a convex polytope of planes only)
+        let out = match ck_ops::blend::polytope::chamfer_flat(body, &sel, d, &f.id, super::TOL) {
+            Some(res) => res.map_err(blend_error)?,
+            None => {
+                return Err(FeatureError::new("unsupported").with("what", Json::Str("cornerStyle flat is built for a convex solid of planar faces only; use mitre".into())));
+            }
+        };
+        br.body = Some(out);
+        return Ok(());
+    }
     let build = |dist: f64| ck_ops::blend::build::chamfer(body, &sel, dist, &f.id, super::TOL);
     let out = build(d).map_err(|e| {
         // a size refusal searches for the largest distance that builds and names it in `maxSize`, as a fillet's does (a refusal
@@ -638,6 +658,24 @@ fn exec_chamfer_variable(br: &mut Brep, state: &mut RegenState, f: &Feature, edg
         out
     };
     let sel = select_edges(br, edges)?;
+    // `startDistance2` / `endDistance2`: the second face has its own distances (face 1 keeps `startDistance` / `endDistance`)
+    if f.raw.get("startDistance2").is_some() || f.raw.get("endDistance2").is_some() {
+        let mut second = [0.0; 2];
+        for (i, field) in ["startDistance2", "endDistance2"].into_iter().enumerate() {
+            match f.raw.get(field) {
+                Some(j) => second[i] = eval(state, j, field)?,
+                None => return Err(bad(field, format!("{field} is missing: give both startDistance2 and endDistance2 for a second distance that varies"), "give both, e.g. startDistance2 2, endDistance2 2")),
+            }
+        }
+        if sel.len() != 1 {
+            return Err(bad("edges", "different distances on the two faces are built for one edge at a time".into(), "pick one edge, or use equal distances on both faces"));
+        }
+        br.spans.push(Span::leaf(format!("{}: Chamfer({:?}..{:?} | {:?}..{:?}) of 1 edge", f.id, feat_pair[0], feat_pair[1], second[0], second[1])));
+        let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
+        let out = ck_ops::blend::chamfer_var::chamfer_two_laws(body, &sel[0], feat_pair, second, &f.id, super::TOL).map_err(blend_error)?;
+        br.body = Some(out);
+        return Ok(());
+    }
     let picks = f.raw.get("edges").and_then(|a| a.as_arr());
     let mut per_pick: Vec<[f64; 2]> = vec![];
     for i in 0..sel.len() {
@@ -673,8 +711,10 @@ fn exec_chamfer_legs(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: 
     if !(d1 > 0.0) || !d1.is_finite() {
         return Err(FeatureError::new("invalidValue"));
     }
+    // (`distance2` not given follows `distance`: a size search on `distance` moves both, see `leg_at`)
+    let own2 = f.raw.get("distance2").is_some();
     let leg = if ty == "distances" {
-        let d2 = if f.raw.get("distance2").is_some() { state.num(f, "distance2", d1)? } else { d1 };
+        let d2 = if own2 { state.num(f, "distance2", d1)? } else { d1 };
         if !(d2 > 0.0) || !d2.is_finite() {
             return Err(FeatureError::new("invalidValue"));
         }
@@ -685,6 +725,11 @@ fn exec_chamfer_legs(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: 
             return Err(FeatureError::new("invalidValue"));
         }
         ChamferLeg::Angle(a)
+    };
+    // the other leg when `distance` is `d`: a `distance2` that is not given is `d` too
+    let leg_at = |leg: ChamferLeg, d: f64| match leg {
+        ChamferLeg::Dist(_) if !own2 => ChamferLeg::Dist(d),
+        other => other,
     };
     let sel = select_edges(br, edges)?;
     let sel = with_collinear_run(br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?, sel);
@@ -718,7 +763,9 @@ fn exec_chamfer_legs(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: 
         let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
         br.spans.push(Span::leaf(chamfer_label(&f.id, d1, sel.len())));
         ck_ops::blend::build::take_ran_off();
-        let out = ck_ops::blend::build::chamfer_legs_on_face(body, &sel, d1, leg, ff, flip, &f.id, super::TOL).map_err(blend_error)?;
+        ck_ops::blend::dispatch::reset_last_blend_ms();
+        let build = |d: f64| ck_ops::blend::build::chamfer_legs_on_face(body, &sel, d, leg_at(leg, d), ff, flip, &f.id, super::TOL);
+        let out = build(d1).map_err(|e| quick_size_refusal(e, d1, body, "distance", build))?;
         ran_off_warning(state, &f.id);
         br.body = Some(out);
         return Ok(());
@@ -734,14 +781,19 @@ fn exec_chamfer_legs(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: 
             first.map_or(false, |a| super::lip::base_id(a) != super::lip::base_id(&s.0)) ^ flip
         })
         .collect();
-    let (d1, leg) = if swapped.iter().all(|x| !x) {
-        (d1, leg)
-    } else if swapped.iter().all(|x| *x) {
-        match leg {
-            ChamferLeg::Dist(d2) => (d2, ChamferLeg::Dist(d1)),
-            ChamferLeg::Angle(a) | ChamferLeg::AngleRev(a) => (d1, ChamferLeg::AngleRev(a)),
+    // the builder's first distance and other leg for the user's `distance` at `d`
+    let legs_at = |d: f64| -> (f64, ChamferLeg) {
+        let leg = leg_at(leg, d);
+        if swapped.iter().all(|x| !x) {
+            (d, leg)
+        } else {
+            match leg {
+                ChamferLeg::Dist(d2) => (d2, ChamferLeg::Dist(d)),
+                ChamferLeg::Angle(a) | ChamferLeg::AngleRev(a) => (d, ChamferLeg::AngleRev(a)),
+            }
         }
-    } else {
+    };
+    if !swapped.iter().all(|x| !x) && !swapped.iter().all(|x| *x) {
         return Err(FeatureError::new("unsupported")
             .with("what", Json::Str(format!(
                 "chamfer {ty} with mixed face order: the first distance is measured on the first face of each pick, and for {} of the {} picks that is the other face than for the rest, so the two distances would swap sides from edge to edge (as at a corner where a convex and a concave edge pair all four meet, a corner only an equal-distance chamfer can patch)",
@@ -749,12 +801,17 @@ fn exec_chamfer_legs(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: 
                 swapped.len()
             )))
             .with("hint", Json::Str("name the face the first distance is measured on (`face`; every edge must border it), use an equal-distance chamfer, chamfer the edges of each face in separate features, or leave the four edges at that corner out of the selection".into())));
-    };
+    }
     let body = br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?;
-    br.spans.push(Span::leaf(chamfer_label(&f.id, d1, sel.len())));
+    br.spans.push(Span::leaf(chamfer_label(&f.id, legs_at(d1).0, sel.len())));
     ck_ops::blend::build::take_ran_off();
-        let out = ck_ops::blend::build::chamfer_legs(body, &sel, d1, leg, &f.id, super::TOL).map_err(blend_error)?;
-        ran_off_warning(state, &f.id);
+    ck_ops::blend::dispatch::reset_last_blend_ms();
+    let build = |d: f64| {
+        let (first, leg) = legs_at(d);
+        ck_ops::blend::build::chamfer_legs(body, &sel, first, leg, &f.id, super::TOL)
+    };
+    let out = build(d1).map_err(|e| quick_size_refusal(e, d1, body, "distance", build))?;
+    ran_off_warning(state, &f.id);
     br.body = Some(out);
     Ok(())
 }
@@ -998,6 +1055,30 @@ pub fn on_lump_of_face(br: &mut Brep, face: &str, run: impl FnOnce(&mut Brep) ->
 /// `radius <= 0` -> `invalidValue`; then unresolved / no edges ->
 /// `missingEdge`; none of these open the `Fillet(..)` span.
 pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    let smooth = corner_style_smooth(f)?;
+    let res = exec_fillet_inner(br, state, f);
+    if res.is_ok() && smooth {
+        corner_style_ignored_warning(state, &f.id, br.body.as_ref());
+    }
+    res
+}
+
+/// After a fillet with `cornerStyle: "smooth"` built: the warning `cornerStyleIgnored {detail}` when the result has no smooth
+/// corner patch of the feature (the style applies only at the sharp corners of the rim of an extruded free-form profile, see
+/// `blend_options::corner_style_unsupported`; elsewhere the rounds meet as they would with `"mitre"`). The geometry is not changed.
+fn corner_style_ignored_warning(state: &mut RegenState, id: &str, body: Option<&ck_topo::body::Body>) {
+    state.result.warnings.retain(|w| !(w.feature == id && w.error.code == "cornerStyleIgnored"));
+    if body.is_some_and(|b| ck_ops::blend::build::smooth_corner_patches(b, id) > 0) {
+        return;
+    }
+    let e = FeatureError::new("cornerStyleIgnored").with(
+        "detail",
+        Json::Str("cornerStyle smooth applies only at the sharp corners of the rim of an extruded profile with curved and straight sides; here the rounds meet in a rolling-ball corner or a crease as with mitre, and the result is the same".into()),
+    );
+    state.result.warnings.push(crate::regen::RegenError { feature: id.to_string(), error: e });
+}
+
+fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Fillet { edges, .. } = &f.kind else { unreachable!() };
     let opts = parse_blend_opts(state, f, true)?;
     let _opts_guard = ck_ops::blend::build::BlendOptsGuard::new(opts);
@@ -1089,6 +1170,13 @@ pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
             }
         }
     }
+    // every edge of a convex polytope rounded where no three-ball corner rule covers it (an octahedron, a pyramid's apex)
+    if profile == ck_ops::blend::build::FilletProfile::Circular && !propagates(f) && opts.start_offset.is_none_or(|v| v <= 0.0) && opts.end_offset.is_none_or(|v| v <= 0.0) && opts.setback.is_none() {
+        if let Some(res) = ck_ops::blend::polytope::round_all_edges(body, &sel, r, &f.id, super::TOL) {
+            br.body = Some(res.map_err(blend_error)?);
+            return Ok(());
+        }
+    }
     let build = |radius: f64| {
         let spec = ck_ops::blend::build::Spec::Fillet(radius, profile);
         if propagates(f) {
@@ -1100,7 +1188,21 @@ pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
     ck_ops::blend::build::take_rounds_cross();
     ck_ops::blend::build::take_ran_off();
     ck_ops::blend::dispatch::reset_last_blend_ms();
-    let out = build(r).map_err(|e| size_refusal(e, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build))?;
+    let out = match build(r) {
+        Ok(out) => out,
+        Err(e) => {
+            // the picked edge is one piece of an edge the two faces share in several pieces (a junction curve split where
+            // a surface's seam crosses it): its ends meet only the other pieces, so the round runs on along them
+            let whole = if propagates(f) { None } else { whole_split_edges(body, &sel) };
+            let retry = whole
+                .and_then(|s2| ck_ops::blend::build::blend_edges(body, &s2, ck_ops::blend::build::Spec::Fillet(r, profile), &f.id, super::TOL).ok())
+                .or_else(|| if propagates(f) || e.code != "blendOverflow" { None } else { swallowed_face_round(body, &sel, r, profile, &f.id) });
+            match retry {
+                Some(out) => out,
+                None => return Err(size_refusal(e, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build)),
+            }
+        }
+    };
     ran_off_warning(state, &f.id);
     rounds_cross_warning(state, &f.id);
     setback_warnings(state, &f.id, &opts);
@@ -1264,7 +1366,10 @@ fn exec_vertex_chamfer(br: &mut Brep, state: &mut RegenState, f: &Feature, edges
         return Err(FeatureError::new("invalidValue"));
     }
     let Some(body) = br.body.as_ref() else { return Err(FeatureError::new("missingReference")) };
-    let out = ck_ops::blend::vertex::chamfer_vertex(body, at, [d1, d2, d3], &f.id, super::TOL).map_err(blend_error)?;
+    // `distance` at `d` (and `distance2` / `distance3` with it where they are not given)
+    let (own2, own3) = (f.raw.get("distance2").is_some(), f.raw.get("distance3").is_some());
+    let build = |d: f64| ck_ops::blend::vertex::chamfer_vertex(body, at, [d, if own2 { d2 } else { d }, if own3 { d3 } else { d }], &f.id, super::TOL);
+    let out = build(d1).map_err(|e| quick_size_refusal(e, d1, body, "distance", build))?;
     br.body = Some(out);
     Ok(())
 }
@@ -1326,6 +1431,92 @@ pub(crate) fn with_collinear_run(body: &ck_topo::body::Body, sel: Vec<(String, S
         }
     }
     out
+}
+
+/// Two picked edges on either side of one narrow face whose rounds overlap across it (a corner broken by a flat too narrow
+/// for the ball to touch): the ball rolls past the flat, so the result is the corner without the flat (the flat deleted, its
+/// two neighbours run on to meet) rounded along the edge they then share. Accepted only when the flat lies wholly outside
+/// that result, i.e. the round takes the whole flat away. `None` otherwise.
+fn swallowed_face_round(
+    body: &ck_topo::body::Body,
+    sel: &[(String, String, Vec3)],
+    r: f64,
+    profile: ck_ops::blend::build::FilletProfile,
+    id: &str,
+) -> Option<ck_topo::body::Body> {
+    if sel.len() != 2 {
+        return None;
+    }
+    let ((a0, a1, pa), (b0, b1, pb)) = (&sel[0], &sel[1]);
+    // the face both picks share is the narrow one; the other two are its neighbours
+    let (flat, na, nb) = if a0 == b0 {
+        (a0, a1, b1)
+    } else if a0 == b1 {
+        (a0, a1, b0)
+    } else if a1 == b0 {
+        (a1, a0, b1)
+    } else if a1 == b1 {
+        (a1, a0, b0)
+    } else {
+        return None;
+    };
+    if na == nb {
+        return None;
+    }
+    let fid = body.find_face(flat)?;
+    let healed = super::delete_face_heal::heal_faces(body, &[fid]).ok()?;
+    let at = (*pa + *pb).scale(0.5);
+    let out = ck_ops::blend::build::blend_edges(&healed, &[(na.clone(), nb.clone(), at)], ck_ops::blend::build::Spec::Fillet(r, profile), id, super::TOL).ok()?;
+    // every corner of the flat and its middle lie outside the rounded corner
+    if !matches!(body.face(fid).surface, ck_geom::surface::Surface::Plane { .. }) {
+        return None;
+    }
+    let mut pts: Vec<Vec3> = body.face(fid).loops.iter().flat_map(|&l| body.lp(l).coedges.iter().map(|&c| body.vertex(body.coedge_start(c)).p).collect::<Vec<_>>()).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    let c = pts.iter().fold(Vec3::ZERO, |s, p| s + *p).scale(1.0 / pts.len() as f64);
+    pts.push(c);
+    let n = body.planar_normal(fid);
+    let solid = ck_ops::boolean::classify::Solid::new(&out, super::TOL);
+    pts.iter().all(|&p| matches!(solid.classify(p, n), ck_ops::boolean::classify::Class::Out)).then_some(out)
+}
+
+/// `sel` with the rest of every picked edge that the same two faces share in several pieces: at an end of a picked edge
+/// where nothing meets but one more edge between the same two faces, that edge joins (and so on round). `None` when no
+/// edge joins.
+fn whole_split_edges(body: &ck_topo::body::Body, sel: &[(String, String, Vec3)]) -> Option<Vec<(String, String, Vec3)>> {
+    use ck_topo::body::EdgeId;
+    let mut out = sel.to_vec();
+    let mut chain: Vec<EdgeId> = sel.iter().filter_map(|(a, b, at)| ck_ops::blend::build::find_edge(body, a, b, *at)).collect();
+    let picked = chain.len();
+    let mut i = 0;
+    while i < chain.len() {
+        let e = chain[i];
+        i += 1;
+        let mut fe = body.edge_faces(e);
+        fe.sort();
+        if fe.len() != 2 || fe[0] == fe[1] {
+            continue;
+        }
+        let ed = body.edge(e);
+        for v in [ed.v0, ed.v1] {
+            let at: Vec<EdgeId> = body.edge_ids().filter(|&x| x != e && (body.edge(x).v0 == v || body.edge(x).v1 == v)).collect();
+            let same = |x: EdgeId| {
+                let mut f2 = body.edge_faces(x);
+                f2.sort();
+                f2 == fe
+            };
+            if at.len() != 1 || !same(at[0]) || chain.contains(&at[0]) {
+                continue;
+            }
+            let ed2 = body.edge(at[0]);
+            let mid = ed2.curve.eval(0.5 * (ed2.t0 + ed2.t1));
+            out.push((body.face_id_str(fe[0]), body.face_id_str(fe[1]), mid));
+            chain.push(at[0]);
+        }
+    }
+    (chain.len() > picked).then_some(out)
 }
 
 /// `propagate: true` on a fillet or chamfer: the selection grows along edges that continue the picked

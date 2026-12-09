@@ -12,7 +12,7 @@ Rounds edges with a circular arc.
 |---|---|---|---|
 | `radius` | number or expression | `0` | Radius in mm. It must be above 0 (`invalidValue`). |
 | `edges` | list of edge picks | required | `{"faces": [a, b], "at": [x, y, z]}`; optional `radius` or `radii` per pick. No edges, or an edge that cannot be found, is `missingEdge`. |
-| `profile` | string | `"circular"` | `circular`, `conic` (`rho` between 0 and 1, default 0.5; `filletRho` otherwise), `chord` (the radius is the chord width) or `curvature` (`shape` between 0.1 and 1, default 0.5; `filletShape` otherwise). |
+| `profile` | string | `"circular"` | `circular`, `conic` (`rho` between 0 and 1, default 0.5; `filletRho` otherwise), `chord` (the radius is the chord width `w`: on an edge whose faces turn by `phi` the round is the circular one of radius `w / (2 sin(phi / 2))`, so when every picked edge turns by the same angle the result is that circular round, corners included; a corner where picks of different angles meet is refused, `blendCorner`) or `curvature` (`shape` between 0.1 and 1, default 0.5; `filletShape` otherwise). |
 | `propagate` | boolean | `false` | Grow the selection along edges that continue the picked ones tangentially (the outline of a rounded rectangle from one pick). |
 | `filletType` | string | omitted | Leave it out for a constant radius. `"variable"` (see below) and `"fullRound"` are the only accepted values; any other string, including `"circular"`, is `unsupported`. |
 | `radii` | `[near, far]` | none | `variable`: the radius at the end of each picked edge nearer the pick point, and at the other end. Both at least 0, not both 0. |
@@ -20,6 +20,7 @@ Rounds edges with a circular arc.
 | `points` | list of `{at, radius}` | none | `variable`: radii at inner points of every picked edge, `at` the fraction of the edge from its near end (strictly between 0 and 1, increasing), `radius` above 0; a pick may carry its own `points`. Bad entries are `invalidValue {field: "points", detail, hint}`; a radius too large for the faces is `blendTooLarge`. |
 | `side1`, `center`, `side2` | face names | none | `fullRound`: the three faces the ball rolls between. |
 | `startOffset`, `endOffset` | number or expression, mm | none (0) | Partial edge: the round stops this far from the end of each picked edge that is nearer its pick point (`startOffset`) and from the other end (`endOffset`). Each at least 0; together they must leave part of the edge (`invalidValue {field, detail, hint, length}`). Not with `propagate`. See "Partial edges" below. |
+| `cornerStyle` | string | `"mitre"` | `"mitre"` or `"smooth"`: at the sharp corners of the rim of an extruded profile with curved and straight sides, the two rim rounds cross in a crease (`mitre`) or meet in a patch tangent to both (`smooth`). Elsewhere the rounds meet in the rolling-ball corner or a crease either way, and `smooth` gives the same body with the warning `cornerStyleIgnored`. The `blendOptions` query answers `fillet.cornerStyle: {ok, reason?}`. |
 | `setback` | number or expression, mm | none (automatic) | Distance along each edge from a vertex where three rounded edges meet to the corner patch. 0 or absent: the rolling-ball sphere patch. See "Corner setback" below. |
 
 A pick may carry its own `radius` (that edge is rounded with it; the feature's `radius` is the default) or, for a variable fillet, its own `radii` and `points`. Edges that meet at a vertex with different radii end in a mitre and the feature carries a `cornerNotTangent {deviation}` warning with the largest normal jump in degrees. Edges that meet at a vertex of a variable fillet must have the same radius there (`variableRadiusMismatch`).
@@ -119,7 +120,7 @@ A radius the faces cannot take:
 Run result: errors `F3`: `blendOverflow` `{"detail":"F3.B0: spring leaves its face away from its edges"}`; 6 faces, volume 8000 mm³.
 
 
-Errors: `invalidValue` (radius not above 0, bad `radii`, a negative or too long `startOffset` / `endOffset` / `setback`: `{field, detail, hint}`), `missingEdge`, `blendOverflow {detail}` (the round leaves its faces), `blendTooLarge`, `blendFailed {detail}`, `blendUnsupported`, `unsupported {what}`, `filletRho`, `filletShape`, `variableRadiusMismatch`, `fullRoundUnsupported`, `missingReference` (a face of `fullRound`), `badExpression`. Warnings: `blendSetbackAdjusted`, `blendSetbackUnused`, `cornerNotTangent`, `filletRadiusApproximated` (a variable end radius of 0 is built with a small positive radius; `params.used` says which).
+Errors: `invalidValue` (radius not above 0, bad `radii`, a negative or too long `startOffset` / `endOffset` / `setback`: `{field, detail, hint}`), `missingEdge`, `blendOverflow {detail}` (the round leaves its faces), `blendTooLarge`, `blendFailed {detail}`, `blendUnsupported` (also a variable fillet with an end radius of 0), `unsupported {what}`, `filletRho`, `filletShape`, `variableRadiusMismatch`, `fullRoundUnsupported`, `missingReference` (a face of `fullRound`), `badExpression`. Warnings: `blendSetbackAdjusted`, `blendSetbackUnused`, `cornerNotTangent`, `cornerStyleIgnored {detail}` (`cornerStyle: "smooth"` where it does not apply; the result is the mitre's).
 
 ## chamfer
 
@@ -141,6 +142,8 @@ Bevels edges.
 A chamfer has constant legs along its edge: there is no variable chamfer (setbacks that differ at the two ends of an edge). A variable `fillet` has `radii`. The order of the `edges` list does not change the result.
 
 For `distances` and `angle`, `distance` is measured on the first face of the pick (the first entry of `faces`) unless `face` names it. Picks of one feature must agree on which face comes first (mixed orders are `unsupported`); naming `face` makes a ring of edges agree.
+
+A circular edge beside a ball (a sphere face centred on the edge's axis: a hemisphere's rim, a bore through a ball, a ball on a plate) takes `equal`, `distances` and `angle`. On the ball a distance is the straight-line chord from the edge to where the chamfer meets the ball, not a length along its surface. An `angle` is measured on the face that is not the ball: when the ball is the first face, name the other face with `face` (an angle measured from the ball is `blendUnsupported`). A distance that reaches past the end of its face, onto its far rim, or to the axis (past a cap's apex) is `blendOverflow`.
 
 Faces: `B0`, `B1`, ... per chamfered edge.
 

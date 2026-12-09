@@ -61,7 +61,7 @@ The frame of every mode is right-handed with `z` the plane normal. The origin `o
 | `threePoints` | Through three points. | `o` is the first point, `x` points towards the second, `z` is `x` crossed with the direction to the third. |
 | `linePoint` | Through a line (`axis`) and a point (`points[0]`). | `o` is the foot of the point on the line, `x` the line direction. |
 | `parallel` | Parallel to `base`, through a point (`points[0]`). | The base frame moved along its normal to the point. |
-| `normal` | Perpendicular to the sketch `path` at its start (or end with `atEnd`). | `z` is the path direction there. The path is an open chain of lines and arcs in a sketch, or a `sketch3d` holding one spline. |
+| `normal` | Perpendicular to the sketch `path` at its start (or end with `atEnd`). | `z` is the path direction there. The path is an open chain of lines and arcs in a sketch, or a `sketch3d` holding one spline or an open chain of lines and arcs in space (its start is the free end of the first listed piece that has one). |
 | `normalCurve` | Perpendicular to the first of `curves` at `points[0]` (the nearest point on the curve) or at the start (end with `atEnd`). | `z` is the curve tangent. |
 | `curve` | The plane of the planar `curves`, moved along its normal by `offset`. | `o` is the length-weighted centre of the curves. |
 | `tangent` | Tangent to a sphere or cylinder `face`. `tangentTo` selects what fixes it: `"point"` (default, `points[0]` or `at`), `"plane"` (parallel to `base`) or `"line"` (through `axis`); `second` takes the other of the two solutions. | `z` is the normal of the tangent plane. |

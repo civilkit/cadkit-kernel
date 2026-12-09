@@ -68,7 +68,7 @@ pub(super) fn vec3(state: &RegenState, j: Option<&Json>) -> Result<Option<Vec3>,
     Ok(Some(v))
 }
 
-fn axis_vec(state: &RegenState, j: &Json) -> Result<Option<Vec3>, FeatureError> {
+pub(super) fn axis_vec(state: &RegenState, j: &Json) -> Result<Option<Vec3>, FeatureError> {
     if let Some(v) = vec3(state, Some(j))? {
         return Ok(Some(v));
     }

@@ -150,6 +150,15 @@ pub(super) fn thicken_revolved(sheet: &Body, feature: &str, thickness: f64, side
         }
     };
     let Some((c0, a0, a1)) = curve(0, layers[0].0) else { return too_large() };
+    // an offset exactly to the centre of curvature collapses the layer to that one point (a hemisphere thickened by its
+    // radius is the half ball): the walls run from the sheet's ends to the centre
+    if let (Some(c), true) = (centre, layers[0].0 == 0.0) {
+        let s1 = layers[1].0;
+        if pt(vm, s1).dist(c) < 1e-9 * (1.0 + thickness) && (pt(vm, 0.5 * s1) - c).dot(pt(vm, 0.0) - c) > 0.0 {
+            let walls = vec![c0, ProfileSeg::line("w1", a1, c), ProfileSeg::line("w0", c, a0)];
+            return Some(finish(sheet, feature, face, &layers, walls, pf, frame, u0, du));
+        }
+    }
     let Some((c1, b0, b1)) = curve(1, layers[1].0) else { return too_large() };
     // a profile point across the axis would revolve through it
     if [a0, a1, b0, b1, pt(vm, layers[0].0), pt(vm, layers[1].0)].iter().any(|p| p.x < -1e-9) {
@@ -163,6 +172,14 @@ pub(super) fn thicken_revolved(sheet: &Body, feature: &str, thickness: f64, side
     segs.push(ProfileSeg::line("w1", a1, b1));
     segs.push(c1.reversed());
     segs.push(ProfileSeg::line("w0", b0, a0));
+    Some(finish(sheet, feature, face, &layers, segs, pf, frame, u0, du))
+}
+
+/// Revolve the closed wall profile `segs` (layer curves tagged `L0`/`L1`, the rest walls) and name its faces as the general
+/// path does: the layers keep the sheet face's name (`~k` by layer), the rest are walls.
+#[allow(clippy::too_many_arguments)]
+fn finish(sheet: &Body, feature: &str, face: &ck_topo::body::Face, layers: &[(f64, bool)], mut segs: Vec<ProfileSeg>, pf: Frame, frame: Frame, u0: f64, du: f64) -> Result<Body, ThickenError> {
+    let _ = u0;
     // an end on the axis (a pole) leaves a connector along the axis; a zero-length one is dropped
     segs.retain(|s| {
         let (p, q) = (s.curve.eval(s.t0), s.curve.eval(s.t1));
@@ -171,9 +188,9 @@ pub(super) fn thicken_revolved(sheet: &Body, feature: &str, thickness: f64, side
     let profile = Profile::new(pf, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
     let mut out = match ck_topo::make::revolve::revolve(feature, &profile, frame.o, frame.z, 0.0, du) {
         Ok(b) => b,
-        Err(e) => return Some(Err(ThickenError::detail("thickenFailed", format!("the revolved wall could not be built: {e}")))),
+        Err(e) => return Err(ThickenError::detail("thickenFailed", format!("the revolved wall could not be built: {e}"))),
     };
-    // names as the general path gives them: the layers keep the sheet face's name (`~k` by layer), the rest are walls
+    let f = sheet.face_ids().next().expect("one face");
     let n = face_normal(sheet, f);
     let mut w = 0u32;
     for g in out.face_ids().collect::<Vec<_>>() {
@@ -181,7 +198,7 @@ pub(super) fn thicken_revolved(sheet: &Body, feature: &str, thickness: f64, side
             Role::Side(t) if t == "L0" || t == "L1" => {
                 let li = if t == "L0" { 0 } else { 1 };
                 let mut nm = face.name.clone();
-                nm.region = Some(layer_suffix(&layers, li, n));
+                nm.region = Some(layer_suffix(layers, li, n));
                 nm
             }
             _ => {
@@ -192,5 +209,5 @@ pub(super) fn thicken_revolved(sheet: &Body, feature: &str, thickness: f64, side
         };
         out.faces[g.idx()].name = name;
     }
-    Some(Ok(out))
+    Ok(out)
 }

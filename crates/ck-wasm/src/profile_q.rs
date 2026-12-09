@@ -25,7 +25,7 @@ pub(crate) fn private_regen(part_json: &Json) -> Result<(Option<Body>, Vec<(Stri
     let mut resume = None;
     let mut rec = None;
     if run_n > 0 {
-        let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal: None };
+        let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal: None, fold: (opts.fold_fraction, opts.fold_union) };
         let keys = regen_cache::chain_keys(part_json, &ko, run_n);
         let mut chained = None;
         let mut times = (0.0, 0.0);

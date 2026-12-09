@@ -1451,7 +1451,10 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             if hinted && (hint as usize) < tri.cdt.tris.len() {
                 tri.cdt.hint = hint;
             }
-            if let Some(v) = tri.cdt.insert_interior(p) {
+            // (a smaller face keeps the walk from the last insertion as its answer, but finds it from the candidate's own
+            // triangle, a few steps away: `insert_interior_from` gives the very location the walk from the hint gives)
+            let r = if hinted { tri.cdt.insert_interior(p) } else { tri.cdt.insert_interior_from(hint, p) };
+            if let Some(v) = r {
                 let uv = from_c(p);
                 let e = wrap_eval(uv);
                 vdata.insert(v, (uv, surf.eval(e.x, e.y)));

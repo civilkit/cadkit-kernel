@@ -116,7 +116,11 @@ pub fn line_params(o: Vec3, d: Vec3, s: &Surface, tol: f64) -> Option<Vec<f64>> 
             Some(tangent_quadratic(d.dot(d), 2.0 * w.dot(d), w.dot(w) - r * r, tol, r.max(1.0)))
         }
         Surface::Torus { frame, major, minor } => {
-            let (lo, ld) = (frame.to_local(o), frame.vec_to_local(d));
+            // solved in units of the torus: the quartic's root finder has absolute floors, and loses real roots
+            // (a ray through a torus of radius 5e4 returned one of four) when the lengths are large
+            let sc = (major.abs() + minor.abs()).max(1e-300);
+            let (major, minor) = (major / sc, minor / sc);
+            let (lo, ld) = (frame.to_local(o) * (1.0 / sc), frame.vec_to_local(d));
             let a = ld.dot(ld);
             let b = 2.0 * lo.dot(ld);
             let c = lo.dot(lo) + major * major - minor * minor;
@@ -126,7 +130,7 @@ pub fn line_params(o: Vec3, d: Vec3, s: &Surface, tol: f64) -> Option<Vec<f64>> 
             let q2 = b * b + 2.0 * a * c - r4 * (ld.x * ld.x + ld.y * ld.y);
             let q1 = 2.0 * b * c - 2.0 * r4 * (lo.x * ld.x + lo.y * ld.y);
             let q0 = c * c - r4 * (lo.x * lo.x + lo.y * lo.y);
-            Some(roots(quad::quartic(q4, q3, q2, q1, q0)))
+            Some(roots(quad::quartic(q4, q3, q2, q1, q0)).into_iter().map(|t| t * sc).collect())
         }
         Surface::BSpline(bs) => line_bspline(o, d, bs, tol),
         Surface::Screw { .. } => line_screw(o, d, s, tol),

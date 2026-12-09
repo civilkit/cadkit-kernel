@@ -1,0 +1,377 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "name": "boolean/thread-crest-on-the-shank-across-its-runout",
+ "description": "A core cylinder (the minor radius, z 6.25 to 15.625) carrying the M8 ridge (trapezoid section, pitch 1.25) swept on a screw and trimmed square at both ends, united with the shank turned from its outline (plain to z 7.5, runout cone, core).",
+ "features": [
+  {
+   "type": "plane",
+   "id": "F1",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    6.25
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    1,
+    0.0
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F2",
+   "plane": {
+    "kind": "feature",
+    "id": "F1"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 0.0,
+     "y": 0.0
+    }
+   ],
+   "entities": [
+    {
+     "type": "circle",
+     "id": "e1",
+     "c": "p0",
+     "r": 3.323417653293
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F3",
+   "op": "add",
+   "sketch": "F2",
+   "end": "blind",
+   "depth": 9.375
+  },
+  {
+   "type": "thread",
+   "explicit": {
+    "o": [
+     0,
+     0,
+     0
+    ],
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "x": [
+     1,
+     0,
+     0
+    ],
+    "profile": [
+     [
+      3.15,
+      3.181127271188818
+     ],
+     [
+      4,
+      3.671875
+     ],
+     [
+      4,
+      3.828125
+     ],
+     [
+      3.15,
+      4.318872728811182
+     ]
+    ],
+    "angle": 69.11503837897544,
+    "rise": 13.75,
+    "op": "add"
+   },
+   "id": "F4"
+  },
+  {
+   "type": "sketch",
+   "id": "F5",
+   "plane": {
+    "kind": "feature",
+    "id": "F1"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": -6,
+     "y": -6
+    },
+    {
+     "id": "p1",
+     "x": 6,
+     "y": -6
+    },
+    {
+     "id": "p2",
+     "x": 6,
+     "y": 6
+    },
+    {
+     "id": "p3",
+     "x": -6,
+     "y": 6
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p0",
+     "p2": "p1"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "p3",
+     "p2": "p0"
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F6",
+   "op": "cut",
+   "sketch": "F5",
+   "end": "blind",
+   "depth": 5
+  },
+  {
+   "type": "plane",
+   "id": "F7",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    15.625
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    1,
+    0.0
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F8",
+   "plane": {
+    "kind": "feature",
+    "id": "F7"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": -6,
+     "y": -6
+    },
+    {
+     "id": "p1",
+     "x": 6,
+     "y": -6
+    },
+    {
+     "id": "p2",
+     "x": 6,
+     "y": 6
+    },
+    {
+     "id": "p3",
+     "x": -6,
+     "y": 6
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p0",
+     "p2": "p1"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "p3",
+     "p2": "p0"
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F9",
+   "op": "cut",
+   "sketch": "F8",
+   "end": "blind",
+   "depth": 5,
+   "flip": true
+  },
+  {
+   "type": "plane",
+   "id": "F10",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    0.0,
+    1
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F11",
+   "plane": {
+    "kind": "feature",
+    "id": "F10"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 0.0,
+     "y": 0.0
+    },
+    {
+     "id": "p1",
+     "x": 4,
+     "y": 0.0
+    },
+    {
+     "id": "p2",
+     "x": 4,
+     "y": 7.5
+    },
+    {
+     "id": "p3",
+     "x": 3.323417653293,
+     "y": 10.625
+    },
+    {
+     "id": "p4",
+     "x": 3.323417653293,
+     "y": 18.125
+    },
+    {
+     "id": "p5",
+     "x": 0.0,
+     "y": 18.125
+    },
+    {
+     "id": "ax0",
+     "x": 0.0,
+     "y": 0.0
+    },
+    {
+     "id": "ax1",
+     "x": 0.0,
+     "y": 1
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p0",
+     "p2": "p1"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "type": "line",
+     "id": "e5",
+     "p1": "p4",
+     "p2": "p5"
+    },
+    {
+     "type": "line",
+     "id": "e6",
+     "p1": "p5",
+     "p2": "p0"
+    },
+    {
+     "type": "line",
+     "id": "ax",
+     "p1": "ax0",
+     "p2": "ax1",
+     "construction": true
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "revolve",
+   "id": "F12",
+   "op": "add",
+   "sketch": "F11",
+   "axis": "ax",
+   "angle": 360
+  }
+ ]
+}

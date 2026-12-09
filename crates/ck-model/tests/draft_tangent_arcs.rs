@@ -127,7 +127,10 @@ const SHELL: &str = r#"{"type":"shell","id":"F7","faces":["F3.S.e1"],"thickness"
 fn rounded_lens_tips_cut_and_shell() {
     let (sharp, i0) = run(SHARP).unwrap();
     assert_eq!(i0, 0);
-    assert!((sharp - 578425.69).abs() < 0.05, "sharp-tip cut {sharp}");
+    // (578425.69 until the integral along the revolved spline wall F3.S.e7 was cut at the profile's knots: that one face read
+    // 138911.068 with equal panels, and 138912.1366 / .151272 / .151214 / .151215 at 4 / 16 / 64 / 256 times the panels;
+    // the knot-cut integral gives 138912.151215, every other face agreeing to 1e-4)
+    assert!((sharp - 578426.77).abs() < 0.05, "sharp-tip cut {sharp}");
     let (rounded, i1) = run(ROUNDED).unwrap_or_else(|e| panic!("rounded tips: {e}"));
     assert_eq!(i1, 0);
     // 5 lenses x 2 tips: the corner area lost to the rounding, summed over the depth and the draft. An independent

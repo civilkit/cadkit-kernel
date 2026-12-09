@@ -423,6 +423,8 @@ impl Brep {
                 x
             })
             .collect();
+        // copies left out by `skip` (the others keep their numbers)
+        let skip = super::pattern::skip_list(f, xs.len())?;
         let mut seeds = vec![];
         for j in bodies {
             let id = j.get_str("face").unwrap_or("");
@@ -436,7 +438,7 @@ impl Brep {
         seeds.sort();
         for c in seeds {
             let seed = self.component_body(c);
-            for (k, x) in xs.iter().enumerate() {
+            for (k, x) in xs.iter().enumerate().filter(|(k, _)| skip.binary_search(&(k + 1)).is_err()) {
                 let mut b = seed.clone();
                 x.body(&mut b);
                 b.push_instance(&format!("{}.{}", f.id, k + 1));

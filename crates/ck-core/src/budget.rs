@@ -92,6 +92,11 @@ fn latched() -> bool {
     EXP_REGEN.with(|e| e.get()) || EXP_FEATURE.with(|e| e.get()) || EXP_WORK.with(|e| e.get())
 }
 
+/// Has a limit already run out? Unlike [`expired`] this neither counts work nor reads the clock, so asking changes nothing.
+pub fn ran_out() -> bool {
+    latched()
+}
+
 /// Count `n` units of work and check the work limit (latching its expiry).
 fn count_work(n: u64) -> bool {
     let w = WORK.with(|w| {

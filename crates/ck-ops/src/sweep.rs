@@ -17,8 +17,17 @@
 //!   anywhere (the profile is moved by the motion, not placed on the path);
 //! * `sweepProfileNotNormal`: the path tangent at the start must be
 //!   perpendicular to the profile plane, `| |t·n| - 1 | <= 5e-5` (checked for
-//!   lines and arcs; for a helix the check uses the rotational part of the
-//!   motion, a profile in an axial plane is accepted at any pitch);
+//!   lines and arcs; for a helix the screw motion keeps the section fixed in
+//!   the helix's Frenet frame, and two sections are accepted: one in an
+//!   axial plane (normal to the rotational part of the tangent; every axial
+//!   cut of the body is the profile, volume = area * 2 pi R_centroid * turns,
+//!   the thread-like section) and one square to the full tangent (every cut
+//!   square to the helix is the profile, volume = area * helix length: a
+//!   round wire or tube; `coil` and `pipe` build this one). A helix sweep is
+//!   refused when the section reaches the axis, folds, or is taller along the
+//!   screw-invariant height than the pitch (turns overlap), and every screw
+//!   body's volume is checked against the screw form of Pappus
+//!   (`screw_volume`), else `sweepFailed`);
 //! * a translation / rotation whose axis lies in the profile plane is
 //!   delegated to ck-topo extrude / revolve (oracle pinned); a screw motion
 //!   (helix) is built here: side faces are B-spline surfaces
@@ -156,6 +165,18 @@ impl PathSeg {
             }
         }
     }
+    /// Unit tangent of the path at its start, the rise of a helix included ([`PathSeg::start_dir`] gives a helix's
+    /// rotational part only). A section square to the path (a round wire, a pipe) is built normal to this.
+    pub fn start_tangent(&self) -> Option<Vec3> {
+        match self {
+            PathSeg::Helix { h, rev } => {
+                let t = if *rev { h.angle } else { 0.0 };
+                let d = (h.x * (-t.sin()) + h.y * t.cos()) * h.r + h.a * h.k;
+                d.try_normalize().map(|d| if *rev { -d } else { d })
+            }
+            _ => self.start_dir(),
+        }
+    }
 }
 
 fn arc_pt(f: &Frame, r: f64, t: f64) -> Vec3 {
@@ -265,7 +286,22 @@ pub fn sweep_joined(feature: &str, profile: &Profile, path: &[PathSeg], twist: f
         }
         return sweep_spline(feature, profile, sp, *rev);
     }
-    if (t0.dot(n).abs() - 1.0).abs() > NORMAL_TOL {
+    let normal_to = |t: Vec3| (t.dot(n).abs() - 1.0).abs() <= NORMAL_TOL;
+    let one_helix = matches!(&oriented[..], [PathSeg::Helix { .. }]);
+    // a helix carries the section by its screw motion, which keeps the section fixed in the helix's own (Frenet) frame:
+    // a section in an axial plane (a thread-like section: the body's cut by any axial plane is the profile) or a section
+    // square to the helix at its start (a round wire / tube: every cut square to the helix is the profile) both stay so
+    if !normal_to(t0) && !(one_helix && oriented[0].start_tangent().is_some_and(normal_to)) {
+        if one_helix {
+            return Err(path_problem(
+                PROFILE_NOT_NORMAL,
+                "along a helix the profile must lie in a plane through the helix axis, or be square to the helix at its start",
+                "draw the profile on a plane through the axis (the cut the body shows in any axial plane), or on a plane square to the helix tangent (a round wire or tube)",
+                None,
+                Some(oriented[0].start()),
+                &path_kinds(&oriented),
+            ));
+        }
         return Err(PROFILE_NOT_NORMAL.into());
     }
     // oracle: a path of several pieces is swept piece by piece and the
@@ -284,7 +320,167 @@ pub fn sweep_joined(feature: &str, profile: &Profile, path: &[PathSeg], twist: f
         }
         return sweep_motion(feature, profile, Motion::Screw { o: oriented[0].start(), a: v * (1.0 / len), angle: twist, rise: len });
     }
+    if one_helix {
+        if let Motion::Screw { o, a, angle, rise } = motion {
+            let (a, angle, rise) = if angle < 0.0 { (-a, -angle, -rise) } else { (a, angle, rise) };
+            if let Some(why) = helix_section_problem(profile, o, a, angle, rise) {
+                return Err(path_problem(PATH_INVALID, &why.0, &why.1, Some(0), Some(oriented[0].start()), &path_kinds(&oriented)));
+            }
+        }
+    }
     sweep_motion(feature, profile, motion)
+}
+
+/// Where a section swept by a screw (axis `o`, unit `a`, `angle` > 0, `rise`) sits in the screw's own coordinates:
+/// for each boundary sample, the radius from the axis, the angle `psi` about it (one continuous branch over the
+/// section) and the screw-invariant height `zeta = z - k psi` (k = rise / angle: two points lie on one orbit only when
+/// their radius and zeta agree up to a whole pitch). Returns (min radius, zeta range, psi range, winding about the
+/// axis in turns, min and max of the motion's velocity across the section plane).
+pub struct ScrewSection {
+    pub rho_min: f64,
+    pub zeta_range: f64,
+    pub psi_range: f64,
+    pub winding: f64,
+    pub flux_min: f64,
+    pub flux_max: f64,
+}
+
+pub fn screw_section(profile: &Profile, o: Vec3, a: Vec3, angle: f64, rise: f64) -> ScrewSection {
+    let fr = profile.frame;
+    let a = a.normalize();
+    let e1 = {
+        let r = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        (r - a * r.dot(a)).normalize()
+    };
+    let e2 = a.cross(e1);
+    let k = rise / angle;
+    let wrap = |d: f64| d - std::f64::consts::TAU * (d / std::f64::consts::TAU).round();
+    // the branch of psi: the one through the section's reference point
+    let q = profile_ref_point(profile) - o;
+    let psi_ref = (q.dot(e2)).atan2(q.dot(e1));
+    let (mut rho_min, mut zlo, mut zhi, mut plo, mut phi_hi) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    let (mut fmin, mut fmax, mut winding) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+    for reg in &profile.regions {
+        for l in reg.loops() {
+            let mut prev: Option<f64> = None;
+            let mut first: Option<f64> = None;
+            for s in &l.segs {
+                let (ta, tb) = (s.t_start(), s.t_end());
+                let n = 96;
+                for i in 0..n {
+                    let uv = s.curve.eval(ta + (tb - ta) * i as f64 / n as f64);
+                    let p = fr.o + fr.x * uv.x + fr.y * uv.y;
+                    let r = p - o;
+                    let z = r.dot(a);
+                    let h = r - a * z;
+                    rho_min = rho_min.min(h.len());
+                    let raw = h.dot(e2).atan2(h.dot(e1));
+                    let psi = psi_ref + wrap(raw - psi_ref);
+                    if let Some(pp) = prev {
+                        winding += wrap(raw - pp);
+                    }
+                    first.get_or_insert(raw);
+                    prev = Some(raw);
+                    let zeta = z - k * psi;
+                    zlo = zlo.min(zeta);
+                    zhi = zhi.max(zeta);
+                    plo = plo.min(psi);
+                    phi_hi = phi_hi.max(psi);
+                    let f = (a.cross(r) + a * k).dot(fr.z);
+                    fmin = fmin.min(f);
+                    fmax = fmax.max(f);
+                }
+            }
+            if let (Some(pp), Some(f0)) = (prev, first) {
+                winding += wrap(f0 - pp);
+            }
+        }
+    }
+    ScrewSection { rho_min, zeta_range: zhi - zlo, psi_range: phi_hi - plo, winding: winding / std::f64::consts::TAU, flux_min: fmin, flux_max: fmax }
+}
+
+/// A section that a helix sweep cannot carry without the body running into itself: (why, hint), None when it sweeps
+/// cleanly. The checks are sufficient conditions read off the section alone, independent of the built faces: the
+/// section must not reach or surround the axis, the screw must cross its plane the same way everywhere on it (else the
+/// body folds back through itself), and when the sweep makes a full turn the section's extent along the screw-invariant
+/// height must stay under the pitch (else neighbouring turns overlap).
+pub fn helix_section_problem(profile: &Profile, o: Vec3, a: Vec3, angle: f64, rise: f64) -> Option<(String, String)> {
+    if angle.abs() < TOL || rise.abs() < TOL {
+        return None;
+    }
+    let s = screw_section(profile, o, a, angle, rise);
+    let ext = profile_extent(profile).max(1.0);
+    if s.winding.abs() > 0.5 || s.rho_min < 1e-7 * ext {
+        return Some((
+            "the profile reaches or surrounds the helix axis, so the swept body would pass through itself on the axis".into(),
+            "move the profile off the axis or use a helix of larger radius".into(),
+        ));
+    }
+    if s.flux_min * s.flux_max <= 0.0 {
+        return Some((
+            "the helix runs along the profile's plane somewhere on the profile (the profile reaches past the helix axis side of its plane), so the swept body would fold through itself".into(),
+            "draw the profile in a plane through the axis or square to the helix, closer to the helix than to the axis".into(),
+        ));
+    }
+    let pitch = (rise / angle).abs() * std::f64::consts::TAU;
+    if s.zeta_range >= pitch * (1.0 - 1e-9) && angle >= std::f64::consts::TAU - s.psi_range - 1e-9 {
+        return Some((
+            format!("the turns of the swept body would overlap: measured along the helix the profile is {:.4} mm high on the axis, the pitch is {pitch:.4} mm", s.zeta_range),
+            "use a larger pitch or a smaller profile".into(),
+        ));
+    }
+    None
+}
+
+/// Volume of the solid a screw (axis `o`, unit `a`, `angle`, `rise`) sweeps from `profile`, by the screw form of Pappus'
+/// theorem: the rate the moving section sweeps volume is the flux of the motion's velocity through it, constant along the
+/// motion; the velocity across the section plane is affine on it, so the flux is its value at the section's centroid
+/// times the area. Exact for a section the screw crosses one way everywhere ([`helix_section_problem`] checks that).
+pub fn screw_volume(profile: &Profile, o: Vec3, a: Vec3, angle: f64, rise: f64) -> f64 {
+    let fr = profile.frame;
+    let a = a.normalize();
+    let (ar, mx, my) = section_moments(profile);
+    let k = rise / angle;
+    let n = fr.z;
+    let flux = ar * ((a.cross(fr.o - o)).dot(n) + k * a.dot(n)) + mx * a.cross(fr.x).dot(n) + my * a.cross(fr.y).dot(n);
+    (angle * flux).abs()
+}
+
+/// Area and first moments (`int x dA`, `int y dA`, frame coordinates) of a profile's section: outer loops count
+/// positive, holes negative, whatever their travel direction.
+fn section_moments(profile: &Profile) -> (f64, f64, f64) {
+    let (mut ar, mut mx, mut my) = (0.0, 0.0, 0.0);
+    for reg in &profile.regions {
+        for (i, l) in reg.loops().enumerate() {
+            let (la, lx, ly) = loop_moments(l);
+            let sg = if i == 0 { la.signum() } else { -la.signum() };
+            ar += sg * la;
+            mx += sg * lx;
+            my += sg * ly;
+        }
+    }
+    (ar, mx, my)
+}
+
+/// Signed area and first moments (`int x dA`, `int y dA`) of a closed loop, by Green's theorem on the exact curves.
+fn loop_moments(l: &ProfileLoop) -> (f64, f64, f64) {
+    let (mut a, mut mx, mut my) = (0.0, 0.0, 0.0);
+    for s in &l.segs {
+        let (ta, tb) = (s.t_start(), s.t_end());
+        let n = 32;
+        for k in 0..n {
+            let (p, q) = (ta + (tb - ta) * k as f64 / n as f64, ta + (tb - ta) * (k + 1) as f64 / n as f64);
+            let (m, h) = ((p + q) * 0.5, (q - p) * 0.5);
+            for &(x, w) in ck_topo::mass::GL.iter() {
+                let d = s.curve.derivs(m + h * x, 1);
+                let (pt, dp) = (d[0], d[1]);
+                a += 0.5 * w * h * pt.cross(dp);
+                mx += w * h * 0.5 * pt.x * pt.x * dp.y;
+                my -= w * h * 0.5 * pt.y * pt.y * dp.x;
+            }
+        }
+    }
+    (a, mx, my)
 }
 
 /// Extrude `profile` along its normal over `[o.s0, o.s1]` while rotating it
@@ -459,13 +655,17 @@ fn orbit_deg(sc: &Screw, p: Vec3, phis: &[f64], deg: usize) -> Result<BSplineCur
 }
 
 /// Surface through `grid[i][j]` (i along φ, j along the profile parameter).
-fn grid_surface(grid: &[Vec<Vec3>], u: &[f64], v: &[f64], pu: usize, pv: usize) -> Result<BSplineSurface, String> {
+/// `ku`: the u knots (degree `pu`), else averaged ones.
+fn grid_surface(grid: &[Vec<Vec3>], u: &[f64], ku: Option<&[f64]>, v: &[f64], pu: usize, pv: usize) -> Result<BSplineSurface, String> {
     if grid.len() < 2 || grid[0].len() < 2 {
         return Err("sweep surface grid too small".into());
     }
     let (nu, nv) = (grid.len(), grid[0].len());
     let (pu, pv) = (pu.min(nu - 1), pv.min(nv - 1));
-    let ku = scaled_knots(u, pu);
+    let ku = match ku {
+        Some(k) if k.len() == nu + pu + 1 => k.to_vec(),
+        _ => scaled_knots(u, pu),
+    };
     let kv = scaled_knots(v, pv);
     let mut r = vec![vec![Vec3::ZERO; nv]; nu];
     for j in 0..nv {
@@ -485,6 +685,43 @@ fn grid_surface(grid: &[Vec<Vec3>], u: &[f64], v: &[f64], pu: usize, pv: usize) 
 
 fn screw(feature: &str, profile: &Profile, o: Vec3, a: Vec3, angle: f64, rise: f64) -> Result<Body, String> {
     screw_with(feature, profile, o, a, angle, rise, true)
+}
+
+/// Relative gap allowed between a screw-swept body's volume and [`screw_volume`] (the side faces are interpolated
+/// B-splines, `PER_REV` rows a turn, so the built volume agrees to ~1e-5).
+const SCREW_VOL_TOL: f64 = 2e-4;
+
+/// The independent check of a screw-swept body: the screw must cross the section plane the same way everywhere on the
+/// section (else the body folds through itself, which its volume does not show), and the body's volume must be the
+/// screw-Pappus volume of the section. Refusal: `sweepFailed` with the reason.
+fn check_screw_body(body: &Body, profile: &Profile, o: Vec3, a: Vec3, angle: f64, rise: f64) -> Result<(), String> {
+    let s = screw_section(profile, o, a, angle, rise);
+    // the flux may fall to zero on the profile's edge (a face cut where the motion runs along it, `sweep_solid`) but must not
+    // change sign across it
+    let eps = 1e-9 * s.flux_min.abs().max(s.flux_max.abs());
+    if (s.flux_min < -eps && s.flux_max > eps) || s.flux_max.abs().max(s.flux_min.abs()) <= 1e-300 {
+        return Err(path_problem(
+            FAILED,
+            "the motion runs along the profile's plane somewhere on the profile, so the swept body would fold through itself",
+            "keep the profile on one side of the axis of the bend or helix, square to the path",
+            None,
+            None,
+            &[],
+        ));
+    }
+    let want = screw_volume(profile, o, a, angle, rise);
+    let got = ck_topo::mass::mass_props(body).volume.abs();
+    if !(want > 0.0) || !((got - want).abs() <= SCREW_VOL_TOL * want) {
+        return Err(path_problem(
+            FAILED,
+            &format!("the swept body's volume {got:.6} does not match the volume the profile sweeps ({want:.6}, area times the distance its centroid travels across it), so the body is not trusted"),
+            "report this case; meanwhile split the sweep into shorter pieces",
+            None,
+            None,
+            &[],
+        ));
+    }
+    Ok(())
 }
 
 /// [`screw`] with the cap-face numbering choice (`caps_last`: general
@@ -567,7 +804,9 @@ fn screw_with(feature: &str, profile: &Profile, o: Vec3, a: Vec3, angle: f64, ri
         caps.push(Caps { c0: *pf, c1: rot_frame(&xf_end, pf) });
     }
     // general sweeps list the side faces before the caps (oracle)
-    Ok(build_sweep_with(feature, profile, regions, Some(&caps), sigma > 0.0, false, caps_last))
+    let body = build_sweep_with(feature, profile, regions, Some(&caps), sigma > 0.0, false, caps_last);
+    check_screw_body(&body, profile, o, a, angle, rise)?;
+    Ok(body)
 }
 
 // ------------------------------------------------------------ spline sweep
@@ -578,11 +817,14 @@ fn screw_with(feature: &str, profile: &Profile, o: Vec3, a: Vec3, angle: f64, ri
 /// (verified: centre of mass and principal moments of a rectangle swept along a 2-turn spline
 /// agree to 2e-5; Frenet frames, which roll with the torsion, do not).
 fn spline_rows(sp: &SplinePath, rev: bool) -> Vec<(f64, Xform)> {
+    let (us, _) = spline_row_params(sp, rev, spline_row_count(sp, rev));
+    spline_rows_at(sp, rev, &us)
+}
+
+/// The first row count of a spline sweep: PER_REV per revolution of the tangent, at least two per cubic piece.
+fn spline_row_count(sp: &SplinePath, rev: bool) -> usize {
     let len = sp.length();
-    // oriented parameter -> path parameter, tangent sign
     let at = |u: f64| if rev { len - u } else { u };
-    let sg = if rev { -1.0 } else { 1.0 };
-    // rows: PER_REV per revolution of the tangent, at least two per cubic piece
     let probe = (sp.spans() * 8).max(64);
     let mut turn = 0.0;
     let mut prev = sp.d1(at(0.0)).normalize();
@@ -591,24 +833,112 @@ fn spline_rows(sp: &SplinePath, rev: bool) -> Vec<(f64, Xform)> {
         turn += prev.dot(t).clamp(-1.0, 1.0).acos();
         prev = t;
     }
-    let n = ((PER_REV * turn / std::f64::consts::TAU).ceil() as usize).max(2 * sp.spans()).clamp(8, 8000);
-    let pts: Vec<Vec3> = (0..=n).map(|i| sp.eval(at(len * i as f64 / n as f64))).collect();
-    let tans: Vec<Vec3> = (0..=n).map(|i| sp.d1(at(len * i as f64 / n as f64)).normalize() * sg).collect();
+    ((PER_REV * turn / std::f64::consts::TAU).ceil() as usize).max(2 * sp.spans()).clamp(8, 8000)
+}
+
+/// The oriented row parameters of a spline sweep with about `n` intervals, and the indices of the rows where one cubic
+/// piece of the path meets the next (with the first and the last row).
+///
+/// Every piece meeting gets a row and each piece at least [`DEG_U`] intervals, so the tracks can be interpolated piece by
+/// piece ([`spline_track_knots`]): a track jumps in its second derivative where the pieces meet (the path's third
+/// derivative jumps there and the frame follows the path's curvature), which one smooth quintic through the meeting
+/// converges to only at second order, so the row doubling of [`spline_rows_fitted`] would run to its limit.
+fn spline_row_params(sp: &SplinePath, rev: bool, n: usize) -> (Vec<f64>, Vec<usize>) {
+    let len = sp.length();
+    let mut br: Vec<f64> = if rev { sp.breaks().iter().rev().map(|k| len - k).collect() } else { sp.breaks().to_vec() };
+    // the ends exactly (the reversed breaks end at len - 0 and start at len - len)
+    br[0] = 0.0;
+    *br.last_mut().unwrap() = len;
+    let mut us = vec![0.0];
+    let mut at = vec![0];
+    for w in br.windows(2) {
+        let (b0, b1) = (w[0], w[1]);
+        // (less a hair, so a single piece keeps exactly n)
+        let m = ((n as f64 * ((b1 - b0) / len) - 1e-9).ceil() as usize).max(DEG_U);
+        for i in 1..m {
+            us.push(b0 + (b1 - b0) * i as f64 / m as f64);
+        }
+        us.push(b1);
+        at.push(us.len() - 1);
+    }
+    (us, at)
+}
+
+/// The rows twice as dense: a row halfway between each two (the meetings keep their rows, now at doubled indices).
+fn spline_params_doubled(us: &[f64], at: &[usize]) -> (Vec<f64>, Vec<usize>) {
+    let mut fine = Vec::with_capacity(2 * us.len());
+    for w in us.windows(2) {
+        fine.push(w[0]);
+        fine.push(0.5 * (w[0] + w[1]));
+    }
+    fine.push(us[us.len() - 1]);
+    (fine, at.iter().map(|i| 2 * i).collect())
+}
+
+/// The u knots of the tracks over rows `phis`: each path piece (rows `at[k]..=at[k + 1]`) interpolated on its own with
+/// averaged knots, joined with a knot of multiplicity [`DEG_U`] where the pieces meet (the interpolation then splits into
+/// the pieces exactly, the track interpolating the row there). One piece gives [`scaled_knots`] over all rows.
+fn spline_track_knots(phis: &[f64], at: &[usize]) -> Vec<f64> {
+    let p = DEG_U;
+    if at.len() <= 2 {
+        return scaled_knots(phis, p);
+    }
+    let mut knots = vec![phis[0]; p + 1];
+    for (k, w) in at.windows(2).enumerate() {
+        let local = scaled_knots(&phis[w[0]..=w[1]], p);
+        knots.extend_from_slice(&local[p + 1..local.len() - p - 1]);
+        let mult = if k + 2 == at.len() { p + 1 } else { p };
+        knots.extend(std::iter::repeat(phis[w[1]]).take(mult));
+    }
+    knots
+}
+
+/// Double-reflection steps between neighbouring rows, so the frame at a row does not depend on how many rows there are
+/// (fourth order in the step; after springrep's path sweep, which carries its frame in 32 steps between stations).
+const SPLINE_SUBSTEPS: usize = 16;
+
+/// [`spline_rows`] at the oriented path parameters `us` (from 0 to the path length).
+fn spline_rows_at(sp: &SplinePath, rev: bool, us: &[f64]) -> Vec<(f64, Xform)> {
+    let n = us.len() - 1;
+    let len = sp.length();
+    // oriented parameter -> path parameter, tangent sign
+    let at = |u: f64| if rev { len - u } else { u };
+    let sg = if rev { -1.0 } else { 1.0 };
+    let pts: Vec<Vec3> = us.iter().map(|&u| sp.eval(at(u))).collect();
+    let tans: Vec<Vec3> = us.iter().map(|&u| sp.d1(at(u)).normalize() * sg).collect();
     // double-reflection transport of the reference vector r
     let mut r = {
         let a = if tans[0].x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
         (a - tans[0] * a.dot(tans[0])).normalize()
     };
+    let reflect = |r: Vec3, x0: Vec3, t0: Vec3, x1: Vec3, t1: Vec3| -> Vec3 {
+        let v1 = x1 - x0;
+        let c1 = v1.len2();
+        if !(c1 > 1e-300) {
+            return r;
+        }
+        let r_l = r - v1 * (2.0 / c1 * v1.dot(r));
+        let t_l = t0 - v1 * (2.0 / c1 * v1.dot(t0));
+        let v2 = t1 - t_l;
+        let c2 = v2.len2();
+        if c2 > 1e-300 {
+            r_l - v2 * (2.0 / c2 * v2.dot(r_l))
+        } else {
+            r_l
+        }
+    };
     let mut frames: Vec<[Vec3; 3]> = vec![[tans[0], r, tans[0].cross(r)]];
     for i in 0..n {
-        let v1 = pts[i + 1] - pts[i];
-        let c1 = v1.len2();
-        if c1 > 1e-300 {
-            let r_l = r - v1 * (2.0 / c1 * v1.dot(r));
-            let t_l = tans[i] - v1 * (2.0 / c1 * v1.dot(tans[i]));
-            let v2 = tans[i + 1] - t_l;
-            let c2 = v2.len2();
-            r = if c2 > 1e-300 { r_l - v2 * (2.0 / c2 * v2.dot(r_l)) } else { r_l };
+        let (mut x, mut t) = (pts[i], tans[i]);
+        for k in 1..=SPLINE_SUBSTEPS {
+            let (x1, t1) = if k == SPLINE_SUBSTEPS {
+                (pts[i + 1], tans[i + 1])
+            } else {
+                let u = at(us[i] + (us[i + 1] - us[i]) * k as f64 / SPLINE_SUBSTEPS as f64);
+                (sp.eval(u), sp.d1(u).normalize() * sg)
+            };
+            r = reflect(r, x, t, x1, t1);
+            (x, t) = (x1, t1);
         }
         // keep r exactly normal to the tangent and unit
         r = (r - tans[i + 1] * r.dot(tans[i + 1])).normalize();
@@ -619,16 +949,76 @@ fn spline_rows(sp: &SplinePath, rev: bool) -> Vec<(f64, Xform)> {
         .map(|i| {
             let f = ck_core::linalg::Mat3::from_cols(frames[i][0], frames[i][1], frames[i][2]);
             let m = f.mul_mat(&f0.transpose());
-            (len * i as f64 / n as f64, Xform::new(m, pts[i] - m.mul_vec(pts[0])))
+            (us[i], Xform::new(m, pts[i] - m.mul_vec(pts[0])))
         })
         .collect()
+}
+
+/// How far an interpolated track may stray from the point's true track between rows (mm): springrep's path sweep fits
+/// its columns to a tenth of its linear tolerance of 1e-7.
+const SPLINE_FIT: f64 = 1e-8;
+/// How far an interpolated track may stray, relative to the profile's extent: the fit is the larger of this and
+/// [`SPLINE_FIT`]. The swept volume's error is far below it (a rope of diameter 6 along a 167 mm path of eight cubic
+/// pieces: 160 rows fit its tracks to 1.8e-5 mm and its volume agrees with 640 rows to 2e-8), while the absolute fit
+/// alone asked 640 rows of that rope, whose faces cost four times as much to integrate.
+const SPLINE_FIT_REL: f64 = 1e-5;
+/// The most rows the doubling goes to; past it the rows reached are kept (as before the doubling was added).
+const SPLINE_MAX_ROWS: usize = 4096;
+
+/// The rows of a spline sweep and the u knots of its tracks ([`spline_track_knots`]), the rows doubled until the
+/// interpolated track of every probe point of the profile (each segment's ends and middle) stays within [`SPLINE_FIT`]
+/// (or [`SPLINE_FIT_REL`] of the profile's extent, when that is larger) of its true track halfway between rows.
+///
+/// Adapted from springrep v2.2.1 (04ec834), src/sweep/curve.rs `along_curve` (stations doubling until every column is
+/// within a tenth of the tolerance of its track at the stations between). Copyright (c) 2026 Springcraft, Inc.
+/// MIT OR Apache-2.0 (used here under MIT). Changes: our rows, quintic tracks (piece by piece of the path) and frame
+/// transport; at the limit the rows reached are kept instead of refusing.
+fn spline_rows_fitted(sp: &SplinePath, rev: bool, profile: &Profile) -> Result<(Vec<(f64, Xform)>, Vec<f64>), String> {
+    let pf = &profile.frame;
+    let world = |p: Vec2| pf.o + pf.x * p.x + pf.y * p.y;
+    let mut probes: Vec<Vec3> = vec![];
+    for reg in &profile.regions {
+        for l in reg.loops() {
+            for g in &l.segs {
+                for f in [0.0, 0.5, 1.0] {
+                    probes.push(world(g.curve.eval(g.t0 + (g.t1 - g.t0) * f)));
+                }
+            }
+        }
+    }
+    // the profile's extent (the farthest two probes)
+    let size = probes.iter().flat_map(|a| probes.iter().map(move |b| a.dist(*b))).fold(0.0f64, f64::max);
+    let fit = SPLINE_FIT.max(SPLINE_FIT_REL * size);
+    let (mut us, mut at) = spline_row_params(sp, rev, spline_row_count(sp, rev));
+    let mut rows = spline_rows_at(sp, rev, &us);
+    while 2 * (us.len() - 1) <= SPLINE_MAX_ROWS {
+        let (fus, fat) = spline_params_doubled(&us, &at);
+        let fine = spline_rows_at(sp, rev, &fus);
+        let phis: Vec<f64> = rows.iter().map(|r| r.0).collect();
+        let knots = spline_track_knots(&phis, &at);
+        let mut worst = 0.0f64;
+        for &q in &probes {
+            let pts: Vec<Vec3> = rows.iter().map(|r| r.1.apply_point(q)).collect();
+            let orbit = interpolate_with(&pts, DEG_U, &phis, knots.clone())?;
+            for i in 0..rows.len() - 1 {
+                worst = worst.max(orbit.eval(fine[2 * i + 1].0).dist(fine[2 * i + 1].1.apply_point(q)));
+            }
+        }
+        if worst <= fit {
+            break;
+        }
+        (us, at, rows) = (fus, fat, fine);
+    }
+    let phis: Vec<f64> = rows.iter().map(|r| r.0).collect();
+    let knots = spline_track_knots(&phis, &at);
+    Ok((rows, knots))
 }
 
 /// Sweep `profile` along a spline: S(u, t) = M(u) c(t), interpolated over the rows of
 /// [`spline_rows`] like the screw sweeps (faces `S.<tag>`, a closed single-entity loop is
 /// split into `~1` / `~2` halves, caps `C0` at the profile and `C1` carried to the path end).
 fn sweep_spline(feature: &str, profile: &Profile, sp: &SplinePath, rev: bool) -> Result<Body, String> {
-    let rows = spline_rows(sp, rev);
+    let (rows, ku) = spline_rows_fitted(sp, rev, profile)?;
     if rows.len() < 2 {
         return Err(PATH_INVALID.into());
     }
@@ -669,7 +1059,7 @@ fn sweep_spline(feature: &str, profile: &Profile, sp: &SplinePath, rev: bool) ->
                 let base = world(s.start());
                 let top = xf_end.apply_point(base);
                 let pts: Vec<Vec3> = (0..phis.len()).map(|i| pt(i, base)).collect();
-                let orbit = interpolate_with(&pts, DEG_U, &phis, scaled_knots(&phis, DEG_U))?;
+                let orbit = interpolate_with(&pts, DEG_U, &phis, ku.clone())?;
                 verts.push(VertGeom { bottom: base, top, rail: Some((Curve::BSpline(orbit), 0.0, angle)) });
             }
             let mut segs = vec![];
@@ -678,7 +1068,7 @@ fn sweep_spline(feature: &str, profile: &Profile, sp: &SplinePath, rev: bool) ->
                 let top = rot_curve(&xf_end, &base);
                 let (vs, ve) = if s.rev { ((i + 1) % m, i) } else { (i, (i + 1) % m) };
                 let _ = (vs, ve);
-                let side = generic_side(&pt, &phis, &base, s.t0, s.t1, angle).transpose()?.map(|mut g| {
+                let side = generic_side(&pt, &phis, Some(&ku), &base, s.t0, s.t1, angle).transpose()?.map(|mut g| {
                     let tm = 0.5 * (s.t0 + s.t1);
                     let t2 = s.travel_tangent(tm);
                     let outward = (pf.x * t2.x + pf.y * t2.y).cross(pf.z);
@@ -796,7 +1186,7 @@ fn side_geom(sc: &Screw, phis: &[f64], c: &Curve, t0: f64, t1: f64, _va: &VertGe
 
 /// Side surface of a profile curve `c` swept by `pt(i, q)` (the image of `q` after row `i`) over rows
 /// `phis`: the interpolated tensor surface through the grid. u = row parameter, v = profile parameter.
-fn generic_side(pt: &dyn Fn(usize, Vec3) -> Vec3, phis: &[f64], c: &Curve, t0: f64, t1: f64, angle: f64) -> Option<Result<SideGeom, String>> {
+fn generic_side(pt: &dyn Fn(usize, Vec3) -> Vec3, phis: &[f64], ku: Option<&[f64]>, c: &Curve, t0: f64, t1: f64, angle: f64) -> Option<Result<SideGeom, String>> {
     // v samples along the profile curve
     let (vs, pv): (Vec<f64>, usize) = match c {
         Curve::Line { .. } => (vec![t0, t1], 1),
@@ -812,7 +1202,7 @@ fn generic_side(pt: &dyn Fn(usize, Vec3) -> Vec3, phis: &[f64], c: &Curve, t0: f
     };
     let qs: Vec<Vec3> = vs.iter().map(|&t| c.eval(t)).collect();
     let grid: Vec<Vec<Vec3>> = (0..phis.len()).map(|i| qs.iter().map(|&q| pt(i, q)).collect()).collect();
-    let surf = match grid_surface(&grid, phis, &vs, DEG_U, pv) {
+    let surf = match grid_surface(&grid, phis, ku, &vs, DEG_U, pv) {
         Ok(s) => s,
         Err(e) => return Some(Err(e)),
     };
@@ -951,7 +1341,7 @@ pub(crate) fn sweep_rows_general(feature: &str, profile: &Profile, phis: &[f64],
             let mut segs = vec![];
             for s in pl.segs.iter() {
                 let base = curve2_to_3d(pf, &s.curve, Vec3::ZERO);
-                let side = generic_side(pt, phis, &base, s.t0, s.t1, angle).transpose()?.map(|mut g| {
+                let side = generic_side(pt, phis, None, &base, s.t0, s.t1, angle).transpose()?.map(|mut g| {
                     let tm = 0.5 * (s.t0 + s.t1);
                     let t2 = s.travel_tangent(tm);
                     let outward = (pf.x * t2.x + pf.y * t2.y).cross(pf.z);
@@ -998,6 +1388,113 @@ mod tests {
         let fr = Frame::identity();
         let p = HelixParams { pitch: 2.0, revolutions: revs, reverse: rev, ..Default::default() };
         vec![PathSeg::Helix { h: helix(&fr, Vec3::ZERO, 4.0, &p).unwrap(), rev: false }]
+    }
+
+    /// Helix about z through the origin, radius 5, pitch 4, 6 turns (start (5, 0, 0)).
+    fn helix_r5(left: bool) -> Vec<PathSeg> {
+        let h = HelixParams { pitch: 4.0, revolutions: 6.0, left_hand: left, ..Default::default() };
+        vec![PathSeg::Helix { h: helix(&Frame::identity(), Vec3::ZERO, 5.0, &h).unwrap(), rev: false }]
+    }
+    /// A circle of radius `r` centred on the origin of `fr`.
+    fn disc(fr: Frame, r: f64) -> Profile {
+        Profile::new(fr, vec![ProfileRegion { outer: ProfileLoop::new(vec![ProfileSeg::circle("c", Vec2::ZERO, r)]), holes: vec![] }])
+    }
+    /// Frame at the helix start square to the helix tangent (0, +-5, k), x along X.
+    fn square_frame(left: bool) -> Frame {
+        let k = 4.0 / std::f64::consts::TAU;
+        let t = Vec3::new(0.0, if left { -5.0 } else { 5.0 }, k).normalize();
+        Frame { o: Vec3::new(5.0, 0.0, 0.0), x: Vec3::X, y: t.cross(Vec3::X), z: t }
+    }
+    fn axial_frame() -> Frame {
+        Frame { o: Vec3::new(5.0, 0.0, 0.0), x: Vec3::X, y: Vec3::Z, z: -Vec3::Y }
+    }
+
+    #[test]
+    fn a_circle_square_to_a_helix_sweeps_the_round_tube() {
+        // closed form (Pappus): pi r^2 * helix length, length = turns * sqrt((2 pi R)^2 + pitch^2)
+        let pi = std::f64::consts::PI;
+        let want = pi * 6.0 * ((2.0 * pi * 5.0f64).powi(2) + 16.0).sqrt();
+        assert!((want - 596.96).abs() < 0.01, "{want}");
+        for left in [false, true] {
+            let b = sweep("F1", &disc(square_frame(left), 1.0), &helix_r5(left), 0.0).expect("the square section is accepted");
+            assert!(check(&b, 1e-6).is_empty(), "{:?}", check(&b, 1e-6));
+            assert!((vol(&b) - want).abs() / want < 5e-5, "left {left}: {} vs {want}", vol(&b));
+        }
+    }
+
+    #[test]
+    fn a_circle_in_the_axial_plane_sweeps_the_thread_like_coil() {
+        // the screw keeps the section in the axial plane, so every axial cut is the disc: by Pappus for a screw the
+        // volume is the disc area times the path of its centroid across the plane, 2 pi R per turn: 2 pi^2 r^2 R N
+        let pi = std::f64::consts::PI;
+        let want = 2.0 * pi * pi * 1.0 * 5.0 * 6.0;
+        assert!((want - 592.18).abs() < 0.01, "{want}");
+        let b = sweep("F1", &disc(axial_frame(), 1.0), &helix_r5(false), 0.0).expect("axial section");
+        assert!(check(&b, 1e-6).is_empty());
+        assert!((vol(&b) - want).abs() / want < 5e-5, "{} vs {want}", vol(&b));
+    }
+
+    #[test]
+    fn a_section_neither_axial_nor_square_to_the_helix_is_refused() {
+        // half way between the axial plane (normal Y) and the square plane (normal (0, 5, k))
+        let t = (Vec3::Y + square_frame(false).z).normalize();
+        let fr = Frame { o: Vec3::new(5.0, 0.0, 0.0), x: Vec3::X, y: t.cross(Vec3::X), z: t };
+        let e = sweep("F1", &disc(fr, 1.0), &helix_r5(false), 0.0).unwrap_err();
+        assert!(e.starts_with(PROFILE_NOT_NORMAL), "{e}");
+    }
+
+    #[test]
+    fn helix_turns_that_would_overlap_are_refused() {
+        // r 1.99: the axial disc is 3.98 high on the axis (under the pitch 4: accepted); the square disc is
+        // 2 r / cos(lead) = 3.98 * sqrt(1 + (k / R)^2) ~ 4.012 high, so neighbouring turns overlap
+        let pi = std::f64::consts::PI;
+        let b = sweep("F1", &disc(axial_frame(), 1.99), &helix_r5(false), 0.0).expect("axial r 1.99 fits the pitch");
+        let want = 2.0 * pi * pi * 1.99 * 1.99 * 5.0 * 6.0;
+        assert!((vol(&b) - want).abs() / want < 5e-5, "{} vs {want}", vol(&b));
+        let e = sweep("F1", &disc(square_frame(false), 1.99), &helix_r5(false), 0.0).unwrap_err();
+        assert!(e.starts_with(PATH_INVALID) && e.contains("overlap"), "{e}");
+        let e = sweep("F1", &disc(axial_frame(), 2.05), &helix_r5(false), 0.0).unwrap_err();
+        assert!(e.starts_with(PATH_INVALID) && e.contains("overlap"), "{e}");
+        // a section reaching past the axis (centre at radius 5, disc radius 6) is refused, not built folded
+        let e = sweep("F1", &disc(axial_frame(), 6.0), &helix_r5(false), 0.0).unwrap_err();
+        assert!(e.starts_with(PATH_INVALID), "{e}");
+    }
+
+    #[test]
+    fn screw_volume_matches_an_independent_integral() {
+        // a 2 x 1 rectangle off-centre in a tilted plane, swept by a screw: the closed form against a midpoint
+        // quadrature of the velocity flux through the section (exact for an affine integrand)
+        let t = Vec3::new(0.3, 1.0, 0.4).normalize();
+        let x = Vec3::Z.cross(t).normalize();
+        let fr = Frame { o: Vec3::new(7.0, 1.0, 2.0), x, y: t.cross(x), z: t };
+        let p = [Vec2::new(0.5, 0.2), Vec2::new(2.5, 0.2), Vec2::new(2.5, 1.2), Vec2::new(0.5, 1.2)];
+        let l = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{i}"), p[i], p[(i + 1) % 4])).collect());
+        let prof = Profile::new(fr, vec![ProfileRegion { outer: l, holes: vec![] }]);
+        let (o, a, angle, rise) = (Vec3::new(1.0, -1.0, 0.0), Vec3::Z, 9.0, 6.0);
+        let n = 50;
+        let mut q = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (u, v) = (0.5 + 2.0 * (i as f64 + 0.5) / n as f64, 0.2 + (j as f64 + 0.5) / n as f64);
+                let pt = fr.o + fr.x * u + fr.y * v;
+                q += (a.cross(pt - o) + a * (rise / angle)).dot(fr.z) * (2.0 / n as f64) * (1.0 / n as f64);
+            }
+        }
+        let want = (q * angle).abs();
+        let got = screw_volume(&prof, o, a, angle, rise);
+        assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+        // a disc with a hole: the hole's area and moments come off whatever its travel direction
+        let ring = Profile::new(
+            fr,
+            vec![ProfileRegion {
+                outer: ProfileLoop::new(vec![ProfileSeg::circle("c", Vec2::new(3.0, 0.0), 2.0)]),
+                holes: vec![ProfileLoop::new(vec![ProfileSeg::circle("h", Vec2::new(3.0, 0.0), 1.0)])],
+            }],
+        );
+        let c = fr.o + fr.x * 3.0;
+        let want = angle * 3.0 * std::f64::consts::PI * (a.cross(c - o) + a * (rise / angle)).dot(fr.z).abs();
+        let got = screw_volume(&ring, o, a, angle, rise);
+        assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
     }
 
     /// A circle swept along a straight piece that runs along the section normal only up to round-off (a solver-drawn path, a
@@ -1375,6 +1872,19 @@ fn half_space(p: Vec3, m: Vec3, positive: bool, h: f64) -> Result<Body, String> 
 /// by the bisector plane. Side faces keep the profile entity tag with a
 /// `~k` piece number (`F3.S.e1~2` = entity `e1` on the 2nd piece); the first
 /// cap stays `C0`, the last `C1`, interior caps disappear in the union.
+///
+/// The pieces need not lie in one plane (a `sketch3d` chain: a tube bent in space). Each piece carries the section by
+/// its own rigid motion: a translation along a line, a rotation about an arc's own axis (the normal of the arc's plane).
+/// That is the rotation-minimizing frame of the chain: along a line the frame does not turn; along a circle arc the
+/// rotation-minimizing frame turns only about the binormal (a planar curve has no torsion), which is exactly the
+/// rotation about the arc's axis; and at a tangent joint the section's plane is already square to the next piece, so no
+/// turn about the tangent is ever added. A round section therefore gives straight cylinders and torus pieces, and any
+/// section keeps its orientation relative to the path (no twist), as in the planar case.
+///
+/// The body is returned only when its volume equals the sum of the piece volumes worked out from the section and the
+/// path alone (Pappus: a line piece sweeps area times the run of the section's centroid between its end planes, an arc
+/// the flux of its rotation through the section). Where it does not and two pieces that are not neighbours come closer
+/// than the section is wide, the path runs into itself and the sweep is refused with that reason.
 fn sweep_pieces(feature: &str, profile: &Profile, path: &[PathSeg], twist: f64, join_tol: f64) -> Result<Body, String> {
     if twist != 0.0 {
         return Err("notImplemented;what=twisted sweep along a multi-piece path".to_string());
@@ -1444,12 +1954,45 @@ fn sweep_pieces(feature: &str, profile: &Profile, path: &[PathSeg], twist: f64, 
             joints.push(Some(th));
         }
     }
+    // the independent check: the volume each piece sweeps, from the section and the path alone (Pappus, below)
+    let (area, mx, my) = section_moments(profile);
+    if !(area > 0.0) {
+        return Err(FAILED.into());
+    }
+    let reach = section_points(&profile.frame, profile).iter().map(|p| p.dist(path[0].start())).fold(0.0, f64::max);
+    let mut want = 0.0;
     let mut fr = profile.frame;
     let mut acc: Option<Body> = None;
     for (i, seg) in path.iter().enumerate() {
         let m_start = i > 0 && joints[i - 1].is_some();
         let m_end = i + 1 < n && joints[i].is_some();
-        let motion = path_motion(std::slice::from_ref(seg)).ok_or(PATH_INVALID)?;
+        let exact = path_motion(std::slice::from_ref(seg)).ok_or(PATH_INVALID)?;
+        let motion = snap_arc_axis(&fr, exact);
+        want += match (seg, exact) {
+            // a prism: every line of the section runs from the start plane (the section, or the mitre plane) to the end
+            // plane; that run is affine across the section, so the volume is the area times the run of the centroid
+            (PathSeg::Line { a, b }, _) => {
+                let d = (*b - *a).normalize();
+                let len = a.dist(*b);
+                let m_s = m_start.then(|| (end_dir(&path[i - 1]).unwrap() + d).normalize());
+                let m_e = m_end.then(|| (d + path[i + 1].start_dir().unwrap()).normalize());
+                let run = |p: Vec3| m_e.map_or(len, |m| (*b - p).dot(m) / d.dot(m)) - m_s.map_or(0.0, |m| (*a - p).dot(m) / d.dot(m));
+                if section_points(&fr, profile).into_iter().any(|p| run(p) <= 0.0) {
+                    return Err(path_problem(
+                        PATH_INVALID,
+                        &format!("piece {i} (a line {len:.4} mm long) is too short for the mitred corners at its ends: the two mitre planes cross inside the profile"),
+                        "make the line longer, open the corners, or round them with arcs tangent to both lines",
+                        Some(i),
+                        Some(seg.start()),
+                        &kinds,
+                    ));
+                }
+                area * d.dot(fr.z).abs() * run(fr.o + fr.x * (mx / area) + fr.y * (my / area))
+            }
+            // a rotation about the arc's own axis: the flux of its velocity through the section (screw Pappus, rise 0)
+            (_, Motion::Screw { o, a, angle, rise }) => screw_volume(&Profile::new(fr, profile.regions.clone()), o, a, angle, rise),
+            _ => return Err(PATH_INVALID.into()),
+        };
         // mitred ends: overshoot (straight pieces only, checked above)
         let e_s = if m_start { ext * ((joints[i - 1].unwrap() / 2.0).tan() + 0.5) } else { 0.0 };
         let e_e = if m_end { ext * ((joints[i].unwrap() / 2.0).tan() + 0.5) } else { 0.0 };
@@ -1479,7 +2022,7 @@ fn sweep_pieces(feature: &str, profile: &Profile, path: &[PathSeg], twist: f64, 
         }
         acc = Some(match acc {
             None => body,
-            Some(a) => boolean(&a, &body, Op::Union, 1e-6).map_err(|_| "the pieces did not unite".to_string())?.body,
+            Some(a) => boolean(&a, &body, Op::Union, 1e-6).map_err(|_| self_contact(path, reach).unwrap_or_else(|| "the pieces did not unite".to_string()))?.body,
         });
         // carry the section to the end of the piece (and round the corner)
         let x = motion_xf(motion);
@@ -1494,7 +2037,103 @@ fn sweep_pieces(feature: &str, profile: &Profile, path: &[PathSeg], twist: f64, 
             fr = rot_frame(&r, &fr);
         }
     }
-    acc.ok_or_else(|| PATH_INVALID.to_string())
+    let body = acc.ok_or_else(|| PATH_INVALID.to_string())?;
+    // the body is returned only when its volume is the sum of the piece volumes: an overlap of two pieces (the path
+    // running into itself), a lost or doubled piece in the union, or a wrong face all show here
+    let got = ck_topo::mass::mass_props(&body).volume.abs();
+    let tol = if body.face_ids().any(|f| matches!(body.face(f).surface, Surface::BSpline(_))) { SCREW_VOL_TOL } else { PIECES_VOL_TOL };
+    if !(want > 0.0) || !((got - want).abs() <= tol * want) {
+        if let Some(why) = self_contact(path, reach) {
+            return Err(why);
+        }
+        return Err(path_problem(
+            FAILED,
+            &format!("the swept body's volume {got:.6} does not match the volume the profile sweeps along the {n} pieces ({want:.6}, area times the distance its centroid travels), so the body is not trusted"),
+            "report this case; meanwhile split the sweep into shorter pieces",
+            None,
+            None,
+            &kinds,
+        ));
+    }
+    Ok(body)
+}
+
+/// Relative gap allowed between a multi-piece sweep built of exact faces (planes, cylinders, tori) and the sum of its
+/// piece volumes.
+const PIECES_VOL_TOL: f64 = 1e-6;
+/// An arc's axis this far (sine of the angle) off the carried section's plane counts as in it, see [`snap_arc_axis`].
+const ARC_SNAP: f64 = 1e-6;
+
+/// An arc piece whose axis is off the carried section's plane by round-off only (a joint tangent to 1e-7 rad: path points
+/// written to 1e-6 mm) is turned about its axis as moved into that plane, so the piece is an exact revolve (a torus piece)
+/// rather than an interpolated screw. The arc moves by under `ARC_SNAP` times its radius. Other motions are unchanged.
+fn snap_arc_axis(fr: &Frame, m: Motion) -> Motion {
+    let Motion::Screw { o, a, angle, rise } = m else { return m };
+    let (off, dz) = (fr.z.dot(a), fr.z.dot(o - fr.o));
+    if rise != 0.0 || off.abs() <= TOL || off.abs() > ARC_SNAP || dz.abs() > 1e-6 {
+        return m;
+    }
+    match (a - fr.z * off).try_normalize() {
+        Some(a) => Motion::Screw { o: o - fr.z * dz, a, angle, rise },
+        None => m,
+    }
+}
+
+/// Boundary samples of the profile's section placed on `fr` (world).
+fn section_points(fr: &Frame, profile: &Profile) -> Vec<Vec3> {
+    let mut out = vec![];
+    for r in &profile.regions {
+        for l in r.loops() {
+            for g in &l.segs {
+                out.extend(g.curve.sample(g.t0.min(g.t1), g.t0.max(g.t1), 24).into_iter().map(|p| fr.o + fr.x * p.x + fr.y * p.y));
+            }
+        }
+    }
+    out
+}
+
+/// Point of a line or arc piece at the fraction `s` of the way.
+fn piece_point(s: &PathSeg, t: f64) -> Vec3 {
+    match s {
+        PathSeg::Line { a, b } => *a + (*b - *a) * t,
+        PathSeg::Arc { frame, r, a0, a1 } => arc_pt(frame, *r, a0 + (a1 - a0) * t),
+        _ => s.start(),
+    }
+}
+
+/// Where two pieces that are not neighbours come closer than the swept section is wide (`reach`: the farthest the
+/// section reaches from the path), the reason the body runs into itself; None when they stay apart.
+fn self_contact(path: &[PathSeg], reach: f64) -> Option<String> {
+    const K: usize = 64;
+    let pts: Vec<Vec<Vec3>> = path.iter().map(|s| (0..=K).map(|k| piece_point(s, k as f64 / K as f64)).collect()).collect();
+    let mut best: Option<(f64, usize, usize, Vec3)> = None;
+    for i in 0..path.len() {
+        for j in i + 2..path.len() {
+            for p in &pts[i] {
+                for q in &pts[j] {
+                    let d = p.dist(*q);
+                    if best.is_none_or(|b| d < b.0) {
+                        best = Some((d, i, j, (*p + *q) * 0.5));
+                    }
+                }
+            }
+        }
+    }
+    let (d, i, j, at) = best.filter(|b| b.0 < 2.0 * reach)?;
+    let kinds = path_kinds(path);
+    Some(path_problem(
+        PATH_INVALID,
+        &format!(
+            "the path passes {d:.4} mm from itself between piece {i} ({}) and piece {j} ({}), less than the swept profile is wide ({:.4} mm), so the body would run into itself",
+            kinds[i],
+            kinds[j],
+            2.0 * reach
+        ),
+        "move those parts of the path apart (at least the profile's width between the centre lines) or use a smaller profile",
+        Some(i),
+        Some(at),
+        &kinds,
+    ))
 }
 
 fn seg_len(s: &PathSeg) -> f64 {
@@ -1635,6 +2274,23 @@ mod spline_tests {
             }
         }
         assert!(w1 < 1e-9 && w2 < 1e-9, "{w1} {w2} rows {}", rows.len());
+    }
+
+    /// The row doubling meets its fit well short of its limit on a path of many cubic pieces (the tracks are
+    /// interpolated piece by piece; through the meetings they converged at second order and ran to the limit, ~3600 rows
+    /// for each half of a rope ring), and the rows land on every meeting of two pieces.
+    #[test]
+    fn spline_rows_fit_piece_by_piece() {
+        for rev in [false, true] {
+            let sp = helix_spline(24, 2.0);
+            let (rows, knots) = spline_rows_fitted(&sp, rev, &circle_profile(&sp, 2.0)).unwrap();
+            assert!(rows.len() <= 1024, "{} rows", rows.len());
+            assert_eq!(knots.len(), rows.len() + DEG_U + 1);
+            for &b in sp.breaks() {
+                let u = if rev { sp.length() - b } else { b };
+                assert!(rows.iter().any(|r| (r.0 - u).abs() < 1e-9), "no row at the meeting {u}");
+            }
+        }
     }
 
     #[test]

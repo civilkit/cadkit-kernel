@@ -1,6 +1,6 @@
 # Patterns and transforms
 
-These features copy, reflect, move and scale what earlier features made: `lpattern`, `cpattern`, `curvepattern`, `mirror`, `moveBody`, `scale`, and `combine`, which applies a boolean between whole bodies. The examples use a 60 x 20 x 10 mm bar with a pocket of radius 3 at x = 10 (feature `F4`) or the plate of [the overview](overview.md).
+These features copy, reflect, move and scale what earlier features made: `lpattern`, `cpattern`, `curvepattern`, `mirror`, `moveBody`, `sweepBody`, `offsetBody`, `scale`, and `combine`, which applies a boolean between whole bodies. The examples use a 60 x 20 x 10 mm bar with a pocket of radius 3 at x = 10 (feature `F4`) or the plate of [the overview](overview.md).
 
 ```json
 {
@@ -40,6 +40,46 @@ These features copy, reflect, move and scale what earlier features made: `lpatte
 
 The faces of a copy carry the id of the pattern and the number of the copy: `F4.C0@F5.1`, `F4.S.e1@F5.2`. The copies are numbered from 1; the seed itself keeps its name. A pattern of a pattern chains the suffixes. A pattern's tool is its seeds together with all of their copies, so a pattern whose `seeds` is another pattern copies the whole result of the first one, the first seed included: a row of 5 holes (`F4`, then `F5` with `count` 5) used as the seed of a second pattern along the other axis gives 5 x 5 = 25 holes, with `"seeds": ["F5"]` alone. (Builds before this change dropped the first seed from the copy rows and gave 21; listing both ids, `["F4", "F5"]`, was the way round it, and still gives the same result.)
 
+### Leaving copies out
+
+All three pattern features take `skip`: a list of copy numbers, the same numbers as in the face names (`@F5.k`) and in the `copies` of the [warnings](#pattern-warnings). The listed copies are not made. The naming rule: **a copy's number is fixed by where it sits in the full pattern, not by how many copies are made**, so leaving copies out never renumbers the others. With `"count": 5, "skip": [2]` the copies made are 1, 3 and 4, and the faces of the copy 45 mm along are still `F4.C0@F5.3`; a later feature that refers to them keeps working when the list changes. For each kind the number is:
+
+- `lpattern`: copy `k` is `k` steps from the seed along `dir`; with `dir2` (and `dir3`) the grid cell `(i, j, l)` is copy `l * count * count2 + j * count + i` (see below), so the numbers run from 1 to `count * count2 * count3 - 1`;
+- `cpattern`: copy `k` is `k` steps round from the seed;
+- `curvepattern`: copy `k` is `k` spacings along the path from the seed.
+
+The spacing, extent, end object, angle and path placement are worked out for the full count first, so the kept copies stay where they would be without `skip`. An absent, `null` or empty list leaves out nothing, and the result is the same as without the field. Leaving out every copy is allowed: only the seed remains, and a pattern seeded with this one copies the seed alone. Thread copies follow (a left-out copy gets no thread), and the [warnings](#pattern-warnings) only look at the copies made (`of` counts them).
+
+Refused with `invalidValue`, `field: "skip"`, a `detail`, the offending `copy` and, when the pattern makes copies, `last` (the last copy number) and `allowed: [1, last]`; the pattern then makes nothing:
+
+| Case | `detail` says |
+|---|---|
+| `0` in the list | copy 0 is the seed itself, which always stays |
+| a number below 1 or past the last copy | there is no copy numbered k: the copies are numbered 1 to last |
+| a number listed twice | copy k is listed twice in skip |
+| an entry that is not a whole number, or `skip` that is not a list | not a whole copy number |
+| any number when the count is 1 or less | the pattern makes no copies |
+
+The order of the list does not matter. A component `cpattern` of an assembly (`bodies`) reads `skip` the same way.
+
+```json
+{
+  "type": "lpattern", "id": "F5", "seeds": ["F4"], "dir": {"kind": "axis", "axis": "x"}, "spacing": 15,
+  "count": 4, "skip": [2]
+}
+```
+
+Pockets at 10, 25 and 55 mm from the left edge (the seed and copies 1 and 3): volume 60 x 20 x 10 - 3 pi 3² 4 = 11660.708 mm³. The faces of the last pocket are `F4.C0@F5.3` and `F4.S.e1@F5.3`, as without `skip`.
+
+```json
+{
+  "type": "cpattern", "id": "F5", "seeds": ["F4"], "axis": {"kind": "axis", "axis": "z"}, "count": 6,
+  "angle": 360, "skip": [1, 4]
+}
+```
+
+On the disc below: a six-place hole circle with the holes at 60 and 240 degrees left out, four holes in all.
+
 Threads on the seed's faces are copied to the copies too: see [edge and face edits](features-edits.md#thread). All three pattern features take `carryThreads` (default `true`) to switch this off; a `thread` feature id can also be listed in `seeds` to copy that thread alone.
 
 ## lpattern
@@ -58,6 +98,7 @@ Copies the seeds along a direction.
 | `to` | reference or point | none | With `"toObject"`: what the last copy reaches. See below. Missing or not found: `missingReference` with `field: "to"`. |
 | `toOffset` | number or expression | `0` | With `"toObject"`: moves the end the way the copies go, mm; negative stops short. |
 | `dir2`, `count2`, `spacing2`, `reverse2`, `distanceType2`, `extent2`, `to2`, `toOffset2` | as above | none | A second direction: the same fields for it. Without `dir2` there is no second direction; `count2` defaults to 1. A `dir2` along `dir` is `invalidValue` with `field: "dir2"`. |
+| `skip` | list of copy numbers | none | Copies not to make, numbered as in the face names (from 1; the seed is 0 and always stays). See [Leaving copies out](#leaving-copies-out). |
 
 Copy `k` (from 1) is the seed moved by `k * spacing` along `dir`. With a second direction, the grid cell `(i, j)` (`i` along `dir`, `j` along `dir2`) is copy `j * count + i`, the seed being `(0, 0)`, so the copies along the first direction keep their numbers from a one-direction pattern. More than 10000 instances in all is `invalidValue`.
 
@@ -133,6 +174,7 @@ Copies the seeds around an axis.
 | `angle` | number or expression | `360` | Degrees. With `equal` it is the total angle; otherwise the step. |
 | `equal` | boolean | `true` | `true`: copies are spread evenly: the step is `angle / count` for a full turn (360) and `angle / (count - 1)` otherwise, so the last copy lies at `angle`. `false`: `angle` is the step between neighbours. |
 | `reverse` | boolean | `false` | Turn the other way. |
+| `skip` | list of copy numbers | none | Copies not to make, see [Leaving copies out](#leaving-copies-out). |
 
 The base is a disc of radius 30 and depth 10 with one through hole of radius 3 at x = 20 (`F4`):
 
@@ -244,6 +286,35 @@ Run result: no errors; 8 faces, volume 11886.9027 mm³. Rotated 90 degrees about
 
 Run result: no errors; 16 faces, volume 23773.8053 mm³. The copy sits 30 mm further in y and its faces carry `@F5.1`: `F2.C0@F5.1`, `F2.S.e1@F5.1`, `F2.S.e2@F5.1`, ...
 
+
+## sweepBody
+
+Replaces bodies by the solid they fill while they slide, turn or screw: the swept volume. Use it to make a tool that is then cut from, or joined to, another body with `combine`.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `bodies` | list of selectors | all bodies | Which bodies, as for `moveBody`. Each lump is swept on its own, replaces the original and keeps its name. |
+| `translate` | `[x, y, z]` | none | The body slides along this vector. |
+| `rotate` | object | none | `{"axis": [x, y, z], "origin": [x, y, z], "angle": degrees, "rise": length}`: a turn (the sign gives the sense) about the axis through `origin`; `rise` is the travel along the axis over the whole turn, not a pitch per revolution (a screw, up to 1440 degrees). A plain turn of 360 degrees or more fills what one revolution fills. Give `translate` or `rotate`, not both: unlike `moveBody` they are not composed, a zero motion is `invalidValue`, and the legacy `dx`/`dy`/`dz` and top-level `axis`/`angle` are not read. |
+
+The swept body is the body united with the sweeps of its faces that the motion carries outward. Supported: slides of bodies of flat faces (polyhedra, prisms, plates with holes), a ball slid (a capsule), a cylinder side that slides along its own axis, and a plain drum slid square to its axis; turns and screws of bodies of flat faces in which each face moves only outward or only inward over its whole area (a rectangular face parallel to a plain turn may straddle the foot of the axis), and a plain drum turned about an axis parallel to its own. A turn of more than half a turn is built as two halves. The union is checked (each boolean's volume check, validity, the volume bounds of the body and its face sweeps, and the body's corners at the start, middle and end of the motion inside the result) and tried in other orders when a check fails; `tolerance` and `autoFuzzy` are not read.
+
+Names: the body's faces keep theirs. Every face of the sweep of face `X` is `<id>.S.<X>_<tag>` (`.` and `~` in `X` written `_` and `p`), where the tag is the neighbour face across the edge the wall grows from, or `C0` / `C1` for the start and end copies of `X`; the second half of a long turn prefixes `h2_`. No two faces of the result share an id.
+
+Errors: `nothingToCut`, `missingReference`, `invalidValue {detail}` (no motion, two motions, zero length), `sweepBodyUnsupported {detail, hint}` (a body or motion not built, such as a cone, a torus, a drum slid at an angle to its axis, a face that moves partly outward and partly inward in a turn or crosses the axis, or a screw of more than four revolutions; the hint says what to do instead), `sweepBodyFailed {detail}` (the union did not assemble or failed its checks in every order, or the result is not a valid solid larger than the body; the model is unchanged).
+
+## offsetBody
+
+Offsets the whole solid by a distance: every face moves outward (positive) or inward (negative) by it.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `distance` | number or expression | required | Positive grows the solid, negative shrinks it. Zero is refused. |
+| `corners` | `"round"` or `"sharp"` | `"round"` | `"round"`: the edges and corners a rolling ball of radius `|distance|` rounds are rounded (convex ones when growing, concave ones when shrinking), so the result is the exact offset of the solid. `"sharp"`: every face just moves, the edges stay sharp (as `moveFace` on all faces). |
+
+Built as the sharp offset followed by a fillet of radius `|distance|` on the edges that round. The result is checked against the exact offset volume before it is returned.
+
+Errors: `nothingToCut`, `invalidValue {detail}` (distance not finite, or zero), `moveFaceUnsupported` / `moveFaceFailed` (the sharp offset cannot be made: a surface that cannot move, an edge that collapses, a face used up, an offset past a centre of curvature or a hole that closes), `offsetBodyRoundFailed {detail}` (the rounding of the corners does not build), `offsetBodyInexact {detail}` (the rounded result does not have the volume the offset must have, so it is not returned). The model is unchanged on any error.
 
 ## scale
 
@@ -369,6 +440,7 @@ Copies the seeds along a path.
 | `start` | number or expression | `0` | Where the seed sits along the path, mm. Outside 0 to the path's length: `patternStartOutside`. |
 | `startFraction` | number or expression | none | The same as a fraction of the path's length, 0 to 1; it keeps its place when the path changes length. Read instead of `start` when given. |
 | `flip` | boolean | `false` | Run the path from its other end. |
+| `skip` | list of copy numbers | none | Copies not to make, see [Leaving copies out](#leaving-copies-out). A last copy past the end of the path is refused even when it is left out. |
 | `orientation` | `"fixed"` or `"tangent"` | `"fixed"` | `"fixed"`: the copies are moved, not turned. `"tangent"`: they are carried with a rotation-minimising frame along the path: round an arc they turn about its axis, at a corner between two pieces by the least turn between their directions, and along a helix or spline by small turns between sampled directions. |
 
 The older format's names are read too: `reverse` for `flip`, `align: true` for `"orientation": "tangent"`, `equal: true` (with no `distanceType`) for copies spread over the rest of the path, and a bare string `path` for a sketch id.
@@ -390,7 +462,7 @@ After `lpattern`, `cpattern` and `curvepattern` have combined their copies, the 
 
 | Warning | Params | When |
 |---|---|---|
-| `patternCopiesNoEffect` | `copies` (copy numbers), `of` (the number of copies), `hint` | Copies that changed nothing: a cut that misses the body, a boss inside the material. A cut copy that left no face but whose box meets the body is checked with an exact intersection (it may have cut away a whole lump). |
+| `patternCopiesNoEffect` | `copies` (copy numbers), `of` (the number of copies made, without those left out by `skip`), `hint` | Copies that changed nothing: a cut that misses the body, a boss inside the material. A cut copy that left no face but whose box meets the body is checked with an exact intersection (it may have cut away a whole lump). |
 | `patternCopiesApart` | `copies`, `hint` | Boss copies that touch nothing: each stands as a body of its own. |
 | `patternCopiesOverlap` | `hint`, and `minSpacing` for a one-direction `lpattern` | Copies that overlap each other or the seed: the union of seed and copies has less volume than one seed per instance. `minSpacing` is the width of what is patterned along the direction, the least spacing that keeps copies apart. Copies that only touch are not reported. |
 

@@ -213,7 +213,7 @@ Which Fillet / Chamfer options the builders take for picked edges (see `docs/ble
 | `picks` | array | `{ faces: [a, b], at: [x, y, z] }`, the pick format of `fillet` / `chamfer`. |
 | `kind` | string | `"fillet"` or `"chamfer"`: answer that group only. |
 
-The result is `{ edgeKinds, adjacent, closedSmoothRing, fillet: { circular, conic, chordal, curvature, variableRadius, fullRound }, chamfer: { equal, distances, angle, variable } }`, each option `{ ok, reason? }` (`fullRound` also `side1`, `center`, `side2` when ok). No body: `null`.
+The result is `{ edgeKinds, adjacent, closedSmoothRing, fillet: { circular, conic, chordal, curvature, variableRadius, fullRound, cornerStyle }, chamfer: { equal, distances, angle, variable } }`, each option `{ ok, reason? }` (`fullRound` also `side1`, `center`, `side2` when ok). `fillet.cornerStyle` is not a profile but the fillet's `cornerStyle` setting: ok only when `"smooth"` can change the result (every pick on the rim of an extruded profile with curved and straight sides that has a sharp corner). No body: `null`.
 
 ```json
 { "type": "blendOptions", "tag": "q", "kind": "chamfer", "picks": [ { "faces": ["F2.C1", "F2.S.e1"], "at": [20, 0, 30] } ] }

@@ -11,8 +11,24 @@ The features that build a tool solid take an `op` that says how the tool meets t
 | `add` (default) | The tool is united with the body. The first `add` on an empty body becomes the body. |
 | `cut` | The tool is subtracted. A cut with no body is `nothingToCut`. A cut that removes nothing is `cutNoEffect` and leaves the body unchanged. |
 | `newBody` (read aliases `new`, `separate`) | The tool becomes a separate body in the same part, not united with what it touches. |
+| `intersect` (read alias `common`) | Only the volume the tool shares with the body is kept (a boolean common of the body and the tool). An intersect with no body is `nothingToCut`. A tool that shares no volume with the body (it misses it, or only touches a face, an edge or a point) is `intersectNoOverlap {detail, hint}`: the result would be empty, so the feature is refused and the body stays as it was. |
 
 Any other value reads as `add`. `newBody` is accepted by `extrude`, `revolve`, `sweep`, `loft` and `sphere`; any other feature that is given `newBody` fails with `invalidValue`. A `body` name on one of these features, with `op: "newBody"`, names the new body (`bodyNameConflict` if the name is taken; `invalidValue` if `body` is given without `newBody` or is not a non-empty string). See [patterns and transforms](features-patterns.md) for selecting bodies by name.
+
+More about `intersect`:
+
+- `extrude`, `revolve`, `loft`, `sweep`, `sphere`, `box`, `torus`, `pipe`, `coil` and `subd` take it; `boundingSolid` and `wrap` refuse it with `invalidValue`. A `body` name with it is `invalidValue` (a name belongs to a `newBody`).
+- An extrude intersect runs against the sketch normal unless `flip`, as a cut does: sketched on a face, it runs into the body.
+- Several bodies (the rule of a cut): without `target` the intersect reaches every body the tool meets (shares volume with), and each of them becomes its common with the tool; the bodies it does not meet stay as they are. With `target`, only the named bodies; a named body the tool misses stays as it is, and `intersectNoOverlap` only when it meets none of them.
+- A body the intersect leaves in several pieces keeps its name on every piece, in its place in the body order, as after a cut.
+- Faces keep the persistent name of the face they came from: the body's faces their names (`F2.C1`, `F2.S.e2`), the faces the tool brings the tool's names (`F4.S.e1`); a face the boolean splits gets the usual `~k`.
+- A `lpattern`, `cpattern`, `curvepattern` or `mirror` whose seed is an intersect is `invalidValue`: copies of the tool elsewhere would keep only what lies inside all of them. Pattern the bodies instead.
+
+```json
+{"type": "extrude", "id": "F4", "op": "intersect", "sketch": "F3", "end": "blind", "depth": 20, "flip": true}
+```
+
+On a box 20 x 10 x 10 made by `F2` on the same plane, a circle of radius 4 in the middle leaves the cylinder of radius 4 and height 10 (volume pi 4² 10 = 502.65), with the faces `F2.C0`, `F2.C1` (the box's ends) and `F4.S.e1` (the tool's wall).
 
 Every feature of this chapter that combines with the body also reads the fuzzy-boolean fields `tolerance` and `autoFuzzy`; they are described in [features](features.md#fields-every-feature-reads). A boolean that cannot be completed is `booleanFailed`, and a result whose volume is impossible for its operands is `booleanVolumeMismatch`; in both cases the body is left as it was.
 
@@ -37,7 +53,7 @@ Sweeps the profile of a sketch along its normal.
 | `offset` | number or expression | `0` | `offsetFromFace`: distance from the face along its outward normal. |
 | `strictEnd` | boolean | `false` | Report an unreachable end condition as an error instead of falling back. |
 | `body` | string | none | Name of the new body (with `op: "newBody"`). |
-| `target` | selection or list | none | The bodies an `add` or `cut` acts on, as `{"body":"A"}` or `{"face":"F2.C1"}` (a list acts on each; `{"face": .., "at": [x, y, z]}` picks the piece under the point of a face a later feature cut in pieces, which the bare old name selects all of: see [split](features-edits.md#split)). Without it a cut reaches every body it meets. A name that does not exist is refused with the names that do; a cut that reaches none of the named bodies is `cutNoEffect`; with `op: "newBody"` it is `invalidValue`. `extrude`, `revolve`, `loft`, `sweep` and `hole` take it. |
+| `target` | selection or list | none | The bodies an `add`, `cut` or `intersect` acts on, as `{"body":"A"}` or `{"face":"F2.C1"}` (a list acts on each; `{"face": .., "at": [x, y, z]}` picks the piece under the point of a face a later feature cut in pieces, which the bare old name selects all of: see [split](features-edits.md#split)). Without it a cut reaches every body it meets. A name that does not exist is refused with the names that do; a cut that reaches none of the named bodies is `cutNoEffect`; with `op: "newBody"` it is `invalidValue`. `extrude`, `revolve`, `loft`, `sweep` and `hole` take it. |
 
 End conditions:
 
@@ -422,7 +438,7 @@ A ball. It needs no sketch.
 |---|---|---|---|
 | `center` | `[x, y, z]` | `[0, 0, 0]` | The centre, each component a number or expression. |
 | `radius` | number or expression | `0` | Must be above 0, otherwise `invalidValue` with a `detail`. |
-| `op` | string | `"add"` | `add`, `cut` or `newBody`. |
+| `op` | string | `"add"` | `add`, `cut`, `newBody` or `intersect` (see [above](#operations-and-the-body)). |
 | `body` | string | none | Name of the body, with `newBody`. |
 
 The poles lie along +Y. The single face is `S.e1`.
@@ -444,15 +460,15 @@ faces, is what you edit and what the document stores. The kernel makes the B-rep
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `cage` | `{points, faces}` | required | `points`: `[[x, y, z], ...]`. `faces`: lists of 3 or more point numbers, counter-clockwise seen from outside. Two faces on an edge run opposite ways along it. A solid needs a closed cage (every edge on two faces); a sheet (`op: "surface"`) also takes an open one, whose edges with one face are its boundary and stay sharp (a crease). |
+| `cage` | `{points, faces, faceIds?, nextFaceId?, splitFrom?}` | required | `points`: `[[x, y, z], ...]`. `faces`: lists of 3 or more point numbers, counter-clockwise seen from outside. Two faces on an edge run opposite ways along it. A solid needs a closed cage (every edge on two faces); a sheet (`op: "surface"`) also takes an open one, whose edges with one face are its boundary and stay sharp (a crease). `faceIds` (optional): a stable id per face, whole numbers, all different; it names the converted faces (see [face names](#subd-face-names)). `nextFaceId` (optional): the next id to give out, above every id. `splitFrom` (optional): `[[child, parent], ...]`, faces split off another face; read by `refDiff`, not by the conversion. The cage helpers keep all three. |
 | `creases` | `[[a, b], [a, b, s], ...]` | none | `[a, b]` is a crease: the edge stays sharp. `[a, b, s]` is semi-sharp with sharpness `s` above 0: sharp for `s` subdivision steps, then smooth (fractions blend). |
 | `corners` | `[i, ...]` | none | Points that stay where they are. |
 | `level` | whole number 1..4 | `1` | Catmull-Clark steps before conversion. Each quad of that level becomes one face: a quad of the cage gives 4^level faces, an n-sided face gives n * 4^(level-1). |
 | `fit` | string | `"auto"` | How the approximated faces are fitted: `tangent` (edge curves end in the limit tangent plane at smooth points, inner points also follow the limit tangent across edges: usually smaller normal jumps, larger deviation), `closest` (positions only: smaller deviation) or `auto` (both are made; tangent is kept when its normal jump is smaller and its deviation at most twice closest's). The result's `fit` says which was used. |
-| `op` | string | `"add"` | `add`, `cut` or `newBody`; or `surface`: the result is a sheet in `surfaces` (named by the feature id), not combined with the body. Like other sheets (a surface loft), it is not put through the solid check after regeneration. |
+| `op` | string | `"add"` | `add`, `cut`, `newBody` or `intersect` (see [above](#operations-and-the-body)); or `surface`: the result is a sheet in `surfaces` (named by the feature id), not combined with the body. Like other sheets (a surface loft), it is not put through the solid check after regeneration. |
 | `body` | string | none | Name of the body, with `newBody`. |
 | `symmetry` | object | none | The cage holds one half; the kernel mirrors it before converting. `{plane, tolerance}` with a `std` plane, a plane feature or a planar face of the solid (faces of sheets in `surfaces` are not found) (default the Y = 0 plane, also taken for `symmetry: true`, `{"kind": "std", "id": "xz"}`: car axes, X along the length, Z up), or `{origin: [x, y, z], normal: [x, y, z], tolerance}`. Points within `tolerance` (default 0.001 mm) of the plane are the seam: moved onto it and shared by both halves. They must lie along the half's open edge: a half that touches the plane at one point only is refused. Every other point gets a mirror image, every face a mirrored face, and creases and corners are mirrored. |
-| `thickness` | object | none | `{t, side}`: a solid panel from an open cage (the sheet). An inner skin is fitted so that its limit surface lies `t` from the sheet's along the limit normal, on the back of the faces (`side: "back"`, default) or the front; a wall joins the two boundaries; the boundary loops and the wall edges at outline corners are creased. `op` is then `add`, `cut` or `newBody` (`surface` is refused). The report carries the measured range `thicknessMin` .. `thicknessMax` (inner limit points against the outer limit surface along its normal, (2^4 + 1)^2 samples per cage quad), `thicknessSamples`, `innerFitResidual` and `skinFaces`. Refused with the numbers: a closed cage, `t` not above 0, a cage of more than about 37 000 faces, and a sheet that bends tighter than `t` on the thickness side (the inner skin folds or shrinks below a fifth of the sheet's area somewhere). Only the cage points' limit points are fitted, so the thickness is near-constant where the cage has no extraordinary points; next to one it can thin: on an open box (valence-3 corners) the skin measured 0.92 t to 0.93 t there at every cage density (a closest-point check agrees), which the reported range shows. Not detected: two parts of the sheet closer than `t` to each other (a spiral, a clip whose arms nearly touch): the skins overlap there. Faces are numbered sheet first, then the inner skin, then the wall; the report's `cage` is the sheet, its `faces` count the solid's. |
+| `thickness` | object | none | `{t, side}`: a solid panel from an open cage (the sheet). An inner skin is fitted so that its limit surface lies `t` from the sheet's along the limit normal, on the back of the faces (`side: "back"`, default) or the front; a wall joins the two boundaries; the boundary loops and the wall edges at outline corners are creased. `op` is then `add`, `cut` or `newBody` (`surface` is refused). The report carries the measured range `thicknessMin` .. `thicknessMax` (inner limit points against the outer limit surface along its normal, (2^4 + 1)^2 samples per cage quad), `thicknessSamples`, `innerFitResidual` and `skinFaces`. Refused with the numbers: a closed cage, `t` not above 0, a cage of more than about 37 000 faces, and a sheet that bends tighter than `t` on the thickness side (the inner skin folds or shrinks below a fifth of the sheet's area somewhere). Only the cage points' limit points are fitted, so the thickness is near-constant where the cage has no extraordinary points; next to one it can thin: on an open box (valence-3 corners) the skin measured 0.92 t to 0.93 t there at every cage density (a closest-point check agrees), which the reported range shows. Not detected: two parts of the sheet closer than `t` to each other (a spiral, a clip whose arms nearly touch): the skins overlap there. Faces are numbered sheet first, then the inner skin, then the wall (with `faceIds`: `S<key>`, `Si<key>`, `Sw<key>e<k>`); the report's `cage` is the sheet, its `faces` count the solid's. |
 | `source` | object | none | Not read by the kernel: where the cage came from, for the app's "Rebuild from sections" (`{kind: "sections", sections: [{sketch}], pointsPerSection, interpolate, spacing}`). Rebuilding replaces the cage, hand edits included. |
 
 How the faces are made:
@@ -479,10 +495,38 @@ How the faces are made:
 
 Raising `level` makes the approximated regions smaller.
 
-Faces are named `<id>.S<n>`; with `symmetry` the mirrored half's faces follow the given half's. The regen result
-carries one entry per `subd` feature in `subd`: `{id, level, fit, faces, exactFaces, maxDeviation, normalDeviation,
-normalJumpDeg, worstFace, cage}`, plus `open: true` for an open cage and `halfFaces` and `seamPoints` with
-`symmetry` (`cage` is then the whole, mirrored cage).
+<a id="subd-face-names"></a>**Face names.** How the converted faces are named depends on whether the cage has `faceIds`:
+
+- **Without `faceIds`** (every document made before them): `<id>.S<n>`, `n` the face's position, in cage face order;
+  with `symmetry` the mirrored half's faces follow the given half's. An edit that adds or removes cage faces (an
+  edge loop, an extrusion, a deleted face) renumbers every face after it, so a reference by name can end up on
+  another face. These names are unchanged: such a document regenerates with exactly the names it had.
+- **With `faceIds`**: `<id>.S<key>.<sub>`. `key` is the cage face's id (`F2.S7.0`); `m<id>` for the mirror image of
+  face `id` with `symmetry` (`F2.Sm7.0`); with `thickness`, `i<key>` for the inner skin's copy of a face and
+  `w<key>e<k>` for the wall quad along the open edge that starts at corner `k` of face `key`. `sub` numbers the faces
+  made from that cage face: its quads at the converted level in order (child `k` of a quad is the one at its corner
+  `k`, level by level; an n-sided face's corner quads first), each followed by the faces `evRefine` makes inside it.
+  A face keeps its name while its cage face keeps its id, and keeps its shape while the cage round it does: an edge
+  loop, an extrusion or a deleted face elsewhere, symmetry added, or a rebuild from sections of the same grid leave
+  the names and patches of the faces whose neighbourhood they do not touch exactly as they were. Changing `level`
+  changes `sub` (the cage face ids stay). The default ids are `0..n-1`: the cage helpers start from them on the first
+  edit that adds or removes faces, so an old document's SubD faces are renamed once then (`refDiff` with `repair`
+  relinks the references to the faces that did not change).
+- The cage helpers in `packages/part-model/src/subd.ts` carry the ids: a face that stays keeps its id; a new face gets
+  a fresh one (never one given out before); `insertEdgeLoop` and `splitFace` keep a split face's id on one half and
+  record the other in `splitFrom`; `deleteFaces` drops the id and refuses to delete a face other features refer to
+  (`subdFaceRefs`), with a `subdInvalid`-shaped error and a hint.
+- A reference to a face whose cage face is no longer in the cage fails with `missingReference`: `ref`, `subdFace`
+  (the key), `candidates` (faces of cage faces that remain) and a hint that says the cage face was deleted.
+- `refDiff` reports the cage faces an edit split or removed (by `faceIds` and `splitFrom`): `subdFaces: [{feature,
+  face, splitInto: [ids]}, {feature, face, removed: true}]`. A warning on a reference into such a face carries the
+  same object as `subd`; a reference that still resolves to a face of the same shape on a split cage face is flagged
+  `referenceSplit` (the face it means may now be one of the new ones).
+
+The regen result carries one entry per `subd` feature in `subd`: `{id, level, fit, faces, exactFaces, maxDeviation,
+normalDeviation, normalJumpDeg, worstFace, cage}`, plus `open: true` for an open cage, `halfFaces` and `seamPoints`
+with `symmetry` (`cage` is then the whole, mirrored cage), and with `faceIds` `faceKeys`: the key of each face of
+`cage` (`"7"`, `"m7"`).
 - `maxDeviation` is in mm: the largest distance between a patch and the limit surface at the same parameters, which
   is an upper bound of the distance to the surface. It also counts the parametrisation sliding sideways along the
   surface, which does not change the shape, so it can be many times the shape error.
@@ -544,7 +588,7 @@ Moves the profile along a path.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `sketch` | feature id | required | The profile. It must lie on a plane perpendicular to the path at its start: `sweepProfileNotNormal` otherwise. |
-| `path` | reference | required | `{"kind": "sketch", "id": "F1"}` for an open chain of lines and arcs in a sketch (or a `sketch3d` that holds one spline), or `{"kind": "curve", "id": "F5"}` for a helix or another curve feature. A missing or unusable path is `missingPath`. |
+| `path` | reference | required | `{"kind": "sketch", "id": "F1"}` for an open chain of lines and arcs in a sketch, or a `sketch3d` that holds one spline or an open chain of lines and arcs in space (a tube bent in several planes); or `{"kind": "curve", "id": "F5"}` for a helix or another curve feature. A missing or unusable path is `missingPath`. |
 | `op` | string | `"add"` | See above. A sweep cut is not reversed. |
 | `target` | selection or list | none | The bodies a sweep `add` or `cut` acts on; see `target` under extrude. |
 | `twist` | number or expression | `0` | Degrees of rotation of the profile along the path. |
@@ -556,6 +600,8 @@ Moves the profile along a path.
 The path is walked from its free end. Consecutive path pieces must be joined end to end; corners between two lines are mitred. A corner between a line and an arc, or two arcs, that is not tangent is not built (`notImplemented`, `what`: `mitre joint other than line-line (turn < 166 deg)`); make the arc tangent.
 
 Faces: `C0` and `C1` for the profile ends and `S.<profile entity>` for the surface swept by each profile entity. A side face is split `~1`, `~2`, ... along the pieces of the path.
+
+A path of several pieces need not lie in one plane: a `sketch3d` chain of `line` and `arc` entities bends in space (injection lines, hoses, a tube bender's output). A 3D `arc` (`c`, `p1`, `p2`) is the shorter arc from `p1` to `p2` about `c`, in the plane of the three points; a half circle has no plane of its own (`sweepPathInvalid`), so a 180 degree bend is drawn as two arcs. Every piece carries the profile by its own rigid motion: a translation along a line, a rotation about an arc's axis (the normal of its plane). With tangent joints this is the rotation-minimizing frame of the path, so the profile does not twist; a circle gives straight cylinders and torus pieces. The body of a multi-piece sweep is returned only when its volume equals the sum the profile sweeps along the pieces (area times the distance its centroid travels; for a circle of radius r on a centre line of length L, pi r² L). A path that comes closer to itself than the profile is wide, so that the body would run into itself, is refused (`sweepPathInvalid`, naming the two pieces); a mitre between two short lines whose planes cross inside the profile is refused the same way. `pipe` (a tube of `radius`, optional `wall`) takes the same paths and builds its circle square to the path start.
 
 A circle swept along a path made of a line, an arc and a line (a handle). The document is complete:
 
@@ -591,6 +637,45 @@ A circle swept along a path made of a line, an arc and a line (a handle). The do
 
 Run result: no errors; 5 faces, volume 2891.1061 mm³. The caps are `F3.C0` and `F3.C1`; the three path pieces (line, arc, line) give three side faces named after the profile circle `e1`: `F3.S.e1~1`, `F3.S.e1~2`, `F3.S.e1~3`.
 
+A tube bent in two planes: up 40, a 90 degree bend of radius 10 over to +X, along +X 30, a 90 degree bend of radius 10 in another plane (from +X towards (0, 0.6, -0.8)), then 40 sideways and down. The profile, a circle of radius 3, lies on the front plane, square to the path at its start:
+
+```json
+{
+  "format": "ck-part", "version": 1,
+  "features": [
+    {
+      "type": "sketch3d", "id": "P",
+      "points": [
+        {"id": "a", "x": 0, "y": 0, "z": 0},
+        {"id": "b", "x": 0, "y": 0, "z": 40},
+        {"id": "k1", "x": 10, "y": 0, "z": 40},
+        {"id": "c", "x": 10, "y": 0, "z": 50},
+        {"id": "d", "x": 40, "y": 0, "z": 50},
+        {"id": "k2", "x": 40, "y": 6, "z": 42},
+        {"id": "e", "x": 50, "y": 6, "z": 42},
+        {"id": "f", "x": 50, "y": 30, "z": 10}
+      ],
+      "entities": [
+        {"type": "line", "id": "l1", "p1": "a", "p2": "b"},
+        {"type": "arc", "id": "r1", "c": "k1", "p1": "b", "p2": "c"},
+        {"type": "line", "id": "l2", "p1": "c", "p2": "d"},
+        {"type": "arc", "id": "r2", "c": "k2", "p1": "d", "p2": "e"},
+        {"type": "line", "id": "l3", "p1": "e", "p2": "f"}
+      ],
+      "constraints": []
+    },
+    {
+      "type": "sketch", "id": "F2", "plane": {"kind": "std", "id": "front"},
+      "points": [{"id": "c", "x": 0, "y": 0}],
+      "entities": [{"type": "circle", "id": "e1", "c": "c", "r": 3}], "constraints": []
+    },
+    {"type": "sweep", "id": "F3", "op": "add", "sketch": "F2", "path": {"kind": "sketch", "id": "P"}}
+  ]
+}
+```
+
+Run result: no errors; 7 faces, volume 3998.4411 mm³ (pi 3² (110 + 10 pi)). Faces `F3.C0`, `F3.C1` and `F3.S.e1~1` to `F3.S.e1~5`: cylinders on the lines, tori on the bends. A profile anywhere along the path can be placed with a `normal` plane on the 3D sketch (`{"type": "plane", "mode": "normal", "path": "P"}`, `"atEnd": true` for the far end).
+
 
 A helix as a path (a coil of wire):
 
@@ -625,7 +710,7 @@ Joins two or more sections.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `sketches` | list of feature ids | required | The sections, in order. Fewer than two is `loftProfiles`. |
+| `sketches` | list | required | The sections, in order: sketch ids, or flat body faces as `{"kind": "face", "id": "F2.C1"}` (an optional `"at": [x, y, z]` picks the piece of a face a later feature cut in pieces). Fewer than two is `loftProfiles`. A face section is the face's outline (lines, arcs, circles, ellipses or splines); refused with `loftProfile {face, detail, hint}`: a face with holes, the same face twice in a row, two neighbouring sections that touch or cross (neither lies wholly on one side of the other's plane), and, for `add` and `newBody`, a face that looks away from the other section (the loft would run back through its own solid). A face that is not flat is `loftProfileNotPlanar`, one that does not exist `missingReference {field, name}`. Surface lofts take sketches only. Two end faces of separate blocks bridged with `op: "add"` join the blocks into one solid. |
 | `op` | string | `"add"` | Ignored for `surface: true`. |
 | `surface` | boolean | `false` | Build a sheet (placed in `surfaces`, not in `body`). Sections may then be open chains. |
 | `guides` | list | none | Guide curves: `{"sketch": "G1", "influence": "next"}` or a bare sketch id. Only sketch guides with influence `next` are supported. |
@@ -636,6 +721,7 @@ Joins two or more sections.
 | `connectors` | list | none | One entry per section: the start point as a fraction (0 to 1) of that section's length, or `null` for automatic. `0` is the fraction 0 (a fixed start), not automatic; a missing entry is automatic. |
 | `railSmoothing` | `"natural"`, `"local"`, `"auto"` | `"natural"` | How the rails run through three or more sections. `natural`: the natural cubic spline (C2); with a widest middle section it bulges past it. `local`: shape-preserving rails (C1) that never leave the range of their two sections (plain lofts only). `auto`: natural, local when the solid leaves the sections' box by more than 6 % of the largest section's diagonal. A bulge of that size is reported in any mode as the warning `loftOvershoot {overshoot, detail, hint}` on the feature. |
 | `apexTangent` | number | `1` | For a point end: 0 to 2, how wide the taper is at the apex. |
+| `twist` | number (degrees) or `"auto"` | none | A twisted loft: two straight-sided sections on parallel planes, joined while the section turns about the plane normal by `twist` degrees from the first section to the second; its centre moves on the line between the two area centroids and its size changes linearly. Every corner runs on a spiral and every wall is ruled between two neighbouring spirals (no intermediate sections needed: the section at any height is exact). Each corner of the first section is paired with the corner of the second whose turn is nearest `twist` (so a square to the same square turned 30 degrees with `twist: 30` turns 30; with `twist: 120` it turns 120). `"auto"` takes the smallest turn that pairs the corners (a smooth bridge between two faces turned against each other). Sections with different corner counts are matched by splitting the longest sides. Refused with `loftFailed {detail, hint}`: a section with an arc or curved side, sections not on parallel planes or in one plane, a corner at the section centre, a twist that makes the sides cross at some height (checked on the sections), holes, guides, a centre line, end conditions, `developable` or `surface`, more than two sections, and a body whose measured volume differs from the integral of the section area (relative 1e-6). A value that is not a number or `"auto"` is `invalidValue {field: "twist"}`. |
 | `body` | string | none | Name of the new body. |
 
 Each section must be one closed region (`loftProfile` for several, `noClosedProfile` for none). Sections whose regions have inner loops make a hollow loft: the outline loft minus the loft of the holes (matched across sections by nearest centroid); the numbers of holes must agree, otherwise `loftProfile`. The first or last section may be a sketch holding exactly one `point` entity: the loft ends in a point and has no cap there.
@@ -873,6 +959,46 @@ A helix makes a curve and no faces. The axis is the normal of the sketch plane t
 
 Run result: no errors; no solid body. `curves` holds `F1` with 161 points; `helix` is {"o":[0,0,0],"a":[0,1,0],"k":0.6366,"r":10,"angle":31.4159}: axis +Y (the normal of the top plane), 20 mm tall.
 
+
+## frame
+
+A structural frame (weldment): every straight segment of a skeleton becomes a member, a standard section swept along it, and the ends where members meet are cut to fit. Each member is its own body, named `<id> M<k>`. The payload (`sketch` or `lines`, `profile`, `members`, `joints`, `hardware`) is described at the top of `crates/ck-model/src/features/frame.rs`; this section describes how the ends are cut.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `corner` | string | `"mitre"` | `mitre` (both members cut on the bisecting plane), `butt` (one member runs through, the other is cut against it) or `cope` (the same, with the cut end shaped to the outside of the member it meets). |
+| `joints` | array | `[]` | `[{segments, corner?, through?}]`. `segments` names the two members of a corner, or two or more members of a node where three or more ends meet. `through` names the member that runs through; without it the first member in order runs through (at a `cope` corner of two members, the larger section). |
+
+How each end is cut, in this order:
+
+1. **Tee.** An end that lands strictly inside another member's segment is a tee on it, even when other ends land at the same point (two seat stays, or a top tube and a stay, meeting on a seat tube are each a tee on it, not a corner with each other).
+2. **Beside a member.** An end that meets no other end and lies on no segment, but whose section reaches into a member beside it (its distance from that member's axis is less than the two sections' reach towards each other), is a tee on that member. An end clear of every member stays `free`.
+3. **Two ends at a node.** `mitre`, `butt` or `cope` as the corner says. Two round sections of different diameters at a `mitre` are coped instead (one plane cannot fit two different ellipses): the larger runs through.
+4. **Three or more ends at a node.** One member runs through (the node's joint `through`, else the first in order) and the others are cut against it.
+
+An end cut against a round member (`roundTube`, `roundBar`), or at a `cope` corner, is a **cope**: it is cut by that member's outside, filled in (no bore), and where this member is wider than that one or passes beside its axis, also on the plane through its axis. On a round member the cut is made 0.01 mm outside its surface, so the two bodies never share a surface. Against a member with flat sides and no `cope` corner the end is cut on the plane of the side it meets (end kind `butt` or `tee`). Ends cut against the same member at one node that would still overlap each other (chain stays at a bottom bracket, seat stays meeting on a seat tube) are also cut on the plane that bisects them.
+
+The reply's `frames` entry lists each member as `{segment, body, profile, label, length, angles, ends, volume, holes?, copes?}`. `length` is the stock length, long point to long point (read off the cut body for a coped member). `ends` holds one of `free`, `mitre`, `butt`, `through`, `tee`, `inline` or `cope` per end. `copes`, present when an end is coped, has one entry per end, `null` for an end that is not:
+
+| Field | Meaning |
+|---|---|
+| `on` | The segment of the member the end is coped onto. |
+| `d` | Its outer diameter (round members only). |
+| `angle` | Angle between the two axes, degrees (90: square). |
+| `offset` | Distance between the two axes where they pass closest (0 when they cross). |
+| `phase` | Direction of the other member's axis across this one, degrees from this member's section x axis (two copes on one tube differ by their phase). |
+
+```json
+{"type": "frame", "id": "F1", "corner": "butt",
+ "lines": [[[0, 0, 0], [-170, 0, 560]], [[0, 0, 0], [440, 0, 520]], [[0, 0, 0], [-420, 65, 0]], [[0, 0, 0], [-420, -65, 0]]],
+ "profile": {"kind": "roundTube", "d": 28.6, "t": 1.2},
+ "members": [{"segment": "L1", "profile": {"kind": "roundTube", "d": 35, "t": 1.2}},
+             {"segment": "L2", "profile": {"kind": "roundTube", "d": 22, "t": 1}},
+             {"segment": "L3", "profile": {"kind": "roundTube", "d": 22, "t": 1}}],
+ "joints": [{"segments": ["L0", "L1"], "through": "L1"}]}
+```
+
+Run result: the down tube `L1` runs through the bottom bracket node (`"ends": ["through", "free"]`); the seat tube `L0` and the chain stays `L2`, `L3` are coped onto it, and the two chain stays are also cut on the plane between them. The seat tube reads `"ends": ["cope", "free"], "length": 575.092153, "copes": [{"on": "L1", "d": 35, "angle": 57.123149, "offset": 0, "phase": 90}, null]`; each chain stay has `angle` 50.331634 and stock 411.369343. The four members are valid solids and do not overlap.
 
 ## hole
 

@@ -232,7 +232,13 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
     let (vo, vn, ao, an) = (mo.volume, mn.volume, mo.area, mn.area);
     let dv = (vo - vn).abs() / vo.abs().max(1e-12);
     let area_rel = (ao - an).abs() / ao.abs().max(1e-12);
-    let (b0, b1) = (orig.bbox(), new.bbox());
+    // (the boxes with the exact extremes of circular arcs: a box from 64 samples of each curve misses a full circle's
+    // extreme by up to 0.1% of its radius, and by more where the seam of an arc lies)
+    let fbox = |b: &Body| {
+        let x = ck_ops::agent::exact_bbox(b, false);
+        (x.0, x.1)
+    };
+    let (b0, b1) = (fbox(orig), fbox(new));
     let bbox_dev = (b0.0 - b1.0).len().max((b0.1 - b1.1).len());
     let rel = dv.max(area_rel);
     let v = |exact: bool, close: bool| Verify { vol_orig: vo, vol_new: vn, sym_diff: None, rel, bbox_dev, area_rel, exact, close };

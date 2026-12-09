@@ -205,7 +205,7 @@ fn run(part: &Part, hit: Option<regen_cache::Hit>, light: bool) -> Run {
 /// The cached state of the prefix both documents share (so neither has to rebuild it), when there is one.
 /// `None` (a cold or evicted prefix, `noCache`): both are regenerated from the start.
 fn shared_prefix(base: &Part, base_json: &Json, part: &Part, part_json: &Json) -> Option<(usize, regen_cache::Hit, regen_cache::Hit)> {
-    let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None };
+    let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false) };
     let o = RegenOpts::default();
     let (na, nb) = (regen::run_len(base, &o), regen::run_len(part, &o));
     let (ka, kb) = (regen_cache::chain_keys(base_json, &ko, na), regen_cache::chain_keys(part_json, &ko, nb));
@@ -298,6 +298,7 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
     let (a, b) = (run(&base, ha, light), run(&part, hb, light));
     let mut warnings = vec![];
     let mut repairs: Vec<Repair> = vec![];
+    let subd = subd_changes(base_json, part_json);
     let mut checked = 0usize;
     let mut new_runs: Vec<&(String, Vec<Recorded>)> = b.refs.iter().collect();
     new_runs.sort_by_key(|(id, _)| b.ids.iter().position(|x| x == id));
@@ -307,11 +308,14 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
             let Some((_, _, before, _)) = old_refs.iter().find(|(k, _, _, _)| k == key) else { continue };
             let Some(before) = before else { continue };
             checked += 1;
+            let tag = subd_tag(key, &subd);
             let (code, reason, after_text) = match after {
                 None => ("referenceLost", "the reference no longer resolves to anything".to_string(), Json::Null),
-                Some(af) => match agent::sig_diff(before, af) {
-                    Some(why) => ("referenceChanged", why, Json::from(af.text.as_str())),
-                    None => continue,
+                Some(af) => match (agent::sig_diff(before, af), tag) {
+                    (Some(why), _) => ("referenceChanged", why, Json::from(af.text.as_str())),
+                    // still the same shape, but on a cage face that the edit split: the new faces may be the ones meant
+                    (None, Some(c)) if c.split_into.is_some() => ("referenceSplit", c.reason(), Json::from(af.text.as_str())),
+                    (None, _) => continue,
                 },
             };
             let mut w = Obj::new()
@@ -321,6 +325,9 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
                 .put("reason", reason)
                 .put("before", before.text.as_str())
                 .put("after", after_text);
+            if let Some(c) = tag {
+                w = w.put("subd", c.to_json());
+            }
             // a lost reference: the faces (or edges) of the body at that feature that the old one could be, closest first. `suggest`
             // only when exactly one fits, so a repair is never a guess between two.
             if let Some(pool) = pool.as_ref().filter(|_| after.is_none()) {
@@ -333,7 +340,11 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
                     }
                 };
                 w = w.put("candidates", Json::Arr(ms.iter().take(5).map(show).collect()));
-                if let [only] = ms.as_slice() {
+                // one candidate, or exactly one at the same place and size as before (a face renamed, not moved: the
+                // first id-carrying edit of a SubD cage renames its untouched faces)
+                let same: Vec<&agent::Match> = ms.iter().filter(|m| m.score < 1e-9).collect();
+                let one = if let [only] = ms.as_slice() { Some(only) } else if let [only] = same.as_slice() { Some(*only) } else { None };
+                if let Some(only) = one {
                     w = w.put("suggest", show(only));
                     repairs.push(Repair { feature: fid.clone(), from: key.clone(), to: if only.faces.is_empty() { vec![only.id.clone()] } else { only.faces.clone() } });
                 }
@@ -352,6 +363,9 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
         .put("warnings", Json::Arr(warnings))
         .put("features", Obj::new().put("removed", Json::Arr(removed)).put("added", Json::Arr(added)).put("reordered", common_a != common_b))
         .put("errors", Json::Arr(errs));
+    if !subd.is_empty() {
+        out = out.put("subdFaces", Json::Arr(subd.iter().map(SubdChange::to_json).collect()));
+    }
     // `repair: true`: the document with every unambiguous suggestion applied (the rest untouched), and the list of what was changed
     if cx.msg.get_bool("repair") == Some(true) {
         let mut fixed = part_json.clone();
@@ -373,4 +387,114 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
         out = out.put("cacheStats", Obj::new().put("resumedAt", resumed_at as f64).build());
     }
     Ok(out.build())
+}
+
+/// A cage face of a `subd` feature (by `cage.faceIds`) that the edit from `base` to `part` removed or split.
+#[derive(Clone, Debug, PartialEq)]
+struct SubdChange {
+    feature: String,
+    face: u32,
+    /// the ids the face became (its own first when a child kept it); None: removed
+    split_into: Option<Vec<u32>>,
+}
+
+impl SubdChange {
+    fn to_json(&self) -> Json {
+        let o = Obj::new().put("feature", self.feature.as_str()).put("face", self.face as f64);
+        match &self.split_into {
+            None => o.put("removed", true).build(),
+            Some(v) => o.put("splitInto", Json::Arr(v.iter().map(|&x| Json::Num(x as f64)).collect())).build(),
+        }
+    }
+    fn reason(&self) -> String {
+        match &self.split_into {
+            None => format!("cage face {} of {} was deleted", self.face, self.feature),
+            Some(v) => format!("cage face {} of {} was split into {}", self.face, self.feature, v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")),
+        }
+    }
+}
+
+/// The cage face id inside a SubD face key (`7`, `m7`, `i7`, `im7`, `w7e2`, `wim7e2` -> 7).
+fn key_core(key: &str) -> Option<u32> {
+    let mut k = key;
+    if let Some(w) = k.strip_prefix('w') {
+        k = w.rsplit_once('e')?.0;
+    }
+    k = k.strip_prefix('i').unwrap_or(k);
+    k = k.strip_prefix('m').unwrap_or(k);
+    k.parse().ok()
+}
+
+/// The change behind a reference: the first of its faces (one face, or the two of an edge pick) that is on a removed or
+/// split cage face.
+fn subd_tag<'a>(key: &RefKey, changes: &'a [SubdChange]) -> Option<&'a SubdChange> {
+    if changes.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = match key {
+        RefKey::Face(id) => vec![id.as_str()],
+        RefKey::Edge(fs, _) => fs.iter().map(|s| s.as_str()).collect(),
+    };
+    names.iter().find_map(|n| {
+        let (feat, k) = ck_model::refs::subd_face_key(n)?;
+        let id = key_core(k)?;
+        changes.iter().find(|c| c.feature == feat && c.face == id)
+    })
+}
+
+/// The ids of a `subd` feature's cage faces: `cage.faceIds`, or their positions when `default` and the cage has none.
+fn cage_ids(f: &Json, default: bool) -> Option<Vec<u32>> {
+    let c = f.get("cage")?;
+    match c.get_arr("faceIds") {
+        Some(a) => a.iter().map(|x| x.as_usize().map(|n| n as u32)).collect(),
+        None if default => Some((0..c.get_arr("faces")?.len() as u32).collect()),
+        None => None,
+    }
+}
+
+/// Cage faces of the `subd` features in both documents that `part` no longer has (removed) or split (new ids whose
+/// `cage.splitFrom` chain leads back to an id of `base`). Only for a part cage with `faceIds` (a base without them counts
+/// its faces by position, as its names do).
+fn subd_changes(base: &Json, part: &Json) -> Vec<SubdChange> {
+    let feats = |d: &Json| -> Vec<Json> { d.get_arr("features").map(|a| a.iter().filter(|f| f.get_str("type") == Some("subd")).cloned().collect()).unwrap_or_default() };
+    let (bf, pf) = (feats(base), feats(part));
+    let mut out = vec![];
+    for p in &pf {
+        let Some(id) = p.get_str("id") else { continue };
+        let Some(b) = bf.iter().find(|b| b.get_str("id") == Some(id)) else { continue };
+        let (Some(new), Some(old)) = (cage_ids(p, false), cage_ids(b, true)) else { continue };
+        let old_set: std::collections::HashSet<u32> = old.iter().copied().collect();
+        let new_set: std::collections::HashSet<u32> = new.iter().copied().collect();
+        let parent: std::collections::HashMap<u32, u32> = p
+            .get("cage")
+            .and_then(|c| c.get_arr("splitFrom"))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|e| Some((e.at(0)?.as_usize()? as u32, e.at(1)?.as_usize()? as u32)))
+            .collect();
+        let mut into: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        for &c in new.iter().filter(|c| !old_set.contains(c)) {
+            let mut cur = c;
+            for _ in 0..parent.len() {
+                let Some(&up) = parent.get(&cur) else { break };
+                if old_set.contains(&up) {
+                    into.entry(up).or_default().push(c);
+                    break;
+                }
+                cur = up;
+            }
+        }
+        for &o in &old {
+            if let Some(kids) = into.get(&o) {
+                let mut v: Vec<u32> = new_set.contains(&o).then_some(o).into_iter().collect();
+                let mut k = kids.clone();
+                k.sort_unstable();
+                v.extend(k);
+                out.push(SubdChange { feature: id.to_string(), face: o, split_into: Some(v) });
+            } else if !new_set.contains(&o) {
+                out.push(SubdChange { feature: id.to_string(), face: o, split_into: None });
+            }
+        }
+    }
+    out
 }

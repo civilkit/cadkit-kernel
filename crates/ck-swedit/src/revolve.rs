@@ -1316,9 +1316,9 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
             cs
         };
         let parts = pieces(&prims, tol);
-        if cut && parts.len() > 1 {
-            // a cut whose faces make several chains that do not join (the rounds of the two ends of a head, turned in one
-            // feature): each is a region of its own, closed as a single chain would be
+        if parts.len() > 1 {
+            // faces that make several chains that do not join (the rounds of the two ends of a head turned in one cut, the
+            // separate rings of one boss): each is a region of its own, closed as a single chain would be
             several = true;
             segs = vec![];
             for part in parts {

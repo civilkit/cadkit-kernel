@@ -39,6 +39,17 @@ Two stateless requests turn a flat pattern into files: `sheetDxf` (the flat patt
 
 `nothingToCut` (no sheet yet), `missingSketch`, `noClosedProfile`, `invalidValue` (with `field`, `detail` and `hint`), `flangeHeightTooLow` (with `minHeight`), `bendOutsideTable` (with `radiusRatio`, `angleDeg`, `detail` and `hint`: a bend the rule's `bendTable` does not cover) and `sheetMetalUnsupported` (with `detail` and `hint`: what the feature does not build, and what to reorder). A plain extrude cut of a folded sheet is tried as a `sheetCut` first; when that is refused it runs as an ordinary cut and the feature carries the warning `sheetCutFallback`, because the part is then no longer an unfoldable sheet.
 
+## Printed hinges
+
+`sheetRules` takes `kind`, the fabrication process: `metal` (the default; a rule without `kind` is metal and unchanged) or `printedHinge`, a plate printed flat and folded by hand along thin hinges. A printed rule has `thickness`, `layerHeight` (0.2), `hingeThickness` (the web under the groove, two layers), `hingeShape` (`vShape`: a V-groove whose faces meet flush at the target angle and stop the fold; `round`: no V) and `hingeRadius`, `minHinge`. Metal settings on a printed rule and hinge settings on a metal rule are refused with `invalidValue`.
+
+| Type | What it does |
+|---|---|
+| `hingeLine` | A hinge along a line on the flat plate: `line` (`[[x,y],[x,y]]` in the base sketch, world points, or `{sketch, curve}`), `angle` (degrees, negative for a mountain fold) or `direction` (`valley` / `mountain`), `position` (`start`, `centerline`, `end`), `fixed`. Named `hingeLine` because `hinge` is a mate kind. |
+| `foldCheck` | Checks the whole fold from flat to the target angles: the first fraction where two panels meet, and printability hints, in `foldCheck: {ok, issues}`; `strict: true` makes the first error the feature's error. |
+
+The regen option `foldFraction` (0 the printed plate, 1 the target angles) builds the part part-way folded; the flat pattern does not change. Every printed solid is checked before it is returned: its volume against the plate less the grooves, and no two panels overlapping. Errors: `foldCollision` (with `panels` and `fraction`), `hingeTooWide`, `hingeMeetsCutout`, `hingeCheckFailed`. Exports: `sheetDxf` puts the hinges on `HINGE_VALLEY` and `HINGE_MOUNTAIN`, `sheetSvg` gives an SVG with the same layers, `sheetFold` the crease pattern in the FOLD format.
+
 ## Mirror
 
 `mirror` with `body: true` of a part that is a live sheet keeps it a sheet: with `"replace": true` the image takes the place of the sheet, otherwise the image is joined to it, which gives one sheet only when the plane is square to the base plate and runs along one straight, bend-free edge. Any other plane is refused with `sheetMetalUnsupported`.

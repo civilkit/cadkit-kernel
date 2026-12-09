@@ -166,11 +166,11 @@ The `verify` function of the agent driver package (`packages/driver`) wraps `reg
 | `blendOverflow` (`detail`, sometimes `max`) | The blend runs off its faces. `max` is the largest radius that fits where known. | Reduce the radius or distance. |
 | `blendTooLarge`, `blendSize`, `blendCorner`, `blendNonManifold`, `blendFailed`, `blendUnsupported`, `blendTolerantEdge` | See [operations](../kernel/operations.md#blend-failures). | Blend the edges in separate features, or reorder. |
 | `cornerNotTangent` (warning, `deviation`) | Edges of unequal radius meet at a vertex and the blend faces are not tangent there; `deviation` is the largest normal jump in degrees. | Use equal radii if tangency matters. |
-| `filletRadiusApproximated` (warning) | A variable fillet with an end radius of 0 was built with the smallest positive end radius that works. | Give a positive end radius. |
 | `shellTooThick` (`detail`, `limit`, `minRadius`, `maxThickness`) | The wall is too thick for the body. `maxThickness` is a safe thickness, not the exact limit. | Use at most `maxThickness`. |
 | `shellUnsupported`, `shellFailed`, `offsetTooLarge`, `offsetUnsupported`, `offsetDegenerate`, `offsetFitFailed` | Shell and offset limits. | Reduce thickness; open another face. |
 | `draftParallelFace`, `draftAxisNotParallel`, `draftTangentFaces`, `draftTooLarge`, `draftUnsupported`, `draftFailed` | Draft preconditions; `draftTooLarge` names the edge that turns over. | Reduce the angle; pick another neutral plane. |
 | `moveFaceFailed`, `moveFaceUnsupported`, `pressPullUnsupported` | A move-face could not keep the neighbours consistent. `maxThickness` may give a limit. | Move less, or include tangent neighbours. |
+| `offsetBodyRoundFailed`, `offsetBodyInexact` (`detail`) | `offsetBody` with round corners: the edge rounds did not build, or the result is not the exact offset and is not returned. No `maxSize`. | Use a smaller distance, or set the corners to sharp. |
 | `pipeCutRadius` (`max`), `pipeCutFailed`, `pipeCutNothingLeft` | See [operations](../kernel/operations.md#pipe-cut). | Reduce the radius. |
 
 ### Surfaces and curves

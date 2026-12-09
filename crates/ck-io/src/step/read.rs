@@ -967,6 +967,19 @@ impl<'a> Rd<'a> {
                 flagged.push(false);
             }
         }
+        // a face on the lemon of a spindle torus: its sense is written by the surface's normal by its parameters, which
+        // runs against the torus normal ck-geom takes there (`on_lemon_sheet`)
+        let sense = match &surface {
+            Surface::Torus { frame, major, minor } => {
+                let b = &self.b;
+                let pts = loops.iter().flatten().flat_map(|c| {
+                    let e = b.edge(c.edge);
+                    [0.25, 0.5, 0.75].map(|s| e.curve.eval(e.t0 + (e.t1 - e.t0) * s))
+                });
+                sense != super::on_lemon_sheet(frame, *major, *minor, pts.collect::<Vec<_>>())
+            }
+            _ => sense,
+        };
         Ok(FaceSpec { id, surface, sense, loops, flagged })
     }
 

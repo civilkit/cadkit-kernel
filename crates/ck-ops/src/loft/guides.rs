@@ -41,6 +41,15 @@ pub const RAIL_SAMPLES: usize = 16;
 #[derive(Debug, Clone)]
 pub struct GuideIn {
     pub pts: Vec<Vec3>,
+    /// The guide as its exact (non-rational) B-spline, where the sketch gave one. A two-section loft whose guides all carry
+    /// one builds its rails and straight-sided walls from the curve itself instead of from `pts`.
+    pub exact: Option<BSplineCurve>,
+}
+
+impl GuideIn {
+    pub fn polyline(pts: Vec<Vec3>) -> GuideIn {
+        GuideIn { pts, exact: None }
+    }
 }
 
 /// The rail replacing the natural spline through the stations at one vertex
@@ -58,6 +67,8 @@ fn err(code: &str, detail: &str) -> LoftError {
 struct Poly {
     p: Vec<Vec3>,
     s: Vec<f64>,
+    /// The exact curve: `closest` then reports the curve parameter instead of the arc length (only its order matters).
+    exact: Option<BSplineCurve>,
 }
 
 impl Poly {
@@ -66,13 +77,18 @@ impl Poly {
         for w in p.windows(2) {
             s.push(s.last().copied().unwrap_or(0.0) + w[0].dist(w[1]));
         }
-        Poly { p, s }
+        Poly { p, s, exact: None }
     }
     fn len(&self) -> f64 {
-        self.s.last().copied().unwrap_or(0.0)
+        match &self.exact {
+            Some(c) => c.domain().1 - c.domain().0,
+            None => self.s.last().copied().unwrap_or(0.0),
+        }
     }
     fn reversed(&self) -> Poly {
-        Poly::new(self.p.iter().rev().copied().collect())
+        let mut r = Poly::new(self.p.iter().rev().copied().collect());
+        r.exact = self.exact.as_ref().map(|c| c.reversed());
+        r
     }
     /// Point at arc length `l`.
     fn at(&self, l: f64) -> Vec3 {
@@ -91,6 +107,10 @@ impl Poly {
     }
     /// (distance, arc length) of the closest polyline point to `q`.
     fn closest(&self, q: Vec3) -> (f64, f64) {
+        if let Some(c) = &self.exact {
+            let t = c.closest_param(q);
+            return (c.eval(t).dist(q), t);
+        }
         let mut best = (f64::INFINITY, 0.0);
         for i in 0..self.p.len().saturating_sub(1) {
             let (a, b) = (self.p[i], self.p[i + 1]);
@@ -151,6 +171,22 @@ fn contact(chain: &Chain, g: &Poly) -> Contact {
     best
 }
 
+/// Where `g` touches each station. A point station (a loft that ends in an apex) is touched by every guide at the apex: its
+/// pieces are the other station's, collapsed, so the guide cuts it where it cuts that station (same piece, same place).
+fn contacts_of(chains: &[Chain], g: &Poly) -> Vec<Contact> {
+    let mut cs: Vec<Contact> = chains.iter().map(|c| contact(c, g)).collect();
+    if chains.len() == 2 {
+        for (a, b) in [(0usize, 1usize), (1, 0)] {
+            if chains[a].is_point() && !chains[b].is_point() {
+                let apex = chains[a].pieces[0].g.start();
+                let (dist, lambda) = g.closest(apex);
+                cs[a] = Contact { piece: cs[b].piece, s: cs[b].s, dist, lambda };
+            }
+        }
+    }
+    cs
+}
+
 /// The stations cut at the guide contacts, matched guide by guide.
 pub struct Guided {
     pub st: Stations,
@@ -185,6 +221,8 @@ pub fn guided_stations(mut chains: Vec<Chain>, guides: &[GuideIn]) -> Result<Gui
         .fold(0.0, f64::max)
         .max(1.0);
     let miss_tol = 1e-4 * size;
+    // two sections and an exact curve for every guide: the rails are the curves themselves (see `GuideIn::exact`)
+    let exact_all = k == 2 && !guides.is_empty() && guides.iter().all(|g| g.exact.as_ref().is_some_and(|c| !c.is_rational() && c.domain().1 > c.domain().0));
     // ---- contacts per guide / station; direction of each guide
     let mut polys: Vec<Poly> = vec![];
     let mut contacts: Vec<Vec<Contact>> = vec![];
@@ -193,13 +231,16 @@ pub fn guided_stations(mut chains: Vec<Chain>, guides: &[GuideIn]) -> Result<Gui
             return Err(err(GUIDE_INVALID, "the guide is not a curve"));
         }
         let mut poly = Poly::new(g.pts.clone());
+        if exact_all {
+            poly.exact = g.exact.clone();
+        }
         if !(poly.len() > 0.0) {
             return Err(err(GUIDE_INVALID, "the guide has no length"));
         }
-        let mut cs: Vec<Contact> = chains.iter().map(|c| contact(c, &poly)).collect();
+        let mut cs = contacts_of(&chains, &poly);
         if cs[0].lambda > cs[k - 1].lambda {
             poly = poly.reversed();
-            cs = chains.iter().map(|c| contact(c, &poly)).collect();
+            cs = contacts_of(&chains, &poly);
         }
         for (s, c) in cs.iter().enumerate() {
             if c.dist > miss_tol {
@@ -374,6 +415,24 @@ pub fn guided_stations(mut chains: Vec<Chain>, guides: &[GuideIn]) -> Result<Gui
                 c.pieces[n - 1].g.end()
             }
         };
+        if exact_all {
+            if let Some(c) = &polys[j].exact {
+                let (t0, t1) = (contacts[j][0].lambda, contacts[j][1].lambda);
+                let mut rc = c.segment(t0, t1).reparam(ts[0], ts[1]);
+                // the stations were cut where the curve meets them: pin the rail's ends to those vertices
+                let (a, b) = (vp(0), vp(1));
+                if let (Some(f), Some(l)) = (rc.ctrl.first().copied(), rc.ctrl.last().copied()) {
+                    if f.dist(a) > 1e-5 || l.dist(b) > 1e-5 {
+                        return Err(err(GUIDE_INVALID, "the guide does not meet the sections at their corners"));
+                    }
+                }
+                let n = rc.ctrl.len();
+                rc.ctrl[0] = a;
+                rc.ctrl[n - 1] = b;
+                rails[vi] = Some(GuideRail { curve: rc });
+                continue;
+            }
+        }
         let per = RAIL_SAMPLES;
         let mut vs = vec![];
         let mut pts: Vec<[f64; 3]> = vec![];
@@ -414,7 +473,7 @@ mod tests {
     }
 
     fn line_guide(a: Vec3, b: Vec3) -> GuideIn {
-        GuideIn { pts: (0..=8).map(|i| a + (b - a) * (i as f64 / 8.0)).collect() }
+        GuideIn::polyline((0..=8).map(|i| a + (b - a) * (i as f64 / 8.0)).collect())
     }
 
     #[test]
@@ -437,7 +496,7 @@ mod tests {
     /// A guide with a non-finite point is an error, never a panic in the arc-length search.
     #[test]
     fn non_finite_guide_is_an_error() {
-        let bad = GuideIn { pts: vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(f64::NAN, 15.0, 0.0), Vec3::new(5.0, 30.0, 0.0)] };
+        let bad = GuideIn::polyline(vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(f64::NAN, 15.0, 0.0), Vec3::new(5.0, 30.0, 0.0)]);
         let e = guided_stations(vec![square(0.0, 10.0), square(30.0, 5.0)], &[bad]).err().expect("error");
         assert_eq!(e.code, GUIDE_INVALID);
         assert!(guided_stations(vec![], &[]).is_err());

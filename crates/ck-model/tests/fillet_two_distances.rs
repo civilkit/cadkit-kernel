@@ -103,9 +103,27 @@ fn bad_distances_and_curved_edges_are_refused() {
     // a too large distance: the contact would leave the 30 high side
     let (_, errs) = run(&fillet(r#""distance":10,"distance2":35"#));
     assert_eq!(errs.len(), 1, "{errs:?}");
-    // the rim of a cylinder: not a straight edge between planes
-    let cyl = r#"{"type":"sketch","id":"S1","plane":{"kind":"std","id":"top"},"constraints":[],"points":[{"id":"c0","x":0,"y":0}],"entities":[{"type":"circle","id":"k0","c":"c0","r":10}]},{"type":"extrude","id":"E1","op":"add","sketch":"S1","end":"blind","depth":20}"#;
-    let (_, errs) = run(&format!(r#"{cyl},{{"type":"fillet","id":"F2","filletType":"distances","distance":3,"distance2":2,"edges":[{{"faces":["E1.C1","E1.S.k0"],"at":[10,0,20]}}]}}"#));
+    // the rim of a cone (a drafted cylinder): not a straight edge between planes, nor the rim of a wall square to the cap
+    let cone = r#"{"type":"sketch","id":"S1","plane":{"kind":"std","id":"top"},"constraints":[],"points":[{"id":"c0","x":0,"y":0}],"entities":[{"type":"circle","id":"k0","c":"c0","r":10}]},{"type":"extrude","id":"E1","op":"add","sketch":"S1","end":"blind","draft":3,"depth":20}"#;
+    let (_, errs) = run(&format!(r#"{cone},{{"type":"fillet","id":"F2","filletType":"distances","distance":3,"distance2":2,"edges":[{{"faces":["E1.C1","E1.S.k0"],"at":[10,0,20]}}]}}"#));
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert_eq!(errs[0].0, "blendUnsupported", "{errs:?}");
+}
+
+/// The whole rim of a cylinder (R 10, 20 tall) is built by the rim builder (`spline_rim::try_rim_distances`): a quarter ellipse
+/// with the leg 3 on the top and 2 down the side, swept round the axis. Pappus, by hand: the section's area a b (1 - pi/4) and its
+/// moment about the side a^2 b (5/6 - pi/4) (a = 3 across the top, b = 2 down the side), so the round takes away
+/// 2 pi (R A - m) = 75.4816464002 mm3.
+#[test]
+fn a_two_distance_round_of_a_cylinder_rim_is_exact_by_pappus() {
+    use std::f64::consts::PI;
+    let cyl = r#"{"type":"sketch","id":"S1","plane":{"kind":"std","id":"top"},"constraints":[],"points":[{"id":"c0","x":0,"y":0}],"entities":[{"type":"circle","id":"k0","c":"c0","r":10}]},{"type":"extrude","id":"E1","op":"add","sketch":"S1","end":"blind","depth":20}"#;
+    let (b, errs) = run(&format!(r#"{cyl},{{"type":"fillet","id":"F2","filletType":"distances","distance":3,"distance2":2,"edges":[{{"faces":["E1.C1","E1.S.k0"],"at":[10,0,20]}}]}}"#));
+    assert!(errs.is_empty(), "{errs:?}");
+    let b = b.unwrap();
+    clean(&b);
+    let (a, h) = (3.0, 2.0);
+    let removed = 2.0 * PI * (10.0 * a * h * (1.0 - PI / 4.0) - a * a * h * (5.0 / 6.0 - PI / 4.0));
+    let want = PI * 100.0 * 20.0 - removed;
+    assert!((vol(&b) - want).abs() < 1e-6 * removed, "{} vs {want} (off {:.3e})", vol(&b), vol(&b) - want);
 }

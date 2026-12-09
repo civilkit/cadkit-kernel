@@ -1,0 +1,11 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "tangent/thin-lens",
+  "description": "Two balls of radius 5, 9.999999 apart, made as bodies A and B, then their common part.",
+  "features": [
+    {"type": "sphere", "id": "F1", "op": "newBody", "center": [0, 0, 0], "radius": 5, "body": "A"},
+    {"type": "sphere", "id": "F2", "op": "newBody", "center": [9.999999, 0, 0], "radius": 5, "body": "B"},
+    {"type": "combine", "id": "F3", "op": "intersect", "target": {"body": "A"}, "tools": [{"body": "B"}]}
+  ]
+}

@@ -550,8 +550,11 @@ impl StepWriter {
             Curve::Line { o, d } if ed.t0 != 0.0 => self.curve(&Curve::Line { o: *o + *d * ed.t0, d: *d }),
             // a procedural edge: its closed form or B-spline over the edge's range
             c if c.is_procedural() => self.curve(&ck_geom::procedural::export_form(c, ed.t0, ed.t1)),
+            Curve::BSpline(bs) => match bspline_run(bs, ed.t0, body.edge(tail).t1) {
+                Some(seg) => self.curve(&Curve::BSpline(seg)),
+                None => self.curve(&ed.curve),
+            },
             c => self.curve(c),
-
         };
         let i = self.ent(&format!("EDGE_CURVE('',#{a},#{b},#{c},.T.)"));
         self.edges.insert(e, i);
@@ -583,7 +586,15 @@ impl StepWriter {
                 return;
             }
         }
-        let surf = self.surface(&face.surface);
+        // the lemon of a spindle torus faces against the torus's normal by its parameters (`on_lemon_sheet`)
+        let fsense = match &face.surface {
+            Surface::Torus { frame, major, minor } if super::on_lemon_sheet(frame, *major, *minor, boundary_points(body, f)) => !fsense,
+            _ => fsense,
+        };
+        let surf = match sphere_poles_off_boundary(body, f) {
+            Some(turned) => self.surface(&turned),
+            None => self.surface(&face.surface),
+        };
         let outer = if matches!(face.surface, Surface::Plane { .. }) { outer_piece(body, f, &pieces) } else { None };
         let mut bounds = Vec::new();
         for (k, piece) in pieces.iter().enumerate() {
@@ -593,13 +604,15 @@ impl StepWriter {
                 let e = body.coedge(c).edge;
                 self.chain.get(&e).map_or(e, |h| h.0)
             };
+            // (a seam kept in the loop is walked both ways in a row: those are two edges of the loop, not one run)
+            let same_run = |a: CoedgeId, b: CoedgeId| head(a) == head(b) && body.coedge(a).rev == body.coedge(b).rev;
             let mut cs: Vec<CoedgeId> = Vec::new();
             for &c in piece {
-                if cs.last().map_or(true, |&p| head(p) != head(c)) {
+                if cs.last().map_or(true, |&p| !same_run(p, c)) {
                     cs.push(c);
                 }
             }
-            if cs.len() > 1 && head(cs[0]) == head(*cs.last().unwrap()) {
+            if cs.len() > 1 && same_run(cs[0], *cs.last().unwrap()) {
                 cs.pop();
             }
             let mut oes = Vec::new();
@@ -673,6 +686,148 @@ impl StepWriter {
         let kind = if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" };
         (self.ent(&format!("{kind}('',({}))", refs(&faces))), closed)
     }
+}
+
+/// The part of a B-spline carrier an edge (or a chain of edges on it) runs along, from `t0` to `t1`, as a curve of its
+/// own; `None` when the edge runs along all of it (the carrier is written as is).
+///
+/// An EDGE_CURVE is trimmed by its vertices alone, so a reader finds the edge's range by projecting the vertices onto
+/// the curve. That is ambiguous where the curve passes through a vertex more than once: a closed carrier at its
+/// closing point, or one that crosses itself there (Viviani's figure eight, where a ball meets a cylinder tangent to
+/// it inside, is one curve through its crossing twice). A reader then takes the wrong stretch, or the whole curve, and
+/// the face it bounds becomes another face. Writing only the stretch the edge uses leaves nothing to choose. A chain
+/// that runs across the end of a closed carrier (`t1 <= t0`) is cut from the carrier with its seam moved to `t0`.
+fn bspline_run(bs: &ck_geom::nurbs::bspline::BSplineCurve, t0: f64, t1: f64) -> Option<ck_geom::nurbs::bspline::BSplineCurve> {
+    let (a, b) = bs.domain();
+    let span = b - a;
+    let eps = 1e-12 * span.abs().max(1.0);
+    if !(span > 0.0) || !t0.is_finite() || !t1.is_finite() {
+        return None;
+    }
+    if t1 > t0 + eps {
+        if t0 <= a + eps && t1 >= b - eps {
+            return None;
+        }
+        let c = bs.clamp_ends();
+        return Some(c.segment(t0.max(a), t1.min(b)));
+    }
+    // across the end of a closed carrier: [t0, b] then [a, t1]
+    let closed = bs.start().dist(bs.end()) <= 1e-9 * (1.0 + bs.start().len());
+    if !closed || t0 <= a + eps || t0 >= b - eps {
+        return None;
+    }
+    let turned = bs.with_seam_at(t0);
+    let end = t1 + span;
+    if end >= t0 + span - eps {
+        return Some(turned);
+    }
+    Some(turned.segment(t0, end))
+}
+
+/// Points along the inside of each edge of a face's boundary (the middle and the quarters of its range).
+fn boundary_points(body: &Body, f: FaceId) -> Vec<Vec3> {
+    let mut pts = Vec::new();
+    for &l in &body.face(f).loops {
+        if !body.lp(l).alive {
+            continue;
+        }
+        for &c in &body.lp(l).coedges {
+            let e = body.edge(body.coedge(c).edge);
+            for s in [0.25, 0.5, 0.75] {
+                pts.push(e.curve.eval(e.t0 + (e.t1 - e.t0) * s));
+            }
+        }
+    }
+    pts
+}
+
+/// A sphere face whose boundary has a free-form edge (an intersection curve, a B-spline) running through or close by
+/// a pole of the sphere's frame: the same sphere with its poles turned away from the boundary, else `None`.
+///
+/// The face is the same point set whatever axis its SPHERICAL_SURFACE is placed on, but a reader works in the
+/// sphere's (longitude, latitude) and a boundary through a pole is singular there: the longitude jumps, and which
+/// side of the loop the face is on can no longer be told from the loop's area. Viviani's curve (a ball and a cylinder
+/// tangent inside it) runs through both poles of a ball made on the z axis; readers took the face for its complement.
+/// Circles and lines (a meridian, a cut through the axis) are left as they are: readers handle those at a pole.
+fn sphere_poles_off_boundary(body: &Body, f: FaceId) -> Option<Surface> {
+    let face = body.face(f);
+    let Surface::Sphere { frame, r } = &face.surface else { return None };
+    let mut pts = Vec::new();
+    let mut free_form = false;
+    let mut step = 0.0_f64;
+    for &l in &face.loops {
+        if !body.lp(l).alive {
+            continue;
+        }
+        for &c in &body.lp(l).coedges {
+            let e = body.edge(body.coedge(c).edge);
+            if matches!(e.curve, Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. }) {
+                continue;
+            }
+            free_form = true;
+            const N: usize = 64;
+            let mut prev: Option<Vec3> = None;
+            for i in 0..=N {
+                let p = e.curve.eval(e.t0 + (e.t1 - e.t0) * i as f64 / N as f64);
+                if let Some(q) = prev {
+                    step = step.max(p.dist(q));
+                }
+                prev = Some(p);
+                pts.push(p);
+            }
+        }
+    }
+    if !free_form || pts.is_empty() {
+        return None;
+    }
+    // how near the boundary comes to the poles on the axis `z`
+    let clearance = |z: Vec3| pts.iter().map(|&p| p.dist(frame.o + z * *r).min(p.dist(frame.o - z * *r))).fold(f64::INFINITY, f64::min);
+    let near = step.max(1e-6 * *r);
+    if clearance(frame.z) > near {
+        return None;
+    }
+    // the frame's axes and the diagonals between them: the one whose poles are farthest from the boundary
+    let mut best: Option<(f64, Vec3)> = None;
+    for i in -1i32..=1 {
+        for j in -1i32..=1 {
+            for k in 0i32..=1 {
+                if (i, j, k) == (0, 0, 0) || (k == 0 && (j < 0 || (j == 0 && i <= 0))) {
+                    continue;
+                }
+                let z = (frame.x * i as f64 + frame.y * j as f64 + frame.z * k as f64).normalize();
+                let c = clearance(z);
+                if best.map_or(true, |(b, _)| c > b + 1e-9 * *r) {
+                    best = Some((c, z));
+                }
+            }
+        }
+    }
+    let (c, z) = best?;
+    if c <= near {
+        return None;
+    }
+    // the reference direction (where the seam runs, pole to pole): square to the new axis, in one of eight directions
+    // round it, the one whose seam keeps farthest from the boundary
+    let x0 = [frame.x, frame.y, frame.z].into_iter().map(|a| a - z * a.dot(z)).max_by(|a, b| a.len().total_cmp(&b.len()))?.normalize();
+    let y0 = z.cross(x0);
+    let seam_clearance = |x: Vec3| {
+        let seam: Vec<Vec3> = (0..=32).map(|i| {
+            let v = std::f64::consts::PI * (i as f64 / 32.0 - 0.5);
+            frame.o + (x * v.cos() + z * v.sin()) * *r
+        }).collect();
+        pts.iter().map(|&p| seam.iter().map(|&q| p.dist(q)).fold(f64::INFINITY, f64::min)).fold(f64::INFINITY, f64::min)
+    };
+    let mut x = x0;
+    let mut best = seam_clearance(x0);
+    for k in 1..8 {
+        let a = std::f64::consts::FRAC_PI_4 * k as f64;
+        let cand = (x0 * a.cos() + y0 * a.sin()).normalize();
+        let c = seam_clearance(cand);
+        if c > best + 1e-9 * *r {
+            (x, best) = (cand, c);
+        }
+    }
+    Some(Surface::Sphere { frame: Frame { o: frame.o, x, y: z.cross(x), z }, r: *r })
 }
 
 /// A chain (several wire edges written as one oracle edge) may only be
@@ -768,6 +923,13 @@ fn split_chains(body: &Body, chains: Vec<Vec<EdgeId>>) -> Vec<Vec<EdgeId>> {
 /// round) is written as before.
 fn face_pieces(body: &Body, f: FaceId) -> Vec<Vec<CoedgeId>> {
     let out = pieces_of(body, f, true);
+    // A spindle torus (tube radius at least the middle radius) is closed at its two poles on the axis, and its face is
+    // one of its sheets: the lemon inside, or the apple outside. Its seam is an arc of the tube circle from pole to
+    // pole, which is what says which sheet it is; dropping it would leave the face to be written as the whole torus
+    // (both sheets, `split_face`). It keeps its seam, written twice in one loop.
+    if out.is_empty() && matches!(body.face(f).surface, Surface::Torus { major, minor, .. } if minor >= major) {
+        return pieces_of(body, f, false);
+    }
     if matches!(body.face(f).surface, Surface::BSpline(_)) && out.len() >= 2 {
         return pieces_of(body, f, false);
     }

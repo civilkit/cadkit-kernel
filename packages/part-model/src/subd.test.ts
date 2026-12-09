@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { boxCage, checkCage, cylinderCage, extrudeFaces, faceNormal, insertEdgeLoop, movePoints, setCreases, sphereCage, cageEdges, sectionCage, interpolateCage, mirrorCage, cageLimitPoints, resample, maxDistanceToMesh, CENTRE_PLANE, type SubdData, type V3 } from './subd.js';
+import * as subdModule from './subd.js';
+import { deleteFaces, splitFace, withFaceIds, faceIdsOf, parseSubdFaceName, subdFaceRefs, SubdEditError } from './subd.js';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const euler = (d: SubdData) => d.cage.points.length - cageEdges(d.cage).length + d.cage.faces.length;
 
@@ -159,5 +164,130 @@ describe('subd panels', () => {
     const r = maxDistanceToMesh([[1, 1, 2], [20, 0, 0], [1, 1, 0]], mesh);
     assert.equal(r.worst, 1);
     assert.ok(Math.abs(r.max - 10) < 1e-12);
+  });
+});
+
+describe('subd face ids', () => {
+  const box = (): SubdData => ({ cage: boxCage([2, 2, 2], [2, 2, 2]) });
+  const unique = (ids: number[]) => new Set(ids).size === ids.length;
+
+  it('default ids are the face positions; edits that keep the faces keep no ids', () => {
+    const d = box();
+    assert.deepEqual(faceIdsOf(d.cage), d.cage.faces.map((_, i) => i));
+    const w = withFaceIds(d);
+    assert.deepEqual(w.cage.faceIds, d.cage.faces.map((_, i) => i));
+    assert.equal(w.cage.nextFaceId, d.cage.faces.length);
+    assert.equal(withFaceIds(w), w);
+    // move / crease / interpolate: no ids added to a cage without them, kept on one with them
+    assert.equal(movePoints(d, [0], [1, 0, 0]).cage.faceIds, undefined);
+    assert.equal(setCreases(d, [[0, 1]]).cage.faceIds, undefined);
+    assert.deepEqual(movePoints(w, [0], [1, 0, 0]).cage.faceIds, w.cage.faceIds);
+    assert.deepEqual(setCreases(w, [[0, 1]]).cage.faceIds, w.cage.faceIds);
+  });
+
+  it('an edge loop keeps each split quad id on one half and gives the other a fresh id, in splitFrom', () => {
+    const d = withFaceIds(box());
+    const n = d.cage.faces.length;
+    const r = insertEdgeLoop(d, cageEdges(d.cage)[0]);
+    const ids = r.cage.faceIds!;
+    assert.equal(ids.length, r.cage.faces.length);
+    assert.ok(unique(ids));
+    const added = r.cage.faces.length - n;
+    assert.ok(added > 0);
+    // every old id is still there, the new ones are n, n+1, .. and each is split off an old one
+    for (let i = 0; i < n; i++) assert.ok(ids.includes(i), `id ${i}`);
+    assert.deepEqual(ids.filter((x) => x >= n).sort((a, b) => a - b), Array.from({ length: added }, (_, k) => n + k));
+    assert.equal(r.cage.splitFrom!.length, added);
+    for (const [child, parent] of r.cage.splitFrom!) assert.ok(child >= n && parent < n);
+    assert.equal(r.cage.nextFaceId, n + added);
+    // an untouched face keeps its id and its corners
+    const cut = new Set(r.cage.splitFrom!.map(([, p]) => p));
+    for (let f = 0; f < n; f++) {
+      if (cut.has(f)) continue;
+      const g = ids.indexOf(f);
+      assert.ok(d.cage.faces[f].every((p) => r.cage.faces[g].includes(p)), `face ${f}`);
+    }
+    // a cage without ids starts from the default ones
+    const r0 = insertEdgeLoop(box(), cageEdges(d.cage)[0]);
+    assert.deepEqual(r0.cage.faceIds, ids);
+  });
+
+  it('extrude keeps the extruded faces ids; the side quads get fresh ones', () => {
+    const d = withFaceIds(box());
+    const n = d.cage.faces.length;
+    const top = d.cage.faces.map((q, i) => (q.every((p) => d.cage.points[p][2] > 0) ? i : -1)).filter((i) => i >= 0);
+    const r = extrudeFaces(d, top, 1);
+    const ids = r.data.cage.faceIds!;
+    assert.ok(unique(ids));
+    assert.deepEqual(ids.slice(0, n), d.cage.faceIds);
+    assert.deepEqual(ids.slice(n), Array.from({ length: r.data.cage.faces.length - n }, (_, k) => n + k));
+    assert.equal(r.data.cage.splitFrom, undefined);
+  });
+
+  it('delete removes the ids and never gives one out again; a referenced face is refused', () => {
+    const d = withFaceIds(box());
+    const n = d.cage.faces.length;
+    const last = n - 1;
+    const r = deleteFaces(d, [last, 0]);
+    assert.equal(r.cage.faces.length, n - 2);
+    assert.deepEqual(r.cage.faceIds, d.cage.faceIds!.slice(1, last));
+    assert.deepEqual(checkCage(r.cage, { open: true }), []);
+    assert.ok(checkCage(r.cage).length > 0, 'open now');
+    // the next face made gets n, not the deleted last id
+    const e = extrudeFaces(r, [0], 1).data;
+    assert.ok(!e.cage.faceIds!.includes(last) && !e.cage.faceIds!.includes(0));
+    assert.ok(e.cage.faceIds!.includes(n));
+    // referenced: refused with the kernel's subdInvalid shape
+    const features = [{ type: 'subd', id: 'F2' }, { type: 'deleteFace', id: 'F3', faces: ['F2.S5.1'] }, { type: 'fillet', id: 'F4', edges: [{ faces: ['F2.Sm5.0', 'F1.C0'], at: [0, 0, 0] }] }];
+    const refs = subdFaceRefs(features, 'F2');
+    assert.deepEqual([...refs], [[5, ['F3', 'F4']]]);
+    assert.throws(() => deleteFaces(d, [5], { referenced: refs }), (e: unknown) => e instanceof SubdEditError && e.code === 'subdInvalid' && e.faces[0] === 5 && e.features.join() === 'F3,F4' && /re-pick/.test(e.hint));
+    assert.equal(deleteFaces(d, [4], { referenced: refs }).cage.faces.length, n - 1);
+  });
+
+  it('splitFace keeps the id on the part from a to b', () => {
+    const d = withFaceIds({ cage: boxCage([2, 2, 2]) });
+    const q = d.cage.faces[3];
+    const r = splitFace(d, 3, q[0], q[2]);
+    assert.deepEqual(r.cage.faces[3], [q[0], q[1], q[2]]);
+    assert.deepEqual(r.cage.faces[6], [q[2], q[3], q[0]]);
+    assert.deepEqual(r.cage.faceIds, [0, 1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(r.cage.splitFrom, [[6, 3]]);
+    assert.deepEqual(checkCage(r.cage), []);
+    assert.equal(splitFace(d, 3, q[0], q[1]), d, 'neighbours: unchanged');
+  });
+
+  it('mirrored faces are m<id>; names read back', () => {
+    const half = withFaceIds(sectionCage([[[0, 0, 0], [0, 10, 0], [0, 20, 1]], [[10, 0, 0], [10, 10, 0], [10, 20, 1]]], { pointsPerSection: 3, symmetry: CENTRE_PLANE }));
+    const m = mirrorCage(half, CENTRE_PLANE);
+    assert.deepEqual(m.faceKeys, ['0', '1', 'm0', 'm1']);
+    assert.deepEqual(parseSubdFaceName('F2.Sm7.3'), { feature: 'F2', key: 'm7', faceId: 7, sub: 3, mirrored: true, inner: false, wall: false });
+    assert.deepEqual(parseSubdFaceName('F2.Swim7e2.0@F9.1'), { feature: 'F2', key: 'wim7e2', faceId: 7, sub: 0, mirrored: true, inner: true, wall: true });
+    for (const n of ['F2.S14', 'F1.S.e2', 'F2.S7', 'F2.Sw7.0']) assert.equal(parseSubdFaceName(n), null, n);
+  });
+
+  it('a rebuild from sections carries the ids when the grid is the same size', () => {
+    const sec = (x: number, k: number) => Array.from({ length: k }, (_, i) => [x, 10 * i, 0] as V3);
+    const a = withFaceIds(sectionCage([sec(0, 4), sec(10, 4), sec(20, 4)], { pointsPerSection: 4 }));
+    const del = deleteFaces(a, [0]);
+    const same = sectionCage([sec(0, 4), sec(12, 4), sec(20, 4)], { pointsPerSection: 4, previous: a });
+    assert.deepEqual(same.cage.faceIds, a.cage.faceIds);
+    // a different grid: all fresh ids, above every id given before
+    const other = sectionCage([sec(0, 4), sec(10, 4), sec(20, 4), sec(30, 4)], { pointsPerSection: 4, previous: del });
+    assert.deepEqual(other.cage.faceIds, Array.from({ length: 9 }, (_, k) => 6 + k));
+    assert.equal(sectionCage([sec(0, 4), sec(10, 4)], { pointsPerSection: 4 }).cage.faceIds, undefined);
+  });
+
+  it('the kernel fixtures are what the helpers make (tools/subd/names_fixtures.mjs)', async () => {
+    // the repo root: above this file (packages/part-model/src, or the build's dist/part-model/src), else above the cwd
+    const up = (from: string) => {
+      let dir = from;
+      while (!existsSync(path.join(dir, 'tools/subd/names_fixtures.mjs')) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+      return dir;
+    };
+    let dir = up(path.dirname(fileURLToPath(import.meta.url)));
+    if (!existsSync(path.join(dir, 'tools/subd/names_fixtures.mjs'))) dir = up(process.cwd());
+    const gen = await import(pathToFileURL(path.join(dir, 'tools/subd/names_fixtures.mjs')).href);
+    assert.equal(readFileSync(gen.FIXTURE, 'utf8'), gen.text(gen.build(subdModule)), 'run node --experimental-strip-types tools/subd/names_fixtures.mjs --write');
   });
 });

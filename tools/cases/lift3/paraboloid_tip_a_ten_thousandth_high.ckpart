@@ -1,0 +1,14 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "tangent/paraboloid-tip-a-ten-thousandth-high",
+  "description": "The paraboloid x^2 + y^2 <= 8z up to z = 8 (an exact quadratic B-spline revolved), and a block over z >= 0.0001 cut from it.",
+  "features": [
+    {"type": "plane", "id": "F1", "mode": "frame", "origin": [0, 0, 0], "xDir": [1, 0, 0], "yDir": [0, 0, 1]},
+    {"type": "sketch", "id": "F2", "plane": {"kind": "feature", "id": "F1"}, "points": [{"id": "o", "x": 0, "y": 0}, {"id": "m", "x": 4, "y": 0}, {"id": "r", "x": 8, "y": 8}, {"id": "t", "x": 0, "y": 8}, {"id": "a0", "x": 0, "y": 0}, {"id": "a1", "x": 0, "y": 1}], "entities": [{"type": "cvspline", "id": "e1", "pts": ["o", "m", "r"], "degree": 2}, {"type": "line", "id": "e2", "p1": "r", "p2": "t"}, {"type": "line", "id": "e3", "p1": "t", "p2": "o"}, {"type": "line", "id": "ax", "p1": "a0", "p2": "a1", "construction": true}], "constraints": []},
+    {"type": "revolve", "id": "F3", "op": "add", "sketch": "F2", "axis": "ax", "angle": 360},
+    {"type": "plane", "id": "F4", "mode": "frame", "origin": [0, 0, 0.0001], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F5", "plane": {"kind": "feature", "id": "F4"}, "points": [{"id": "p0", "x": -20, "y": -20}, {"id": "p1", "x": 20, "y": -20}, {"id": "p2", "x": 20, "y": 20}, {"id": "p3", "x": -20, "y": 20}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F6", "op": "cut", "sketch": "F5", "end": "blind", "depth": 19.9999, "flip": true}
+  ]
+}

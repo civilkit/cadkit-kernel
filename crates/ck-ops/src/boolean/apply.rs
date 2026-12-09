@@ -14,7 +14,7 @@
 //!   face-walk edge order even for disjoint copies: `F2.S.e1|F2.S.e4` is
 //!   #9 / #21 / #33 (12 edges per box, walk C0, C1, S.e1 → 4+4+2).
 
-use super::assemble::{build, select, select_split};
+use super::assemble::{build_unlumped, select, select_split};
 use super::imprint::imprint;
 use super::classify::{Class, Solid};
 use super::Op;
@@ -48,11 +48,29 @@ pub struct BoolOut {
 /// (the vertex pool, edge de-duplication and trims all follow `tol`); the
 /// first result that assembles into a closed manifold wins.
 pub fn boolean(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String> {
+    let tol = size_scaled_tol(a, b, tol);
     let mut out = boolean_untoleranced(a, b, op, tol)?;
     // (the result is rebuilt: an edge of an operand that survives as it was keeps the tolerance the operand recorded)
     ck_topo::edit::carry_edge_tols(a, &mut out.body);
     ck_topo::edit::carry_edge_tols(b, &mut out.body);
     Ok(out)
+}
+
+/// Operands under a millimetre across (a model drawn in metres, or a part of micrometre detail) are welded at a distance in
+/// proportion to their size: a fixed 1e-6 mm is a thousandth of a 1e-3 mm part, and merges faces and vertices a hair apart that
+/// are real there (a cylinder slid by a fiftieth of its radius came out as one cylinder). `tol` stays as given above that size.
+pub(crate) fn size_scaled_tol(a: &Body, b: &Body, tol: f64) -> f64 {
+    if a.num_faces() == 0 || b.num_faces() == 0 {
+        return tol;
+    }
+    let (alo, ahi) = a.bbox();
+    let (blo, bhi) = b.bbox();
+    let diag = (Vec3 { x: ahi.x.max(bhi.x), y: ahi.y.max(bhi.y), z: ahi.z.max(bhi.z) } - Vec3 { x: alo.x.min(blo.x), y: alo.y.min(blo.y), z: alo.z.min(blo.z) }).len();
+    if diag.is_finite() && diag > 0.0 && diag < 1.0 {
+        tol.min(5e-5 * diag)
+    } else {
+        tol
+    }
 }
 
 fn boolean_untoleranced(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String> {
@@ -311,6 +329,7 @@ fn boolean_inner(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String
         // A boolean that has already ground on for ROBUST_RETRY_MS without assembling is not going to be rescued
         // by three more full attempts (a failing fuse of two large bodies took minutes to report): say so.
         let spent = ck_core::budget::since(started);
+        super::bool_dbg!("{spent:.0} ms spent before the robust retry at tolerance {t:e}");
         if spent > ROBUST_RETRY_MS {
             return Err(format!("{BUDGET_EXCEEDED};elapsedMs={spent:.0};budgetMs={ROBUST_RETRY_MS:.0}"));
         }
@@ -330,27 +349,55 @@ fn boolean_plain(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String
     // fall back to the base tolerance only if the whole raised ladder fails. (Only for the default welding
     // tolerance: callers that pass a larger one, the shell and the lip, chose it already.)
     let free_form = |b: &Body| b.face_ids().any(|f| matches!(b.face(f).surface, ck_geom::surface::Surface::BSpline(_) | ck_geom::surface::Surface::Offset { .. }));
+    let mut failed = vec![];
     if tol <= 1.5e-6 && (free_form(a) || free_form(b)) {
-        let r = boolean_ladder(a, b, op, tol * 10.0);
+        let r = boolean_ladder(a, b, op, tol * 10.0, &mut failed);
         if r.is_ok() || ck_core::budget::expired() {
             return r;
         }
-        return boolean_ladder(a, b, op, tol);
+        return boolean_ladder(a, b, op, tol, &mut failed);
     }
-    boolean_ladder(a, b, op, tol)
+    boolean_ladder(a, b, op, tol, &mut failed)
 }
 
-fn boolean_ladder(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String> {
+/// Attempts of one plain ladder that failed: (welding tolerance bits, error, the failure diagnosis the attempt left).
+type FailedAttempts = Vec<(u64, String, Option<String>)>;
+
+/// [`boolean_at`] once per welding tolerance: the raised ladder (10x, 100x, 1000x) and the base one after it (1x, 10x, 100x)
+/// share two tolerances, and an attempt is a pure function of the operands and the tolerance, so a repeat of one that
+/// failed fails again the same way (a free-form union that fails both ladders spent a third of its time on the repeats).
+/// The repeat returns the recorded error and leaves the recorded diagnosis, as running it would. A failure because the
+/// time budget ran out is not recorded.
+fn boolean_at_once(a: &Body, b: &Body, op: Op, tol: f64, failed: &mut FailedAttempts) -> Result<BoolOut, String> {
+    if let Some((_, e, diag)) = failed.iter().find(|x| x.0 == tol.to_bits()) {
+        if let Some(d) = diag {
+            FAIL_DIAG.with(|x| *x.borrow_mut() = Some(d.clone()));
+        }
+        return Err(e.clone());
+    }
+    let prev = FAIL_DIAG.with(|x| x.borrow_mut().take());
+    let r = boolean_at(a, b, op, tol);
+    let diag = FAIL_DIAG.with(|x| x.borrow_mut().take());
+    FAIL_DIAG.with(|x| *x.borrow_mut() = diag.clone().or(prev));
+    if let Err(e) = &r {
+        if !ck_core::budget::expired() {
+            failed.push((tol.to_bits(), e.clone(), diag));
+        }
+    }
+    r
+}
+
+fn boolean_ladder(a: &Body, b: &Body, op: Op, tol: f64, failed: &mut FailedAttempts) -> Result<BoolOut, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let clock = std::time::Instant::now();
-    let first = boolean_at(a, b, op, tol);
+    let first = boolean_at_once(a, b, op, tol, failed);
     #[cfg(not(target_arch = "wasm32"))]
     super::bool_dbg!("attempt at tolerance {:e}: {:.1}s", tol, clock.elapsed().as_secs_f64());
     match &first {
         Err(e) if e == "booleanFailed" => {
             for k in [10.0, 100.0] {
                 super::bool_dbg!("retrying with tolerance {:e}", tol * k);
-                let r = boolean_at(a, b, op, tol * k);
+                let r = boolean_at_once(a, b, op, tol * k, failed);
                 #[cfg(not(target_arch = "wasm32"))]
                 super::bool_dbg!("attempt at tolerance {:e}: {:.1}s ({})", tol * k, clock.elapsed().as_secs_f64(), if r.is_ok() { "ok" } else { "failed" });
                 if let Ok(out) = r {
@@ -605,7 +652,15 @@ fn boolean_at_merge(a: &Body, b: &Body, op: Op, tol: f64, merge: bool) -> Result
         return Ok(BoolOut { body: a0.clone(), no_effect: false, mismatch: None, disjoint: false });
     }
     let tm = ck_core::budget::mark();
-    let mut body = build(&arr, &faces);
+    let mut body = build_unlumped(&arr, &faces);
+    // An edge with one, three, or five or more coedges is an open or non-manifold edge that no step below repairs (the
+    // contact split only takes edges of exactly four), so the attempt ends in `booleanFailed` with a diagnosis read from
+    // edges and face names alone. The lumps do not enter any of that: skip their rebuild (on such an open assembly it
+    // integrates the signed volume of every component in full, the bulk of a failing attempt on free-form faces).
+    let doomed = body.edge_ids().any(|e| !matches!(body.edge_coedges(e).len(), 0 | 2 | 4));
+    if !doomed {
+        ck_topo::region::rebuild_lumps(&mut body);
+    }
     super::bool_dbg!("stage build: {:.0} ms", ck_core::budget::since(tm));
     let tm = ck_core::budget::mark();
     // (only the connectivity issues are used below)
@@ -636,7 +691,9 @@ fn boolean_at_merge(a: &Body, b: &Body, op: Op, tol: f64, merge: bool) -> Result
             })
             .collect();
         if !contact.is_empty() && super::contact::split_contact_edges(&mut body, &contact) > 0 {
-            ck_topo::region::rebuild_lumps(&mut body);
+            if !doomed {
+                ck_topo::region::rebuild_lumps(&mut body);
+            }
             issues = ck_topo::check::check_topology(&body, tol);
         }
     }

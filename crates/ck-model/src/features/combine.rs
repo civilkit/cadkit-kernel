@@ -279,6 +279,9 @@ fn extract(b: &Body, faces: &[FaceId]) -> Body {
 const SLIVER_WIDTH: f64 = 1e-5;
 fn sliver_faces(b: &Body) -> usize {
     use ck_geom::surface::Surface;
+    // (a part under a millimetre across has slivers in proportion: its whole faces are not 1e-5 mm wide)
+    let (lo, hi) = b.bbox();
+    let width = SLIVER_WIDTH * (hi - lo).len().min(1.0);
     b.face_ids()
         .filter(|&f| {
             let face = b.face(f);
@@ -288,7 +291,7 @@ fn sliver_faces(b: &Body) -> usize {
             }
             let area = ck_topo::orient::loop_uv_area(b, l).abs();
             let per: f64 = b.lp(l).coedges.iter().map(|&c| b.edge_length(b.coedge(c).edge)).sum();
-            area > 0.0 && per > 0.0 && 2.0 * area / per < SLIVER_WIDTH
+            area > 0.0 && per > 0.0 && 2.0 * area / per < width
         })
         .count()
 }
@@ -297,12 +300,15 @@ fn sliver_faces(b: &Body) -> usize {
 /// result that has fewer sliver faces, is no more invalid than the operands and keeps the volume to within 1e-3 of the first result's.
 fn unsliver(a: &Body, b: &Body, op: BOp, first: &ck_ops::boolean::BoolOut) -> Option<ck_ops::boolean::BoolOut> {
     use ck_core::linalg::Vec3;
-    const STEP: f64 = 1e-4;
+    // (the step in proportion for operands under a millimetre across: 1e-4 mm is a tenth of a 1e-3 mm part)
+    let (lo, hi) = (a.bbox(), b.bbox());
+    let size = (lo.1.max(hi.1) - lo.0.min(hi.0)).len();
+    let step = 1e-4 * size.min(1.0);
     let base = ck_topo::check::check(a, TOL).len() + ck_topo::check::check(b, TOL).len();
     let v0 = ck_topo::mass::mass_props(&first.body).volume;
     let n0 = sliver_faces(&first.body);
     let mut best: Option<(usize, ck_ops::boolean::BoolOut)> = None;
-    for d in [Vec3::new(0.0, 0.0, STEP), Vec3::new(0.0, 0.0, -STEP), Vec3::new(STEP, 0.0, 0.0), Vec3::new(-STEP, 0.0, 0.0), Vec3::new(0.0, STEP, 0.0), Vec3::new(0.0, -STEP, 0.0)] {
+    for d in [Vec3::new(0.0, 0.0, step), Vec3::new(0.0, 0.0, -step), Vec3::new(step, 0.0, 0.0), Vec3::new(-step, 0.0, 0.0), Vec3::new(0.0, step, 0.0), Vec3::new(0.0, -step, 0.0)] {
         let mut t = b.clone();
         t.transform(&ck_core::xform::Xform::translation(d));
         let Ok(o) = ck_ops::boolean::boolean(a, &t, op, TOL) else { continue };

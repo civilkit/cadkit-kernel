@@ -1,0 +1,16 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/ball-on-plate-root-bevel-deleted",
+  "description": "A plate (cylinder of radius 8, z -2..0), a ball of radius 3 about (0, 0, 1) and the frustum from radius 4 at z = 0 to 3 at z = 1 (revolved) added; the bevel cone deleted. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "plane", "id": "F1", "mode": "frame", "origin": [0, 0, -2], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F2", "plane": {"kind": "feature", "id": "F1"}, "points": [{"id": "c0", "x": 0, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 8}], "constraints": []},
+    {"type": "extrude", "id": "F3", "op": "add", "sketch": "F2", "end": "blind", "depth": 2},
+    {"type": "sphere", "id": "F4", "op": "add", "center": [0, 0, 1], "radius": 3},
+    {"type": "plane", "id": "F5", "mode": "frame", "origin": [0, 0, 0], "xDir": [1, 0, 0], "yDir": [0, 0, 1]},
+    {"type": "sketch", "id": "F6", "plane": {"kind": "feature", "id": "F5"}, "points": [{"id": "p0", "x": 0, "y": 0}, {"id": "p1", "x": 4, "y": 0}, {"id": "p2", "x": 3, "y": 1}, {"id": "p3", "x": 0, "y": 1}, {"id": "a0", "x": 0, "y": 0}, {"id": "a1", "x": 0, "y": 1}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}, {"type": "line", "id": "ax", "p1": "a0", "p2": "a1", "construction": true}], "constraints": []},
+    {"type": "revolve", "id": "F7", "op": "add", "sketch": "F6", "axis": "ax", "angle": 360},
+    {"type": "deleteFace", "id": "F8", "faces": ["F7.S.e2"], "mode": "heal"}
+  ]
+}

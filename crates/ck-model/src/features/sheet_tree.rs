@@ -409,6 +409,10 @@ pub struct TBend {
 
 impl TBend {
     pub fn allowance(&self, rule: &Rule) -> f64 {
+        if rule.hinge().is_some() {
+            // a printed hinge: the zone is the web's flat length
+            return self.z[1] - self.z[0];
+        }
         (self.radius + rule.k_checked(self.radius, self.angle) * rule.thickness) * self.angle
     }
     /// A flat point at `u` along the normal and `v` along the line.
@@ -1406,10 +1410,16 @@ impl Tree {
     /// Fold a panel along a line. The panel falls into the root piece (the side that stays: the one the panel hangs on, else the
     /// side of `fixed`, else the larger), the bend zone, and the pieces on the other side of the line, which move.
     pub fn add_fold(&mut self, rule: &Rule, feature: &str, req: &FoldReq) -> Result<(), String> {
-        let p = req.panel;
         let t = rule.thickness;
         let ba = (req.radius + rule.k_for(req.radius, req.angle).map_err(|m| m.encode())? * t) * req.angle;
         let sb = (req.radius + t) * (req.angle / 2.0).tan();
+        self.add_fold_zone(feature, req, zone_of(req.position, ba, sb))
+    }
+
+    /// [`add_fold`](Self::add_fold) with the zone `z` (measured from the line towards the moving side) given: a printed hinge's
+    /// zone is the flat length of its web.
+    pub fn add_fold_zone(&mut self, feature: &str, req: &FoldReq, zone: [f64; 2]) -> Result<(), String> {
+        let p = req.panel;
         let d = unit(req.d);
         let nu0 = [-d[1], d[0]];
         let u0 = |q: P| dot(sub(q, req.o), nu0);
@@ -1440,7 +1450,7 @@ impl Tree {
         };
         let mut last = String::new();
         for s in sides {
-            match self.fold_plan(feature, req, d, nu0, s, zone_of(req.position, ba, sb), forced) {
+            match self.fold_plan(feature, req, d, nu0, s, zone, forced) {
                 Ok(plan) => return self.apply_fold(feature, req, plan),
                 Err(e) => last = e,
             }

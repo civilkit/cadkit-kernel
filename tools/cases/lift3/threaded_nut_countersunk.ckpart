@@ -1,0 +1,435 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "name": "parts/threaded-nut-countersunk",
+ "description": "The hexagonal prism (10 across flats, z 0..5.2) bored r3, the internal ridge (trapezoid section, pitch 1) swept on a screw and united, trimmed to the nut's faces, and both ends countersunk at 120 degrees.",
+ "features": [
+  {
+   "type": "sketch",
+   "id": "F1",
+   "plane": {
+    "kind": "std",
+    "id": "front"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 5.773502691896,
+     "y": 0.0
+    },
+    {
+     "id": "p1",
+     "x": 2.886751345948,
+     "y": 5.0
+    },
+    {
+     "id": "p2",
+     "x": -2.886751345948,
+     "y": 5.0
+    },
+    {
+     "id": "p3",
+     "x": -5.773502691896,
+     "y": 0.0
+    },
+    {
+     "id": "p4",
+     "x": -2.886751345948,
+     "y": -5.0
+    },
+    {
+     "id": "p5",
+     "x": 2.886751345948,
+     "y": -5.0
+    },
+    {
+     "id": "p6",
+     "x": 0.0,
+     "y": 0.0
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p0",
+     "p2": "p1"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "type": "line",
+     "id": "e5",
+     "p1": "p4",
+     "p2": "p5"
+    },
+    {
+     "type": "line",
+     "id": "e6",
+     "p1": "p5",
+     "p2": "p0"
+    },
+    {
+     "type": "circle",
+     "id": "e7",
+     "c": "p6",
+     "r": 3
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F2",
+   "op": "add",
+   "sketch": "F1",
+   "end": "blind",
+   "depth": 5.2
+  },
+  {
+   "type": "thread",
+   "explicit": {
+    "o": [
+     0,
+     0,
+     0
+    ],
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "x": [
+     1,
+     0,
+     0
+    ],
+    "profile": [
+     [
+      2.458734122634726,
+      -1.125
+     ],
+     [
+      3.08,
+      -1.48368802153517
+     ],
+     [
+      3.08,
+      -0.51631197846483
+     ],
+     [
+      2.458734122634726,
+      -0.875
+     ]
+    ],
+    "angle": 43.982297150257104,
+    "rise": 7.0,
+    "op": "add"
+   },
+   "id": "F3"
+  },
+  {
+   "type": "plane",
+   "id": "F4",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    1,
+    0.0
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F5",
+   "plane": {
+    "kind": "feature",
+    "id": "F4"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 0.0,
+     "y": 0.0
+    }
+   ],
+   "entities": [
+    {
+     "type": "circle",
+     "id": "e1",
+     "c": "p0",
+     "r": 3.3
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F6",
+   "op": "cut",
+   "sketch": "F5",
+   "end": "blind",
+   "depth": 3
+  },
+  {
+   "type": "plane",
+   "id": "F7",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    5.2
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    1,
+    0.0
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F8",
+   "plane": {
+    "kind": "feature",
+    "id": "F7"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 0.0,
+     "y": 0.0
+    }
+   ],
+   "entities": [
+    {
+     "type": "circle",
+     "id": "e1",
+     "c": "p0",
+     "r": 3.3
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F9",
+   "op": "cut",
+   "sketch": "F8",
+   "end": "blind",
+   "depth": 3,
+   "flip": true
+  },
+  {
+   "type": "plane",
+   "id": "F10",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    0.0,
+    1
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F11",
+   "plane": {
+    "kind": "feature",
+    "id": "F10"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 0.0,
+     "y": 3.329385127826
+    },
+    {
+     "id": "p1",
+     "x": 4.626,
+     "y": 6.0
+    },
+    {
+     "id": "p2",
+     "x": 0.0,
+     "y": 6.0
+    },
+    {
+     "id": "ax0",
+     "x": 0.0,
+     "y": 0.0
+    },
+    {
+     "id": "ax1",
+     "x": 0.0,
+     "y": 1
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p0",
+     "p2": "p1"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p2",
+     "p2": "p0"
+    },
+    {
+     "type": "line",
+     "id": "ax",
+     "p1": "ax0",
+     "p2": "ax1",
+     "construction": true
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "revolve",
+   "id": "F12",
+   "op": "cut",
+   "sketch": "F11",
+   "axis": "ax",
+   "angle": 360
+  },
+  {
+   "type": "plane",
+   "id": "F13",
+   "mode": "frame",
+   "origin": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "xDir": [
+    1,
+    0.0,
+    0.0
+   ],
+   "yDir": [
+    0.0,
+    0.0,
+    1
+   ]
+  },
+  {
+   "type": "sketch",
+   "id": "F14",
+   "plane": {
+    "kind": "feature",
+    "id": "F13"
+   },
+   "points": [
+    {
+     "id": "p0",
+     "x": 0.0,
+     "y": 1.870614872174
+    },
+    {
+     "id": "p1",
+     "x": 4.626,
+     "y": -0.8
+    },
+    {
+     "id": "p2",
+     "x": 0.0,
+     "y": -0.8
+    },
+    {
+     "id": "ax0",
+     "x": 0.0,
+     "y": 0.0
+    },
+    {
+     "id": "ax1",
+     "x": 0.0,
+     "y": 1
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p0",
+     "p2": "p1"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p2",
+     "p2": "p0"
+    },
+    {
+     "type": "line",
+     "id": "ax",
+     "p1": "ax0",
+     "p2": "ax1",
+     "construction": true
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "revolve",
+   "id": "F15",
+   "op": "cut",
+   "sketch": "F14",
+   "axis": "ax",
+   "angle": 360
+  }
+ ]
+}

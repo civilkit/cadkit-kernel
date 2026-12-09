@@ -118,7 +118,7 @@ export class Part {
     return f.id as FeatureId;
   }
 
-  /** op 'add' | 'cut' | 'newBody' (a separate body, named by `body`); end 'blind' | 'mid' | 'throughBoth'; depth in mm (blind/mid). */
+  /** op 'add' | 'cut' | 'newBody' | 'intersect' (a separate body, named by `body`); end 'blind' | 'mid' | 'throughBoth'; depth in mm (blind/mid). */
   extrude({ sketch, op = 'add', end = 'blind', depth, flip = false, name, body }: ExtrudeOpts): FeatureId {
     const f: Feature = {
       type: 'extrude', op, sketch, end,
@@ -144,7 +144,7 @@ export class Part {
     return this.add({ type, name: name ?? type, ...fields } as unknown as GenericFeature);
   }
 
-  revolve(o: { sketch: string; op?: 'add' | 'cut' | 'newBody'; body?: string; end?: string; angle?: number; axis?: GeomRef | string | null; flip?: boolean; name?: string }): FeatureId {
+  revolve(o: { sketch: string; op?: 'add' | 'cut' | 'newBody' | 'intersect'; body?: string; end?: string; angle?: number; axis?: GeomRef | string | null; flip?: boolean; name?: string }): FeatureId {
     const { sketch, op = 'add', end = 'blind', angle = 360, flip = false, name } = o;
     // Like the app: default to the sketch's first line entity when no axis given.
     // Explicit null stays null (the kernel reports missingAxis).
@@ -208,7 +208,7 @@ export class Part {
     }, name);
   }
 
-  sweep(o: { sketch: string | null; path?: GeomRef | null; op?: 'add' | 'cut' | 'newBody'; body?: string; twist?: number; name?: string }): FeatureId {
+  sweep(o: { sketch: string | null; path?: GeomRef | null; op?: 'add' | 'cut' | 'newBody' | 'intersect'; body?: string; twist?: number; name?: string }): FeatureId {
     const { sketch, path = null, op = 'add', twist, name } = o;
     return this.push('sweep', { op, sketch, path, ...(twist !== undefined ? { twist } : {}), ...(o.body !== undefined ? { body: o.body } : {}) }, name ?? `${op} sweep`);
   }
@@ -218,30 +218,33 @@ export class Part {
    * lets the kernel choose, and a number, 0 included, fixes it. `startNormal` / `endNormal`: end tension (true = 1).
    */
   loft(o: {
-    sketches: string[]; op?: 'add' | 'cut' | 'newBody'; body?: string; name?: string; surface?: boolean;
+    sketches: string[]; op?: 'add' | 'cut' | 'newBody' | 'intersect'; body?: string; name?: string; surface?: boolean;
     connectors?: Array<number | null>; startNormal?: number | boolean; endNormal?: number | boolean; apexTangent?: number;
-    centreLine?: unknown; guides?: unknown; railSmoothing?: 'natural' | 'local' | 'auto';
+    centreLine?: unknown; guides?: unknown; railSmoothing?: 'natural' | 'local' | 'auto'; developable?: boolean; twist?: number;
     conditions?: Array<{ type: 'free' | 'directional' | 'tangent' | 'curvature'; angle?: number; weight?: number; face?: unknown } | null>;
   }): FeatureId {
     const { sketches, op = 'add', name } = o;
     const extra: Record<string, unknown> = {};
-    for (const k of ['surface', 'connectors', 'startNormal', 'endNormal', 'apexTangent', 'centreLine', 'guides', 'railSmoothing', 'conditions'] as const) {
+    for (const k of ['surface', 'connectors', 'startNormal', 'endNormal', 'apexTangent', 'centreLine', 'guides', 'railSmoothing', 'conditions', 'developable', 'twist'] as const) {
       if (o[k] !== undefined) extra[k] = o[k];
     }
     return this.push('loft', { op, sketches, ...(o.body !== undefined ? { body: o.body } : {}), ...extra }, name ?? `${op} loft`);
   }
 
-  lpattern(o: { seeds: string[]; dir?: GeomRef | null; spacing: number; count: number; reverse?: boolean; name?: string }): FeatureId {
+  /** `skip`: copy numbers not to make (from 1, as in the face names `@<id>.k`); written only when not empty. */
+  lpattern(o: { seeds: string[]; dir?: GeomRef | null; spacing: number; count: number; reverse?: boolean; skip?: number[]; name?: string }): FeatureId {
     return this.push('lpattern', {
       seeds: o.seeds, dir: o.dir ?? { kind: 'axis', axis: 'x' },
       spacing: o.spacing, count: o.count, ...(o.reverse ? { reverse: true } : {}),
+      ...(o.skip?.length ? { skip: [...o.skip] } : {}),
     }, o.name);
   }
 
-  cpattern(o: { seeds: string[]; axis?: GeomRef | null; count: number; angle?: number; equal?: boolean; reverse?: boolean; name?: string }): FeatureId {
-    const { seeds, axis = null, count, angle = 360, equal = true, reverse = false, name } = o;
+  cpattern(o: { seeds: string[]; axis?: GeomRef | null; count: number; angle?: number; equal?: boolean; reverse?: boolean; skip?: number[]; name?: string }): FeatureId {
+    const { seeds, axis = null, count, angle = 360, equal = true, reverse = false, skip, name } = o;
     return this.push('cpattern', {
       seeds, axis, count, angle, equal, ...(reverse ? { reverse: true } : {}),
+      ...(skip?.length ? { skip: [...skip] } : {}),
     }, name);
   }
 

@@ -160,6 +160,7 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `booleanBudgetExceeded` | The boolean stopped retrying because it had already run long. `params`: `budgetMs`, `elapsedMs`, `hint`. |
 | `booleanVolumeMismatch` | The boolean produced a valid body whose volume or box is impossible for the operands (material dropped or added); the body is left as before. `params`: `what` (`volume` or `box`), `expected_min`, `expected_max`, `got` and `hint`. |
 | `cutNoEffect` | A cut that removes nothing (a tool that misses the body). The body is unchanged. It is reported in `errors`. |
+| `intersectNoOverlap` | A feature with `op: "intersect"` whose tool shares no volume with the body (or with any body its `target` names): the result would be empty, so the feature is refused and the body is unchanged. `detail`, `hint`. |
 | `combineEmpty` | `combine` `intersect` of lumps that do not overlap. |
 | `bodyNameConflict` | A `body` name that a live body already has. `params`: `name`, `features` (the feature that made that body and the one that asked for the name). |
 | `ambiguousBody` | `combine.target` names several bodies. `params`: `name`, `candidates` (`{ lump, face }`). |
@@ -182,6 +183,8 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `moveFaceFailed` | A face move or offset produced no valid body. `params.detail`; for a curvature or thin-gap limit also `limit`, `minRadius`, `maxThickness`, `face`. |
 | `moveFaceUnsupported` | A face move of a surface or option the kernel does not offset. |
 | `pressPullUnsupported` | A `pressPull` of a face that is not flat, or of a face of a surface body. `params.detail`. A run that cannot be built is `moveFaceFailed` (with `maxSize` for the distance), a draft that closes the face is `draftTooLarge`. |
+| `offsetBodyRoundFailed` | An `offsetBody` with round corners whose edge rounds do not build, or a grown cone whose apex would need a spherical cap. `params.detail`. No `maxSize` is given. `corners: "sharp"` usually builds. |
+| `offsetBodyInexact` | An `offsetBody` with round corners whose result failed the check against the offset it must be (a boundary point not at the distance from the source, a sample inside or outside where it should not be, a face area that is not the rate its volume grows with the distance, or a mesh that does not close). `params.detail`. The result is not returned. |
 | `alignPipeCutOneBody` | `pipeCut` edges that belong to different bodies. |
 | `pipeCutFailed` | The pipe cannot be built: an edge without length, or an edge type that is not supported. `params.detail`. |
 | `pipeCutNothingLeft` | The pipe removes every face. |
@@ -384,7 +387,6 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `threadModelFallback` | A modelled thread could not be built and stays cosmetic. `params`: `reason`, `hint`. |
 | `threadNotCarried` | A pattern or mirror copy could not carry a thread over. `params`: `thread`, `face`, `reason`, `hint`. |
 | `cornerNotTangent` | Blended edges meet at a corner that is not tangent. `params.deviation` in degrees. |
-| `filletRadiusApproximated` | A fillet used an approximated radius. |
 | `unknownField` | A feature carries a field its type does not read, usually a misspelling. `params`: `fields` (the names, in document order), `suggest` (only for names close to a known field: `{"depht": "depth"}`), `detail`, `hint`. See [misspelled fields](../validation/diagnostics.md#misspelled-fields). |
 | `textTooSmall`, `textMissingGlyph`, `textTruncated`, `textOverlappingContours`, `textOverlap`, `textSpacingAdjusted` | Text sketch notes; see [Text and fonts](../io/text.md). `params`: `entity`, `detail`. |
 

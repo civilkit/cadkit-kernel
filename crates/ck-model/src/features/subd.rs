@@ -18,7 +18,7 @@
 //!   points and the inner points also follow the limit surface's tangent across edges (usually smaller normal jumps).
 //!   `closest`: positions only (smaller deviation). `auto` (default): both, keeping tangent when its normal jump is
 //!   smaller and its deviation at most twice closest's. The fit used is reported; both are measured.
-//! * `op`: `add` (default), `cut`, `newBody` (`body` names the lump) as for the other solid features, or `surface`:
+//! * `op`: `add` (default), `cut`, `newBody` (`body` names the lump), `intersect` as for the other solid features, or `surface`:
 //!   the result is a sheet (in `surfaces`, named by the feature id), not a solid. An open cage (edges with one face:
 //!   a panel) makes a sheet only; its open boundary is a crease. A solid op with an open cage is `subdInvalid`.
 //! * `symmetry` (optional): `{plane, tolerance}` or `{origin: [x,y,z], normal: [x,y,z], tolerance}`. The cage holds
@@ -42,10 +42,20 @@
 //! The payload is plain data (no references to other features), so a script or another front end can emit it as is: the
 //! cage helpers in packages/part-model/src/subd.ts make and edit cages of this shape.
 //!
-//! Faces are named `<id>.S<n>` (`n` = quad of the converted level, in cage face order; with `symmetry` the mirrored
-//! half's faces come after the given half's). The regen result carries `subd: [{id, faces, exactFaces, maxDeviation,
+//! * `cage.faceIds` (optional): a stable id per cage face (whole numbers, all different), carried through cage edits by
+//!   the part-model helpers; `cage.nextFaceId` (optional) is the next id to give out and `cage.splitFrom` (optional,
+//!   `[[child, parent], ...]`) records which face a split made each new face from (read by `refDiff`, not by the
+//!   conversion).
+//!
+//! Faces are named `<id>.S<n>` without `faceIds` (`n` = quad of the converted level, in cage face order; with `symmetry`
+//! the mirrored half's faces come after the given half's): an edit that adds or removes cage faces renumbers them.
+//! With `faceIds` they are `<id>.S<key>.<sub>` ([`leaf_names`], [`face_keys`]): `key` is the cage face's id (`m<id>`
+//! for its mirror image, `i<key>` for the inner skin of a `thickness`, `w<key>e<k>` for the wall quad along its corner
+//! `k`'s open edge) and `sub` numbers the faces made from that cage face. Inserting a loop, deleting or extruding other
+//! cage faces, or adding `symmetry` then leaves the names of the untouched faces as they were; changing `level` changes
+//! `sub`. The regen result carries `subd: [{id, faces, exactFaces, maxDeviation,
 //! normalDeviation, normalJumpDeg, level, cage}]` (`cage` is the whole cage, mirrored half included; with symmetry
-//! also `halfFaces` and `seamPoints`). `maxDeviation` is the parametric distance patch(u,v) to limit(u,v), which also
+//! also `halfFaces` and `seamPoints`; with `faceIds` also `faceKeys`, the key of each face of `cage`). `maxDeviation` is the parametric distance patch(u,v) to limit(u,v), which also
 //! counts a sideways slide of the parametrisation; `normalDeviation` is its component along the patch normal, a
 //! first-order estimate of the shape error.
 //! Errors: `subdInvalid {detail, hint}`.
@@ -72,6 +82,110 @@ pub const MAX_FACES: usize = 400_000;
 
 fn invalid(detail: impl Into<String>, hint: &str) -> FeatureError {
     FeatureError::new(SUBD_INVALID).with("detail", Json::Str(detail.into())).with("hint", Json::Str(hint.into()))
+}
+
+/// The stable ids of a payload's cage faces, `cage.faceIds` (one whole number per face, all different), None when the
+/// cage has none (the faces are then named by position, `<id>.S<n>`). `cage.nextFaceId`, when present, must be above
+/// every id (the cage helpers keep it so that an id is never given out twice). `cage.splitFrom` is not read here.
+pub fn face_ids_of(j: &Json, nfaces: usize) -> Result<Option<Vec<u32>>, FeatureError> {
+    let hint = "cage.faceIds: one whole number per cage face, all different (the cage helpers in part-model keep them); leave it out to name faces by position";
+    let Some(c) = j.get("cage") else { return Ok(None) };
+    let ids = match c.get("faceIds") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::Arr(a)) => a,
+        Some(_) => return Err(invalid("cage.faceIds is not a list", hint)),
+    };
+    if ids.len() != nfaces {
+        return Err(invalid(format!("cage.faceIds has {} ids for {nfaces} faces", ids.len()), hint));
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for (i, x) in ids.iter().enumerate() {
+        let n = x.as_usize().filter(|&n| n <= u32::MAX as usize).ok_or_else(|| invalid(format!("cage.faceIds[{i}] is {}, not a whole number", ck_json::to_string(x)), hint))? as u32;
+        if !seen.insert(n) {
+            return Err(invalid(format!("cage.faceIds gives id {n} to two faces"), hint));
+        }
+        out.push(n);
+    }
+    match c.get("nextFaceId") {
+        None | Some(Json::Null) => {}
+        Some(x) => {
+            let n = x.as_usize().ok_or_else(|| invalid(format!("cage.nextFaceId is {}, not a whole number", ck_json::to_string(x)), hint))?;
+            if let Some(&m) = out.iter().max() {
+                if n <= m as usize {
+                    return Err(invalid(format!("cage.nextFaceId {n} is not above the largest face id {m}"), "nextFaceId is the next id to give out: above every id in faceIds"));
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The key of every face of the converted cage, from the ids of the given cage's faces: the id itself (`7`); `m7` for
+/// the mirror image of face 7 (`symmetry`); with `thickness`, `i7` / `im7` for the inner skin's copy and `w7e2` for the
+/// wall quad along corner 2's (open) edge of face 7. `sheet` is the whole sheet: the given faces, then their mirror
+/// images when `mirrored` (`ck_geom::subd::mirror_cage` keeps that order); `thick`: the cage was thickened.
+pub fn face_keys(ids: &[u32], mirrored: bool, sheet: &Cage, thick: bool) -> Vec<String> {
+    let mut keys: Vec<String> = ids.iter().map(|x| x.to_string()).collect();
+    if mirrored {
+        keys.extend(ids.iter().map(|x| format!("m{x}")));
+    }
+    if thick {
+        let n = keys.len();
+        for k in 0..n {
+            keys.push(format!("i{}", keys[k]));
+        }
+        // the wall quads, in the order thicken_cage adds them: per sheet face, per corner whose edge is open
+        if let Ok(m) = subd::Mesh::from_cage(sheet) {
+            for (j, face) in sheet.f.iter().enumerate() {
+                for c in 0..face.len() {
+                    let (a, b) = (face[c], face[(c + 1) % face.len()]);
+                    if m.edge_index(a, b).is_some_and(|e| m.ef[e as usize][1] == u32::MAX) {
+                        keys.push(format!("w{}e{c}", keys[j]));
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// The name of every converted face (the leaves of `cage` at `level`), in leaf order. Without keys: `S<n>`, `n` the
+/// leaf's position (the names of a cage without `faceIds`). With keys (one per face of `cage`): `S<key>.<sub>`, where
+/// `sub` numbers the faces made from that cage face, in the order of their quads at the converted level (child `k`
+/// of a quad at corner `k`, level by level; an n-gon's corner quads first), the refined faces round an extraordinary
+/// point after the quad they refine. A face keeps its name as long as its cage face keeps its id, the level is the same
+/// and the faces round it keep their corner counts and creases.
+pub fn leaf_names(cage: &Cage, level: u32, l: &subd::Leaves, keys: Option<&[String]>) -> Vec<String> {
+    let Some(keys) = keys.filter(|k| k.len() == cage.f.len()) else { return (0..l.leaves.len()).map(|i| format!("S{i}")).collect() };
+    // first level-1 quad of each cage face: child k of face f is face fstart[f] + k of the next level
+    let mut start = Vec::with_capacity(cage.f.len() + 1);
+    start.push(0usize);
+    for f in &cage.f {
+        start.push(start.last().unwrap() + f.len());
+    }
+    let per = 4usize.pow(level.saturating_sub(1));
+    let mut order: Vec<(usize, usize, usize)> = l
+        .leaves
+        .iter()
+        .enumerate()
+        .map(|(i, lf)| {
+            let b = lf.base as usize;
+            let ci = start.partition_point(|&s| s <= b / per) - 1;
+            (ci, b - start[ci] * per, i)
+        })
+        .collect();
+    order.sort_unstable();
+    let mut names = vec![String::new(); l.leaves.len()];
+    let mut sub = 0usize;
+    for (k, &(ci, _, i)) in order.iter().enumerate() {
+        if k > 0 && order[k - 1].0 != ci {
+            sub = 0;
+        }
+        names[i] = format!("S{}.{sub}", keys[ci]);
+        sub += 1;
+    }
+    names
 }
 
 /// Read the cage of a `subd` payload.
@@ -218,6 +332,11 @@ fn key_of(m: &subd::Mesh, res: u32, f: u32, (u, v): (u32, u32)) -> Key {
 /// into two edges (the halves of the same exact cubic). A closed cage gives a closed shell (checked: positive volume);
 /// an open cage a sheet whose boundary edges have one coedge each, oriented as the cage faces.
 pub fn body_from(id: &str, l: &subd::Leaves) -> Result<Body, FeatureError> {
+    body_named(id, l, None)
+}
+
+/// [`body_from`] with the faces named `names` (one per leaf, from [`leaf_names`]); None: `S<n>`.
+pub fn body_named(id: &str, l: &subd::Leaves, names: Option<&[String]>) -> Result<Body, FeatureError> {
     let m = &l.base;
     let open = m.is_open();
     let mut body = Body::new();
@@ -243,7 +362,7 @@ pub fn body_from(id: &str, l: &subd::Leaves) -> Result<Body, FeatureError> {
             ctrl.extend_from_slice(row);
         }
         let s = BSplineSurface::new(3, 3, knots.clone(), knots.clone(), 4, 4, ctrl, None).map_err(|e| invalid(e, ""))?;
-        let face = body.add_face(shell, Surface::BSpline(Box::new(s)), true, FaceName::other(id, &format!("S{i}")));
+        let face = body.add_face(shell, Surface::BSpline(Box::new(s)), true, FaceName::other(id, &names.and_then(|n| n.get(i)).cloned().unwrap_or_else(|| format!("S{i}"))));
         let lp = body.add_loop(face);
         for k in 0..4 {
             let (a, b) = (lf.uv[k], lf.uv[(k + 1) % 4]);
@@ -360,8 +479,9 @@ pub fn whole_cage(j: &Json, frame_of: &dyn Fn(&GeomRef) -> Option<Frame>) -> Res
 
 /// Convert the payload's (whole) cage; returns the leaves and the report for the regen result (put there by the caller
 /// once the feature has succeeded). `solid`: an open cage without `thickness` is refused before any conversion.
-fn convert(br: &super::Brep, state: &RegenState, f: &Feature, solid: bool) -> Result<(subd::Leaves, Json), FeatureError> {
+fn convert(br: &super::Brep, state: &RegenState, f: &Feature, solid: bool) -> Result<(subd::Leaves, Json, Vec<String>), FeatureError> {
     let (sheet, mirrored) = whole_cage(&f.raw, &|r| super::pattern::plane_frame(br, state, r))?;
+    let ids = face_ids_of(&f.raw, mirrored.as_ref().map_or(sheet.f.len(), |m| m.half_faces))?;
     let thick = thickness_of(&f.raw)?;
     if thick.is_some() && is_surface(f) {
         return Err(invalid("thickness makes a solid, and op surface makes a sheet", "use op add, cut or newBody with thickness, or leave thickness out for a sheet"));
@@ -393,6 +513,8 @@ fn convert(br: &super::Brep, state: &RegenState, f: &Feature, solid: bool) -> Re
         "closest" => (leaves_for(&cage, Options { level: level as u32, tangent_weight: 0.0, ..Options::default() }, refine)?, "closest"),
         _ => return Err(invalid(format!("fit {asked:?}"), "fit is auto (default), tangent (smaller normal jumps) or closest (positions only: smaller deviation)")),
     };
+    let keys = ids.as_ref().map(|ids| face_keys(ids, mirrored.is_some(), &sheet, thick.is_some()));
+    let names = leaf_names(&cage, level as u32, &p, keys.as_deref());
     let n = p.leaves.len();
     let exact = p.leaves.iter().filter(|x| x.exact).count();
     let mut rep = vec![
@@ -414,7 +536,7 @@ fn convert(br: &super::Brep, state: &RegenState, f: &Feature, solid: bool) -> Re
         rep.push(("seamPoints".into(), Json::Arr(m.seam.iter().map(|&x| Json::Num(x as f64)).collect())));
     }
     if let Some(w) = p.worst_leaf {
-        rep.push(("worstFace".into(), Json::Str(format!("{}.S{w}", f.id))));
+        rep.push(("worstFace".into(), Json::Str(format!("{}.{}", f.id, names[w]))));
     }
     if p.sharpness_left {
         rep.push(("note".into(), Json::Str("semi-sharp edges are still sharp at this level; their faces are approximated (raise the level)".into())));
@@ -429,24 +551,28 @@ fn convert(br: &super::Brep, state: &RegenState, f: &Feature, solid: bool) -> Re
     }
     // the sheet's cage (mirrored when symmetric): what is edited; the thickened closed cage is derived from it
     rep.push(("cage".into(), cage_json(&sheet)));
-    Ok((p, Json::Obj(rep)))
+    // with faceIds: the key of each face of that cage (`7`, `m7`), the `<key>` of its faces' names `<id>.S<key>.<sub>`
+    if let Some(k) = &keys {
+        rep.push(("faceKeys".into(), Json::Arr(k[..sheet.f.len()].iter().map(|x| Json::Str(x.clone())).collect())));
+    }
+    Ok((p, Json::Obj(rep), names))
 }
 
 pub fn exec_subd(br: &super::Brep, state: &mut RegenState, f: &Feature) -> Result<Tool, FeatureError> {
     let combine = Combine::of(super::op(&f.raw));
-    if combine == Combine::Cut && br.body.is_none() {
+    if combine.needs_body() && br.body.is_none() {
         return Err(crate::messages::no_body());
     }
-    let (p, rep) = convert(br, state, f, true)?;
-    let body = body_from(&f.id, &p)?;
+    let (p, rep, names) = convert(br, state, f, true)?;
+    let body = body_named(&f.id, &p, Some(&names))?;
     state.result.put_subd(&f.id, rep);
     Ok(Tool { body, combine, recipe: None })
 }
 
 /// `op: "surface"`: the converted cage as a sheet in `surfaces` (open or closed), not combined with the body.
 pub fn exec_subd_surface(br: &mut super::Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let (p, rep) = convert(br, state, f, false)?;
-    let body = body_from(&f.id, &p)?;
+    let (p, rep, names) = convert(br, state, f, false)?;
+    let body = body_named(&f.id, &p, Some(&names))?;
     state.result.put_subd(&f.id, rep);
     br.surfs.retain(|(id, _)| id != &f.id);
     br.surfs.push((f.id.clone(), body));

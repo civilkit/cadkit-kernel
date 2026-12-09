@@ -1,0 +1,17 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "boolean/elbow-tighter-than-its-tube",
+  "description": "The turn as the disk of radius 20 about (0, 0, 18) in the plane x = 0 revolved 90 degrees about the y axis, and the two legs as cylinders added to it.",
+  "features": [
+    {"type": "plane", "id": "F1", "mode": "frame", "origin": [0, 0, 0], "xDir": [0, 1, 0], "yDir": [0, 0, 1]},
+    {"type": "sketch", "id": "F2", "plane": {"kind": "feature", "id": "F1"}, "points": [{"id": "c0", "x": 0, "y": 18}, {"id": "a0", "x": -1, "y": 0}, {"id": "a1", "x": 1, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 20}, {"type": "line", "id": "ax", "p1": "a0", "p2": "a1", "construction": true}], "constraints": []},
+    {"type": "revolve", "id": "F3", "op": "add", "sketch": "F2", "axis": "ax", "angle": 90},
+    {"type": "plane", "id": "F4", "mode": "frame", "origin": [-40, 0, 18], "xDir": [0, 1, 0], "yDir": [0, 0, 1]},
+    {"type": "sketch", "id": "F5", "plane": {"kind": "feature", "id": "F4"}, "points": [{"id": "c0", "x": 0, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 20}], "constraints": []},
+    {"type": "extrude", "id": "F6", "op": "add", "sketch": "F5", "end": "blind", "depth": 40},
+    {"type": "plane", "id": "F7", "mode": "frame", "origin": [18, 0, -40], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F8", "plane": {"kind": "feature", "id": "F7"}, "points": [{"id": "c0", "x": 0, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 20}], "constraints": []},
+    {"type": "extrude", "id": "F9", "op": "add", "sketch": "F8", "end": "blind", "depth": 40}
+  ]
+}

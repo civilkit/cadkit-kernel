@@ -272,8 +272,18 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
                     }
                     _ => p,
                 };
-                for &h in &mb.faces {
-                    if crate::fastverify::same_surface(&before, mb.kind(h), 1e-6) && pts.iter().any(|&p| !matches!(ck_ops::boolean::classify::point_in_face(b, h, on(p), 1e-6), ck_ops::boolean::classify::Where::Out)) {
+                // (the pieces that hold most of the face's points: a piece that meets the face only along a cut, the other
+                // side of a split, holds just the points on the cut)
+                let hits: Vec<(FaceId, usize)> = mb
+                    .faces
+                    .iter()
+                    .filter(|&&h| crate::fastverify::same_surface(&before, mb.kind(h), 1e-6))
+                    .map(|&h| (h, pts.iter().filter(|&&p| !matches!(ck_ops::boolean::classify::point_in_face(b, h, on(p), 1e-6), ck_ops::boolean::classify::Where::Out)).count()))
+                    .filter(|x| x.1 > 0)
+                    .collect();
+                let most = hits.iter().map(|x| x.1).max().unwrap_or(0);
+                for (h, k) in hits {
+                    if k == most {
                         found.push(ck_json::Json::Str(b.face_id_str(h)));
                     }
                 }

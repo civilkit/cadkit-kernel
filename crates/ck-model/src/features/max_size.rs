@@ -135,7 +135,26 @@ impl SearchClock {
 /// Whether a refused fillet searches for its largest size. On by default (bodies up to [`BLEND_SEARCH_MAX_FACES`]
 /// faces); a client that finds the extra builds too slow turns it off.
 pub fn blend_search_enabled() -> bool {
-    BLEND_SEARCH.load(std::sync::atomic::Ordering::Relaxed)
+    BLEND_SEARCH.load(std::sync::atomic::Ordering::Relaxed) && NO_SEARCH_HERE.with(|n| n.get() == 0)
+}
+
+thread_local! {
+    /// Nesting depth of [`without_blend_search`] on this thread.
+    static NO_SEARCH_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with the size search of refused fillets off on this thread only: for a caller that builds fillets internally
+/// and replaces their refusal with its own (offsetBody), so the extra builds of the search would be thrown away.
+pub fn without_blend_search<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NO_SEARCH_HERE.with(|n| n.set(n.get() - 1));
+        }
+    }
+    NO_SEARCH_HERE.with(|n| n.set(n.get() + 1));
+    let _g = Guard;
+    f()
 }
 
 pub fn set_blend_search(on: bool) {

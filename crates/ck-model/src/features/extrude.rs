@@ -8,13 +8,14 @@
 //!   non-finite sketch point (`invalidValue {point, detail, hint}`, see
 //!   [`finite_points`]) -> closed profile (`noClosedProfile`) -> `end` (`unknownEnd {end}`) ->
 //!   references / body (`missingReference` for upToFace / offsetFromFace /
-//!   upToPoint, `nothingToCut` for upToNext and for `op:"cut"`);
+//!   upToPoint, `nothingToCut` for upToNext and for `op:"cut"` / `op:"intersect"`);
 //! * `depth <= 0` is clamped to `1e-6` (box max `1e-06`); `flip` extrudes
 //!   along -normal; `mid` is symmetric (`flip` ignored);
 //! * `through` on an empty body = blind 1000 (flip honoured), `throughBoth`
 //!   = ±1000; GUESS: with a body the length comes from its extent (needs
 //!   booleans anyway);
-//! * `op` other than `"cut"` behaves as `"add"`;
+//! * `op`: `"cut"`, `"newBody"`, `"intersect"` (`"common"`; runs against the normal like a cut, keeps the volume
+//!   shared with the body, see `Brep::intersect_lumps`); anything else behaves as `"add"`;
 //! * `draft` (degrees) tapers inward, `draftOut` outward; a mid-plane
 //!   drafted extrude is two halves UNITED by a boolean in the oracle
 //!   (`boolean Unite (6 × 6 faces)` trace) -> needs ck-ops;
@@ -58,15 +59,23 @@ pub enum Combine {
     Cut,
     /// `newBody`: the tool becomes its own lump, not united with what it touches or crosses.
     Separate,
+    /// `intersect`: only the volume the tool shares with the body is kept.
+    Intersect,
 }
 
 impl Combine {
+    /// A cut or an intersect: there must be a body to act on (`nothingToCut` otherwise).
+    pub fn needs_body(self) -> bool {
+        matches!(self, Combine::Cut | Combine::Intersect)
+    }
+
     /// How a feature with this operation combines with the body.
     pub fn of(op: super::Op) -> Combine {
         match op {
             super::Op::Add => Combine::Add,
             super::Op::Cut => Combine::Cut,
             super::Op::NewBody => Combine::Separate,
+            super::Op::Intersect => Combine::Intersect,
         }
     }
 }
@@ -590,7 +599,7 @@ pub fn exec_extrude_ex(state: &RegenState, f: &Feature, body: Option<&Body>, ext
     let has_body = body.is_some();
     let FeatureKind::Extrude { op, end, flip, draft_out, .. } = &f.kind else { unreachable!() };
     // Oracle: a cut goes AGAINST the sketch normal unless `flip`.
-    let flip = &(*flip ^ (*op == Op::Cut));
+    let flip = &(*flip ^ matches!(op, Op::Cut | Op::Intersect));
     let sk = sketch_of(state, f)?;
     let depth = state.size(f, "depth", 0.0)?;
     let draft = state.num(f, "draft", 0.0)?;
@@ -671,7 +680,7 @@ pub fn exec_extrude_ex(state: &RegenState, f: &Feature, body: Option<&Body>, ext
             }
         }
     };
-    if combine == Combine::Cut && !has_body {
+    if combine.needs_body() && !has_body {
         return Err(crate::messages::no_body());
     }
     // `endScale`: the profile scales linearly to this factor at the far end (see `ck_ops::scaled_extrude`)
@@ -1057,7 +1066,7 @@ pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<T
         return Err(FeatureError::new(codes::INVALID_VALUE));
     }
     let combine = Combine::of(*op);
-    if combine == Combine::Cut && !has_body {
+    if combine.needs_body() && !has_body {
         return Err(crate::messages::no_body());
     }
     let mut a = angle.to_radians();
@@ -1118,7 +1127,7 @@ pub fn exec_box(state: &RegenState, f: &Feature, has_body: bool) -> Result<Tool,
         return Err(bad("each side of a box is above 0 (size [x, y, z], or width, depth and height)"));
     }
     let combine = Combine::of(*op);
-    if combine == Combine::Cut && !has_body {
+    if combine.needs_body() && !has_body {
         return Err(crate::messages::no_body());
     }
     let frame = ck_core::linalg::Frame { o: Vec3::new(c.x, c.y, c.z - size.z / 2.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
@@ -1142,7 +1151,7 @@ pub fn exec_sphere(state: &RegenState, f: &Feature, has_body: bool) -> Result<To
         return Err(bad("the radius of a sphere is above 0"));
     }
     let combine = Combine::of(*op);
-    if combine == Combine::Cut && !has_body {
+    if combine.needs_body() && !has_body {
         return Err(crate::messages::no_body());
     }
     let frame = ck_core::linalg::Frame { o: c, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };

@@ -4,7 +4,7 @@ A part is a list of features, run in order. This chapter lists every feature typ
 
 ## Index of feature types
 
-The kernel knows 71 type names. Six of them (`box`, `frame`, `knurlBand`, `wrap`, `repairPart` and `importBody`) are not described in this index. A name that is not in this list is `unknownFeature`. Types marked "not built" are accepted as names but have no implementation: they fail with the error code `TODO(rebuild): <type> needs ck-ops`.
+The kernel knows 71 type names. Five of them (`box`, `knurlBand`, `wrap`, `repairPart` and `importBody`) are not described in this index. A name that is not in this list is `unknownFeature`. Types marked "not built" are accepted as names but have no implementation: they fail with the error code `TODO(rebuild): <type> needs ck-ops`.
 
 | Type | What it does | Chapter |
 |---|---|---|
@@ -19,6 +19,7 @@ The kernel knows 71 type names. Six of them (`box`, `frame`, `knurlBand`, `wrap`
 | `sweep` | Moves a profile along a path (sketch, helix or curve). | [solids](features-solids.md#sweep) |
 | `loft` | Joins two or more sections, with point ends, guides and a centre line. | [solids](features-solids.md#loft) |
 | `rib` | A thin wall from an open sketch chain to the body. | [solids](features-solids.md#rib) |
+| `frame` | Structural members swept along a skeleton, their ends mitred, butted or coped. | [solids](features-solids.md#frame) |
 | `helix` | A helix curve for sweeps. | [solids](features-solids.md#helix) |
 | `hole` | Cuts simple, counterbored or countersunk holes at sketch points. | [edits](features-edits.md#hole) |
 | `fillet` | Rounds edges (constant, variable, full round). | [edits](features-edits.md#fillet) |
@@ -86,7 +87,7 @@ Each feature has the same parts: a field table (name, type, default, meaning), t
 | `tolerance` | features that combine a tool with the body (`extrude`, `revolve`, `sweep`, `loft`, `hole`, `thread`, patterns, `combine`) | The fuzzy value of the boolean, in mm (number or expression, default 0). |
 | `autoFuzzy` | the same | `true` retries a failed or implausible boolean with a growing fuzzy value. |
 | `origin` | all | A free label for where the feature came from (for example `script#3` for a feature created by a script). The kernel does not read it and does not warn about it. |
-| `op`, `body` | `extrude`, `revolve`, `sweep`, `loft`, `sphere` | Operation and body name, see [solids](features-solids.md#operations-and-the-body). |
+| `op`, `body` | `extrude`, `revolve`, `sweep`, `loft`, `sphere` | Operation (`add`, `cut`, `newBody`, `intersect`) and body name, see [solids](features-solids.md#operations-and-the-body). |
 
 ### Fuzzy booleans
 
@@ -108,6 +109,7 @@ A feature reports an error as `["<feature id>", {"code": "...", "params": {...}}
 | `noClosedProfile` | The sketch has no closed region. |
 | `nothingToCut` | The feature needs a body and there is none. |
 | `cutNoEffect` | A cut removed nothing. |
+| `intersectNoOverlap` | An `op: "intersect"` whose tool shares no volume with the body: the result would be empty. The body is unchanged. |
 | `booleanFailed`, `booleanVolumeMismatch` | The boolean with the body failed or gave an impossible volume. `booleanFailed` may carry `faces`, `issue`, `at` and a `hint`. |
 | `featureBudgetExceeded`, `regenBudgetExceeded` | A time limit ran out (below). |
 

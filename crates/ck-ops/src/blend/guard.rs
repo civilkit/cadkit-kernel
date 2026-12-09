@@ -81,9 +81,13 @@ fn reaches(input: &Body, sel: &[EdgeId], r: f64) -> Vec<Reach> {
         .filter_map(|&e| {
             let ed = input.edge(e);
             let info = super::validity::edge_info(input, e)?;
-            let a = info.alpha.min(150f64.to_radians());
             // curved faces: the contact can sit farther out than the planar section's
             let curved = input.edge_faces(e).iter().any(|&f| !matches!(input.face(f).surface, ck_geom::surface::Surface::Plane { .. }));
+            // (a straight edge between two planes turns through at most 180 degrees and its section is exact: a knife edge of 5 degrees
+            // rounds with the ball touching each face `r cot(2.5 deg)` = 23 r back from the edge, so its reach is `r tan(a / 2)` all the
+            // way to a = 178 degrees; the 150 degree cap is for the other edges, whose sections are fitted)
+            let straight_planar = !curved && matches!(ed.curve, ck_geom::curve::Curve::Line { .. });
+            let a = info.alpha_max.min(if straight_planar { 178f64.to_radians() } else { 150f64.to_radians() });
             let side = r * (0.5 * a).tan().max(1.0) * if curved { 1.5 } else { 1.0 };
             let end = |v: VertexId| -> f64 {
                 let Some(d) = away(input, e, v) else { return side * 4.0 };

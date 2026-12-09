@@ -3,7 +3,10 @@
 //! planar faces.
 //!
 //! Codes: `invalidValue` (a radius <= 0), `blendTooLarge` (a contact line
-//! leaves its face), `blendUnsupported` (curved edge or face), `missingEdge`.
+//! leaves its face), `blendUnsupported` (curved edge or face; an end section
+//! too small for the loft, which would close it to a point), `missingEdge`,
+//! `blendFailed` (also: the built body's volume disagrees with the section
+//! integral of the law, see `section_volume_check`).
 //! Oracle probes (docs/ck-ops-stubs.md, `var*` in tools/stub_cases.mjs):
 //! * `radii: [a, b]` (`filletType: "variable"`): `a` at the end of the edge
 //!   nearer the pick point, `b` at the other; every picked edge gets the same
@@ -423,9 +426,12 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
     let rmax = law.range().1 * if let FilletProfile::Distances(k) = v.profile { k.max(1.0) } else { 1.0 };
     let base_margin = if convex { rmax.max(len * 0.05) + 1.0 } else { 0.0 };
     let limit = |r_end: f64, grows_outward: f64| -> f64 {
-        // radius extrapolated by `grows_outward` per unit: keep it above a fifth of the end value
+        // radius extrapolated by `grows_outward` per unit: keep it above half the end value. (It was a fifth: then a small
+        // end radius next to a large one, [0.1, 4] on a 40 mm edge, gave a 0.02 end section that the loft snaps to a
+        // point (below SNAP_REL of its length), and the boolean with that pointed tool left the box uncut plus an
+        // inside-out lump, 1.2e-5 off in volume, with no error.)
         if grows_outward < 0.0 {
-            (0.8 * r_end / -grows_outward).min(base_margin)
+            (0.5 * r_end / -grows_outward).min(base_margin)
         } else {
             base_margin
         }
@@ -496,6 +502,27 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
         t.push(len + m1);
         t
     };
+    // the loft snaps an end section smaller than SNAP_REL of its length to a point (a cone to an apex, not the law's
+    // sections): refuse such a tool instead of building it (the size is the widest of the section's corner and
+    // contacts, at most its bounding box's diagonal, which the snap measures; a quarter more for margin)
+    let tool_len = len + m0 + m1;
+    for (i, &t) in [stations[0], stations[stations.len() - 1]].iter().enumerate() {
+        let (p, ta, tb, _) = contacts(t)?;
+        let size = p.dist(ta).max(p.dist(tb)).max(ta.dist(tb));
+        let need = 1.25 * crate::loft::SNAP_REL * tool_len;
+        if size < need {
+            let (end, r_end) = if i == 0 { ("near", law.near()) } else { ("far", law.far()) };
+            return Err(unsupported_var(
+                &format!(
+                    "{}: the variable round's size {r_end} at the {end} end is too small next to the {:.4} mm long edge and the size {} at the other end: the round's section there ({size:.3e} mm across) is below what the blend tool can carry ({need:.3e} mm), so it would close to a point instead of following the radius law",
+                    name.id(),
+                    len,
+                    if i == 0 { law.far() } else { law.near() },
+                ),
+                &format!("give the {end} end a size of about {:.3} or more, or bring the two end sizes closer together", 1.1 * r_end * need / size),
+            ));
+        }
+    }
     let mut profs: Vec<ProfileIn> = vec![];
     for &t in &stations {
         let (p, ta, tb, rr) = contacts(t.clamp(-m0, len + m1))?;
@@ -572,12 +599,89 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
     // the two faces of the edge in the running body (earlier tools may have rebuilt the ids)
     let cur_faces: Vec<FaceId> = [fa, fb].iter().filter_map(|n| cur.find_face(n)).collect();
     let hook = |f: FaceId, g: FaceId| -> Option<Vec<Curve>> { (Some(g) == blend_f && cur_faces.contains(&f)).then(Vec::new) };
-    apply_tool_hooked(cur, &tool, op, &name, hint, tol, Some(&hook)).map(|x| x.0).map_err(|e| {
+    let out = apply_tool_hooked(cur, &tool, op, &name, hint, tol, Some(&hook)).map(|x| x.0).map_err(|e| {
         if e.code == "blendFailed" && e.detail.is_none() {
             BlendError::detail("blendFailed", &format!("{}: {}", name.id(), super::build::last_fail()))
         } else {
             e
         }
+    })?;
+    // the independent volume check, where every section across the edge is the law's own (no mitre, no offset, ends
+    // square to the edge)
+    let square_ends = [ed.v0, ed.v1].iter().all(|&vx| {
+        let out_dir = if (vx == ed.v0) == near_is_v0 { -dir } else { dir };
+        end_face_square(b, vx, &faces, out_dir)
+    });
+    if s_near <= 0.0 && s_far <= 0.0 && mitres.is_empty() && end_clips.is_empty() && square_ends {
+        section_volume_check(cur, &out, &name.id(), len, phi, convex, v.profile, law)?;
+    }
+    Ok(out)
+}
+
+/// The one face at the end vertex `vx` of the blended edge other than the edge's two `faces` is a plane square to the
+/// edge, facing out of it along `out` (a box's end face): every section of the round then lies between the two ends.
+fn end_face_square(b: &Body, vx: ck_topo::body::VertexId, faces: &[FaceId; 2], out: Vec3) -> bool {
+    let mut ends: Vec<FaceId> = vec![];
+    for x in b.edge_ids().filter(|&x| b.edge(x).v0 == vx || b.edge(x).v1 == vx) {
+        for f in b.edge_faces(x) {
+            if !faces.contains(&f) && !ends.contains(&f) {
+                ends.push(f);
+            }
+        }
+    }
+    ends.len() == 1 && matches!(b.face(ends[0]).surface, Surface::Plane { .. }) && b.planar_normal(ends[0]).normalize().dot(out) > 1.0 - 1e-12
+}
+
+/// Area of the section a round of size `r` removes from (convex) or adds to (concave) the corner of two planes whose
+/// outward normals make the angle `phi`, for the profiles whose section has a closed form (`None` for the others).
+fn section_area(profile: FilletProfile, r: f64, phi: f64) -> Option<f64> {
+    // the wedge the section closes has the angle beta = pi - phi at the edge
+    let beta = std::f64::consts::PI - phi;
+    let circ = |rr: f64| rr * rr * (1.0 / (0.5 * beta).tan() - 0.5 * phi);
+    match profile {
+        FilletProfile::Circular => Some(circ(r)),
+        FilletProfile::Chord => Some(circ(r / (2.0 * (0.5 * phi).sin()))),
+        FilletProfile::Chamfer => Some(0.5 * r * r * beta.sin()),
+        _ => None,
+    }
+}
+
+/// Independent volume check of one variable round on a straight edge between two planes whose ends are planes square
+/// to the edge (no mitre, no offset): every section across the edge then removes (adds) exactly `section_area(r(t))`,
+/// so the volume changes by the integral of that area along the edge with the radius law (8-point Gauss-Legendre per
+/// span of the law: exact, the area is a polynomial of degree <= 6 in t). The built body's volume is measured on its
+/// faces (divergence theorem), not taken from the tool. A disagreement is refused (`blendFailed` with the numbers and a
+/// hint): beyond 1e-7 of the volume (and 1e-4 of the change) for the two-station linear law, whose construction is
+/// exact (a ruled cone); beyond 2e-3 of the change for the other laws, whose lofted rails follow the law to about
+/// 2e-5 of its change and round the kink of a piecewise-linear law.
+#[allow(clippy::too_many_arguments)]
+fn section_volume_check(cur: &Body, out: &Body, blend: &str, len: f64, phi: f64, convex: bool, profile: FilletProfile, law: &SizeLaw) -> Result<(), BlendError> {
+    let mut change = 0.0;
+    for w in law.stations.windows(2) {
+        let (t0, t1) = (w[0].0 * len, w[1].0 * len);
+        for (x, wt) in ck_topo::mass::GL {
+            let t = 0.5 * (t0 + t1) + 0.5 * (t1 - t0) * x;
+            let Some(a) = section_area(profile, law.at(t / len), phi) else { return Ok(()) };
+            change += 0.5 * (t1 - t0) * wt * a;
+        }
+    }
+    let v_in = ck_topo::mass::mass_props(cur).volume;
+    let v_out = ck_topo::mass::mass_props(out).volume;
+    let want = if convex { v_in - change } else { v_in + change };
+    let off = v_out - want;
+    let tol = if law.is_two_linear() { (1e-7 * v_in.abs()).min(1e-4 * change).max(1e-10 * v_in.abs()) } else { (2e-3 * change).max(1e-10 * v_in.abs()) };
+    if off.is_finite() && off.abs() <= tol {
+        return Ok(());
+    }
+    let (lo, hi) = law.range();
+    Err(BlendError {
+        detail: Some(format!(
+            "{blend}: the built round's volume {v_out:.6} mm3 is {off:.3e} mm3 ({:.2e} of the volume) off {want:.6} mm3, the volume its radius law gives (a section integral along the edge): sizes {lo} to {hi} (ratio {:.4}) were not built exactly",
+            off / v_in,
+            lo / hi
+        )),
+        params: vec![("hint".into(), "bring the end sizes closer together (the small one at least a tenth of the large one), or add an inner radius point between them".into())],
+        ..BlendError::code("blendFailed")
     })
 }
 
@@ -756,6 +860,24 @@ mod tests {
         }
         assert!(seen > 100, "{seen} samples");
         worst
+    }
+
+    /// The independent volume check: it accepts the exact cone and refuses a body whose volume is not the section
+    /// integral of the law (here: the uncut box), with the numbers and a hint.
+    #[test]
+    fn section_volume_check_refuses_a_wrong_body() {
+        let b = bx();
+        let law = SizeLaw::ends(1.0, 3.0, RadiusLaw::Linear);
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let out = variable_fillet(&b, &pick(4.0), spec(FilletProfile::Circular, [1.0, 3.0]), "F3", 1e-6).expect("var");
+        assert!(section_volume_check(&b, &out, "F3.B0", 40.0, half_pi, true, FilletProfile::Circular, &law).is_ok());
+        let e = section_volume_check(&b, &b, "F3.B0", 40.0, half_pi, true, FilletProfile::Circular, &law).unwrap_err();
+        assert_eq!(e.code, "blendFailed");
+        assert!(e.detail.as_deref().is_some_and(|d| d.contains("section integral")), "{:?}", e.detail);
+        assert!(e.params.iter().any(|(k, _)| k == "hint"));
+        // the closed forms: 90 degree round (1 - pi/4) r^2, chamfer r^2 / 2
+        assert!((section_area(FilletProfile::Circular, 2.0, half_pi).unwrap() - 4.0 * (1.0 - std::f64::consts::FRAC_PI_4)).abs() < 1e-12);
+        assert!((section_area(FilletProfile::Chamfer, 2.0, half_pi).unwrap() - 2.0).abs() < 1e-12);
     }
 
     #[test]

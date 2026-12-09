@@ -93,8 +93,26 @@ impl SplinePath {
         Some(SplinePath { pts, knots, h, m })
     }
 
+    /// A cubic Bezier curve through control points `p` as one cubic piece, parametrised by distance along the chord
+    /// (`s = |p3 - p0| t`; a cubic is fixed by its end points and end second derivatives, so the natural-spline
+    /// evaluators reproduce it exactly). None when the end points coincide.
+    pub fn from_cubic_bezier(p: [Vec3; 4]) -> Option<SplinePath> {
+        let h = p[0].dist(p[3]);
+        if h < 1e-9 {
+            return None;
+        }
+        let m0 = (p[0] - p[1] * 2.0 + p[2]) * (6.0 / (h * h));
+        let m1 = (p[1] - p[2] * 2.0 + p[3]) * (6.0 / (h * h));
+        Some(SplinePath { pts: vec![p[0], p[3]], knots: vec![0.0, h], h: vec![h], m: vec![m0, m1] })
+    }
+
     pub fn length(&self) -> f64 {
         *self.knots.last().unwrap()
+    }
+
+    /// The parameters where one cubic piece meets the next, with both ends (the third derivative may jump there).
+    pub fn breaks(&self) -> &[f64] {
+        &self.knots
     }
 
     /// Number of cubic pieces.

@@ -3,12 +3,25 @@
 // does: primitive cages, move points, extrude faces, insert an edge loop, crease / uncrease edges.
 // Every edit returns a new SubdData; the input is not changed. Point numbers may change after an edit that
 // removes points (extrude); the returned data is consistent (faces, creases and corners renumbered).
+//
+// Face ids: the kernel names a converted face `<id>.S<key>.<sub>` when the cage has `faceIds` (one stable id per cage
+// face; `<id>.S<n>` by position without them). The edits that add or remove faces (extrudeFaces, insertEdgeLoop,
+// splitFace, deleteFaces) carry the ids: a face that stays keeps its id, a new face gets a fresh one (`nextFaceId`, never
+// given out twice), a split keeps the id on one half and records the other in `splitFrom` (which refDiff reports as
+// `splitInto`). Given a cage without ids they start from the default ones (0..n-1, `withFaceIds`), so the first such edit
+// of an old document renames its SubD faces once (refDiff's repair relinks the references to untouched faces).
 
 export type V3 = [number, number, number];
 export interface SubdCage {
   points: V3[];
   /** faces of 3+ point numbers, counter-clockwise seen from outside */
   faces: number[][];
+  /** a stable id per face, all different (optional: absent, the faces are named by position) */
+  faceIds?: number[];
+  /** the next id to give out: above every id ever given (kept by the edits) */
+  nextFaceId?: number;
+  /** [child, parent]: face `child` was split off face `parent` (insertEdgeLoop, splitFace); read by refDiff */
+  splitFrom?: [number, number][];
 }
 /** [a, b] crease, [a, b, s] semi-sharp (s > 0) */
 export type SubdCrease = [number, number] | [number, number, number];
@@ -190,7 +203,42 @@ export function compact(d: SubdData): SubdData {
   const faces = d.cage.faces.map((q) => q.map((p) => map.get(p)!));
   const creases = (d.creases ?? []).filter((c) => map.has(c[0]) && map.has(c[1])).map((c) => [map.get(c[0])!, map.get(c[1])!, ...c.slice(2)] as SubdCrease);
   const corners = (d.corners ?? []).filter((c) => map.has(c)).map((c) => map.get(c)!);
-  return clean({ cage: { points, faces }, creases, corners });
+  return clean({ cage: { ...idFields(d.cage), points, faces }, creases, corners });
+}
+
+/** The id fields of a cage (faceIds, nextFaceId, splitFrom), those present only. */
+function idFields(c: SubdCage): Pick<SubdCage, 'faceIds' | 'nextFaceId' | 'splitFrom'> {
+  const o: Pick<SubdCage, 'faceIds' | 'nextFaceId' | 'splitFrom'> = {};
+  if (c.faceIds) o.faceIds = c.faceIds;
+  if (c.nextFaceId !== undefined) o.nextFaceId = c.nextFaceId;
+  if (c.splitFrom) o.splitFrom = c.splitFrom;
+  return o;
+}
+
+/** The face ids of a cage: its `faceIds`, or the default ones (0..n-1). */
+export function faceIdsOf(c: SubdCage): number[] {
+  return c.faceIds ? c.faceIds.slice() : c.faces.map((_, i) => i);
+}
+
+/** The cage with ids: unchanged when it has `faceIds`, else the default ids 0..n-1 (the faces keep their names' cage
+ *  faces; the names change scheme from `S<n>` to `S<id>.<sub>`) and `nextFaceId` n. */
+export function withFaceIds(d: SubdData): SubdData {
+  if (d.cage.faceIds) return d;
+  return { ...d, cage: { ...d.cage, faceIds: d.cage.faces.map((_, i) => i), nextFaceId: d.cage.faces.length } };
+}
+
+/** Gives out fresh ids: above `nextFaceId`, every id in use and every id named in `splitFrom`. */
+function idSource(c: SubdCage): { next: () => number; done: () => number } {
+  let n = Math.max(c.nextFaceId ?? 0, ...(c.faceIds ?? c.faces.map((_, i) => i)).map((x) => x + 1), ...(c.splitFrom ?? []).flat().map((x) => x + 1), 0);
+  return { next: () => n++, done: () => n };
+}
+
+/** An edit's cage: `faces` with `ids`, the next id and the splits so far plus `splits`. */
+function withIds(c: SubdCage, points: V3[], faces: number[][], ids: number[], next: number, splits: [number, number][] = []): SubdCage {
+  const out: SubdCage = { points, faces, faceIds: ids, nextFaceId: next };
+  const sf = [...(c.splitFrom ?? []), ...splits];
+  if (sf.length) out.splitFrom = sf;
+  return out;
 }
 
 function clean(d: SubdData): SubdData {
@@ -280,7 +328,9 @@ export function extrudeFaces(d: SubdData, faces: number[], distance: number): { 
     if (!done) out.push(cr);
   }
   const keep = [...sel].sort((x, y) => x - y);
-  const data = compact({ cage: { points, faces: [...faces2, ...sides] }, creases: out, corners: d.corners });
+  const src = idSource(c);
+  const ids = [...faceIdsOf(c), ...sides.map(() => src.next())];
+  const data = compact({ cage: withIds(c, points, [...faces2, ...sides], ids, src.done()), creases: out, corners: d.corners });
   return { data, faces: keep };
 }
 
@@ -288,6 +338,8 @@ export function extrudeFaces(d: SubdData, faces: number[], distance: number): { 
  * Insert an edge loop through the quads across `edge` (a ring of quads walked through opposite edges, both
  * ways, stopping at a non-quad or where the ring closes). `t` (0..1) places the new points along each crossed
  * edge, measured from the side of `edge[0]`'s ring. Returns the data unchanged when `edge` is not an edge.
+ * Face ids: a split quad keeps its id on one half (the one holding the corner where its first crossed edge, in the
+ * quad's corner order, starts) and the other half gets a fresh id, recorded in `splitFrom`.
  */
 export function insertEdgeLoop(d: SubdData, edge: [number, number], t = 0.5): SubdData {
   const c = d.cage;
@@ -336,8 +388,13 @@ export function insertEdgeLoop(d: SubdData, edge: [number, number], t = 0.5): Su
   };
   const crossedKeys = new Set(crossed.map(([x, y]) => ekey(x, y)));
   const faces: number[][] = [];
+  const oldIds = faceIdsOf(c);
+  const ids: number[] = [];
+  const splits: [number, number][] = [];
+  const src = idSource(c);
   c.faces.forEach((q, f) => {
     if (!cut.has(f)) {
+      ids.push(oldIds[f]);
       // a neighbour (non-cut face) sharing a crossed edge gets the new point inserted into that edge
       const out: number[] = [];
       q.forEach((a, k) => {
@@ -355,6 +412,9 @@ export function insertEdgeLoop(d: SubdData, edge: [number, number], t = 0.5): Su
     const m23 = midOf(r[2], r[3]);
     faces.push([r[0], m01, m23, r[3]]);
     faces.push([m01, r[1], r[2], m23]);
+    const fresh = src.next();
+    ids.push(oldIds[f], fresh);
+    splits.push([fresh, oldIds[f]]);
   });
   // creases on a crossed edge carry over to both halves
   const creases: SubdCrease[] = [];
@@ -363,7 +423,118 @@ export function insertEdgeLoop(d: SubdData, edge: [number, number], t = 0.5): Su
     if (m === undefined) creases.push(cr);
     else creases.push([cr[0], m, ...cr.slice(2)] as SubdCrease, [m, cr[1], ...cr.slice(2)] as SubdCrease);
   }
-  return clean({ cage: { points, faces }, creases, corners: d.corners });
+  return clean({ cage: withIds(c, points, faces, ids, src.done(), splits), creases, corners: d.corners });
+}
+
+/** An edit refused because of what refers to the cage: `code` and `detail` / `hint` as the kernel's `subdInvalid`. */
+export class SubdEditError extends Error {
+  readonly code = 'subdInvalid';
+  readonly detail: string;
+  readonly hint: string;
+  /** the referenced cage face ids */
+  readonly faces: number[];
+  /** the features that refer to them */
+  readonly features: string[];
+  constructor(detail: string, hint: string, faces: number[] = [], features: string[] = []) {
+    super(`${detail} (${hint})`);
+    this.detail = detail;
+    this.hint = hint;
+    this.faces = faces;
+    this.features = features;
+  }
+}
+
+/**
+ * Delete faces (by face number) from the cage; points no other face uses go, creases on edges that go are dropped. A
+ * closed cage becomes open (a sheet, `op: "surface"`, until the hole is closed again). The remaining faces keep their
+ * ids. `referenced` (from `subdFaceRefs`): the ids other features refer to, with the features; deleting one of them is
+ * refused with a SubdEditError (the references would be lost): re-pick or remove those references first.
+ */
+export function deleteFaces(d: SubdData, faces: number[], opts: { referenced?: Map<number, string[]> } = {}): SubdData {
+  const c = d.cage;
+  const del = new Set(faces.filter((f) => f >= 0 && f < c.faces.length));
+  if (!del.size) return d;
+  const ids = faceIdsOf(c);
+  const hit = [...del].map((f) => ids[f]).filter((id) => opts.referenced?.has(id));
+  if (hit.length) {
+    const by = [...new Set(hit.flatMap((id) => opts.referenced!.get(id)!))];
+    throw new SubdEditError(
+      `cage face${hit.length > 1 ? 's' : ''} ${hit.join(', ')} ${hit.length > 1 ? 'are' : 'is'} referenced by ${by.join(', ')}`,
+      `re-pick or remove the references in ${by.join(', ')} first, or keep the face${hit.length > 1 ? 's' : ''}`,
+      hit,
+      by,
+    );
+  }
+  const keep = c.faces.map((_, f) => f).filter((f) => !del.has(f));
+  const kept = keep.map((f) => c.faces[f]);
+  const edges = new Set<string>();
+  for (const q of kept) q.forEach((a, k) => edges.add(ekey(a, q[(k + 1) % q.length])));
+  const src = idSource(c);
+  const cage = withIds(c, c.points, kept, keep.map((f) => ids[f]), src.done());
+  return compact({ cage, creases: (d.creases ?? []).filter((cr) => edges.has(ekey(cr[0], cr[1]))), corners: d.corners });
+}
+
+/**
+ * Split face `face` along a new edge between its corners `a` and `b` (point numbers, not neighbours in the face). The
+ * part from `a` to `b` (in the face's order) keeps the face's id; the other gets a fresh id, recorded in `splitFrom`.
+ * Returns the data unchanged when `a` or `b` is not a corner of the face or they are neighbours.
+ */
+export function splitFace(d: SubdData, face: number, a: number, b: number): SubdData {
+  const c = d.cage;
+  const q = c.faces[face];
+  if (!q) return d;
+  const ia = q.indexOf(a);
+  const ib = q.indexOf(b);
+  const n = q.length;
+  if (ia < 0 || ib < 0 || ia === ib || (ia + 1) % n === ib || (ib + 1) % n === ia) return d;
+  const run = (from: number, to: number) => {
+    const out: number[] = [];
+    for (let k = from; ; k = (k + 1) % n) {
+      out.push(q[k]);
+      if (k === to) return out;
+    }
+  };
+  const ids = faceIdsOf(c);
+  const src = idSource(c);
+  const fresh = src.next();
+  const faces = c.faces.map((x) => x.slice());
+  faces[face] = run(ia, ib);
+  faces.push(run(ib, ia));
+  return clean({ cage: withIds(c, c.points, faces, [...ids, fresh], src.done(), [[fresh, ids[face]]]), creases: d.creases, corners: d.corners });
+}
+
+/** A SubD face name `<feature>.S<key>.<sub>` read back: `faceId` the cage face id in `key`, `mirrored` for `m<id>`
+ *  (the mirror image, `symmetry`), `inner` / `wall` for the faces a `thickness` adds. Null for any other name (also
+ *  `<feature>.S<n>`, a face of a cage without ids). */
+export function parseSubdFaceName(name: string): { feature: string; key: string; faceId: number; sub: number; mirrored: boolean; inner: boolean; wall: boolean } | null {
+  const m = /^([^.@]+)\.S((w?)(i?)(m?)(\d+)(?:e\d+)?)\.(\d+)(?:@.*)?$/.exec(name);
+  if (!m) return null;
+  if (m[3] && !/e\d+$/.test(m[2])) return null;
+  return { feature: m[1], key: m[2], faceId: Number(m[6]), sub: Number(m[7]), mirrored: m[5] === 'm', inner: m[4] === 'i', wall: m[3] === 'w' };
+}
+
+/**
+ * The cage face ids of the `subd` feature `subdId` that other features refer to (a face name `<subdId>.S<key>.<sub>`
+ * anywhere in their JSON, an edge pick's faces included), with the ids of those features. For `deleteFaces`.
+ */
+export function subdFaceRefs(features: readonly unknown[], subdId: string): Map<number, string[]> {
+  const out = new Map<number, string[]>();
+  const walk = (j: unknown, fid: string) => {
+    if (typeof j === 'string') {
+      const p = parseSubdFaceName(j);
+      if (p && p.feature === subdId) {
+        const l = out.get(p.faceId) ?? [];
+        if (!l.includes(fid)) l.push(fid);
+        out.set(p.faceId, l);
+      }
+    } else if (Array.isArray(j)) j.forEach((x) => walk(x, fid));
+    else if (j && typeof j === 'object') for (const v of Object.values(j)) walk(v, fid);
+  };
+  for (const f of features) {
+    const id = (f as { id?: unknown })?.id;
+    if (typeof id === 'string' && id !== subdId) walk(f, id);
+  }
+  return out;
 }
 
 /** Set (sharpness `s`, Infinity or undefined = crease) or clear (`s` = 0) creases on edges. */
@@ -444,6 +615,12 @@ export interface SectionCageOptions {
   flip?: boolean;
   /** outline corners on this plane are not tagged (after mirroring they are inner points of the boundary) */
   symmetry?: SymmetryPlane;
+  /**
+   * The data being rebuilt ("Rebuild from sections"): when it has face ids they carry over, grid face k keeping the id of
+   * the old face k when the grid has as many faces as before (the same sections count and points per section), every
+   * face getting a fresh id otherwise (the old ones are then removed, which refDiff reports).
+   */
+  previous?: SubdData;
 }
 
 /**
@@ -480,6 +657,14 @@ export function sectionCage(sections: V3[][], opts: SectionCageOptions = {}): Su
     }
   const tol = opts.symmetry?.tolerance ?? 1e-3;
   const corners = [id(0, 0), id(0, m - 1), id(n - 1, m - 1), id(n - 1, 0)].filter((c) => !opts.symmetry || Math.abs(planeDistance(opts.symmetry, points[c])) > tol);
+  const prev = opts.previous?.cage;
+  if (prev?.faceIds) {
+    const src = idSource(prev);
+    const same = prev.faces.length === faces.length;
+    const ids = same ? prev.faceIds.slice() : faces.map(() => src.next());
+    // a rebuild splits nothing: the splits of the old cage stay only for its faces that are still there
+    return clean({ cage: withIds(same ? prev : { ...prev, splitFrom: undefined }, points, faces, ids, src.done()), corners });
+  }
   return clean({ cage: { points, faces }, corners });
 }
 
@@ -491,6 +676,9 @@ export interface Mirrored {
   seam: number[];
   /** point i of the half -> its mirror image in `data` (itself on the seam) */
   map: number[];
+  /** the key of each face of `data` in the kernel's face names `<id>.S<key>.<sub>`: the half's ids (`faceIdsOf`), then
+   *  `m<id>` for their mirror images */
+  faceKeys: string[];
 }
 
 /**
@@ -559,7 +747,9 @@ export function mirrorCage(d: SubdData, plane: SymmetryPlane): Mirrored {
   }
   const corners = (d.corners ?? []).slice();
   for (const x of d.corners ?? []) if (!corners.includes(map[x])) corners.push(map[x]);
-  return { data: clean({ cage: { points, faces }, creases, corners }), halfFaces: c.faces.length, seam: seam.flatMap((s, i) => (s ? [i] : [])), map };
+  const ids = faceIdsOf(c);
+  const faceKeys = [...ids.map(String), ...ids.map((x) => `m${x}`)];
+  return { data: clean({ cage: { points, faces }, creases, corners }), halfFaces: c.faces.length, seam: seam.flatMap((s, i) => (s ? [i] : [])), map, faceKeys };
 }
 
 /**

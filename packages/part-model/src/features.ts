@@ -47,7 +47,7 @@ export interface SphereFeature {
   type: 'sphere';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   /** with `op: 'newBody'`: the name of the body (lump) it makes */
   body?: string;
   /** the centre, in the part's world (Y up) */
@@ -56,11 +56,27 @@ export interface SphereFeature {
   [key: string]: unknown;
 }
 
+/** An axis-aligned box: `size` [x, y, z] (or `width`, `depth`, `height`) about `center` (default the origin). */
+export interface BoxFeature {
+  type: 'box';
+  id: string;
+  name?: string;
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
+  body?: string;
+  /** the centre, in the part's world (Y up) */
+  center?: [Expr, Expr, Expr];
+  size?: [Expr, Expr, Expr];
+  width?: Expr;
+  depth?: Expr;
+  height?: Expr;
+  [key: string]: unknown;
+}
+
 export interface TorusFeature {
   type: 'torus';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   body?: string;
   /** the centre, in the part's world (Y up) */
   center?: [Expr, Expr, Expr];
@@ -71,11 +87,39 @@ export interface TorusFeature {
   [key: string]: unknown;
 }
 
+export interface SurfacePatchFeature {
+  type: 'surfacePatch';
+  id: string;
+  name?: string;
+  /** a solid when `closeTo` is given (as for box); a surface body otherwise */
+  op?: 'add' | 'cut' | 'newBody' | 'intersect';
+  body?: string;
+  /** degree along u and v (default 3, or the net size less one); `degreeU` / `degreeV` give them separately */
+  degree?: number;
+  degreeU?: number;
+  degreeV?: number;
+  /** clamped knot vectors (rows + degreeU + 1 values); default clamped uniform */
+  knotsU?: Expr[];
+  knotsV?: Expr[];
+  /** the control net: rows i (along u) of columns j (along v) of [x, y, z] */
+  points: [Expr, Expr, Expr][][];
+  /** same shape as points, each above 0: a rational patch */
+  weights?: Expr[][];
+  /** close the patch into a block: walls dropped from its boundary curves to this plane */
+  closeTo?: { origin: [Expr, Expr, Expr]; normal: [Expr, Expr, Expr] };
+  /** drop direction of the walls (default: toward the plane along its normal) */
+  direction?: [Expr, Expr, Expr];
+  /** use only this part of the patch's parameter domain: [from, to] */
+  uRange?: [Expr, Expr];
+  vRange?: [Expr, Expr];
+  [key: string]: unknown;
+}
+
 export interface PipeFeature {
   type: 'pipe';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   body?: string;
   /** the path: a sketch or a curve of the part */
   path: { kind: 'sketch' | 'curve'; id: string };
@@ -89,7 +133,7 @@ export interface CoilFeature {
   type: 'coil';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   body?: string;
   center?: [Expr, Expr, Expr];
   axis?: string | [Expr, Expr, Expr];
@@ -117,7 +161,7 @@ export interface RevolveFeature {
   type: 'revolve';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   /** with `op: 'newBody'` (or on any creating feature): the name of the body (lump) it makes */
   body?: string;
   sketch: string | null;
@@ -134,7 +178,7 @@ export interface SweepFeature {
   type: 'sweep';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   body?: string;
   sketch: string | null;
   path?: GeomRef | null;
@@ -147,7 +191,7 @@ export interface LoftFeature {
   type: 'loft';
   id: string;
   name?: string;
-  op: 'add' | 'cut' | 'newBody';
+  op: 'add' | 'cut' | 'newBody' | 'intersect';
   body?: string;
   sketches: string[];
   surface?: boolean;
@@ -165,6 +209,16 @@ export interface LoftFeature {
    * outward, above 90 it leans inward) and `weight` (> 0, default 1, the tension). `tangent` / `curvature` are carried but refused by the kernel.
    */
   conditions?: Array<LoftCondition | null>;
+  /**
+   * Two convex parallel sections joined by developable (ruled, flat-unrolling) walls. Refused with the reason for non-convex sections,
+   * holes, guides or more than two sections.
+   */
+  developable?: boolean;
+  /**
+   * Degrees of turn from the first section to the last, for two polygon sections on a common axis: the walls follow spiral rails.
+   * Refused for non-polygon sections, non-parallel planes and sections not centred one above the other.
+   */
+  twist?: number;
   [key: string]: unknown;
 }
 
@@ -384,6 +438,8 @@ export interface LinearPatternFeature {
   extent2?: Expr;
   to2?: GeomRef | number[] | null;
   toOffset2?: Expr;
+  /** Copy numbers not to make (from 1, as in the face names `@<id>.k`; the seed is 0 and always stays). Left-out copies do not renumber the others. */
+  skip?: number[];
   [key: string]: unknown;
 }
 
@@ -397,6 +453,8 @@ export interface CircularPatternFeature {
   angle?: Expr;
   equal?: boolean;
   reverse?: boolean;
+  /** Copy numbers not to make (from 1, as in the face names `@<id>.k`; the seed is 0 and always stays). Left-out copies do not renumber the others. */
+  skip?: number[];
   [key: string]: unknown;
 }
 
@@ -423,6 +481,8 @@ export interface CurvePatternFeature {
   orientation?: 'fixed' | 'tangent' | 'normal';
   /** `orientation: 'normal'`: the face the path lies on. */
   face?: string;
+  /** Copy numbers not to make (from 1, as in the face names `@<id>.k`; the seed is 0 and always stays). Left-out copies do not renumber the others. */
+  skip?: number[];
   [key: string]: unknown;
 }
 
@@ -724,6 +784,34 @@ export interface FreeformFeature {
   [key: string]: unknown;
 }
 
+/**
+ * Match surface: move the control rows of a sheet face next to its edge `target` so it meets the face `reference`
+ * along `reference`'s edge at G0..G3 (the reference never moves). The regen reply's markers carry the measured
+ * continuity: `[id, {matchSurface: {continuity, reached, measured: {gap, angle, curvature, rate}, tol, side, reversed,
+ * rows, scope, tangentMode}, faces: [{face, degree, spans, size, net}]}]`. Refusals: matchNeedsMoreFreedom {requested,
+ * reached, degreeU, degreeV, spansU, spansV, needed: {degree, spans}, measured, tol, hint}, matchNotReached,
+ * matchTargetNotSpline, matchTargetShared, matchTrimmedTarget, matchDegenerateEdge, matchReferenceCorner {at, angle},
+ * matchFailed, invalidValue. See docs/match-surface.md.
+ */
+export interface MatchSurfaceFeature {
+  type: 'matchSurface';
+  id: string;
+  name?: string;
+  target: EdgeRef;
+  reference: EdgeRef;
+  /** Default G2. */
+  continuity?: 'G0' | 'G1' | 'G2' | 'G3';
+  /** Rows from the edge that may move; default the minimum the level needs (level + 1). */
+  scope?: Expr;
+  /** Default keepParam. */
+  tangentMode?: 'keepParam' | 'project';
+  /** Only 0 (the reference never moves). */
+  weight?: Expr;
+  /** Continuity tolerances; defaults as the continuity request (0.01 mm, 0.1 deg, 0.05, 0.1). */
+  tol?: { gap?: number; angle?: number; curvature?: number; rate?: number };
+  [key: string]: unknown;
+}
+
 export interface EditCurveFeature {
   type: 'editCurve';
   id: string;
@@ -1004,6 +1092,37 @@ export interface MoveBodyFeature {
   [key: string]: unknown;
 }
 
+/**
+ * The solid the listed bodies (default: the whole solid) fill while they move: `translate` slides them, `rotate` turns them by
+ * `angle` degrees (up to 1440) about the axis through `origin`, rising `rise` along it over the whole turn (a screw). Each
+ * lump is replaced by its swept solid and keeps its name. Flat-faced bodies, balls, drums (see the book); new faces `<id>.S.<src>_<tag>`.
+ * Errors: sweepBodyUnsupported, sweepBodyFailed.
+ */
+export interface SweepBodyFeature {
+  type: 'sweepBody';
+  id: string;
+  name?: string;
+  bodies?: BodyRef[];
+  translate?: [Expr, Expr, Expr];
+  rotate?: { axis: [Expr, Expr, Expr] | 'x' | 'y' | 'z'; origin?: [Expr, Expr, Expr]; angle: Expr; rise?: Expr };
+  [key: string]: unknown;
+}
+
+/**
+ * Offset the whole solid by `distance` (positive grows it, negative shrinks it; zero is refused): with `corners: 'round'`
+ * (default) the convex edges (grow) or concave edges (shrink) are rounded as a ball rolled over the solid rounds them, with
+ * `'sharp'` every face just moves by `distance`. The result is checked against the exact offset volume.
+ * Errors: offsetBodyRoundFailed, offsetBodyInexact (and moveFaceUnsupported / moveFaceFailed from the sharp offset).
+ */
+export interface OffsetBodyFeature {
+  type: 'offsetBody';
+  id: string;
+  name?: string;
+  distance: Expr;
+  corners?: 'round' | 'sharp';
+  [key: string]: unknown;
+}
+
 export interface ScaleFeature {
   type: 'scale';
   id: string;
@@ -1086,20 +1205,28 @@ export interface CellGridFeature {
 /**
  * A Catmull-Clark SubD solid. The cage is the editable source of truth; the kernel converts it to B-spline faces
  * (exact limit surface on regular quads, approximated and measured next to extraordinary points and creases) and
- * reports the measured deviation in the regen result (`subd`). Faces are `<id>.S<n>`.
+ * reports the measured deviation in the regen result (`subd`). Faces are `<id>.S<key>.<sub>` when the cage has
+ * `faceIds` (`key` the cage face's id, `m<id>` its mirror image with `symmetry`; `sub` numbers the faces made from that
+ * cage face), else `<id>.S<n>` by position (renumbered by any edit that adds or removes cage faces).
  */
 export interface SubdFeature {
   type: 'subd';
   id: string;
   name?: string;
   /** `surface`: a sheet (in `surfaces`), from an open cage (a panel) or a closed one; the others need a closed cage */
-  op?: 'add' | 'cut' | 'newBody' | 'surface';
+  op?: 'add' | 'cut' | 'newBody' | 'intersect' | 'surface';
   body?: string;
   cage: {
     /** control points */
     points: [number, number, number][];
     /** faces of 3+ point numbers, counter-clockwise seen from outside */
     faces: number[][];
+    /** a stable id per face, all different; optional (absent: faces named by position). Carried by the cage helpers. */
+    faceIds?: number[];
+    /** the next face id to give out (above every id given so far) */
+    nextFaceId?: number;
+    /** [child, parent] pairs: faces split off another face (read by refDiff, not by the conversion) */
+    splitFrom?: [number, number][];
   };
   /** [a, b] is a crease; [a, b, sharpness] a semi-sharp edge (above 0) */
   creases?: ([number, number] | [number, number, number])[];
@@ -1248,8 +1375,9 @@ export interface FrameProfile {
 
 /**
  * A structural frame (weldment): every line of the skeleton sketch (or each world line of `lines`) becomes a member, the section
- * swept along it and trimmed where members meet (mitre or butt; an end on the middle of another member is butted against it).
- * Each member is its own body `<id> M<k>`. The regen reply lists the cut list under `frames` (stock length, cut angles, ends).
+ * swept along it and trimmed where members meet (mitre, butt or cope; an end on the middle of another member is cut against it,
+ * coped when that member is round). Each member is its own body `<id> M<k>`. The regen reply lists the cut list under `frames`
+ * (stock length, cut angles, ends, and `copes` for coped ends: book/src/format/features-solids.md#frame).
  */
 export interface FrameFeature {
   type: 'frame';
@@ -1262,9 +1390,10 @@ export interface FrameFeature {
   profile: FrameProfile;
   /** turn of the section about each member, deg */
   rotate?: Expr;
-  corner?: 'mitre' | 'butt';
+  corner?: 'mitre' | 'butt' | 'cope';
   members?: Array<{ segment: string; profile?: FrameProfile; rotate?: Expr }>;
-  joints?: Array<{ segments: [string, string]; corner: 'mitre' | 'butt'; through?: string }>;
+  /** per corner (two segments) or per node of three or more ends (two or more of its segments); `through` runs on */
+  joints?: Array<{ segments: [string, string] | string[]; corner?: 'mitre' | 'butt' | 'cope'; through?: string }>;
   [key: string]: unknown;
 }
 
@@ -1298,6 +1427,18 @@ export interface SheetRulesFeature {
   gap?: Expr;
   /** make this rule the active one (default true) */
   active?: boolean;
+  /** fabrication process: `metal` (default) or `printedHinge` (a plate printed flat, folded along `hingeLine`s); see docs/sheet-metal.md 'Printed hinges' */
+  kind?: 'metal' | 'printedHinge' | string;
+  /** printedHinge: print layer height (default 0.2) */
+  layerHeight?: Expr;
+  /** printedHinge: web left under the groove (default 2 x layerHeight) */
+  hingeThickness?: Expr;
+  /** printedHinge: `vShape` (default) or `round` */
+  hingeShape?: 'vShape' | 'round' | string;
+  /** printedHinge: inside radius the web bends round (default 0 for vShape, thickness - hingeThickness for round) */
+  hingeRadius?: Expr;
+  /** printedHinge: thinnest reliable web (default layerHeight; a foldCheck warning below it) */
+  minHinge?: Expr;
   [key: string]: unknown;
 }
 
@@ -1403,6 +1544,31 @@ export interface FoldFeature {
   [key: string]: unknown;
 }
 
+/** A printed hinge across a `printedHinge` plate (docs/sheet-metal.md 'Printed hinges'). `line`: two points in the base sketch ([x,y]) or world ([x,y,z]), or a sketch line; or world `points`. */
+export interface HingeLineFeature {
+  type: 'hingeLine';
+  id: string;
+  name?: string;
+  line?: number[][] | { sketch: string; curve: string };
+  points?: number[][];
+  /** degrees the far side turns through, 0 < |angle| <= 180; negative is a mountain fold */
+  angle?: Expr;
+  direction?: 'valley' | 'mountain';
+  position?: 'start' | 'centerline' | 'end' | string;
+  /** the side that stays: a point or a wall role such as `P0.side.e1` */
+  fixed?: number[] | string;
+  [key: string]: unknown;
+}
+
+/** Check the whole fold of a printed plate from flat to the target angles; the result is the `sheetMetal` entry `{id, type:'foldCheck', foldCheck:{ok, strict, steps, issues}}`. `strict` makes warnings errors. */
+export interface FoldCheckFeature {
+  type: 'foldCheck';
+  id: string;
+  name?: string;
+  strict?: boolean;
+  [key: string]: unknown;
+}
+
 /** Make the body the flat sheet. */
 export interface UnfoldFeature {
   type: 'unfold';
@@ -1467,10 +1633,10 @@ export type KnownFeature =
   | DeleteFaceFeature | ThickenFeature | CutWithSurfaceFeature | PipeCutFeature
   | FreeformFeature | EditCurveFeature | ProjectCurveFeature | OffsetCurveFeature | CompositeCurveFeature | SweepSurfaceFeature | BlendSurfaceFeature | ExtendFeature
   | DomeFeature | SplitLineFeature | MoveFaceFeature | PressPullFeature | MoveBodyFeature
-  | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | SubdFeature | CellGridFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
-  | TorusFeature | PipeFeature | CoilFeature | BoundingSolidFeature
+  | SweepBodyFeature | OffsetBodyFeature | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | SubdFeature | CellGridFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
+  | BoxFeature | TorusFeature | SurfacePatchFeature | MatchSurfaceFeature | PipeFeature | CoilFeature | BoundingSolidFeature
   | SheetRulesFeature | BaseFlangeFeature | ContourFlangeFeature | EdgeFlangeFeature | HemFeature | FoldFeature
-  | UnfoldFeature | RefoldFeature | SheetConvertFeature | SheetCutFeature | SheetCornerFeature;
+  | UnfoldFeature | RefoldFeature | SheetConvertFeature | SheetCutFeature | SheetCornerFeature | HingeLineFeature | FoldCheckFeature;
 
 /** All wire type strings the kernel dispatches on. */
 export const FEATURE_TYPES = [
@@ -1481,9 +1647,9 @@ export const FEATURE_TYPES = [
   'surfaceOffset', 'knit', 'fill', 'insertPart', 'mate', 'plane',
   'deleteBody', 'deleteFace', 'thicken', 'cutWithSurface', 'pipeCut',
   'freeform', 'editCurve', 'projectCurve', 'offsetCurve', 'compositeCurve', 'sweepSurface', 'blendSurface', 'extend', 'dome', 'splitLine',
-  'moveFace', 'pressPull', 'moveBody', 'scale', 'axis', 'connector', 'thread', 'combine', 'split', 'lipJoint', 'sphere', 'knurlBand', 'cellGrid', 'wrap', 'importStep', 'repairPart', 'frame',
-  'torus', 'pipe', 'coil', 'boundingSolid', 'subd',
-  'sheetRules', 'baseFlange', 'edgeFlange', 'hem', 'fold', 'contourFlange', 'unfold', 'refold', 'sheetConvert', 'sheetCut', 'sheetCorner',
+  'moveFace', 'pressPull', 'moveBody', 'sweepBody', 'offsetBody', 'scale', 'axis', 'connector', 'thread', 'combine', 'split', 'lipJoint', 'sphere', 'knurlBand', 'cellGrid', 'wrap', 'importStep', 'repairPart', 'frame',
+  'box', 'torus', 'pipe', 'coil', 'boundingSolid', 'subd', 'surfacePatch', 'matchSurface',
+  'sheetRules', 'baseFlange', 'edgeFlange', 'hem', 'fold', 'contourFlange', 'unfold', 'refold', 'sheetConvert', 'sheetCut', 'sheetCorner', 'hingeLine', 'foldCheck',
 ] as const;
 
 export type FeatureTypeName = (typeof FEATURE_TYPES)[number];

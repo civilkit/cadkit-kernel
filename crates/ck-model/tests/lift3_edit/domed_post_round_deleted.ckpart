@@ -1,0 +1,13 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/domed-post-round-deleted",
+  "description": "A post: the cylinder of radius 4 to z = 6 and the cap of the ball of radius 5 about (0, 0, 3) above z = 6, one half-section revolved; the rim rounded to radius 1, then every face of the round deleted. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "plane", "id": "F1", "mode": "frame", "origin": [0, 0, 0], "xDir": [1, 0, 0], "yDir": [0, 0, 1]},
+    {"type": "sketch", "id": "F2", "plane": {"kind": "feature", "id": "F1"}, "points": [{"id": "o", "x": 0, "y": 0}, {"id": "b", "x": 4, "y": 0}, {"id": "r", "x": 4, "y": 6}, {"id": "c", "x": 0, "y": 3}, {"id": "t", "x": 0, "y": 8}, {"id": "a0", "x": 0, "y": 0}, {"id": "a1", "x": 0, "y": 1}], "entities": [{"type": "line", "id": "e1", "p1": "o", "p2": "b"}, {"type": "line", "id": "e2", "p1": "b", "p2": "r"}, {"type": "arc", "id": "e3", "c": "c", "p1": "r", "p2": "t"}, {"type": "line", "id": "e4", "p1": "t", "p2": "o"}, {"type": "line", "id": "ax", "p1": "a0", "p2": "a1", "construction": true}], "constraints": []},
+    {"type": "revolve", "id": "F3", "op": "add", "sketch": "F2", "axis": "ax", "angle": 360},
+    {"type": "fillet", "id": "F4", "radius": 1, "edges": [{"faces": ["F3.S.e2", "F3.S.e3"], "at": [4, 0, 6]}]},
+    {"type": "deleteFace", "id": "F5", "faces": ["F4.B0"], "mode": "heal"}
+  ]
+}

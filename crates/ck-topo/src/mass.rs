@@ -64,6 +64,56 @@ pub fn with_coarse<R>(f: impl FnOnce() -> R) -> R {
 enum Piece<'a> {
     Exact(&'a Curve2, f64, f64),
     Poly(Vec<Vec2>),
+    /// A fitted B-spline pcurve (the guide, which picks the period of every sample) of an exact 3D edge (line,
+    /// circle, ellipse) on an analytic surface: the boundary is integrated at the closed-form parameters of the 3D
+    /// curve's points (see [`mapped_uv`]), not on the fit. A boolean fits the pcurve of a circle that is not a
+    /// latitude of its sphere, and the fit's error is a fixed width along the rim, so a share of a small face's area that
+    /// grows as the face shrinks: a sphere cap of height 1e-4 of the radius was 1.8e-6 short of its volume (1e-2: 2.3e-7).
+    Mapped(&'a Curve2, &'a Curve, f64, f64),
+}
+
+/// `(u, v)` of the point of `cv` at `t` on the analytic surface `surf` (closed-form inversion, the period nearest
+/// the guide pcurve's value) and dv/dt (the tangent of `cv` resolved on the surface's first derivatives).
+fn mapped_uv(surf: &Surface, cv: &Curve, guide: &Curve2, t: f64) -> (Vec2, f64) {
+    let [p, dp] = cv.derivs1_arr(t);
+    let (mut u, mut v) = surf.closest_param(p);
+    let g = guide.eval(t);
+    let (pu, pv) = surf.periods();
+    if let Some(per) = pu {
+        u = ck_geom::pcurve::unwrap_near(u, g.x, per);
+    }
+    if let Some(per) = pv {
+        v = ck_geom::pcurve::unwrap_near(v, g.y, per);
+    }
+    let d = surf.derivs2(u, v);
+    let (a, bb, c) = (d.du.dot(d.du), d.du.dot(d.dv), d.dv.dot(d.dv));
+    let (r1, r2) = (d.du.dot(dp), d.dv.dot(dp));
+    let det = a * c - bb * bb;
+    (Vec2::new(u, v), if det > 0.0 { (a * r2 - bb * r1) / det } else { 0.0 })
+}
+
+/// Whether a coedge with the stored B-spline pcurve `pc` is integrated through [`mapped_uv`]: an exact 3D edge (line,
+/// circle, ellipse) on a plane, cylinder, cone, sphere or torus, away from the surface's singular points (a pole, an
+/// apex), its closed-form parameters agreeing with the fit (same branch) at samples along it.
+fn mapped_ok(surf: &Surface, cv: &Curve, pc: &Curve2, ta: f64, tb: f64) -> bool {
+    if !matches!(pc, Curve2::BSpline(_))
+        || !matches!(surf, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })
+        || !matches!(cv, Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. })
+        || !(ta.is_finite() && tb.is_finite() && ta != tb)
+    {
+        return false;
+    }
+    (0..=16).all(|k| {
+        let t = ta + (tb - ta) * k as f64 / 16.0;
+        let p = cv.eval(t);
+        let (uv, _) = mapped_uv(surf, cv, pc, t);
+        let g = pc.eval(t);
+        let d = surf.derivs2(uv.x, uv.y);
+        let (a, bb, c) = (d.du.dot(d.du), d.du.dot(d.dv), d.dv.dot(d.dv));
+        let det = a * c - bb * bb;
+        let scale = 1.0 + p.len();
+        d.p.dist(p) <= 1e-7 * scale && uv.dist(g) <= 1e-5 * (1.0 + g.x.abs() + g.y.abs()) && det > 1e-12 * a.max(c) * a.max(c) && det > 0.0
+    })
 }
 
 /// Pcurves for the coedges of `f` that carry none, where the 3D edge has an exact planar image: a line,
@@ -81,18 +131,14 @@ fn derived_pcurves(b: &Body, f: FaceId) -> Vec<Option<Curve2>> {
         for &c in &b.lp(l).coedges {
             let co = b.coedge(c);
             let (ta, tb) = b.coedge_params(c);
-            if let Some(pc) = &co.pcurve {
-                out.push(None);
-                prev = Some(pc.eval(tb));
-                continue;
-            }
             let ed = b.edge(co.edge);
             let planar = matches!(surf, Surface::Plane { .. });
-            let mut pc = ck_geom::pcurve::exact_pcurve(surf, &ed.curve, 1e-7);
-            if pc.is_none() {
-                if let (Surface::Plane { frame }, ck_geom::curve::Curve::BSpline(bs)) = (surf, &ed.curve) {
+            // a B-spline edge in a plane: its projection is exact, also where the coedge carries a pcurve (a boolean refits
+            // the pcurve of a cut cap's spline edge with other knots: 1e-7 of the cap's area off)
+            let projected = match (surf, &ed.curve) {
+                (Surface::Plane { frame }, ck_geom::curve::Curve::BSpline(bs)) => {
                     let scale = 1.0 + bs.ctrl.iter().map(|p| p.len()).fold(0.0, f64::max);
-                    if bs.ctrl.iter().all(|p| (*p - frame.o).dot(frame.z).abs() <= 1e-7 * scale) {
+                    bs.ctrl.iter().all(|p| (*p - frame.o).dot(frame.z).abs() <= 1e-7 * scale).then(|| {
                         let ctrl = bs
                             .ctrl
                             .iter()
@@ -101,10 +147,44 @@ fn derived_pcurves(b: &Body, f: FaceId) -> Vec<Option<Curve2>> {
                                 Vec2::new(q.x, q.y)
                             })
                             .collect();
-                        pc = Some(Curve2::BSpline(ck_geom::nurbs::bspline::BSplineCurve { degree: bs.degree, knots: bs.knots.clone(), ctrl, weights: bs.weights.clone() }));
+                        Curve2::BSpline(ck_geom::nurbs::bspline::BSplineCurve { degree: bs.degree, knots: bs.knots.clone(), ctrl, weights: bs.weights.clone() })
+                    })
+                }
+                _ => None,
+            };
+            // a straight edge along an extrusion whose coedge carries a fitted B-spline pcurve (a boolean leaves one with 30-odd
+            // knots on the side edges of a spline wall): the exact pcurve is the line u = u0, v linear in the edge parameter. (The
+            // fit costs about 60 times the inner integrals of the line, each cut at every knot of a spline profile.)
+            let ruling = match (surf, &ed.curve, &co.pcurve) {
+                (Surface::Extrusion { profile, dir }, Curve::Line { o, d }, Some(pc @ Curve2::BSpline(_))) => {
+                    let u0 = pc.eval(ta).x;
+                    let same_u = [tb, 0.5 * (ta + tb)].iter().all(|&t| (pc.eval(t).x - u0).abs() <= 1e-9 * (1.0 + u0.abs()));
+                    let dl = dir.len2();
+                    let along = d.cross(*dir).len() <= 1e-9 * d.len() * dir.len();
+                    let c0 = profile.eval(u0);
+                    let v0 = (*o - c0).dot(*dir) / dl;
+                    (same_u && along && dl > 0.0 && (c0 + *dir * v0).dist(*o) <= 1e-7 * (1.0 + o.len())).then(|| Curve2::Line { o: Vec2::new(u0, v0), d: Vec2::new(0.0, d.dot(*dir) / dl) })
+                }
+                _ => None,
+            };
+            if let Some(pc) = &co.pcurve {
+                if !matches!(pc, Curve2::BSpline(_)) || (projected.is_none() && ruling.is_none()) {
+                    // a stored pcurve on a periodic surface that starts a whole period away from where the previous coedge of the
+                    // loop ended (the shared side edge of a cylinder split in two halves, written with the other half's u = 0
+                    // instead of u = 2 pi): the boundary integral needs the loop continuous in the parameter plane, else the
+                    // face counts with the wrong sign. Put a copy a period over (seam twins and sphere loops have their own rules).
+                    if let Some(sh) = prev.and_then(|pv| period_shift(surf, periods, pv, pc.eval(ta))).filter(|_| !seam_twin(b, f, c)) {
+                        let moved = shift_curve2(pc, sh);
+                        prev = Some(moved.eval(tb));
+                        out.push(Some(moved));
+                        continue;
                     }
+                    out.push(None);
+                    prev = Some(pc.eval(tb));
+                    continue;
                 }
             }
+            let mut pc = if co.pcurve.is_some() { projected.or(ruling) } else { ck_geom::pcurve::exact_pcurve(surf, &ed.curve, 1e-7).or(projected) };
             // a periodic surface: the exact line must start where the previous coedge ended (modulo a period)
             if !planar {
                 if let Some(Curve2::Line { o, d }) = &mut pc {
@@ -128,6 +208,42 @@ fn derived_pcurves(b: &Body, f: FaceId) -> Vec<Option<Curve2>> {
         }
     }
     out
+}
+
+/// The whole-period offset that brings `start` onto `prev` (a coedge's pcurve start onto the end of the one before it), when
+/// they differ by a nonzero whole number of periods and nothing else; None when they already meet, or differ otherwise (a pole
+/// or apex jump). Not on spheres, whose pole folds are handled in [`face_pieces`].
+fn period_shift(surf: &Surface, periods: (Option<f64>, Option<f64>), prev: Vec2, start: Vec2) -> Option<Vec2> {
+    if matches!(surf, Surface::Sphere { .. }) {
+        return None;
+    }
+    let whole = |d: f64, per: Option<f64>| -> Option<f64> {
+        match per {
+            Some(p) if p > 0.0 => {
+                let k = (d / p).round();
+                ((d - k * p).abs() <= 1e-9 * (1.0 + p)).then_some(k * p)
+            }
+            _ => (d.abs() <= 1e-9 * (1.0 + prev.x.abs() + prev.y.abs())).then_some(0.0),
+        }
+    };
+    let (du, dv) = (whole(prev.x - start.x, periods.0)?, whole(prev.y - start.y, periods.1)?);
+    (du != 0.0 || dv != 0.0).then_some(Vec2::new(du, dv))
+}
+
+/// Whether the edge of coedge `c` is used twice by face `f` (a seam: its two pcurves lie a period apart on purpose).
+fn seam_twin(b: &Body, f: FaceId, c: crate::body::CoedgeId) -> bool {
+    let e = b.coedge(c).edge;
+    b.face(f).loops.iter().flat_map(|&l| b.lp(l).coedges.iter()).filter(|&&d| b.coedge(d).edge == e).count() > 1
+}
+
+/// `pc` moved by `s` in the parameter plane.
+fn shift_curve2(pc: &Curve2, s: Vec2) -> Curve2 {
+    match pc {
+        Curve2::Line { o, d } => Curve2::Line { o: *o + s, d: *d },
+        Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: *c + s, x: *x, r: *r, ccw: *ccw },
+        Curve2::Ellipse { c, x, a, b, ccw } => Curve2::Ellipse { c: *c + s, x: *x, a: *a, b: *b, ccw: *ccw },
+        Curve2::BSpline(bs) => Curve2::BSpline(ck_geom::nurbs::bspline::BSplineCurve { degree: bs.degree, knots: bs.knots.clone(), ctrl: bs.ctrl.iter().map(|p| *p + s).collect(), weights: bs.weights.clone() }),
+    }
 }
 
 /// Segments for the polyline image of a coedge without a pcurve: 48, doubled until the 3D curve's chord
@@ -222,7 +338,7 @@ fn face_pieces<'a>(b: &'a Body, f: FaceId, derived: &'a [Option<Curve2>], fine: 
         let ring_start = out.len();
         for (ci, &c) in ring.iter().enumerate() {
             let (ta, tb) = b.coedge_params(c);
-            let pcurve = b.coedge(c).pcurve.as_ref().or(derived[k_co].as_ref());
+            let pcurve = derived[k_co].as_ref().or(b.coedge(c).pcurve.as_ref());
             k_co += 1;
             // where the next coedge of the ring starts (a fold of this one over a pole closes against it)
             let next_start = {
@@ -252,7 +368,13 @@ fn face_pieces<'a>(b: &'a Body, f: FaceId, derived: &'a [Option<Curve2>], fine: 
                         }
                     }
                     prev = Some(pc.eval(tb));
-                    out.push(Piece::Exact(pc, ta, tb));
+                    let cv = &b.edge(b.coedge(c).edge).curve;
+                    // (not in the cheap tier, the post-boolean sanity check at 1e-4 of the volume: the fit is good to that)
+                    if fine && derived[k_co - 1].is_none() && mapped_ok(&b.face(f).surface, cv, pc, ta, tb) {
+                        out.push(Piece::Mapped(pc, cv, ta, tb));
+                    } else {
+                        out.push(Piece::Exact(pc, ta, tb));
+                    }
                 }
                 None => {
                     let n = poly_segments(b, c, fine);
@@ -328,7 +450,7 @@ fn close_folded_ring(out: &mut [Piece<'_>], from: usize) {
     let ends = |p: &Piece| -> Option<(Vec2, Vec2)> {
         match p {
             Piece::Poly(v) if v.len() > 1 => Some((v[0], v[v.len() - 1])),
-            Piece::Exact(pc, ta, tb) => Some((pc.eval(*ta), pc.eval(*tb))),
+            Piece::Exact(pc, ta, tb) | Piece::Mapped(pc, _, ta, tb) => Some((pc.eval(*ta), pc.eval(*tb))),
             _ => None,
         }
     };
@@ -357,7 +479,7 @@ fn close_folded_ring(out: &mut [Piece<'_>], from: usize) {
         let piece = &mut out[from + i];
         let pts: Vec<Vec2> = match piece {
             Piece::Poly(v) => v.clone(),
-            Piece::Exact(pc, ta, tb) => (0..=64).map(|j| pc.eval(*ta + (*tb - *ta) * j as f64 / 64.0)).collect(),
+            Piece::Exact(pc, ta, tb) | Piece::Mapped(pc, _, ta, tb) => (0..=64).map(|j| pc.eval(*ta + (*tb - *ta) * j as f64 / 64.0)).collect(),
         };
         *piece = Piece::Poly(pts.into_iter().map(|q| Vec2::new(q.x + k * TAU, q.y)).collect());
     }
@@ -448,11 +570,33 @@ fn closed_u_width(s: &Surface) -> Option<f64> {
 /// integrals along v are cut there, as those of a B-spline face are cut at its knots.
 fn screw_profile_knots(surf: &Surface) -> Vec<f64> {
     let Surface::Screw { profile, vrange, .. } = surf else { return vec![] };
-    let Curve::BSpline(c) = &**profile else { return vec![] };
-    let (lo, hi) = (vrange.0.min(vrange.1), vrange.0.max(vrange.1));
+    curve_knots_in(profile, vrange.0.min(vrange.1), vrange.0.max(vrange.1))
+}
+
+/// Interior knots of a B-spline curve strictly inside `(lo, hi)`, once each (none for other curves).
+fn curve_knots_in(c: &Curve, lo: f64, hi: f64) -> Vec<f64> {
+    let Curve::BSpline(c) = c else { return vec![] };
     let mut k: Vec<f64> = c.knots.iter().copied().filter(|&x| x > lo + 1e-12 && x < hi - 1e-12).collect();
     k.dedup();
     k
+}
+
+/// Interior knots of the profile of an extrusion (its u parameter) or a revolution (its v parameter) whose profile is a
+/// B-spline: a fitted profile (a gear tooth gap through its root: tens of cubic spans, some very short) is only C1 or C2 at its
+/// knots, so the integrals along the profile are cut there as those of a B-spline face are cut at its knots.
+fn swept_profile_knots(surf: &Surface) -> (Vec<f64>, Vec<f64>) {
+    let knots = |p: &Curve| match p {
+        Curve::BSpline(c) => {
+            let (lo, hi) = c.domain();
+            curve_knots_in(p, lo, hi)
+        }
+        _ => vec![],
+    };
+    match surf {
+        Surface::Extrusion { profile, .. } => (knots(profile), vec![]),
+        Surface::Revolution { profile, .. } => (vec![], knots(profile)),
+        _ => (vec![], vec![]),
+    }
 }
 
 fn split_at_knots<'a>(surf: &Surface, pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> {
@@ -467,6 +611,7 @@ fn split_at_knots<'a>(surf: &Surface, pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> 
             (inner(&bs.knots_u, u0, u1), inner(&bs.knots_v, v0, v1))
         }
         Surface::Screw { .. } => (vec![], screw_profile_knots(surf)),
+        Surface::Extrusion { .. } | Surface::Revolution { .. } => swept_profile_knots(surf),
         _ => return pieces,
     };
     if ku.is_empty() && kv.is_empty() {
@@ -621,6 +766,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     // reference u* and u extent
     let first = match &pieces[0] {
         Piece::Exact(pc, ta, _) => pc.eval(*ta),
+        Piece::Mapped(pc, cv, ta, _) => mapped_uv(surf, cv, pc, *ta).0,
         Piece::Poly(p) => p[0],
     };
     let ustar = first.x;
@@ -628,7 +774,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     let (mut vmin, mut vmax) = (first.y, first.y);
     for p in &pieces {
         match p {
-            Piece::Exact(pc, ta, tb) => {
+            Piece::Exact(pc, ta, tb) | Piece::Mapped(pc, _, ta, tb) => {
                 for k in 0..=8 {
                     let q = pc.eval(ta + (tb - ta) * k as f64 / 8.0);
                     umin = umin.min(q.x);
@@ -652,7 +798,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
         let dense: usize = pieces
             .iter()
             .map(|p| match p {
-                Piece::Exact(pc @ Curve2::BSpline(_), ta, tb) => panels_for(pc, *ta, *tb, ang, true, false, false) * 8,
+                Piece::Exact(pc @ Curve2::BSpline(_), ta, tb) | Piece::Mapped(pc, _, ta, tb) => panels_for(pc, *ta, *tb, ang, true, false, false) * 8,
                 Piece::Poly(pts) => pts.len() * 8,
                 _ => 0,
             })
@@ -715,6 +861,9 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
             let step = std::f64::consts::PI / 8.0 * 0.9999;
             (1..).map(|i| umin + step * i as f64).take_while(|&x| x < umax - 1e-12).collect()
         }
+        // an extruded B-spline profile: u is the profile parameter (cut at its knots; equal panels across the short spans
+        // of a fitted gear flank lost 5e-4 of the volume)
+        Surface::Extrusion { .. } => swept_profile_knots(surf).0,
         _ => vec![],
     };
     // ∫ from u = a to u = c at fixed v, cut at the interior knots
@@ -876,7 +1025,8 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     // u from u* would cost O(spans) per boundary sample. The integrand is a
     // low-degree polynomial in v on a span, so keep the cumulative integral
     // at every u knot for a few v nodes and Lagrange-interpolate in v
-    let long_spline = analytic_tab || knots_u.len() >= if matches!(surf, Surface::Screw { .. }) { 6 } else { 32 };
+    // (an extrusion's knots only cut the inner integral: its tables are not built)
+    let long_spline = analytic_tab || (!matches!(surf, Surface::Extrusion { .. }) && knots_u.len() >= if matches!(surf, Surface::Screw { .. }) { 6 } else { 32 });
     // per v span: Chebyshev-Lobatto nodes (exact for the polynomial integrands, ~1e-12 for the smooth
     // area element |Su x Sv|) and the cumulative integral at every u knot for each node
     type VSpanTab<const K: usize> = (f64, f64, Vec<f64>, Vec<Vec<[f64; K]>>);
@@ -1138,24 +1288,78 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
             }
             Piece::Exact(pc, ta, tb) => {
                 let mut n = panels_for(pc, *ta, *tb, ang, curved, spline, poly_ord.is_some()) * res;
+                // a line along an extrusion (u constant) with an integrand polynomial in v (`vpoly`: the moments, whose
+                // degree in v is at most 3 there, the position being linear in v and the normal constant): one GL8 panel
+                // is exact. (The inner integrals of a spline profile are cut at its knots, so each sample costs more.)
+                if vpoly && matches!(surf, Surface::Extrusion { .. }) && matches!(pc, Curve2::Line { d, .. } if d.x == 0.0) {
+                    n = res;
+                }
                 // (the keyed caller is the post-boolean volume check, which needs ~1e-4 of the volume: a quarter
-                // of the usual two panels per control point of a fitted trim curve is good to ~5e-5 there)
+                // of the usual two panels per control point of a fitted trim curve is good to ~5e-5 there; every knot span
+                // still gets one, below)
                 if tab_key.is_some() && matches!(pc, Curve2::BSpline(_)) {
                     n = (n / 16).max(2).min(n);
                 }
-                let h = (tb - ta) / n as f64;
                 // a piece along v at constant u (a cap of a long sweep): the
                 // cumulated integrand is a polynomial in v of the degree above
                 let rule: &[(f64, f64)] = match (&v_rule, pc) {
                     (Some(r), Curve2::Line { d, .. }) if d.x == 0.0 && n == 1 => r,
                     _ => &GL,
                 };
+                // a B-spline pcurve (a fitted spline profile on a cap) is integrated span by span: its panels end at the
+                // knots, each span taking its share of the n panels (at least one). Equal panels across the knots of a fitted
+                // gear flank (spans differing twentyfold) lost 1e-7 of the cap's area. The keyed volume check (its sixteenth
+                // of the panels) cuts too: spread evenly over the clustered knots of the trim curves left by a plane cut
+                // through a helix coil wire, they read the wire face 3.5 percent and the cap 2 percent off, and a 6 mm3 end
+                // piece as -4.9 mm3 (ck_check's quick volume then called the lump inside out). One panel per span is exact
+                // where the integrand is polynomial along the span (a plane's), and agrees with the full rule to 1e-9 on the
+                // wire face.
+                let cuts: Vec<f64> = match pc {
+                    Curve2::BSpline(bs) => {
+                        let (lo, hi) = (ta.min(*tb), ta.max(*tb));
+                        let mut k: Vec<f64> = bs.knots.iter().copied().filter(|&x| x > lo + 1e-12 * (hi - lo) && x < hi - 1e-12 * (hi - lo)).collect();
+                        k.dedup();
+                        if tb < ta {
+                            k.reverse();
+                        }
+                        k
+                    }
+                    _ => vec![],
+                };
+                let mut a = *ta;
+                for c in cuts.iter().copied().chain(std::iter::once(*tb)) {
+                    let ns = if cuts.is_empty() { n } else { ((n as f64 * ((c - a) / (tb - ta)).abs()).ceil() as usize).max(1) };
+                    let h = (c - a) / ns as f64;
+                    for i in 0..ns {
+                        let m = a + h * (i as f64 + 0.5);
+                        for &(x, w) in rule.iter() {
+                            let t = m + 0.5 * h * x;
+                            let d = pc.derivs(t, 1);
+                            add(d[0], d[1].y, 0.5 * h * w);
+                        }
+                    }
+                    a = c;
+                }
+            }
+            Piece::Mapped(pc, cv, ta, tb) => {
+                // GL8 on as many equal panels along the 3D edge's parameter as the fitted pcurve gets (two per control
+                // point): the parameters of an exact edge away from a pole are analytic in t, smoother than the fit
+                let mut n = panels_for(pc, *ta, *tb, ang, curved, spline, poly_ord.is_some()) * res;
+                if tab_key.is_some() {
+                    n = (n / 16).max(2).min(n);
+                }
+                let h = (tb - ta) / n as f64;
                 for i in 0..n {
                     let m = ta + h * (i as f64 + 0.5);
-                    for &(x, w) in rule.iter() {
-                        let t = m + 0.5 * h * x;
-                        let d = pc.derivs(t, 1);
-                        add(d[0], d[1].y, 0.5 * h * w);
+                    for &(x, w) in GL.iter() {
+                        let (uv, dvdt) = mapped_uv(surf, cv, pc, m + 0.5 * h * x);
+                        if dvdt == 0.0 {
+                            continue;
+                        }
+                        let g = inner(uv.x, uv.y);
+                        for k in 0..K {
+                            acc_ad[k] += 0.5 * h * w * dvdt * g[k];
+                        }
                     }
                 }
             }

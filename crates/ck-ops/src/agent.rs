@@ -1388,11 +1388,13 @@ pub fn sig_diff(before: &Sig, after: &Sig) -> Option<String> {
         return Some(format!("kind {} -> {}", before.kind, after.kind));
     }
     let d = before.dir.dot(after.dir);
+    // a face with no normal or axis (a free-form spline face) has no direction to compare: dir is zero on both sides
+    let no_dir = before.dir == Vec3::ZERO && after.dir == Vec3::ZERO;
     if before.is_edge {
         if before.kind == "line" && d.abs() < 0.999 {
             return Some("direction changed".into());
         }
-    } else if (before.planar && d < 0.999) || (!before.planar && d.abs() < 0.99) {
+    } else if !no_dir && ((before.planar && d < 0.999) || (!before.planar && d.abs() < 0.99)) {
         return Some(format!("direction {} -> {}", dir_label(before.dir), dir_label(after.dir)));
     }
     if before.adj != after.adj {

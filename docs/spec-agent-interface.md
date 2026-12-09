@@ -938,6 +938,10 @@ Decision record: `docs/adr/0004-multiple-bodies-in-one-part.md` (step 1). Tests:
   `moveBody`). With no body yet it is a plain solid with the same faces and names as `add`. Face names are those of the same
   feature with `add`. Every other solid-producing feature (`rib`, `thread`, `hole`, `lip`, patterns, `surface*`, ...)
   refuses an `op` of `newBody` with `invalidValue {detail: "operation newBody is not supported by <type>", hint}`.
+- `op: "intersect"` (read alias `common`) on `extrude`, `revolve`, `loft`, `sweep` and the solid primitives keeps only the
+  volume the tool shares with the body, as a cut keeps what lies outside it; same `target` rule as a cut (no target: every
+  body it meets). A tool that shares no volume is refused with `intersectNoOverlap {detail, hint}` (body unchanged). Book:
+  features-solids.md, "Operations and the body". Tests: `crates/ck-model/tests/intersect_op.rs`.
 - `body` (optional string) names the lump(s) a feature creates: on a `newBody` extrude / revolve / loft / sweep; on
   `moveBody` with `copy: true` (names the copies, the original keeps its name; every copy of one `moveBody` gets the
   name); on `combine` (names the result lump, the first one of a `split`; default: the target's name stays, if it has

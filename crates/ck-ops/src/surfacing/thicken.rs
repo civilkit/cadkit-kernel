@@ -212,7 +212,12 @@ fn face_normal(sheet: &Body, f: FaceId) -> Vec3 {
 fn normal_at(sheet: &Body, f: FaceId, p: Vec3, fallback: Vec3) -> Vec3 {
     match cone_like(sheet, f) {
         Some((frame, semi)) => cone_normal_dir(&frame, semi, radial_of(&frame, p)).scale(cone_sign(sheet, f)),
-        None => fallback,
+        // a cylinder moves out by `d` (radius r + d): its normal at `p` is the radial direction there, not the one at the
+        // middle of its domain (a bend between a floor and a wall meets each of them square to its own radius)
+        None => match &sheet.face(f).surface {
+            Surface::Cylinder { frame, .. } => radial_of(frame, p),
+            _ => fallback,
+        },
     }
 }
 
@@ -362,6 +367,78 @@ fn miter_disp(nf: Vec3, ng: Vec3, d: f64) -> Option<Vec3> {
     (denom.abs() > 1e-9).then(|| nf.add(ng).scale(d / denom))
 }
 
+/// Where three or more flat faces of the sheet meet at a vertex (the corner of a tray's floor and two walls), each
+/// shared edge's miter line ends at its own two-plane point, and the lines miss one another there. The offset corner
+/// is the one point `d` off every one of those planes: move the ends of the miter lines at that vertex onto it, so
+/// that the layer's loops close.
+fn corner_miters(
+    sheet: &Body,
+    faces: &[FaceId],
+    normals: &[Vec3],
+    d: f64,
+    shared_miter: &mut std::collections::HashMap<EdgeId, (Vec3, Vec3)>,
+    images: &mut std::collections::HashMap<EdgeId, (Curve, f64, f64)>,
+) {
+    let mut at: std::collections::BTreeMap<usize, Vec<(EdgeId, bool)>> = Default::default();
+    for &e in shared_miter.keys() {
+        let se = sheet.edge(e);
+        at.entry(se.v0.idx()).or_default().push((e, false));
+        at.entry(se.v1.idx()).or_default().push((e, true));
+    }
+    for (_, ends) in at {
+        let mut ns: Vec<Vec3> = Vec::new();
+        let mut flat = true;
+        for &(e, _) in &ends {
+            for f in sheet.edge_faces(e) {
+                let Some(fi) = faces.iter().position(|&x| x == f) else { continue };
+                flat &= matches!(sheet.face(f).surface, Surface::Plane { .. });
+                let n = normals[fi];
+                if !ns.iter().any(|m| m.dist(n) < 1e-9) {
+                    ns.push(n);
+                }
+            }
+        }
+        if !flat || ns.len() < 3 {
+            continue;
+        }
+        // three independent normals fix the point; the rest must agree with it
+        let m = ns.len();
+        let mut triple = None;
+        'find: for i in 0..m {
+            for j in i + 1..m {
+                for k in j + 1..m {
+                    if ns[i].cross(ns[j]).dot(ns[k]).abs() > 1e-6 {
+                        triple = Some((i, j, k));
+                        break 'find;
+                    }
+                }
+            }
+        }
+        let Some((a, b, c)) = triple else {
+            continue;
+        };
+        let (na, nb, nc) = (ns[a], ns[b], ns[c]);
+        let det = na.cross(nb).dot(nc);
+        // x with na·x = nb·x = nc·x = d
+        let disp = (nb.cross(nc).scale(d) + nc.cross(na).scale(d) + na.cross(nb).scale(d)).scale(1.0 / det);
+        if ns.iter().any(|n| (n.dot(disp) - d).abs() > 1e-9 * (1.0 + d.abs())) {
+            continue;
+        }
+        for (e, end1) in ends {
+            let se = sheet.edge(e);
+            let p = (if end1 { se.curve.eval(se.t1) } else { se.curve.eval(se.t0) }) + disp;
+            let Some(m) = shared_miter.get_mut(&e) else { continue };
+            if end1 {
+                m.1 = p;
+            } else {
+                m.0 = p;
+            }
+            let (a, b) = *m;
+            images.insert(e, (Curve::line_through(a, b), 0.0, (b - a).len()));
+        }
+    }
+}
+
 /// Open rim edges of the sheet: (edge, face) in face order, loop order.
 fn sheet_rims(b: &Body, faces: &[FaceId]) -> Vec<(EdgeId, FaceId)> {
     let mut rims = Vec::new();
@@ -385,6 +462,68 @@ fn sheet_rims(b: &Body, faces: &[FaceId]) -> Vec<(EdgeId, FaceId)> {
     rims
 }
 
+/// A sheet of planes and cylinders whose faces' own normals do not all agree with their senses. The layers move a
+/// plane along its frame's z and a cylinder out to radius r + d, whatever the face's sense, so a tray left by deleting
+/// a cube's top (the floor a cap facing into the cube, the walls facing out) or a bent flange whose bend faces in
+/// towards its axis gets layers that do not meet. The copy makes every face's own normal its oriented one: when the
+/// bends face in, the whole sheet is turned over first; then every plane still reversed is turned over (frame
+/// (x, -y, -z), sense true, its pcurves made again). The second value: every plane's normal was reversed, so `front`
+/// and `back` swap (the side is the one the planes' own normals named). `None` when nothing needs turning,
+/// or the faces are not all planes and cylinders, or the bends disagree. A sheet of planes alone is turned only when
+/// its senses differ (one sense for all keeps the frame's z as its front).
+fn planes_facing_out(sheet: &Body, faces: &[FaceId], tol: f64) -> Option<(Body, bool)> {
+    if !faces.iter().all(|&f| matches!(sheet.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. })) {
+        return None;
+    }
+    let cyl: Vec<bool> = faces.iter().filter(|&&f| matches!(sheet.face(f).surface, Surface::Cylinder { .. })).map(|&f| sheet.face(f).sense).collect();
+    if cyl.iter().any(|&c| c != cyl.first().copied().unwrap_or(true)) {
+        return None;
+    }
+    // a sheet of bends alone keeps the cylinders' own outward normal as its front
+    if cyl.len() == faces.len() {
+        return None;
+    }
+    let turn = cyl.first() == Some(&false);
+    if cyl.is_empty() {
+        let s0 = sheet.face(faces[0]).sense;
+        if faces.iter().all(|&f| sheet.face(f).sense == s0) {
+            return None;
+        }
+    } else if !turn && faces.iter().all(|&f| sheet.face(f).sense) {
+        return None;
+    }
+    let mut out = sheet.clone();
+    if turn {
+        for &f in faces {
+            ck_topo::orient::flip_face(&mut out, f);
+        }
+    }
+    for &f in faces {
+        if out.face(f).sense {
+            continue;
+        }
+        let Surface::Plane { frame } = out.face(f).surface.clone() else { return None };
+        let nf = Frame { o: frame.o, x: frame.x, y: -frame.y, z: -frame.z };
+        out.faces[f.idx()].surface = Surface::Plane { frame: nf };
+        out.faces[f.idx()].sense = true;
+        let surf = out.face(f).surface.clone();
+        for l in out.face(f).loops.clone() {
+            for c in out.lp(l).coedges.clone() {
+                let ed = out.edge(out.coedge(c).edge);
+                let pc = ck_geom::pcurve::pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, tol).ok()?;
+                out.coedges[c.idx()].pcurve = Some(pc);
+            }
+        }
+    }
+    // `front` is the side the planes' own normals point to: when every plane was turned over, so is the side
+    let normal_of = |b: &Body, f: FaceId| match &b.face(f).surface {
+        Surface::Plane { frame } => Some(frame.z),
+        _ => None,
+    };
+    let all_turned = faces.iter().filter_map(|&f| Some(normal_of(sheet, f)?.dot(normal_of(&out, f)?))).all(|c| c < 0.0);
+    Some((out, all_turned))
+}
+
 /// Thicken an open sheet into a solid.
 pub fn thicken(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64) -> Result<Body, ThickenError> {
     if !(thickness > 0.0) || !thickness.is_finite() {
@@ -400,6 +539,16 @@ pub fn thicken(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64
     if let Some(r) = revolved::thicken_revolved(sheet, feature, thickness, side) {
         return r;
     }
+    if let Some(r) = turned::thicken_turned(sheet, feature, thickness, side) {
+        return r;
+    }
+    let normalized = planes_facing_out(sheet, &faces, tol);
+    let sheet = normalized.as_ref().map_or(sheet, |(b, _)| b);
+    let side = match (normalized.as_ref().is_some_and(|(_, t)| *t), side) {
+        (true, Side::Front) => Side::Back,
+        (true, Side::Back) => Side::Front,
+        (_, s) => s,
+    };
     let normals: Vec<Vec3> = faces.iter().map(|&f| face_normal(sheet, f)).collect();
     let rims = sheet_rims(sheet, &faces);
     if rims.is_empty() {
@@ -740,6 +889,7 @@ fn build_layer(
             shared_miter.insert(e, (a, b));
             images.insert(e, (Curve::line_through(a, b), 0.0, (b - a).len()));
         }
+        corner_miters(sheet, faces, normals, d, &mut shared_miter, &mut images);
         // open edges: translated, extended to the miter lines at corners
         // that touch a shared edge. Closed rims of quadric faces offset to
         // a new closed curve (cylinder: radius r+d) instead of translating.
@@ -749,14 +899,20 @@ fn build_layer(
             }
             let se = sheet.edge(e);
             let closed_edge = se.curve.eval(se.t0).dist(se.curve.eval(se.t1)) < 1e-9;
-            if closed_edge {
-                match (&se.curve, &sheet.face(f).surface) {
-                    (Curve::Circle { frame, r }, Surface::Cylinder { .. }) => {
-                        images.insert(e, (Curve::Circle { frame: frame.clone(), r: r + d }, se.t0, se.t1));
-                        continue;
-                    }
-                    _ => {}
+            match (&se.curve, &sheet.face(f).surface) {
+                (Curve::Circle { frame, r }, Surface::Cylinder { .. }) if closed_edge => {
+                    images.insert(e, (Curve::Circle { frame: frame.clone(), r: r + d }, se.t0, se.t1));
+                    continue;
                 }
+                // an arc of the bend's section (the end of a bent flange): the same arc at radius r + d, its ends on the
+                // miter lines of the flats beside it
+                (Curve::Circle { frame, r }, Surface::Cylinder { frame: cf, r: cr })
+                    if frame.z.cross(cf.z).len() < 1e-9 && (frame.o - cf.o).cross(cf.z).len() < 1e-9 * (1.0 + cr) && (r - cr).abs() < 1e-9 * (1.0 + cr) =>
+                {
+                    images.insert(e, (Curve::Circle { frame: frame.clone(), r: r + d }, se.t0, se.t1));
+                    continue;
+                }
+                _ => {}
             }
             let Some(fi) = faces.iter().position(|&x| x == f) else {
                 return Err(ThickenError::code("thickenFailed"));
@@ -1260,6 +1416,9 @@ fn build_wall(
     *w += 1;
 
     if closed {
+        if let Some(()) = closed_tube_wall(out, shell, &ca, &cb, (ta0, ta1), (tb0, tb1), (img[0], img[1]), &name) {
+            return Ok(());
+        }
         // annulus wall: plane through both circles, frame aligned with the
         // circles', exact uv circle pcurves (the projection fallback's
         // 48-gon loses ~0.3%)
@@ -1352,6 +1511,65 @@ fn build_wall(
     Ok(())
 }
 
+/// The wall a closed circular rim sweeps when its two layer images are coaxial circles of one radius in parallel
+/// planes (a round hole through a flat sheet, thickened square to it): the cylinder between them, closed by one seam
+/// line joining the circles' start points. `None` when the images are not such a pair (the annulus or another wall
+/// is built instead).
+#[allow(clippy::too_many_arguments)]
+fn closed_tube_wall(
+    out: &mut Body,
+    shell: ShellId,
+    ca: &Curve,
+    cb: &Curve,
+    (ta0, ta1): (f64, f64),
+    (tb0, tb1): (f64, f64),
+    (ea, eb): (EdgeId, EdgeId),
+    name: &FaceName,
+) -> Option<()> {
+    let (Curve::Circle { frame: fa, r: ra }, Curve::Circle { frame: fb, r: rb }) = (ca, cb) else { return None };
+    let (ra, rb) = (*ra, *rb);
+    let axis = fb.o - fa.o;
+    let h = axis.len();
+    if h < 1e-9 || (ra - rb).abs() > 1e-9 * (1.0 + ra) || fa.z.cross(fb.z).len() > 1e-9 || axis.cross(fa.z).len() > 1e-9 * (1.0 + h) {
+        return None;
+    }
+    let (pa, pb) = (ca.eval(ta0), cb.eval(tb0));
+    let z = axis.scale(1.0 / h);
+    // the seam joins the two start points: they must lie on one ruling
+    if ((pb - pa) - z.scale(h)).len() > 1e-9 * (1.0 + h + ra) {
+        return None;
+    }
+    let x = (pa - fa.o).normalize();
+    let y = z.cross(x);
+    let frame = Frame { o: fa.o, x, y, z };
+    // u along each circle: +1 when the circle turns the cylinder's way about z
+    let sa = if fa.z.dot(z) > 0.0 { 1.0 } else { -1.0 };
+    let sb = if fb.z.dot(z) > 0.0 { 1.0 } else { -1.0 };
+    let tau = std::f64::consts::TAU;
+    if (ta1 - ta0 - tau).abs() > 1e-9 || (tb1 - tb0 - tau).abs() > 1e-9 {
+        return None;
+    }
+    let (va, vb) = (out.edge(ea).v0, out.edge(eb).v0);
+    let seam = out.add_edge(Curve::line_through(pa, pb), 0.0, h, va, vb);
+    let wf = out.add_face(shell, Surface::Cylinder { frame, r: ra }, true, name.clone());
+    use ck_geom::curve2::Curve2;
+    use ck_geom::Vec2;
+    // pcurves in each edge's own parameter. A forward runs u 0 -> 2π·sa at v = 0; the seam runs up at u = 2π·sa;
+    // B comes back to u = 0 at v = h (walked against its direction when it turns the way A does, along it when
+    // it turns the other way); the seam runs down at u = 0.
+    let pc_a = Curve2::Line { o: Vec2::new(-sa * ta0, 0.0), d: Vec2::new(sa, 0.0) };
+    let (b_rev, ub0) = if sb == sa { (true, 0.0) } else { (false, sa * tau) };
+    let pc_b = Curve2::Line { o: Vec2::new(ub0 - sb * tb0, h), d: Vec2::new(sb, 0.0) };
+    let up = Curve2::Line { o: Vec2::new(sa * tau, 0.0), d: Vec2::new(0.0, 1.0) };
+    let down = Curve2::Line { o: Vec2::new(0.0, 0.0), d: Vec2::new(0.0, 1.0) };
+    let l = out.add_loop(wf);
+    out.add_coedge(l, ea, false, Some(pc_a));
+    out.add_coedge(l, seam, false, Some(up));
+    out.add_coedge(l, eb, b_rev, Some(pc_b));
+    out.add_coedge(l, seam, true, Some(down));
+    Some(())
+}
+
 /// Connector edge between the layers at a rim corner. The curve always
 /// runs a -> b (the A-layer vertex to the B-layer vertex, oracle-pinned);
 /// `rev` = the wall's loop traverses it backwards.
@@ -1381,6 +1599,7 @@ fn connector(out: &mut Body, l: LoopId, a: Vec3, b: Vec3, rev: bool) {
 
 mod freeform;
 mod revolved;
+mod turned;
 
 #[cfg(test)]
 mod tests {

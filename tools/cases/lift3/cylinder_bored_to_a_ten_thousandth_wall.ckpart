@@ -1,0 +1,12 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "tangent/cylinder-bored-to-a-ten-thousandth-wall",
+  "description": "A cylinder of radius 5, 10 high, and one of radius 4.9999 between the same planes cut from it.",
+  "features": [
+    {"type": "sketch", "id": "F1", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "c0", "x": 0, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 5}], "constraints": []},
+    {"type": "extrude", "id": "F2", "op": "add", "sketch": "F1", "end": "blind", "depth": 10},
+    {"type": "sketch", "id": "F3", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "c0", "x": 0, "y": 0}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 4.9999}], "constraints": []},
+    {"type": "extrude", "id": "F4", "op": "cut", "sketch": "F3", "end": "blind", "depth": 10, "flip": true}
+  ]
+}

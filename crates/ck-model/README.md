@@ -88,7 +88,10 @@ ck-topo / ck-ops. Depends on ck-core, ck-geom, ck-topo, ck-ops, ck-json.
   locate/imprint/apply/classify/assemble/simplify/check (`Brep::spans`,
   drained by the server's exec wrapper via `Brep::flush_spans`).
   Extrude/revolve cut that removes nothing -> `cutNoEffect`, body
-  unchanged; the boolean span is still emitted.
+  unchanged; the boolean span is still emitted. A blind or through extrude
+  cut that removes nothing but would remove material the other way (a
+  profile on the plane of a body face, cut away from it) gets `detail` and
+  `hint` ("set flip to ..."), found by trying the reversed cut on a copy.
 - extrude `op:"cut"` runs against the sketch normal unless `flip`; revolve
   cuts do NOT flip (probe). `through`/`throughBoth` with a body: length =
   |sketch origin − body box centre| + box diagonal + 10 (GUESS fitted to one

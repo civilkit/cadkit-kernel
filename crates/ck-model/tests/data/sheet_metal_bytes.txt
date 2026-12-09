@@ -1,0 +1,26 @@
+two_flanges regen=6543dfe90b8dbb3d faces=14 vol=1.868495559e4 facesjson=faabf19f74cb93d0 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ec18438d9e9e7933 E1.csv=e085df36579e365a
+four_flanges regen=437acd78cf785226 faces=46 vol=1.872143447e4 facesjson=d39f0c0a9fa7144f B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ba9d9ad64042227f E1.csv=ab432cba38b8ff37
+flange_45_inner_middle regen=4d6aa24affd580c7 faces=10 vol=1.613986805e4 facesjson=1998caa7bdf5125a B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=5bebd3b2f51696d7 E1.csv=3da4ef8f9751ac5c
+chain regen=246b5bebeadb2e76 faces=18 vol=1.809345279e4 facesjson=c8378844e20ddbd7 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=5ba561d2286d67ce E1.csv=3b502c4fadcfea02
+hem regen=e295ca6cb67a7337 faces=10 vol=1.423260172e4 facesjson=8d8b066543f90aee B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 H1.dxf=00fbe230adb43c94 H1.csv=9d078fbe50e50939
+fold_legacy regen=1c4fe3468185bd32 faces=10 vol=1.201507964e4 facesjson=0b85812608d5183c B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 F1.dxf=8627851fd1bdf721 F1.csv=3c4c78325ca3f346
+two_folds regen=82a5316cf396b2f6 faces=14 vol=1.202638938e4 facesjson=72cd679abcd10036 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 F1.dxf=58f828e32dd5a2fa F1.csv=d3da2a3453b19bc4 F2.dxf=4648ceb2e2d6fe6d F2.csv=ed677a4179fe3e18
+fold_then_flange_tree regen=35986578744e8b01 faces=19 vol=1.300984267e4 facesjson=43754ed702743ea3 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=8bba0a53c3cf50e1 E1.csv=5dcb64a04b268151 F1.dxf=7b2ff3df49223210 F1.csv=ba325c49a64f274b
+flange_then_fold_tree regen=5c0e81d6e86994e3 faces=10 vol=1.434247780e4 facesjson=2cf08bc9399364ff B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=cc4098c4914f8571 E1.csv=5b4777476bd25e4b
+concave_fold regen=baef4cfd36d111be faces=12 vol=1.003769911e4 facesjson=ca88776fd92e1b10 B1.dxf=6a53482d3ee0eebe B1.csv=8e32f0d5569235d3 F1.dxf=f7ee372a239eb3e8 F1.csv=7e4aed1c1d865cbb
+concave_flanges regen=84c6a8d1b290e657 faces=16 vol=1.187946891e4 facesjson=2a1108e410e5d6d3 B1.dxf=6a53482d3ee0eebe B1.csv=8e32f0d5569235d3 E1.dxf=3a8f16800bcf9eed E1.csv=a74ae6f758c24922
+contour_l regen=e95d0cfe8ead95a5 faces=10 vol=3.736991118e3 facesjson=c54c1f04758dc678 C1.dxf=8c42fcd2cd425c9d C1.csv=422a6644169871a3
+contour_z_flanged regen=293eb04d0c043346 faces=25 vol=5.678477796e3 facesjson=27f44ca5dd0dfa3e C1.dxf=a46fe73f24c3c97f C1.csv=270cceb8c2465e09 E1.dxf=220332e33c3fb0a3 E1.csv=ab16834823d7c827
+relief_round regen=4d76a22fb539b9fe faces=17 vol=1.525203529e4 facesjson=170720a0f49cd39c B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=428d75e5b26402ed E1.csv=eb6c9a86de82c698
+relief_rect regen=06020ded18d2a645 faces=16 vol=1.524516803e4 facesjson=ffc525c3b1948a70 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=a5c23829ef45e665 E1.csv=eb6c9a86de82c698
+relief_tear regen=6b61d218b8ace105 faces=19 vol=1.542568356e4 facesjson=fbffd678b57a3fd1 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=3fe62f02fbc24bd2 E1.csv=7ed8454a44a5b89a
+cut_across_bend regen=9239194494f36141 faces=16 vol=1.461493797e4 facesjson=6bca424d7a1c8d13 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=4bd5b0dcc353db08 E1.csv=5b4777476bd25e4b X1.dxf=4d8c789efe1a0b25 X1.csv=5b4777476bd25e4b
+corner_round regen=5ddf46101552741e faces=8 vol=1.197853982e4 facesjson=76814d80e2e39472 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 K1.dxf=f534ddc9a4c7e876 K1.csv=8e32f0d5569235d3
+corner_chamfer regen=574ce1af94cc2002 faces=7 vol=1.198400000e4 facesjson=9c6d2f6d89c2c5e3 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 K1.dxf=bfcf468f43c624cb K1.csv=8e32f0d5569235d3
+unfold regen=c40c52914599d609 faces=6 vol=1.860955737e4 facesjson=bb33cdee05dd9ab9 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ec18438d9e9e7933 E1.csv=e085df36579e365a U1.dxf=ec18438d9e9e7933 U1.csv=e085df36579e365a
+refold regen=ad2c51ba57b16a27 faces=14 vol=1.868495559e4 facesjson=faabf19f74cb93d0 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ec18438d9e9e7933 E1.csv=e085df36579e365a U1.dxf=ec18438d9e9e7933 U1.csv=e085df36579e365a U2.dxf=ec18438d9e9e7933 U2.csv=e085df36579e365a
+bend_table regen=6c35cc9e71bdf05f faces=14 vol=1.715097499e4 facesjson=77122d3d4695d5e3 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=d835b8a173ddadc0 E1.csv=c7c1372b9ae097b2
+partial_relief regen=3a321449892e9859 faces=18 vol=1.329699112e4 facesjson=d78a932032ff155d B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=4cfff7f5950fe50d E1.csv=ab0c619aa96a8fc9
+mirror_replace regen=dbddf347484ea37e faces=10 vol=1.340548668e4 facesjson=ce5c70a4847a5846 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ef33099ca5a70580 E1.csv=2b0a325ce953051f M1.dxf=e9253234da46f6a3 M1.csv=5bd8d430885ef632
+rules_only regen=ace3a6321b924b1d body=none
+refusals regen=d5ed73b04efa5cc0 faces=6 vol=1.200000000e4 facesjson=3658043c07e8b16f B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3

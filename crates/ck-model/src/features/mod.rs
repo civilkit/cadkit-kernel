@@ -40,9 +40,11 @@
 //! | mate            | kind, a, b, distance, flip; extended kinds: a2, b2, c, d (`center`), angle, ratio, pitch, radius, min, max, of, dir (see mate_kinds.rs) |
 //! | plane           | mode ("offset"/"angle"/"perpendicular"/"mid"; others fall back to offset), base, offset, flip, axis, angle, base2, curves, visible, userHidden |
 //! | deleteBody      | mode, bodies |
+//! | offsetBody      | distance, corners (round / sharp), see offset_body.rs |
 //! | moveFace        | faces, mode (offset / translate), distance, translate, flip (parsed from the raw DOM, see move_face.rs) |
 //! | pressPull       | faces, continue (straight), distance, taper {type none / draft / scale, angle, endScale} (raw DOM, see press_pull.rs) |
 //! | moveBody        | bodies ({face}/{surface}/{feature}), translate, rotate{axis,origin,angle}, copy (see move_body.rs) |
+//! | sweepBody       | bodies as moveBody, translate or rotate{axis,origin,angle,rise}: the solid the bodies fill while they move (see sweep_body.rs) |
 //! | scale           | factor (number or [sx,sy,sz]), at, bodies as moveBody (see scale.rs) |
 //! | importStep      | blob (key into the part's `blobs`) or step (inline text), body, heal (see import_step.rs) |
 //! | importBody      | format (sldprt), blob (key into the part's `blobs`, base64 of the file), replace, body (see import_body.rs) |
@@ -95,6 +97,7 @@ pub mod knurl_band;
 pub mod wrap;
 pub mod wrap_tool;
 pub mod lip;
+pub mod match_surface;
 pub mod max_size;
 pub mod loft;
 pub mod mate;
@@ -103,7 +106,9 @@ pub mod motion;
 pub mod motion_contact;
 pub mod move_body;
 pub mod move_face;
+pub mod offset_body;
 pub mod press_pull;
+pub mod patch;
 pub mod pattern;
 pub mod pattern_place;
 pub mod pipecut;
@@ -120,6 +125,7 @@ pub mod sheet_roles;
 pub mod sheet_convert;
 pub mod sheet_tree;
 pub mod sheet_tree3d;
+pub mod sheet_hinge;
 pub mod shell;
 pub mod split;
 pub mod split_line;
@@ -129,6 +135,8 @@ pub mod surfaces;
 pub mod sweep;
 pub mod thin;
 pub mod scale;
+pub mod sweep_body;
+mod sweep_along_body;
 pub mod solids;
 pub mod subd;
 pub mod thread;
@@ -245,6 +253,8 @@ pub enum Op {
     Cut,
     /// `newBody` (aliases `new`, `separate`): the result is its own lump, never united with the body.
     NewBody,
+    /// `intersect` (alias `common`): only the volume the tool shares with the body is kept.
+    Intersect,
 }
 
 /// End conditions (client error text lists: blind, through, throughBoth,
@@ -463,6 +473,7 @@ fn op(j: &Json) -> Op {
     match j.get("op").and_then(|v| v.as_str()) {
         Some("cut") => Op::Cut,
         Some(s) if bodies::is_new_body_op(s) => Op::NewBody,
+        Some(s) if bodies::is_intersect_op(s) => Op::Intersect,
         _ => Op::Add,
     }
 }
@@ -961,7 +972,8 @@ impl Brep {
                 }
                 Ok(())
             }
-            (None, extrude::Combine::Cut) => Err(crate::messages::no_body()),
+            (None, extrude::Combine::Cut | extrude::Combine::Intersect) => Err(crate::messages::no_body()),
+            (Some(_), extrude::Combine::Intersect) => self.intersect_lumps(tool, None, tol),
             // several bodies that touch or overlap (the halves of a split, a body made on the face of another): each is cut on
             // its own, so a cut never welds two bodies into one
             // (unnamed lumps only when the tool reaches one of them: lumps that meet at a point or an edge, such as lugs on a
@@ -1098,6 +1110,68 @@ impl Brep {
         Ok(())
     }
 
+    /// `op: "intersect"`: every lump (of `only`, when given; else of the whole body) that shares volume with `tool` becomes its
+    /// common with the tool, one lump at a time, as a cut acts lump by lump: its pieces keep its name (and its place in the
+    /// lump order), faces keep the persistent names of the face they came from (the body's or the tool's; a split face gets
+    /// the usual `~k`). A lump the tool does not meet (no shared volume), and a lump that is not in `only`, stays as it is.
+    /// `intersectNoOverlap` when the tool meets none of the lumps: the result would be empty; the body is left as it was.
+    fn intersect_lumps(&mut self, tool: &ck_topo::body::Body, only: Option<&[ck_topo::body::LumpId]>, tol: f64) -> Result<(), crate::regen::FeatureError> {
+        use crate::regen::FeatureError;
+        use ck_ops::boolean::Op as BOp;
+        let Some(b) = self.body.clone() else { return Err(crate::messages::no_body()) };
+        let (tlo, thi) = body_box(tool);
+        let t = TOL;
+        let mut out = ck_topo::body::Body::new();
+        let mut met = false;
+        for l in b.lump_ids().collect::<Vec<_>>() {
+            let faces = ck_topo::mass::lump_faces(&b, l);
+            let name = b.lump(l).name.clone();
+            let mut sub = ck_ops::boolean::assemble::rebuild_in_order(&b, &faces);
+            let (lo, hi) = b.bbox_of_faces(&faces);
+            let apart = lo.x > thi.x + t || tlo.x > hi.x + t || lo.y > thi.y + t || tlo.y > hi.y + t || lo.z > thi.z + t || tlo.z > hi.z + t;
+            let wanted = only.map_or(true, |o| o.contains(&l));
+            let v0 = ck_topo::mass::mass_props(&sub).volume;
+            if wanted && !apart && v0 > 0.0 {
+                let (r, used, perturbed) = fuzzy_boolean(&sub, tool, BOp::Intersect, tol, self.fuzz, self.auto_fuzz, self.retry_perturb);
+                if used.is_some() {
+                    self.fuzz_used = used;
+                }
+                if perturbed.is_some() {
+                    self.perturb_used = perturbed;
+                }
+                let o = match r {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.spans.push(boolean_span(BOp::Intersect, sub.num_faces(), tool.num_faces(), sub.num_faces()));
+                        return Err(FeatureError::new(&e));
+                    }
+                };
+                self.spans.push(boolean_span(BOp::Intersect, sub.num_faces(), tool.num_faces(), o.body.num_faces()));
+                if let Some(m) = &o.mismatch {
+                    return Err(volume_mismatch(m));
+                }
+                // an empty common (the tool misses the lump, or only touches it along a face, an edge or a point): not met
+                let empty = o.body.num_faces() == 0 || ck_topo::mass::mass_props(&o.body).volume.abs() <= 1e-9 * v0;
+                if !empty {
+                    met = true;
+                    sub = o.body;
+                }
+            }
+            for k in sub.lump_ids().collect::<Vec<_>>() {
+                sub.lumps[k.idx()].name = name.clone();
+            }
+            out.append(&sub);
+        }
+        if !met {
+            return Err(FeatureError::new(INTERSECT_NO_OVERLAP)
+                .with("detail", Json::Str("the tool and the body share no volume, so nothing would be left".into()))
+                .with("hint", Json::Str("move or flip the profile so that it overlaps the body (an intersect sketched on a face runs into the body, as a cut does), or aim target at a body it overlaps".into())));
+        }
+        renumber_duplicates(&mut out);
+        self.body = Some(out);
+        Ok(())
+    }
+
     /// An add of `tool` to a body of several lumps, one lump at a time: the tool is united with every lump it
     /// merges with (a union that leaves the two apart is a lump it does not reach), until no further lump joins. The
     /// lumps it does not reach stay as they are, ahead of the result. `None`: the body has one lump, a boolean fails
@@ -1165,7 +1239,7 @@ impl Brep {
         let body = self.body.as_ref().expect("upToNext with a body");
         let Some(extrude::Recipe::Extrude { profile, .. }) = &tool.recipe else { unreachable!() };
         let (o, n) = (profile.frame.o, profile.frame.z);
-        let op = if tool.combine == extrude::Combine::Cut { BOp::Intersect } else { BOp::Cut };
+        let op = if tool.combine.needs_body() { BOp::Intersect } else { BOp::Cut };
         let none = || FeatureError::new(extrude::UP_TO_NEXT_NONE);
         let r = ck_ops::boolean::boolean(&tool.body, body, op, TOL).map_err(|e| FeatureError::new(&e))?;
         if let Some(m) = &r.mismatch {
@@ -1261,6 +1335,9 @@ impl Brep {
         }
         self.spans.push(boolean_span(ck_ops::boolean::Op::Cut, tool.body.num_faces(), block.num_faces(), res.body.num_faces()));
         let mut out = res.body;
+        // the cut leaves the rim of the new end in pieces of one ellipse where nothing else meets it: one edge again
+        let ends: Vec<ck_topo::body::FaceId> = out.face_ids().filter(|&x| out.face(x).name.feature == bid).collect();
+        join_rim_pieces(&mut out, &ends);
         if let Some(far) = far {
             for fc in out.faces.iter_mut().filter(|x| x.alive && x.name.feature == bid) {
                 let mut n = far.clone();
@@ -1495,6 +1572,17 @@ impl Brep {
                 }
                 res
             }
+            extrude::Combine::Intersect => {
+                let lumps: Vec<ck_topo::body::LumpId> = match self.body.as_ref() {
+                    Some(b) => faces.iter().filter_map(|n| b.find_face(n)).map(|f| b.face_lump(f)).collect(),
+                    None => vec![],
+                };
+                if self.body.is_none() {
+                    Err(crate::messages::no_body())
+                } else {
+                    self.intersect_lumps(&tool.body, Some(&lumps), TOL)
+                }
+            }
             _ => self.combine(&tool.body, tool.combine, true),
         };
         self.tools.push((id.to_string(), std::rc::Rc::new(tool)));
@@ -1507,8 +1595,8 @@ impl Brep {
             Some(t) => {
                 if tool.combine == extrude::Combine::Separate {
                     return Err(crate::regen::FeatureError::new(crate::regen::codes::INVALID_VALUE)
-                        .with("detail", Json::Str("target names the bodies an add or cut acts on; a newBody feature has none".into()))
-                        .with("hint", Json::Str("remove target, or set op to add or cut".into())));
+                        .with("detail", Json::Str("target names the bodies an add, cut or intersect acts on; a newBody feature has none".into()))
+                        .with("hint", Json::Str("remove target, or set op to add, cut or intersect".into())));
                 }
                 let faces = self.target_faces(t)?;
                 self.apply_to(&f.id, tool, &faces)
@@ -1622,6 +1710,9 @@ impl Brep {
 
 /// Feature warning: a cut that removes nothing (kernel.strings).
 pub const CUT_NO_EFFECT: &str = "cutNoEffect";
+/// `intersectNoOverlap {detail, hint}`: an `op: "intersect"` whose tool shares no volume with the body (or with any body its
+/// `target` names): the result would be empty, so the feature is refused and the body stays as it was.
+pub const INTERSECT_NO_OVERLAP: &str = "intersectNoOverlap";
 /// `cutRemovedBody {detail, hint}`: a cut whose result holds no solid (the tool took the whole body); the body stays as it was.
 pub const CUT_REMOVED_BODY: &str = "cutRemovedBody";
 
@@ -1681,7 +1772,9 @@ fn cut_left_nothing(before: &ck_topo::body::Body, after: &ck_topo::body::Body) -
         return false;
     }
     let v0 = ck_topo::mass::mass_props(before).volume;
-    v0 > 0.0 && ck_topo::mass::mass_props(after).volume.abs() <= 1e-9 * v0
+    // (a cap a ten-thousandth high on a ball of radius 5 is 3e-10 of it and is material: only the noise of the integral,
+    // well below a millionth of a millionth, is nothing)
+    v0 > 0.0 && ck_topo::mass::mass_props(after).volume.abs() <= 1e-13 * v0
 }
 
 /// Not in kernel.strings: a boolean whose closed, valid result lies outside
@@ -1720,6 +1813,144 @@ fn graze_depth(body: &ck_topo::body::Body, tool: &ck_topo::body::Body, tol: f64)
     let least = o.iter().cloned().fold(f64::INFINITY, f64::min);
     let limit = 10.0 * tol.max(1e-9 * (bhi - blo).len());
     (least > 0.0 && least <= limit).then_some(least)
+}
+
+/// Joins the pieces of one ellipse or circle that a boolean left as several edges between the same two faces, at vertices
+/// where nothing else meets (only the two pieces end there), for edges that bound one of `faces`. A plane cutting a straight
+/// extrusion of a circle leaves its rim as three arcs of one ellipse (split at the seam, at the ellipse's own start and at
+/// one more point); a fillet picked on that rim then rounded only the piece under the pick, as an open run that stops at a
+/// smooth joint. Joined, the rim is one edge (closed where the cylinder's seam meets it), as on a flat end. The pcurves of
+/// the joined edge are refitted. Returns how many joints were removed.
+fn join_rim_pieces(b: &mut ck_topo::body::Body, faces: &[ck_topo::body::FaceId]) -> usize {
+    use ck_geom::curve::Curve;
+    use ck_topo::body::{EdgeId, VertexId};
+    let same_conic = |x: &Curve, y: &Curve| -> bool {
+        let fr_eq = |a: &ck_core::linalg::Frame, c: &ck_core::linalg::Frame, s: f64| {
+            a.o.dist(c.o) <= 1e-9 * s && a.x.dist(c.x) <= 1e-12 && a.y.dist(c.y) <= 1e-12 && a.z.dist(c.z) <= 1e-12
+        };
+        match (x, y) {
+            (Curve::Ellipse { frame: f1, a: a1, b: b1 }, Curve::Ellipse { frame: f2, a: a2, b: b2 }) => {
+                let s = 1.0 + a1.abs() + f1.o.len();
+                fr_eq(f1, f2, s) && (a1 - a2).abs() <= 1e-12 * s && (b1 - b2).abs() <= 1e-12 * s
+            }
+            (Curve::Circle { frame: f1, r: r1 }, Curve::Circle { frame: f2, r: r2 }) => {
+                let s = 1.0 + r1.abs() + f1.o.len();
+                fr_eq(f1, f2, s) && (r1 - r2).abs() <= 1e-12 * s
+            }
+            _ => false,
+        }
+    };
+    let tau = std::f64::consts::TAU;
+    let mut joined = 0;
+    'outer: loop {
+        let edges: Vec<EdgeId> = b.edge_ids().collect();
+        // edges at each vertex (a closed edge counts twice)
+        let at = |b: &ck_topo::body::Body, v: VertexId| -> Vec<EdgeId> {
+            let mut out = vec![];
+            for &e in &edges {
+                let ed = b.edge(e);
+                if !ed.alive {
+                    continue;
+                }
+                if ed.v0 == v {
+                    out.push(e);
+                }
+                if ed.v1 == v {
+                    out.push(e);
+                }
+            }
+            out
+        };
+        for &e1 in &edges {
+            let ed1 = b.edge(e1).clone();
+            if !ed1.alive || ed1.v0 == ed1.v1 || !matches!(ed1.curve, Curve::Ellipse { .. } | Curve::Circle { .. }) || ed1.tol > 0.0 {
+                continue;
+            }
+            let mut fs1 = b.edge_faces(e1);
+            if fs1.len() != 2 || b.edge_coedges(e1).len() != 2 || !fs1.iter().any(|f| faces.contains(f)) {
+                continue;
+            }
+            fs1.sort();
+            let v = ed1.v1;
+            let here = at(b, v);
+            if here.len() != 2 {
+                continue;
+            }
+            let Some(&e2) = here.iter().find(|&&x| x != e1) else { continue };
+            let ed2 = b.edge(e2).clone();
+            // e2 must start at v and run on along the same curve, between the same faces
+            if ed2.v0 != v || ed2.v1 == v || ed2.tol > 0.0 || !same_conic(&ed1.curve, &ed2.curve) || b.edge_coedges(e2).len() != 2 {
+                continue;
+            }
+            let mut fs2 = b.edge_faces(e2);
+            fs2.sort();
+            if fs1 != fs2 {
+                continue;
+            }
+            let shift = ((ed1.t1 - ed2.t0) / tau).round() * tau;
+            let (t0, t1) = (ed1.t0, ed2.t1 + shift);
+            let scale = 1.0 + b.vertex(v).p.len();
+            if (ed2.t0 + shift - ed1.t1).abs() > 1e-9 || ed1.curve.eval(ed1.t1).dist(b.vertex(v).p) > 1e-7 * scale || t1 - t0 > tau + 1e-9 {
+                continue;
+            }
+            // the two coedges of each face must run the same way (one after the other in the loop)
+            let c1 = b.edge_coedges(e1);
+            let c2 = b.edge_coedges(e2);
+            let mut pairs = vec![];
+            for &a in &c1 {
+                let f = b.coedge_face(a);
+                if let Some(&bb) = c2.iter().find(|&&x| b.coedge_face(x) == f && b.coedge(x).lp == b.coedge(a).lp && b.coedge(x).rev == b.coedge(a).rev) {
+                    pairs.push((a, bb));
+                }
+            }
+            if pairs.len() != 2 {
+                continue;
+            }
+            // the first piece's start in uv, per face: the joined pcurve starts there (a periodic face's seam)
+            let starts: Vec<ck_geom::Vec2> = pairs.iter().map(|&(a, _)| b.coedge_uv(a, ed1.t0, None)).collect();
+            {
+                let e = &mut b.edges[e1.idx()];
+                e.t0 = t0;
+                e.t1 = t1;
+                e.v1 = ed2.v1;
+            }
+            for (k, &(a, bb)) in pairs.iter().enumerate() {
+                let lp = b.coedge(a).lp;
+                b.loops[lp.idx()].coedges.retain(|&x| x != bb);
+                b.coedges[bb.idx()].alive = false;
+                let f = b.coedge_face(a);
+                let surf = b.face(f).surface.clone();
+                let pc = ck_geom::pcurve::pcurve_of(&surf, &ed1.curve, t0, t1, TOL).ok().map(|pc| {
+                    // shift by whole periods onto the old start (the seam side the loop expects)
+                    let s = pc.eval(t0);
+                    let (pu, pv) = surf.periods();
+                    let du = pu.map_or(0.0, |p| ((starts[k].x - s.x) / p).round() * p);
+                    let dv = pv.map_or(0.0, |p| ((starts[k].y - s.y) / p).round() * p);
+                    let d = ck_geom::Vec2::new(du, dv);
+                    use ck_geom::curve2::Curve2;
+                    match pc {
+                        Curve2::Line { o, d: dd } => Curve2::Line { o: o + d, d: dd },
+                        Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: c + d, x, r, ccw },
+                        Curve2::Ellipse { c, x, a, b, ccw } => Curve2::Ellipse { c: c + d, x, a, b, ccw },
+                        Curve2::BSpline(mut bs) => {
+                            for p in bs.ctrl.iter_mut() {
+                                *p = *p + d;
+                            }
+                            Curve2::BSpline(bs)
+                        }
+                    }
+                });
+                b.coedges[a.idx()].pcurve = pc;
+            }
+            b.edges[e2.idx()].alive = false;
+            b.edges[e1.idx()].coedges.retain(|&x| b.coedges[x.idx()].alive);
+            b.vertices[v.idx()].alive = false;
+            joined += 1;
+            continue 'outer;
+        }
+        break;
+    }
+    joined
 }
 
 pub fn body_box(b: &ck_topo::body::Body) -> (ck_core::linalg::Vec3, ck_core::linalg::Vec3) {
@@ -2021,7 +2252,7 @@ impl Brep {
 
     fn exec_feature(&mut self, state: &mut crate::regen::RegenState, f: &crate::Feature) -> Result<(), crate::regen::FeatureError> {
         bodies::check_feature(f)?;
-        if matches!(op(&f.raw), Op::NewBody) && matches!(f.type_name.as_str(), "extrude" | "revolve" | "loft" | "sweep" | "sphere" | "box" | "torus" | "pipe" | "coil" | "boundingSolid") {
+        if matches!(op(&f.raw), Op::NewBody) && matches!(f.type_name.as_str(), "extrude" | "revolve" | "loft" | "sweep" | "sphere" | "box" | "torus" | "pipe" | "coil" | "boundingSolid" | "surfacePatch") {
             if let Some(name) = bodies::body_name(&f.raw)? {
                 bodies::check_free(self.body.as_ref(), &name, &f.id, &[])?;
             }
@@ -2055,6 +2286,10 @@ impl Brep {
             FeatureKind::Sphere { .. } => extrude::exec_sphere(state, f, self.body.is_some())?,
             FeatureKind::Box { .. } => extrude::exec_box(state, f, self.body.is_some())?,
             _ if f.type_name == "torus" => solids::exec_torus(state, f, self.body.is_some())?,
+            _ if f.type_name == "surfacePatch" => match patch::exec_patch(self, state, f)? {
+                Some(t) => t,
+                None => return Ok(()),
+            },
             _ if f.type_name == "subd" && subd::is_surface(f) => return subd::exec_subd_surface(self, state, f),
             _ if f.type_name == "subd" => subd::exec_subd(self, state, f)?,
             _ if f.type_name == "pipe" => solids::exec_pipe(self, state, f)?,
@@ -2097,6 +2332,8 @@ impl Brep {
             _ if f.type_name == "sheetConvert" => return sheet_convert::exec_sheet_convert(self, state, f),
             _ if f.type_name == "sheetCut" => return sheet_features::exec_sheet_cut(self, state, f),
             _ if f.type_name == "sheetCorner" => return sheet_features::exec_sheet_corner(self, state, f),
+            _ if f.type_name == "hingeLine" => return sheet_features::exec_hinge_line(self, state, f),
+            _ if f.type_name == "foldCheck" => return sheet_features::exec_fold_check(self, state, f),
             _ if f.type_name == "unfold" => return sheet_features::exec_unfold(self, state, f),
             _ if f.type_name == "refold" => return sheet_features::exec_refold(self, state, f),
             _ if f.type_name == "thread" => return thread::exec_thread(self, state, f),
@@ -2105,8 +2342,10 @@ impl Brep {
             _ if f.type_name == "lipJoint" => return split::exec_lip_joint(self, state, f),
             _ if f.type_name == "combine" || f.type_name == "bodyBoolean" => return combine::exec_combine(self, state, f),
             _ if f.type_name == "moveBody" => return move_body::exec_move_body(self, state, f),
+            _ if f.type_name == "sweepBody" => return sweep_body::exec_sweep_body(self, state, f),
             _ if f.type_name == "scale" => return scale::exec_scale(self, state, f),
             _ if f.type_name == "moveFace" => return move_face::exec_move_face(self, state, f),
+            _ if f.type_name == "offsetBody" => return offset_body::exec_offset_body(self, state, f),
             _ if f.type_name == "pressPull" => return press_pull::exec_press_pull(self, state, f),
             _ if f.type_name == "pipeCut" => return pipecut::exec_pipecut(self, state, f),
             _ if f.type_name == "editCurve" => return edit_curve::exec_edit_curve(self, state, f),
@@ -2132,7 +2371,41 @@ impl Brep {
             },
             _ => None,
         };
-        self.apply_feature(f, tool, on_face.as_deref())
+        let r = self.apply_feature(f, tool, on_face.as_deref());
+        match r {
+            Err(e) if e.code == CUT_NO_EFFECT && !e.params.iter().any(|(k, _)| k == "detail") => Err(self.other_way_hint(state, f).unwrap_or(e)),
+            r => r,
+        }
+    }
+
+    /// For a blind or through extrude cut that removed nothing: when the same profile cut the other way removes material (a
+    /// window sketched on the plane of the plate's bottom face, cut with the default direction, which runs against the sketch
+    /// normal and so away from the plate), the `cutNoEffect` that says so. The other way is tried as a real boolean on a copy
+    /// of the body, nothing is kept; `None` when it removes nothing either (or cannot be built), and the plain error stands.
+    fn other_way_hint(&self, state: &crate::regen::RegenState, f: &crate::Feature) -> Option<crate::regen::FeatureError> {
+        let FeatureKind::Extrude { op: Op::Cut, end: End::Blind | End::Through, flip, .. } = &f.kind else { return None };
+        if f.raw.get("target").map_or(false, |t| !matches!(t, Json::Null)) || has_start(f) || !self.asm.components.is_empty() {
+            return None;
+        }
+        let body = self.body.as_ref()?;
+        let mut g = f.clone();
+        if let FeatureKind::Extrude { flip: gf, .. } = &mut g.kind {
+            *gf = !*flip;
+        }
+        let tool = extrude::exec_extrude_ex(state, &g, Some(body), &mut extrude::EndExtras::default()).ok()?;
+        let mut trial = Brep { body: Some(body.clone()), ..Default::default() };
+        trial.combine(&tool.body, extrude::Combine::Cut, true).ok()?;
+        // removed material, measured on the result: more than a sliver of the body's volume
+        let (v0, v1) = (ck_topo::mass::mass_props(body).volume, ck_topo::mass::mass_props(trial.body.as_ref()?).volume);
+        if !(v0.is_finite() && v1.is_finite() && v0 - v1 > 1e-9 * v0.abs().max(1.0)) {
+            return None;
+        }
+        let other = !*flip;
+        Some(
+            crate::regen::FeatureError::new(CUT_NO_EFFECT)
+                .with("detail", Json::Str(format!("the cut runs away from the body (a cut runs against the sketch normal unless flip is set); cut the other way (flip {other}) it removes material")))
+                .with("hint", Json::Str(format!("set flip to {other}"))),
+        )
     }
 }
 

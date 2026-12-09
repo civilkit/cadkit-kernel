@@ -72,12 +72,14 @@ pub mod predicates {
     }
 
     /// An expansion: non-overlapping components in increasing magnitude.
-    type Exp = Vec<f64>;
-
-    fn exp_from2(x: f64, y: f64) -> Exp { if y == 0.0 { vec![x] } else { vec![y, x] } }
-
-    fn grow(e: &[f64], b: f64) -> Exp {
-        let mut h = Vec::with_capacity(e.len() + 1);
+    ///
+    /// The exact stages below build every expansion into buffers they reuse (`Bufs`), not a fresh `Vec` per step: the
+    /// arithmetic, and so every component and the value returned, is that of the plain versions kept in `oracle` (the
+    /// test module checks the two agree bit for bit); only the allocations are gone (the grow-by-one `add` allocated once
+    /// per component, which made the exact fallback, taken on every cocircular grid point, the dearest part of a mesh).
+    #[inline]
+    fn grow_into(e: &[f64], b: f64, h: &mut Vec<f64>) {
+        h.clear();
         let mut q = b;
         for &c in e {
             let (s, t) = two_sum(q, c);
@@ -85,19 +87,20 @@ pub mod predicates {
             if t != 0.0 { h.push(t); }
         }
         if q != 0.0 || h.is_empty() { h.push(q); }
-        h
     }
 
-    fn add(e: &[f64], f: &[f64]) -> Exp {
-        let mut r = e.to_vec();
-        for &c in f { r = grow(&r, c); }
-        r
+    /// `r = add(r, f)` (grow `r` by each component of `f` in turn); `tmp` is scratch.
+    #[inline]
+    fn add_assign(r: &mut Vec<f64>, f: &[f64], tmp: &mut Vec<f64>) {
+        for &c in f {
+            grow_into(r, c, tmp);
+            std::mem::swap(r, tmp);
+        }
     }
 
-    fn neg(e: &[f64]) -> Exp { e.iter().map(|x| -x).collect() }
-
-    fn scale(e: &[f64], b: f64) -> Exp {
-        let mut h = Vec::with_capacity(2 * e.len());
+    #[inline]
+    fn scale_into(e: &[f64], b: f64, h: &mut Vec<f64>) {
+        h.clear();
         let (mut q, hh) = two_prod(e[0], b);
         if hh != 0.0 { h.push(hh); }
         for &c in &e[1..] {
@@ -109,18 +112,167 @@ pub mod predicates {
             q = q2;
         }
         if q != 0.0 || h.is_empty() { h.push(q); }
-        h
     }
 
-    fn mul(e: &[f64], f: &[f64]) -> Exp {
-        let mut r: Exp = vec![0.0];
-        for &c in f { r = add(&r, &scale(e, c)); }
-        r
+    /// Scratch of the exact stages.
+    #[derive(Default)]
+    struct Bufs {
+        s: Vec<f64>,
+        tmp: Vec<f64>,
+    }
+
+    impl Bufs {
+        /// `out = mul(e, f)`: `[0]` grown by `scale(e, c)` for each component `c` of `f`.
+        fn mul(&mut self, e: &[f64], f: &[f64], out: &mut Vec<f64>) {
+            out.clear();
+            out.push(0.0);
+            for &c in f {
+                scale_into(e, c, &mut self.s);
+                add_assign(out, &self.s, &mut self.tmp);
+            }
+        }
+        /// `out = add(mul(a, b), neg(mul(c, d)))` (`m` scratch).
+        fn det2(&mut self, a: &[f64], b: &[f64], c: &[f64], d: &[f64], out: &mut Vec<f64>, m: &mut Vec<f64>) {
+            self.mul(a, b, out);
+            self.mul(c, d, m);
+            for x in m.iter_mut() { *x = -*x; }
+            add_assign(out, m, &mut self.tmp);
+        }
+    }
+
+    /// An expansion of at most two components, on the stack: `(len, [low, high])` as `exp_from2` orders them.
+    #[inline]
+    fn diff2(a: f64, b: f64) -> ([f64; 2], usize) {
+        let (x, y) = two_diff(a, b);
+        if y == 0.0 { ([x, 0.0], 1) } else { ([y, x], 2) }
     }
 
     fn sign(e: &[f64]) -> f64 {
         for &c in e.iter().rev() { if c != 0.0 { return c; } }
         0.0
+    }
+
+    /// The first, allocating, form of the exact stages: the reference the buffered ones are tested against.
+    #[cfg(test)]
+    pub(super) mod oracle {
+        use super::{fast_two_sum, two_diff, two_prod, two_sum, Pt};
+        type Exp = Vec<f64>;
+
+        fn exp_from2(x: f64, y: f64) -> Exp { if y == 0.0 { vec![x] } else { vec![y, x] } }
+
+        fn grow(e: &[f64], b: f64) -> Exp {
+            let mut h = Vec::with_capacity(e.len() + 1);
+            let mut q = b;
+            for &c in e {
+                let (s, t) = two_sum(q, c);
+                q = s;
+                if t != 0.0 { h.push(t); }
+            }
+            if q != 0.0 || h.is_empty() { h.push(q); }
+            h
+        }
+
+        fn add(e: &[f64], f: &[f64]) -> Exp {
+            let mut r = e.to_vec();
+            for &c in f { r = grow(&r, c); }
+            r
+        }
+
+        fn neg(e: &[f64]) -> Exp { e.iter().map(|x| -x).collect() }
+
+        fn scale(e: &[f64], b: f64) -> Exp {
+            let mut h = Vec::with_capacity(2 * e.len());
+            let (mut q, hh) = two_prod(e[0], b);
+            if hh != 0.0 { h.push(hh); }
+            for &c in &e[1..] {
+                let (t1, t0) = two_prod(c, b);
+                let (s, hh) = two_sum(q, t0);
+                if hh != 0.0 { h.push(hh); }
+                let (q2, hh2) = fast_two_sum(t1, s);
+                if hh2 != 0.0 { h.push(hh2); }
+                q = q2;
+            }
+            if q != 0.0 || h.is_empty() { h.push(q); }
+            h
+        }
+
+        fn mul(e: &[f64], f: &[f64]) -> Exp {
+            let mut r: Exp = vec![0.0];
+            for &c in f { r = add(&r, &scale(e, c)); }
+            r
+        }
+
+        fn sign(e: &[f64]) -> f64 {
+            for &c in e.iter().rev() { if c != 0.0 { return c; } }
+            0.0
+        }
+
+        fn exp_from2_diff(a: f64, b: f64) -> Exp { let (x, y) = two_diff(a, b); exp_from2(x, y) }
+
+        pub fn orient2d_exact(a: Pt, b: Pt, c: Pt) -> f64 {
+            let acx = exp_from2_diff(a[0], c[0]);
+            let acy = exp_from2_diff(a[1], c[1]);
+            let bcx = exp_from2_diff(b[0], c[0]);
+            let bcy = exp_from2_diff(b[1], c[1]);
+            let d = add(&mul(&acx, &bcy), &neg(&mul(&acy, &bcx)));
+            sign(&d)
+        }
+
+        pub fn incircle_exact(a: Pt, b: Pt, c: Pt, d: Pt) -> f64 {
+            let ex = |p: f64, q: f64| exp_from2_diff(p, q);
+            let (adx, ady) = (ex(a[0], d[0]), ex(a[1], d[1]));
+            let (bdx, bdy) = (ex(b[0], d[0]), ex(b[1], d[1]));
+            let (cdx, cdy) = (ex(c[0], d[0]), ex(c[1], d[1]));
+            let lift = |x: &Exp, y: &Exp| add(&mul(x, x), &mul(y, y));
+            let (al, bl, cl) = (lift(&adx, &ady), lift(&bdx, &bdy), lift(&cdx, &cdy));
+            let m1 = add(&mul(&bdx, &cdy), &neg(&mul(&cdx, &bdy)));
+            let m2 = add(&mul(&cdx, &ady), &neg(&mul(&adx, &cdy)));
+            let m3 = add(&mul(&adx, &bdy), &neg(&mul(&bdx, &ady)));
+            let t = add(&add(&mul(&al, &m1), &mul(&bl, &m2)), &mul(&cl, &m3));
+            sign(&t)
+        }
+    }
+
+    /// The exact sign stage of [`orient2d`].
+    fn orient2d_exact(a: Pt, b: Pt, c: Pt) -> f64 {
+        let (acx, n1) = diff2(a[0], c[0]);
+        let (acy, n2) = diff2(a[1], c[1]);
+        let (bcx, n3) = diff2(b[0], c[0]);
+        let (bcy, n4) = diff2(b[1], c[1]);
+        let mut bufs = Bufs::default();
+        let (mut d, mut m) = (Vec::with_capacity(16), Vec::with_capacity(16));
+        bufs.det2(&acx[..n1], &bcy[..n4], &acy[..n2], &bcx[..n3], &mut d, &mut m);
+        sign(&d)
+    }
+
+    /// The exact sign stage of [`incircle`].
+    fn incircle_exact(a: Pt, b: Pt, c: Pt, d: Pt) -> f64 {
+        let (adx, n_adx) = diff2(a[0], d[0]);
+        let (ady, n_ady) = diff2(a[1], d[1]);
+        let (bdx, n_bdx) = diff2(b[0], d[0]);
+        let (bdy, n_bdy) = diff2(b[1], d[1]);
+        let (cdx, n_cdx) = diff2(c[0], d[0]);
+        let (cdy, n_cdy) = diff2(c[1], d[1]);
+        let (adx, ady, bdx, bdy, cdx, cdy) = (&adx[..n_adx], &ady[..n_ady], &bdx[..n_bdx], &bdy[..n_bdy], &cdx[..n_cdx], &cdy[..n_cdy]);
+        let mut bufs = Bufs::default();
+        let v = || Vec::with_capacity(32);
+        let (mut lift, mut lm, mut m, mut mm, mut t, mut term) = (v(), v(), v(), v(), Vec::with_capacity(64), Vec::with_capacity(64));
+        // t = add(add(mul(al, m1), mul(bl, m2)), mul(cl, m3)), al = add(mul(adx, adx), mul(ady, ady)), m1 = bdx cdy - cdx bdy, ...
+        let parts: [(&[f64], &[f64], &[f64], &[f64], &[f64], &[f64]); 3] =
+            [(adx, ady, bdx, cdy, cdx, bdy), (bdx, bdy, cdx, ady, adx, cdy), (cdx, cdy, adx, bdy, bdx, ady)];
+        for (i, &(x, y, p, q, r, s)) in parts.iter().enumerate() {
+            bufs.mul(x, x, &mut lift);
+            bufs.mul(y, y, &mut lm);
+            add_assign(&mut lift, &lm, &mut bufs.tmp);
+            bufs.det2(p, q, r, s, &mut m, &mut mm);
+            if i == 0 {
+                bufs.mul(&lift, &m, &mut t);
+            } else {
+                bufs.mul(&lift, &m, &mut term);
+                add_assign(&mut t, &term, &mut bufs.tmp);
+            }
+        }
+        sign(&t)
     }
 
     /// Positive when `a`, `b`, `c` turn counter-clockwise, negative clockwise, zero exactly collinear.
@@ -131,15 +283,8 @@ pub mod predicates {
         let bound = 3.3306690738754716e-16 * (l.abs() + r.abs());
         if det > bound || -det > bound { return det; }
         if l == 0.0 && r == 0.0 { return 0.0; }
-        let acx = exp_from2_diff(a[0], c[0]);
-        let acy = exp_from2_diff(a[1], c[1]);
-        let bcx = exp_from2_diff(b[0], c[0]);
-        let bcy = exp_from2_diff(b[1], c[1]);
-        let d = add(&mul(&acx, &bcy), &neg(&mul(&acy, &bcx)));
-        sign(&d)
+        orient2d_exact(a, b, c)
     }
-
-    fn exp_from2_diff(a: f64, b: f64) -> Exp { let (x, y) = two_diff(a, b); exp_from2(x, y) }
 
     /// Positive when `d` lies strictly inside the circle through counter-clockwise `a`, `b`, `c`, negative outside, zero exactly on it.
     pub fn incircle(a: Pt, b: Pt, c: Pt, d: Pt) -> f64 {
@@ -156,18 +301,7 @@ pub mod predicates {
         let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift + (adxbdy.abs() + bdxady.abs()) * clift;
         let bound = (10.0 + 96.0 * EPS) * EPS * permanent;
         if det > bound || -det > bound { return det; }
-        // exact
-        let ex = |p: f64, q: f64| exp_from2_diff(p, q);
-        let (adx, ady) = (ex(a[0], d[0]), ex(a[1], d[1]));
-        let (bdx, bdy) = (ex(b[0], d[0]), ex(b[1], d[1]));
-        let (cdx, cdy) = (ex(c[0], d[0]), ex(c[1], d[1]));
-        let lift = |x: &Exp, y: &Exp| add(&mul(x, x), &mul(y, y));
-        let (al, bl, cl) = (lift(&adx, &ady), lift(&bdx, &bdy), lift(&cdx, &cdy));
-        let m1 = add(&mul(&bdx, &cdy), &neg(&mul(&cdx, &bdy)));
-        let m2 = add(&mul(&cdx, &ady), &neg(&mul(&adx, &cdy)));
-        let m3 = add(&mul(&adx, &bdy), &neg(&mul(&bdx, &ady)));
-        let t = add(&add(&mul(&al, &m1), &mul(&bl, &m2)), &mul(&cl, &m3));
-        sign(&t)
+        incircle_exact(a, b, c, d)
     }
 
     #[cfg(test)]
@@ -186,6 +320,54 @@ pub mod predicates {
             assert!(incircle([1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.001]) < 0.0);
             // nearly collinear with a tiny but nonzero turn
             assert!(orient2d([0.0, 0.0], [1e15, 1e15], [2e15, 2e15 + 0.25]) > 0.0);
+        }
+
+        /// The buffered exact stages give the very value (bits) of the allocating ones, on near-degenerate inputs (cocircular and
+        /// collinear grid points nudged by an ulp or two, the inputs that take the exact path) and on random ones.
+        #[test]
+        fn buffered_exact_matches_oracle() {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut rnd = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let nudge = |x: f64, k: u64| match k % 5 {
+                0 => x,
+                1 => f64::from_bits(x.to_bits() + 1),
+                2 => f64::from_bits(x.to_bits().wrapping_sub(1)),
+                3 => x * (1.0 + 1e-15),
+                _ => x + 1e-300,
+            };
+            let mut n = 0;
+            for i in 0..20_000u64 {
+                let r = rnd();
+                let scale = [1.0, 1e-7, 3.7, 1e6, 0.1][(r % 5) as usize];
+                let (ox, oy) = (((r >> 8) % 1000) as f64 * 0.013, ((r >> 20) % 1000) as f64 * 0.007);
+                // a rectangle's corners (cocircular), an arc's points, or random ones; some nudged
+                let pts: [Pt; 4] = match i % 3 {
+                    0 => {
+                        let (w, h) = (((r >> 32) % 97 + 1) as f64 * 0.11 * scale, ((r >> 40) % 89 + 1) as f64 * 0.17 * scale);
+                        [[ox, oy], [ox + w, oy], [ox + w, oy + h], [ox, oy + h]]
+                    }
+                    1 => {
+                        let rad = ((r >> 32) % 50 + 1) as f64 * 0.3 * scale;
+                        let ang = |k: u64| ((r >> (k * 6)) % 64) as f64 * std::f64::consts::TAU / 64.0;
+                        [0, 1, 2, 3].map(|k| [ox + rad * ang(k).cos(), oy + rad * ang(k).sin()])
+                    }
+                    _ => [0, 1, 2, 3].map(|_| { let q = rnd(); [((q % 10_007) as f64 - 5000.0) * scale * 1e-3, (((q >> 20) % 10_009) as f64 - 5000.0) * scale * 1e-3] }),
+                };
+                let k = rnd();
+                let p: Vec<Pt> = pts.iter().enumerate().map(|(j, q)| [nudge(q[0], k >> (j * 3)), nudge(q[1], k >> (j * 3 + 12))]).collect();
+                for perm in [[0, 1, 2, 3], [1, 2, 3, 0], [2, 0, 1, 3], [3, 1, 0, 2]] {
+                    let (a, b, c, d) = (p[perm[0]], p[perm[1]], p[perm[2]], p[perm[3]]);
+                    assert_eq!(incircle_exact(a, b, c, d).to_bits(), oracle::incircle_exact(a, b, c, d).to_bits(), "incircle {a:?} {b:?} {c:?} {d:?}");
+                    assert_eq!(orient2d_exact(a, b, c).to_bits(), oracle::orient2d_exact(a, b, c).to_bits(), "orient2d {a:?} {b:?} {c:?}");
+                    n += 1;
+                }
+            }
+            assert_eq!(n, 80_000);
         }
     }
 
@@ -229,6 +411,8 @@ pub struct Cdt {
     pub hint: u32,
     /// Count of segments that could not be recovered (original: field at +0x30).
     pub failed: u32,
+    /// The flip stack of [`Cdt::legalize`], kept between insertions so that each one does not allocate its own.
+    lstack: Vec<(u32, usize)>,
 }
 
 impl Cdt {
@@ -246,7 +430,7 @@ impl Cdt {
         let r2 = r + r;
         let pts = vec![[cx - r2, lo], [cx + r2, lo], [cx, cy + r2]];
         let t = Tri { v: [0, 1, 2], n: [NONE; 3], c: [false; 3], region: 0, alive: true };
-        Cdt { eps, pts, tris: vec![t], vt: vec![0, 0, 0], hint: 0, failed: 0 }
+        Cdt { eps, pts, tris: vec![t], vt: vec![0, 0, 0], hint: 0, failed: 0, lstack: Vec::new() }
     }
 
     pub fn is_super(&self, v: u32) -> bool { v < 3 }
@@ -369,12 +553,37 @@ impl Cdt {
     /// Walks from the hint triangle to the one holding `p` (original f3303): the first edge tested rotates 1,2,0,1,... per step.
     pub fn locate(&self, p: Pt) -> Loc {
         crate::tr!(4, 0, 0, p[0], p[1]);
-        let mut t = self.hint;
+        if let Some(t) = self.walk(self.hint, p) {
+            return self.classify(t, p);
+        }
+        self.locate_scan(p)
+    }
+
+    /// [`Cdt::locate`] with the walk started at triangle `start` instead of the hint. A point strictly inside a triangle lies in
+    /// that one triangle only, so every walk that ends ends there and the answer does not depend on the start: such an answer
+    /// (`Loc::In`) is taken from this walk. Any other (the point on an edge or at a vertex, where the triangle a walk ends in
+    /// can depend on where it began, or a walk that gives up) is asked again of [`Cdt::locate`], so the result is always
+    /// the one `locate` gives.
+    pub fn locate_from(&self, start: u32, p: Pt) -> Loc {
+        if (start as usize) < self.tris.len() && self.tris[start as usize].alive {
+            if let Some(t) = self.walk(start, p) {
+                if let Loc::In(t) = self.classify(t, p) {
+                    return Loc::In(t);
+                }
+            }
+        }
+        self.locate(p)
+    }
+
+    /// The visibility walk of [`Cdt::locate`] from `start`: the triangle it ends in, or `None` when it leaves the
+    /// triangulation or runs past its step cap.
+    fn walk(&self, start: u32, p: Pt) -> Option<u32> {
+        let mut t = start;
         let mut first = 0usize;
         let cap = 4 * self.tris.len() + 0x40;
         let mut steps = 0usize;
         'walk: loop {
-            if steps >= cap { break; }
+            if steps >= cap { return None; }
             steps += 1;
             if t as usize >= self.tris.len() { panic!("locate: index out of range"); }
             let tr = self.tris[t as usize];
@@ -384,14 +593,17 @@ impl Cdt {
                 let (a, b) = (self.pts[tr.v[(e + 1) % 3] as usize], self.pts[tr.v[(e + 2) % 3] as usize]);
                 if orient2d(a, b, p) < 0.0 {
                     let nb = tr.n[e];
-                    if nb == NONE { break 'walk; }
+                    if nb == NONE { return None; }
                     t = nb;
                     first = e1;
                     continue 'walk;
                 }
             }
-            return self.classify(t, p);
+            return Some(t);
         }
+    }
+
+    fn locate_scan(&self, p: Pt) -> Loc {
         // original f3301: brute-force scan in triangle order
         for (i, tr) in self.tris.iter().enumerate() {
             if !tr.alive { continue; }
@@ -430,7 +642,15 @@ impl Cdt {
 
     /// Restores the Delaunay property from an explicit stack (original f3298): pop, flip if the opposite vertex is strictly inside the
     /// circle, then push `(t,0)` and `(s,0)`.
-    fn legalize(&mut self, mut stack: Vec<(u32, usize)>) {
+    fn legalize(&mut self, start: &[(u32, usize)]) {
+        let mut stack = std::mem::take(&mut self.lstack);
+        stack.clear();
+        stack.extend_from_slice(start);
+        self.legalize_from(&mut stack);
+        self.lstack = stack;
+    }
+
+    fn legalize_from(&mut self, stack: &mut Vec<(u32, usize)>) {
         let mut budget = 1_000_001i64;
         while let Some((t, k)) = stack.pop() {
             budget -= 1;
@@ -475,7 +695,7 @@ impl Cdt {
         self.fix_back(n1, c, a, t2);
         self.vt[a as usize] = t; self.vt[b as usize] = t; self.vt[c as usize] = t1; self.vt[pi as usize] = t;
         self.hint = t;
-        self.legalize(vec![(t, 2), (t1, 2), (t2, 2)]);
+        self.legalize(&[(t, 2), (t1, 2), (t2, 2)]);
         pi
     }
 
@@ -497,7 +717,7 @@ impl Cdt {
             self.fix_back(bv_n, v, w, t2);
             self.vt[w as usize] = t; self.vt[u as usize] = t; self.vt[v as usize] = t2; self.vt[pi as usize] = t;
             self.hint = t;
-            self.legalize(vec![(t, 2), (t2, 1)]);
+            self.legalize(&[(t, 2), (t2, 1)]);
             return pi;
         }
         let ts = self.tris[s as usize];
@@ -518,7 +738,7 @@ impl Cdt {
         self.fix_back(cux_n, u, x, s2);
         self.vt[w as usize] = t1; self.vt[u as usize] = t1; self.vt[v as usize] = t2; self.vt[x as usize] = s1; self.vt[pi as usize] = t1;
         self.hint = t1;
-        self.legalize(vec![(s1, 2), (s2, 1), (t1, 2), (t2, 1)]);
+        self.legalize(&[(s1, 2), (s2, 1), (t1, 2), (t2, 1)]);
         pi
     }
 
@@ -830,7 +1050,19 @@ impl Cdt {
     /// Inserts a Steiner point inside or on an edge of an INSIDE triangle (original f3302). Returns the new vertex, or None when the
     /// point snaps to a vertex or lands in/beside only OUTSIDE triangles.
     pub fn insert_interior(&mut self, p: Pt) -> Option<u32> {
-        match self.locate(p) {
+        let at = self.locate(p);
+        self.insert_interior_at(at, p)
+    }
+
+    /// [`Cdt::insert_interior`] with the point located by a walk from triangle `start` ([`Cdt::locate_from`]: the same
+    /// answer, found in a few steps when `start` is near `p`).
+    pub fn insert_interior_from(&mut self, start: u32, p: Pt) -> Option<u32> {
+        let at = self.locate_from(start, p);
+        self.insert_interior_at(at, p)
+    }
+
+    fn insert_interior_at(&mut self, at: Loc, p: Pt) -> Option<u32> {
+        match at {
             Loc::Edge(t, k) => {
                 if self.tris[t as usize].region != INSIDE {
                     let nb = self.tris[t as usize].n[k];
@@ -941,6 +1173,49 @@ pub fn triangulate(pts: &[Pt], segs: &[(usize, usize)]) -> Result<Triangulation,
 #[cfg(test)]
 mod layer_tests {
     use super::*;
+
+    /// A walk started anywhere gives the location the walk from the hint gives: on random points, on grid points and edge
+    /// midpoints of a triangulated lattice (exactly on edges and vertices), from every kind of start triangle.
+    #[test]
+    fn locate_from_any_start_is_locate() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut pts: Vec<Pt> = vec![];
+        for i in 0..=8 {
+            for j in 0..=8 {
+                pts.push([i as f64 * 0.25, j as f64 * 0.125]);
+            }
+        }
+        let segs: Vec<(usize, usize)> = vec![(0, 8), (8, 80), (80, 72), (72, 0)];
+        let mut t = triangulate(&pts, &segs).unwrap();
+        for _ in 0..60 {
+            let p = [rnd() * 2.0, rnd()];
+            let _ = t.cdt.insert_interior(p);
+        }
+        let mut probes: Vec<Pt> = (0..400).map(|_| [rnd() * 2.2 - 0.1, rnd() * 1.2 - 0.1]).collect();
+        probes.extend(pts.iter().copied());
+        for i in 0..8 {
+            for j in 0..8 {
+                let (x, y) = (i as f64 * 0.25, j as f64 * 0.125);
+                probes.extend([[x + 0.125, y], [x, y + 0.0625], [x + 0.125, y + 0.0625]]);
+            }
+        }
+        let n = t.cdt.tris.len() as u32;
+        let mut checked = 0;
+        for p in probes {
+            let want = t.cdt.locate(p);
+            for start in [0, 1, n / 3, n / 2, n - 1, n + 5, (rnd() * n as f64) as u32] {
+                assert_eq!(t.cdt.locate_from(start, p), want, "p {p:?} start {start}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 3000);
+    }
 
     fn area(c: &Cdt) -> f64 {
         c.inside_tris()

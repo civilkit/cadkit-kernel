@@ -1,0 +1,12 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "tangent/pole-cap-a-ten-thousandth-high",
+  "description": "A ball of radius 5 and a block under z = 4.9999 cut from it.",
+  "features": [
+    {"type": "sphere", "id": "F1", "op": "add", "center": [0, 0, 0], "radius": 5},
+    {"type": "plane", "id": "F2", "mode": "frame", "origin": [0, 0, -10], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F3", "plane": {"kind": "feature", "id": "F2"}, "points": [{"id": "p0", "x": -10, "y": -10}, {"id": "p1", "x": 10, "y": -10}, {"id": "p2", "x": 10, "y": 10}, {"id": "p3", "x": -10, "y": 10}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F4", "op": "cut", "sketch": "F3", "end": "blind", "depth": 14.9999, "flip": true}
+  ]
+}

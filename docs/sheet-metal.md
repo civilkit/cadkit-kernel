@@ -516,3 +516,137 @@ one sheet, so the result is one panel tree; code: `sheet_features::mirror_sheet`
 * a part that is no longer the live sheet (another feature changed the body, or it is unfolded) mirrors as a solid, as before.
   `replace` on a plain solid replaces the body by its image (faces keep their names).
 
+
+# Printed hinges (fabrication process `printedHinge`)
+
+Code: `sheet_hinge.rs` (geometry, the solid at a fold fraction, the independent checks, `foldCheck`), the entry points
+`exec_hinge_line` / `exec_fold_check` in `sheet_features.rs`, the exports in `sheet_export.rs`. Tests:
+`crates/ck-model/tests/sheet_hinge.rs`; that the metal results did not move: `crates/ck-model/tests/sheet_metal_bytes.rs`.
+
+A plate printed flat and folded by hand along thin hinges (a living hinge in PLA / PETG). It is a panel tree like a metal sheet
+(stage 3): panels joined by bends, kept in the flat layout. Its bends are hinges.
+
+## The fabrication process
+
+`sheetRules` takes `kind`, the **fabrication process**: `"metal"` (the default: a rule without `kind`, and every old document,
+loads and regenerates exactly as before) or `"printedHinge"`. `"scoredCard"` and `"fabricSeam"` are named for later and refused
+(`invalidValue`, field `kind`).
+
+```json
+{"type":"sheetRules","id":"R1","name":"Box","kind":"printedHinge","thickness":2,"hingeThickness":0.4,"hingeShape":"vShape",
+ "hingeRadius":0,"minHinge":0.2,"layerHeight":0.2}
+```
+
+| field | default | meaning |
+|---|---|---|
+| `thickness` | 1 | plate thickness `t` (mm) |
+| `layerHeight` | 0.2 | print layer height (`0 < layerHeight <= t`) |
+| `hingeThickness` | `2 x layerHeight` | web left under the groove, `h` (`0 < h < t`) |
+| `hingeShape` | `vShape` | `vShape`: a V-groove whose faces meet flush at the target angle (they are the stop); `round`: no V, the web bends round `hingeRadius` |
+| `hingeRadius` | 0 (`vShape`), `t - h` (`round`) | inside radius `r` the web bends round at the target angle |
+| `minHinge` | `layerHeight` | thinnest web the printer makes reliably (a `foldCheck` warning below it) |
+
+Metal settings (`kFactor`, `bendTable`, `bendRadius`, reliefs, `hemGap`, `gap`) on a printed rule, and the hinge settings on a
+metal rule, are refused (`invalidValue` naming the field): there is no bend allowance, the web keeps its length along its middle.
+The rule entry of the result carries `kind:"printedHinge"` and the six fields; a metal rule entry is unchanged.
+
+## `hingeLine`
+
+The feature is called `hingeLine`, not `hinge`: `hinge` is already a mate kind (`{"type":"mate","kind":"hinge"}`) in the kernel
+and the app, and a feature type of the same name would be ambiguous in the feature tree, the agent interface and the docs.
+
+```json
+{"type":"hingeLine","id":"H1","line":[[0,30],[100,30]],"angle":90,"direction":"valley","position":"start","fixed":[50,10]}
+```
+
+* `line`: two points on the flat plate in the base sketch's coordinates (`[x,y]`), world points (`[x,y,z]`), or
+  `{"sketch":"S2","curve":"e5"}`. The hinge runs across the panel the line crosses longest; it is extended to the outline (as a
+  fold).
+* `angle`: degrees the far side turns through, `0 < |angle| <= 180`; negative is a mountain fold. `direction` (`valley` /
+  `mountain`) may be given instead of the sign; a direction against the sign is refused.
+* **valley**: the far side turns towards the back (cap) face, the groove opens on the back; **mountain**: towards the front face
+  (the face on the bed), groove on the front.
+* `position`: where the web lies against the line: `start` (default, the web starts at the line on the moving side),
+  `centerline`, `end`. `mould` is refused (no virtual sharp).
+* `fixed`: a point on the side that stays (or a wall role `P<n>.side.<name>`), as for `fold`.
+
+Geometry (all exact, no k-factor): web of thickness `h` on the outer face, inside radius `r`; web width (the zone)
+`w = a (r + h/2)` (its middle keeps its length); the groove removes the zone above the web (`w (t - h)`) and, for `vShape` with
+`t - h - r > 0`, a V on each panel whose face runs from the bend axis (height `h + r` at the zone edge) at half the angle from the
+normal: it reaches `(t - h - r) tan(a/2)` into the panel. At the target angle the two V faces are one plane (they meet flush,
+the fold stops there). A V-groove of 180 degrees would be infinitely wide: `hingeTooWide` (use `round`).
+
+## Fold fraction
+
+The regen option `foldFraction` (`opts.foldFraction`, default 1) builds the solid with every hinge at `foldFraction x angle`: the
+web becomes the arc of that angle whose middle is `w` long (radius `w / (f a) - h/2`, exactly `r` at 1), the panels ride on it.
+`0` is the printed plate. The flat pattern does not change with the fraction. Between 0 and 1 the panels and webs are separate
+solids of one body (no booleans, cheap enough to scrub); at 0 and 1, or with `opts.foldUnion: true`, they are joined. Values
+outside 0..1, or above 0 and below 0.001, are refused (`invalidValue`, field `foldFraction`). The regen cache keys on the fraction.
+
+The `sheetMetal` entry of a `hingeLine` (and of `sheetCut` / `sheetCorner` on a printed plate) has `foldFraction` and `foldPose`:
+`[{panel:"P0", matrix:[12 numbers]}]`, the 3 x 4 motion (rows) of every panel from the flat layout to its place at the fraction.
+
+## Checks (nothing is returned unchecked)
+
+Every printed-hinge solid is checked independently of how it was built before it is returned:
+
+* **Volume**: the body's volume against the analytic value: panel areas (exact, arcs included) times `t`, less the V-grooves
+  (integrated over the height from the flat polygons, grooves that meet at a corner by inclusion and exclusion), plus the webs
+  (zone area times `h`). The volume is the same at every fraction. Off by more than 1e-6 (relative): `hingeCheckFailed`, no body.
+* **Collision**: no two panels overlap at the built fraction (exact test on convex pieces: the triangles of each panel, split by
+  each groove into the part under the V's bottom and the part behind the V face; webs left out). Panels that only touch (the V
+  faces at the stop) pass. Overlap: `foldCollision` with `panels:["P1","P4"]` and `fraction` (where it starts, found by stepping
+  the fold so that no corner moves more than half the thickness per step, then bisecting to 1e-4).
+
+## `foldCheck`
+
+```json
+{"type":"foldCheck","id":"C1","strict":false}
+```
+
+Checks the whole fold from flat to the target angles; the `sheetMetal` entry is
+`{id, type:"foldCheck", foldCheck:{ok, strict, steps, issues:[{code, severity, detail, hint, panels?, fraction?}]}}`.
+`ok` is false when an issue has severity `error`. With `strict: true` the first error is also the feature's error (its code,
+`detail`, `hint`, `panels`, `fraction`, and all `issues`). Issues:
+
+| code | severity | when |
+|---|---|---|
+| `foldCollision` | error | two panels overlap during the fold (`panels`, `fraction` where it starts; also pairs that only collide when folded) |
+| `panelThin` | warning | `t` under three layers |
+| `hingeWebThin` | warning | `h < minHinge` |
+| `hingeWebLayers` | hint | `h` is not a whole number of layers |
+| `grooveOnBed` | hint | mountain hinges: their groove is on the bed face |
+| `hingeObliqueEnd` | hint | the outline meets the hinge at an angle: the web's end is built square (volume exact) |
+| `hingeNearCutout` | warning | a hole reaches into a V-groove |
+
+## Errors
+
+`foldCollision`, `hingeTooWide` (the V-groove is deeper than the panel, or meets another groove or the outline coming back),
+`hingeMeetsCutout` (a hole or cut-out crosses the web), `hingeCheckFailed` (the independent volume check failed), all with
+`detail` and `hint`. Metal features on a printed plate (`edgeFlange`, `hem`, `fold`, `contourFlange`, `unfold`, `refold`,
+`mirror` of the sheet, `sheetConvert`) and `hingeLine` / `foldCheck` on a metal sheet: `sheetMetalUnsupported` with the reason.
+`sheetCut` and `sheetCorner` work on a printed plate (a cut through a web is `hingeMeetsCutout`).
+
+## Exports (stateless requests on the `flatPattern` of a `sheetMetal` entry)
+
+* `sheetDxf`: as for metal; a printed plate's hinge lines are on `HINGE_VALLEY` (colour 1) and `HINGE_MOUNTAIN` (colour 5)
+  instead of `BEND_UP` / `BEND_DOWN`, notes read `H1 VALLEY 90°`.
+* `sheetSvg` `{flatPattern}` -> `{svg, layers:{CUT_OUTER, CUT_INNER, HINGE_VALLEY, HINGE_MOUNTAIN: count}}` (metal: `BEND_UP` /
+  `BEND_DOWN`): millimetres, y up, one `<g id>` per layer.
+* `sheetFold` `{flatPattern}` -> `{fold}`: the crease pattern in the FOLD format 1.1 (`file_spec`, `file_creator`,
+  `frame_classes:["creasePattern"]`, `frame_unit:"mm"`, `vertices_coords`, `edges_vertices`, `edges_assignment` B / V / M,
+  `edges_foldAngle` in degrees, valley positive, `faces_vertices` counterclockwise). A plate with holes is refused (FOLD faces
+  are simple polygons).
+* `sheetBendTable` refuses a printed plate (no allowance; the hinges are in the flat pattern's `hinges`: role, direction, signed
+  angle, line, length, web width / thickness / radius, groove depth / width, groove face).
+
+## Limits
+
+* The stage-2 fold limits (convex outline, holes away from the zone, right-angle lines) do not apply: printed plates are panel
+  trees (stage 3) from the first hinge, so concave outlines, holes beside a hinge and oblique hinge lines work. A hole across a
+  web is refused (the web would be cut). No shared metal code changed: every metal case is byte-identical
+  (`sheet_metal_bytes.rs`).
+* Groove sides at an oblique outline end follow the panel outline; the web's two ends are square at the mean extent.
+* Up to 12 grooves on one panel are integrated exactly (inclusion and exclusion); the collision split takes up to 6 grooves per
+  triangle.

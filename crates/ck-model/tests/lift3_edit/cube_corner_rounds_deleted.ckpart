@@ -1,0 +1,12 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/cube-corner-rounds-deleted",
+  "description": "A cube of side 10, the three edges at its corner (10, 10, 10) rounded to radius 2 in one fillet (three cylinders and a corner ball); all four deleted. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "sketch", "id": "F1", "plane": {"kind": "std", "id": "front"}, "points": [{"id": "p0", "x": 0, "y": 0}, {"id": "p1", "x": 10, "y": 0}, {"id": "p2", "x": 10, "y": 10}, {"id": "p3", "x": 0, "y": 10}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F2", "op": "add", "sketch": "F1", "end": "blind", "depth": 10},
+    {"type": "fillet", "id": "F3", "radius": 2, "edges": [{"faces": ["F2.C1", "F2.S.e2"], "at": [10, 5, 10]}, {"faces": ["F2.C1", "F2.S.e3"], "at": [5, 10, 10]}, {"faces": ["F2.S.e2", "F2.S.e3"], "at": [10, 10, 5]}]},
+    {"type": "deleteFace", "id": "F4", "faces": ["F3.B0", "F3.B1", "F3.B2", "F3.V0"], "mode": "heal"}
+  ]
+}

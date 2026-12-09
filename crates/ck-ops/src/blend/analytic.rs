@@ -12,7 +12,7 @@ use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, P
 use super::{apply::*, diag::*, ends::*, model::*, rounds::*};
 
 thread_local! {
-    /// Edges of the selection a concave arc's tool swept over besides its own (the other arcs of a seam-split arc),
+    /// Edges of the selection an arc's tool swept over besides its own (the other arcs of a seam-split arc),
     /// as (curve, range) on the body they were found in: they are blended, whatever an earlier tool did to their faces.
     pub(super) static SWEPT: std::cell::RefCell<Vec<(Curve, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The body the selection started from: a convex chamfer's contact point that an earlier tool of the same selection took
@@ -34,6 +34,10 @@ thread_local! {
     /// not square to the edge (the corner round of a drafted pocket wall standing on its floor, `mixed.rs`). A square flush end
     /// there leaves the tool's cap a hair under the face, as a notch.
     pub(super) static CONVEX_END_ON_PLANE: std::cell::RefCell<Vec<(Vec3, Vec3, Vec3)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Set while the straight picks of a chain are built ahead of the arcs that go on from them (`mixed::staged_arcs`): a round
+    /// that ends on an earlier round's spring line ends in the exact joint with the arc's round (`ends::spring_line_junction`),
+    /// the circular section square to the edge, not in the plane through the spring line.
+    pub(super) static SPRING_JUNCTION_EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The faces the blends built since the last call ran off (and forgets them): a convex round or chamfer larger than the face
@@ -231,6 +235,8 @@ fn blend_edge_hint_inner0(
     let mut sweep = 0.0f64;
     // a circle edge's first and last vertex along the swept arc (the chain's, see below)
     let mut arc_ends: Option<(ck_topo::body::VertexId, ck_topo::body::VertexId)> = None;
+    // a convex arc chain's tool: the angles of the arcs at its first and last vertex (each end runs on as that arc's own tool did)
+    let mut end_spans: Option<[f64; 2]> = None;
     // Geometry at the working point P0 (line: edge midpoint; circle: its
     // start vertex, which is also the faces' seam point).
     let (p0, p1, dir, n1, n2, circ): (Vec3, Vec3, Vec3, Vec3, Vec3, Option<(Vec3, Vec3)>) = match ed.curve {
@@ -314,12 +320,15 @@ fn blend_edge_hint_inner0(
             // with it) is one smooth edge: its tool is revolved over the whole chain, from the chain's first vertex
             // to its last, so no flush cap is left at the seam vertex for the next arc's tool to glue onto (with an end
             // that runs out through a side wall, that glue and the clip at the wall did not assemble). The other arcs
-            // are then blended by this tool.
-            if !ring && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && concave_circle_edge(b, e, faces) {
+            // are then blended by this tool. A convex arc split so is one smooth edge too: one tool, one round face over
+            // the chain where an arc each left two faces of one torus side by side (NIST FTC 10 Fillet1, a boss's rim
+            // split at its cylinder's seam).
+            if !ring && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
                 let sibs = super::chain::arc_chain_siblings(b, e);
                 let (mut vs, mut ve) = arc_ends.unwrap();
                 let (mut back, mut fwd) = (0.0, 0.0);
                 let mut used = vec![e];
+                let mut spans = [span, span];
                 loop {
                     let before = used.len();
                     for &x in &sibs {
@@ -332,10 +341,12 @@ fn blend_edge_hint_inner0(
                         if a0 == ve || a1 == ve {
                             ve = if a0 == ve { a1 } else { a0 };
                             fwd += sp;
+                            spans[1] = sp;
                             used.push(x);
                         } else if a0 == vs || a1 == vs {
                             vs = if a0 == vs { a1 } else { a0 };
                             back += sp;
+                            spans[0] = sp;
                             used.push(x);
                         }
                     }
@@ -343,18 +354,30 @@ fn blend_edge_hint_inner0(
                         break;
                     }
                 }
-                if back + fwd > 0.0 && span + back + fwd < std::f64::consts::TAU - 1e-9 {
+                // (a convex chain keeps one tool per arc where its end is a corner of three picked edges whose arc is a pick,
+                // the corner patch joins the rounds of the picks that meet there by name, and where its end meets another pick
+                // at an angle, whose junction is built in the selection's order)
+                let convex_arc = !concave_circle_edge(b, e, faces);
+                let chained = back + fwd > 0.0 && span + back + fwd < std::f64::consts::TAU - 1e-9;
+                let per_arc = chained && convex_arc && (convex_chain_at_corner(b, e, junc, tol) || convex_chain_meets_pick(b, e, junc, tol));
+                if per_arc && super::diag::on() {
+                    eprintln!("convex arc chain of {} edges: one tool per arc (a corner or a junction with another pick at an end)", used.len());
+                }
+                if chained && !per_arc {
                     let v = p0 - c;
                     let (s, k) = ((-back).sin(), (-back).cos());
                     p0 = c + v * k + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - k));
                     sweep = span + back + fwd;
                     arc_ends = Some((vs, ve));
+                    if convex_arc {
+                        end_spans = Some(spans);
+                    }
                     SWEPT.with(|w| w.borrow_mut().extend(used.iter().skip(1).map(|&x| {
                         let xe = b.edge(x);
                         (xe.curve.clone(), xe.t0.min(xe.t1), xe.t0.max(xe.t1))
                     })));
                     if super::diag::on() {
-                        eprintln!("concave arc chain of {} edges: one tool over {:.4} rad", used.len(), sweep);
+                        eprintln!("arc chain of {} edges: one tool over {:.4} rad", used.len(), sweep);
                     }
                 }
             }
@@ -366,7 +389,7 @@ fn blend_edge_hint_inner0(
                 }
                 // a ball whose centre is on the axis (a rod standing in a ball): a circular fillet's section is solved in the
                 // meridian plane (`sphere_section`)
-                Surface::Sphere { frame, .. } if !chamfer && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) => (frame.o - c).cross(axis).len() < 1e-7 * (1.0 + rad),
+                Surface::Sphere { frame, .. } if chamfer || matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) => (frame.o - c).cross(axis).len() < 1e-7 * (1.0 + rad),
                 Surface::BSpline(_) if chamfer => {
                     let ok = bspline_coaxial_cone(&b.face(f).surface, c, axis);
                     spline_face |= ok;
@@ -383,7 +406,7 @@ fn blend_edge_hint_inner0(
                         b.face(faces[0]).surface.kind(),
                         b.face(faces[1]).surface.kind()
                     ),
-                    "a circular edge is blended between planes, cylinders, cones (and spheres for a round) that share its axis: pick another edge, or change the faces beside it",
+                    "a circular edge is blended between planes, cylinders, cones (and spheres for a round or a chamfer) that share its axis: pick another edge, or change the faces beside it",
                 ));
             }
             ext |= spline_face;
@@ -460,8 +483,12 @@ fn blend_edge_hint_inner0(
         })
     });
     // chamfer legs on the first / second face
-    let (ch1, ch2) = match spec {
+    // a chamfer of a circular edge against a ball: the legs are chords of the ball and the angle meets it in a circle,
+    // solved in the meridian plane (`sphere_chamfer_contacts`); the lengths here are placeholders
+    let sph_ch = chamfer && circ.is_some() && faces.iter().any(|&f| matches!(b.face(f).surface, Surface::Sphere { .. }));
+    let (mut ch1, mut ch2) = match spec {
         Spec::Chamfer(a, ChamferLeg::Dist(b)) => if swap_first { (b, a) } else { (a, b) },
+        Spec::Chamfer(a, ChamferLeg::Angle(_) | ChamferLeg::AngleRev(_)) if sph_ch => (a, a),
         Spec::Chamfer(a, ChamferLeg::Angle(al) | ChamferLeg::AngleRev(al)) => {
             // triangle corner / first contact / second contact: law of sines with the interior angle
             let psi = std::f64::consts::PI - phi;
@@ -526,6 +553,98 @@ fn blend_edge_hint_inner0(
     } else {
         n1.cross(tdir).dot(n2) < 0.0
     };
+    let sph_contacts = match circ {
+        Some((c, axis)) if sph_ch => {
+            let kind = match spec {
+                Spec::Chamfer(a, ChamferLeg::Angle(al)) => ChamferAt::Angle { start: if swap_first { 1 } else { 0 }, a, al },
+                Spec::Chamfer(a, ChamferLeg::AngleRev(al)) => ChamferAt::Angle { start: if swap_first { 0 } else { 1 }, a, al },
+                _ => ChamferAt::Dist([ch1, ch2]),
+            };
+            match sphere_chamfer_contacts(b, faces, [leg1, leg2], p0, c, axis, kind) {
+                Ok((ta0, tb0)) => {
+                    ch1 = ta0.dist(p0);
+                    ch2 = tb0.dist(p0);
+                    Some((ta0, tb0))
+                }
+                Err((code, why, hint)) => {
+                    dbg_fail(&format!("sphere chamfer: {why}"));
+                    return Err(BlendError { code: code.into(), detail: Some(format!("{}: {why}", FaceName::blend(feature, k).id())), params: vec![("hint".into(), hint.into())] });
+                }
+            }
+        }
+        _ => None,
+    };
+    if super::diag::on() && sph_contacts.is_some() {
+        eprintln!("ball chamfer: edge {:?}, contacts {:?} and {:?} (convex {convex})", p0, sph_contacts.map(|x| x.0), sph_contacts.map(|x| x.1));
+    }
+    // a contact that lands exactly on another circle edge of its face (a chamfer as long as the whole bore, ending on the bore's
+    // far rim) takes that face away entirely: the tool would only touch the far rim along a line, which no boolean resolves
+    if let (Some((ta0, tb0)), Some((c, axis))) = (sph_contacts, circ) {
+        for (f, t) in [(faces[0], ta0), (faces[1], tb0)] {
+            let hit = b.face_edges(f).into_iter().filter(|&x| x != e).any(|x| {
+                let xe = b.edge(x);
+                xe.curve.circle_info().is_some_and(|(c2, a2, _)| a2.normalize().cross(axis).len() < 1e-7 && (c2 - c).cross(axis).len() < 1e-6 * (1.0 + (c2 - c).len()))
+                    && crate::boolean::imprint::near_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), t, 10.0 * tol)
+            });
+            // (a leg as long as a bore, on the cylinder of a hole through the ball: the cone then runs from the bore's far rim and the
+            // bore wall is gone; it builds with the tool's cone passing through that rim, the rim circle being the new edge)
+            let whole_bore = convex && matches!(b.face(f).surface, Surface::Cylinder { .. });
+            if hit && !whole_bore {
+                return Err(BlendError {
+                    code: "blendOverflow".into(),
+                    detail: Some(format!(
+                        "{}: the chamfer ends exactly on the far edge of {}, which would take that face away entirely",
+                        FaceName::blend(feature, k).id(),
+                        b.face_id_str(f)
+                    )),
+                    params: vec![("hint".into(), "use a slightly shorter distance, or remove the face's far edge first: a chamfer that consumes a whole face is not built".into())],
+                });
+            }
+        }
+        // a contact must lie on its own face: not on or past the axis (a chord longer than a cap's rim-to-apex chord ends on
+        // the far side of the apex; a leg across a disc runs past its centre) and not past the face's far boundary (a
+        // distance longer than the bore). Checked in the meridians of a few points of the picked edge, which borders both
+        // faces all along (the contacts there are the same offsets from the edge, the faces being coaxial)
+        let er = ((p0 - c) - axis * axis.dot(p0 - c)).normalize();
+        let rad0 = (p0 - c).dot(er);
+        let pe = b.edge(e);
+        for (f, t) in [(faces[0], ta0), (faces[1], tb0)] {
+            let (dr, dz) = ((t - p0).dot(er), (t - p0).dot(axis));
+            // (a leg that ends exactly on the axis of a flat disc is the cone to the disc's centre, which the disc rule below
+            // builds: the disc is taken away whole and the cone's apex is the centre. Past the axis, or on a curved face, refused)
+            let to_centre = matches!(b.face(f).surface, Surface::Plane { .. }) && (rad0 + dr).abs() <= 1e-9 * rad0 + tol;
+            if rad0 + dr <= 1e-6 * rad0 + 10.0 * tol && !to_centre {
+                dbg_fail(&format!("ball chamfer contact on the axis: radius {}", rad0 + dr));
+                return Err(BlendError {
+                    code: "blendOverflow".into(),
+                    detail: Some(format!(
+                        "{}: the chamfer on {} reaches the axis of the edge or runs past it, so it would take that face away",
+                        FaceName::blend(feature, k).id(),
+                        b.face_id_str(f)
+                    )),
+                    params: vec![("hint".into(), "use a smaller distance: the chamfer must end on the face before the face reaches the axis".into())],
+                });
+            }
+            let off_face = [0.1, 0.5, 0.9].into_iter().any(|s| {
+                let q = pe.curve.eval(pe.t0 + (pe.t1 - pe.t0) * s);
+                let qr = ((q - c) - axis * axis.dot(q - c)).normalize();
+                point_in_face(b, f, q + qr * dr + axis * dz, 10.0 * tol) == Where::Out
+            });
+            if off_face {
+                dbg_fail("ball chamfer contact off its face");
+                return Err(BlendError {
+                    code: "blendOverflow".into(),
+                    detail: Some(format!(
+                        "{}: the chamfer runs past the end of {}, the face beside its edge, and would take that face away",
+                        FaceName::blend(feature, k).id(),
+                        b.face_id_str(f)
+                    )),
+                    params: vec![("hint".into(), "use a smaller distance: the chamfer must end on the face beside the edge".into())],
+                });
+            }
+        }
+    }
+    let r = if sph_contacts.is_some() { r.max(ch1).max(ch2) } else { r };
     // a chamfer leg across a flat disc face longer than the disc's radius runs past its axis: there is no face beyond it to
     // meet (the cone to the centre is the largest), so it is refused here instead of building a body whose rim leaves its surface
     if let (Some((c, _)), true) = (circ, chamfer && convex) {
@@ -553,6 +672,7 @@ fn blend_edge_hint_inner0(
         Spec::Fillet(..) => (pm + off - n1 * (s * r), pm + off - n2 * (s * r)),
         Spec::Chamfer(..) => (up(faces[0], pm + leg1 * ch1), up(faces[1], pm + leg2 * ch2)),
     };
+    let (ta, tb) = sph_contacts.unwrap_or((ta, tb));
     // a plane meeting a cylinder along the line: the ball centre is at r from the plane and R + r from the axis
     let (off, ta, tb) = if circ.is_none() && !chamfer && faces.iter().any(|&f| matches!(b.face(f).surface, Surface::Cylinder { .. })) {
         match super::torus_corner::wall_section(b, faces, pm, dir, r, convex) {
@@ -740,11 +860,36 @@ fn blend_edge_hint_inner0(
             }
             // a convex round or chamfer that runs past the face it rolls onto, over a convex far edge, while its other contact
             // stays on its own face: the wedge on the continued supports cut from the body is the removed region
-            if convex
-                && !matches!(spec, Spec::Fillet(_, FilletProfile::Curvature(_)))
-                && fts.iter().any(|&(f2, t2)| f2 != f && point_in_face(b, f2, t2, tol) != Where::Out)
-                && super::ends::leaves_over_convex_edge(b, f, e, pm_s, t, b.bbox(), tol)
-            {
+            let cliff = if convex && !matches!(spec, Spec::Fillet(_, FilletProfile::Curvature(_))) && fts.iter().any(|&(f2, t2)| f2 != f && point_in_face(b, f2, t2, tol) != Where::Out) {
+                super::ends::leaves_over_convex_edge(b, f, e, pm_s, t, b.bbox(), tol)
+            } else {
+                None
+            };
+            // a round or chamfer on a whole rim circle of a tube's flat end (an annulus between two rim circles: the end of a
+            // pipe's wall) that runs off that end over its other rim: the blend goes through the end into the far side of the
+            // wall all the way round, and the end is used up. Refused as an overflow, so that the size search offers the largest
+            // size that stays on the end (as for the tilted end's ellipse rim, `freeform::ran_over_ellipse_rim`). A rim round
+            // that runs off a curved wall (a disc's rim past its thickness, a hole's rim past the plate) is still built
+            let whole = |x: EdgeId| {
+                let xd = b.edge(x);
+                xd.v0 == xd.v1 && xd.curve.circle_info().is_some() && (xd.t1 - xd.t0).abs() >= std::f64::consts::TAU - 1e-9
+            };
+            // (the end: a flat face bounded by circles about the pick's axis only, the far one among them)
+            let tube_end = |far: EdgeId| {
+                let Some((c, axis)) = circ else { return false };
+                let coaxial = |x: EdgeId| b.edge(x).curve.circle_info().is_some_and(|(c2, a2, _)| a2.normalize().cross(axis).len() < 1e-7 && (c2 - c).cross(axis).len() < 1e-6 * (1.0 + (c2 - c).len()));
+                matches!(b.face(f).surface, Surface::Plane { .. }) && (ring || whole(e)) && coaxial(far) && b.face_edges(f).into_iter().all(coaxial)
+            };
+            if let Some((true, far)) = cliff.filter(|&(_, far)| tube_end(far)) {
+                dbg_fail(&format!("{}: the rim's blend runs off the flat end {} over its other rim {:?}", name.id(), b.face_id_str(f), far));
+                let mut err = BlendError::detail(
+                    "blendOverflow",
+                    &format!("{}: the blend of the whole rim is wider than the flat end {} beside it, and runs over that end's other edge all the way round", name.id(), b.face_id_str(f)),
+                );
+                err.params.push(("hint".into(), "use a smaller size: the blend must stay on the faces beside the edge".into()));
+                return Err(err);
+            }
+            if cliff.is_some() {
                 if super::diag::on() {
                     eprintln!("{}: contact leaves {} over its far edge; the wedge on the continued supports is cut", name.id(), b.face_id_str(f));
                 }
@@ -1168,12 +1313,17 @@ fn blend_edge_hint_inner0(
             if reach * tilt <= tol {
                 continue;
             }
-            let m = reach * tilt + 0.05 * r;
+            // (the chain goes on past the spring line in an arc's round built after this one: the exact joint, square to the edge)
+            let exact = if SPRING_JUNCTION_EXACT.with(|c| c.get()) { super::ends::spring_line_junction(b, v, &faces, od, r, convex) } else { None };
+            let (m, o, n) = match exact {
+                Some((c, n)) => ((c - pv).dot(od).max(0.0) + 0.05 * r, c, n),
+                None => (reach * tilt + 0.05 * r, pv, n),
+            };
             if super::diag::on() {
-                eprintln!("{}: the end at {:?} is the spring line of a round, {tilt:.3e} off square: the tool runs on {m:.6} and is cut there", name.id(), b.vertex(v).p);
+                eprintln!("{}: the end at {:?} is the spring line of a round, {tilt:.3e} off square: the tool runs on {m:.6} and is cut there (exact joint {})", name.id(), b.vertex(v).p, exact.is_some());
             }
             if which == 0 { m0 = m } else { m1 = m }
-            clips.push((b.vertex(v).p, n));
+            clips.push((o, n));
         }
     }
     // a concave straight round whose end vertex is where one of its planes goes on smoothly into a curved face that is not
@@ -1362,6 +1512,92 @@ fn blend_edge_hint_inner0(
         _ => None,
     } {
         ProfileLoop::new(vec![ProfileSeg::line("l2", t2, cp), ProfileSeg::line("l1", cp, t1), seg])
+    } else if matches!(spec, Spec::Chamfer(..)) && sph_contacts.is_some() {
+        // a chamfer against a ball. Convex: the ball's side of the section is an arc, not the chord `t2 - cp`, which would
+        // leave the circular segment between them standing, so the tool reaches out past both faces (along their outward
+        // normals) to where nothing of the body lies. On a bore the outward normal points at the axis: each point's reach
+        // stops at a quarter of the smallest radius of the section, never across the axis (which would sweep the far side of
+        // the bore). Concave: the tool reaches a little into the material behind both faces, so that no tool face runs along
+        // the ball between the two contact circles (the chord cone would meet the ball only on them), never through a thin
+        // wall. Either way the reach is halved until every outer point lies where it must (outside the body for a cut,
+        // inside for a fill) in the meridians round the arc, and the chamfer is refused when no reach does.
+        let outn = |f: FaceId, q: Vec3| -> Vec3 {
+            match &b.face(f).surface {
+                Surface::Plane { .. } => b.planar_normal(f).normalize(),
+                sf => {
+                    let (u, w) = sf.closest_param(q);
+                    b.outward_normal(f, u, w).normalize()
+                }
+            }
+        };
+        let (o1, o2) = (outn(faces[0], ta), outn(faces[1], tb));
+        let (c1, c2) = (outn(faces[0], p0), outn(faces[1], p0));
+        let sg = if convex { 1.0 } else { -1.0 };
+        let (d1, d2, dc) = ((uv(ta + o1) - t1) * sg, (uv(tb + o2) - t2) * sg, ((uv(p0 + c1) - cp) + (uv(p0 + c2) - cp)) * sg);
+        // (`uv` x is the distance from the axis in the meridian plane through `p0`, y the height along it)
+        let rmin = 0.25 * t1.x.min(t2.x).min(cp.x);
+        let reach = |t: Vec2, d: Vec2, k: f64| if t.x + d.x * k >= rmin || d.x >= 0.0 { k } else { ((rmin - t.x) / d.x).max(0.0) };
+        let want = if convex { crate::contain::Loc::Out } else { crate::contain::Loc::In };
+        let solid = crate::contain::Containment::new(b, tol);
+        let (ca, ax) = circ.expect("a ball chamfer is of a circular edge");
+        let rot = |p: Vec3, al: f64| {
+            let v = p - ca;
+            ca + v * al.cos() + ax.cross(v) * al.sin() + ax * (ax.dot(v) * (1.0 - al.cos()))
+        };
+        let cross2 = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let proper = |a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2| {
+            let (da, db) = (a1 - a0, b1 - b0);
+            let (s1, s2) = (cross2(da, b0 - a0), cross2(da, b1 - a0));
+            let (s3, s4) = (cross2(db, a0 - b0), cross2(db, a1 - b0));
+            s1 * s2 < 0.0 && s3 * s4 < 0.0
+        };
+        let mut kr = if convex { r + 1.0 } else { 0.05 * (ta - p0).len().min((tb - p0).len()).max(1e-3) };
+        let mut found = None;
+        for _ in 0..6 {
+            let (k1, k2, kc) = (reach(t1, d1, kr), reach(t2, d2, kr), reach(cp, dc, kr));
+            let (t1o, t2o, cpo) = (t1 + d1 * k1, t2 + d2 * k2, cp + dc * kc);
+            let lp = [t1, t2, t2o, cpo, t1o];
+            let simple = (0..5).all(|i| (i + 2..5).all(|j| (i == 0 && j == 4) || !proper(lp[i], lp[(i + 1) % 5], lp[j], lp[(j + 1) % 5])));
+            let short = k1.min(k2).min(kc) <= 10.0 * tol;
+            let placed = simple && !short && {
+                // the outer polyline t2 - t2o - cpo - t1o - t1, its ends on the faces left out
+                let mut pts = vec![];
+                for (a, z) in [(t2, t2o), (t2o, cpo), (cpo, t1o), (t1o, t1)] {
+                    for s in [0.25, 0.5, 0.75, 1.0] {
+                        pts.push(a + (z - a) * s);
+                    }
+                }
+                pts.pop();
+                let span = if sweep > 0.0 { sweep } else { std::f64::consts::TAU };
+                (0..4).all(|j| {
+                    let al = span * j as f64 / 4.0;
+                    pts.iter().all(|&q| solid.classify_point(rot(fr.o + fr.x * q.x + fr.y * q.y, al), tol) == want)
+                })
+            };
+            if placed {
+                found = Some((t1o, t2o, cpo));
+                break;
+            }
+            kr *= 0.5;
+        }
+        let Some((t1o, t2o, cpo)) = found else {
+            dbg_fail("ball chamfer: no tool reach clears the body");
+            return Err(super::diag::unsupported_hint(
+                &format!(
+                    "{}: the chamfer against the ball cannot be cut here: other material of the body lies {} the faces beside the edge",
+                    FaceName::blend(feature, k).id(),
+                    if convex { "just beyond" } else { "close behind" }
+                ),
+                "chamfer the edge before the nearby features are added, or use a fillet",
+            ));
+        };
+        ProfileLoop::new(vec![
+            ProfileSeg::line("o2", t2, t2o),
+            ProfileSeg::line("o3", t2o, cpo),
+            ProfileSeg::line("o4", cpo, t1o),
+            ProfileSeg::line("o1", t1o, t1),
+            ProfileSeg::line("arc", t1, t2),
+        ])
     } else if matches!(spec, Spec::Chamfer(..)) {
         ProfileLoop::new(vec![ProfileSeg::line("l2", t2, cp), ProfileSeg::line("l1", cp, t1), ProfileSeg::line("arc", t1, t2)])
     } else {
@@ -1480,6 +1716,8 @@ fn blend_edge_hint_inner0(
                 (0.0, TAU)
             } else {
                 let m = if convex { (r.max(span * rad * 0.05) + 1.0) / rad } else { 0.0 };
+                // (a chain's end runs on as far as the tool of the arc there alone would)
+                let m_at = |i: usize| end_spans.map_or(m, |sp| (r.max(sp[i] * rad * 0.05) + 1.0) / rad);
                 let mo = (r.max(span * rad * 0.05) + 1.0) / rad;
                 // an end that runs on into another arc of the same circle (a
                 // split ring) stops flush: that arc is cut by its own tool
@@ -1508,8 +1746,8 @@ fn blend_edge_hint_inner0(
                     })
                 };
                 let (mut m0, mut m1) = (
-                    if circ_oblique[0] { mo } else if flush(ends[0]) || g1(0) { 0.0 } else { m },
-                    if circ_oblique[1] { mo } else if flush(ends[1]) || g1(1) { 0.0 } else { m },
+                    if circ_oblique[0] { mo } else if flush(ends[0]) || g1(0) { 0.0 } else { m_at(0) },
+                    if circ_oblique[1] { mo } else if flush(ends[1]) || g1(1) { 0.0 } else { m_at(1) },
                 );
                 CORNER_TRIMS.with(|t| {
                     for tr in t.borrow().iter().filter(|tr| tr.arc) {
@@ -1525,9 +1763,10 @@ fn blend_edge_hint_inner0(
                 // not run on into the wall. It ends on that plane: flush when the plane is radial (it contains the
                 // axis), else run on and clipped by it (while the clip plane cannot reach the tool's other end).
                 if convex && span + m0 + m1 < TAU {
-                    let (t_lo, t_hi) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
                     let (vs, ve) = arc_ends.unwrap_or(if ed.t0 <= ed.t1 { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) });
-                    let outs = [(vs, -ed.curve.tangent(t_lo).normalize()), (ve, ed.curve.tangent(t_hi).normalize())];
+                    // (the ends of the arc chain the tool sweeps, which may be other arcs' ends: the circle's tangent there)
+                    let ccw = |v: ck_topo::body::VertexId| axis.cross(b.vertex(v).p - c).normalize();
+                    let outs = [(vs, -ccw(vs)), (ve, ccw(ve))];
                     for (i, (v, out)) in outs.into_iter().enumerate() {
                         let mi = if i == 0 { m0 } else { m1 };
                         if mi == 0.0 || circ_oblique[i] {
@@ -1620,6 +1859,9 @@ fn blend_edge_hint_inner0(
             }
         }
     }
+    if super::diag::on() && sph_contacts.is_some() {
+        eprintln!("ball chamfer tool: volume {:.6}, sweep {:.6}, ring {ring}, has_start {has_start}", ck_topo::mass::mass_props(&tool).volume, sweep);
+    }
     if super::diag::on_level(2) {
         eprintln!("{}: tool faces (convex {convex}):", name.id());
         for f in tool.face_ids() {
@@ -1657,7 +1899,219 @@ fn blend_edge_hint_inner0(
         let hook = |f: FaceId, g: FaceId| -> Option<Vec<Curve>> { (Some(g) == blend_f && faces.contains(&f)).then(Vec::new) };
         return apply_tool_hooked(b, &tool, op, &name, hint, tol, Some(&hook));
     }
-    apply_tool(b, &tool, op, &name, hint, tol)
+    let out = apply_tool(b, &tool, op, &name, hint, tol)?;
+    if let (Some((ta0, tb0)), Some((c, axis))) = (sph_contacts, circ) {
+        // a chamfer against a ball is only kept when the body it gives agrees with the closed form of its section, worked out
+        // from the faces and the contacts alone (not from the tool): the volume taken away (convex) or added (concave) is the
+        // swept angle times the section's first moment about the axis (Pappus), and the chamfer face is the cone frustum
+        // between the contact circles. Material the tool met beyond the section, a tool through a wall or across the axis,
+        // an arc on the wrong side of the ball: any of these shows here, and the chamfer is refused.
+        let rad = (p0 - c).len();
+        let span = if has_start || has_end {
+            sweep - (s_start + s_end) / rad
+        } else if sweep > 0.0 {
+            sweep
+        } else {
+            std::f64::consts::TAU
+        };
+        let refuse = |what: &str| -> Result<(Body, Vec<String>), BlendError> {
+            dbg_fail(&format!("ball chamfer check: {what}"));
+            Err(BlendError {
+                code: "blendVolumeMismatch".into(),
+                detail: Some(format!("{}: the chamfer against the ball came out with {what}", FaceName::blend(feature, k).id())),
+                params: vec![],
+            })
+        };
+        let Some(m) = ball_chamfer_section_moment(b, faces, [leg1, leg2], p0, c, axis, [ta0, tb0]) else {
+            return refuse("a section that does not close");
+        };
+        let want = if convex { -span * m } else { span * m };
+        let (v0, v1) = (ck_topo::mass::mass_props(b).volume, ck_topo::mass::mass_props(&out.0).volume);
+        let got = v1 - v0;
+        if super::diag::on() {
+            eprintln!("ball chamfer check: volume change {got:.12}, section {want:.12}");
+        }
+        if !((got - want).abs() <= 1e-5 * want.abs() + 1e-8 * v0.abs()) {
+            return refuse(&format!("a volume change of {got:.9}, where its section gives {want:.9}"));
+        }
+        let er = |q: Vec3| ((q - c) - axis * axis.dot(q - c)).len();
+        let area_want = span * ta0.dist(tb0) * 0.5 * (er(ta0) + er(tb0));
+        let area: f64 = out
+            .0
+            .face_ids()
+            .filter(|&f| out.0.face(f).name == name)
+            // (the integral carries the sign of the parametrisation's orientation on some cones: the area is its size)
+            .map(|f| ck_topo::mass::face_integral_vpoly::<1>(&out.0, f, 1, &|_, n| [n.len()])[0].abs())
+            .sum();
+        if super::diag::on() {
+            eprintln!("ball chamfer check: face area {area:.12}, frustum {area_want:.12}");
+        }
+        if !((area - area_want).abs() <= 1e-5 * area_want) {
+            return refuse(&format!("a chamfer face of area {area:.9}, where the frustum between its contacts has {area_want:.9}"));
+        }
+    }
+    Ok(out)
+}
+
+/// The first moment about the axis (the integral of the distance from the axis over the area) of the meridian section of a
+/// chamfer against a ball: the region between the two faces, from the edge point `p0` to the contacts `t[0]` on `faces[0]` and
+/// `t[1]` on `faces[1]`, closed by the chamfer's chord. A straight face (plane, cylinder, cone) is a line in the meridian
+/// plane, a ball its circle, followed from the edge in the direction of the face's leg. By Green's theorem the moment is the
+/// contour integral of x^2/2 dz. `None` when a ball's arc cannot be followed (a point off its circle).
+fn ball_chamfer_section_moment(b: &Body, faces: [FaceId; 2], legs: [Vec3; 2], p0: Vec3, c: Vec3, axis: Vec3, t: [Vec3; 2]) -> Option<f64> {
+    let er = ((p0 - c) - axis * axis.dot(p0 - c)).try_normalize()?;
+    let to2 = |q: Vec3| ((q - c).dot(er), (q - c).dot(axis));
+    // (Gauss-Legendre on [0, 1], 8 points on each of 4 pieces of an arc: its integrand is a trigonometric polynomial)
+    const GX: [f64; 8] = [0.0198550717512319, 0.1016667612931866, 0.2372337950418355, 0.4082826787521751, 0.5917173212478249, 0.7627662049581645, 0.8983332387068134, 0.9801449282487681];
+    const GW: [f64; 8] = [0.0506142681451881, 0.1111905172266872, 0.1568533229389436, 0.1813418916871811, 0.1813418916871811, 0.1568533229389436, 0.1111905172266872, 0.0506142681451881];
+    let line = |a: (f64, f64), z: (f64, f64)| (z.1 - a.1) * (a.0 * a.0 + a.0 * z.0 + z.0 * z.0) / 6.0;
+    // the integral along face `i` from the edge to its contact
+    let side = |i: usize| -> Option<f64> {
+        let (a, z) = (to2(p0), to2(t[i]));
+        let Surface::Sphere { frame, r } = &b.face(faces[i]).surface else { return Some(line(a, z)) };
+        let (o, rr) = (to2(frame.o), *r);
+        let (v0, v1) = ((a.0 - o.0, a.1 - o.1), (z.0 - o.0, z.1 - o.1));
+        if (v0.0.hypot(v0.1) - rr).abs() > 1e-6 * rr || (v1.0.hypot(v1.1) - rr).abs() > 1e-6 * rr {
+            return None;
+        }
+        let a0 = v0.1.atan2(v0.0);
+        let mut da = (v0.0 * v1.1 - v0.1 * v1.0).atan2(v0.0 * v1.0 + v0.1 * v1.1);
+        // the arc leaves the edge along the face's leg: counterclockwise when the leg turns that way
+        let l = (legs[i].dot(er), legs[i].dot(axis));
+        let ccw = -v0.1 * l.0 + v0.0 * l.1 > 0.0;
+        if ccw && da < 0.0 {
+            da += std::f64::consts::TAU;
+        } else if !ccw && da > 0.0 {
+            da -= std::f64::consts::TAU;
+        }
+        let mut s = 0.0;
+        for p in 0..4 {
+            for j in 0..8 {
+                let th = a0 + da * (p as f64 + GX[j]) / 4.0;
+                s += GW[j] * 0.5 * (o.0 + rr * th.cos()).powi(2) * rr * th.cos() * da / 4.0;
+            }
+        }
+        Some(s)
+    };
+    // the loop: p0 to t0 along face 0, the chord t0 to t1, t1 back to p0 along face 1
+    Some((side(0)? + line(to2(t[0]), to2(t[1])) - side(1)?).abs())
+}
+
+/// How a chamfer of a circular edge against a ball is sized.
+#[derive(Clone, Copy)]
+enum ChamferAt {
+    /// Straight-line distances from the edge to the contact on each face.
+    Dist([f64; 2]),
+    /// A distance `a` on face `start`, then the chamfer leaves that face at angle `al` (to the face, from the edge side).
+    Angle { start: usize, a: f64, al: f64 },
+}
+
+/// Contact points of a chamfer of the circle edge through `p0` (axis `axis`, centre `c`) when a face is a ball centred on the
+/// axis. Everything happens in the meridian plane through `p0`: a plane, cone or cylinder is a straight line along its leg
+/// (`legs`), a ball a circle. A distance is a straight-line chord from the edge (the circle of that radius about the edge meets
+/// the face on the leg's side); an angle is measured from a straight face, the chamfer line is cast from the distance point and
+/// meets the other face where it first crosses it. `Err` carries the refusal when the chamfer finds no contact: its code, the
+/// reason and a hint (a chord longer than the ball is a size refusal, an angle measured from the ball is not supported, a
+/// chamfer line that never meets the other face cannot be built at this angle).
+fn sphere_chamfer_contacts(b: &Body, faces: [FaceId; 2], legs: [Vec3; 2], p0: Vec3, c: Vec3, axis: Vec3, at: ChamferAt) -> Result<(Vec3, Vec3), (&'static str, String, &'static str)> {
+    const NO_MEET: &str = "use another angle or distance: the chamfer line must meet the face on the other side of the edge";
+    let er = (p0 - c) - axis * (axis.dot(p0 - c));
+    if er.len() < 1e-12 {
+        return Err(("blendUnsupported", "the circular edge has no radius".into(), "pick an edge with a radius"));
+    }
+    let er = er.normalize();
+    let to2 = |v: Vec3| (v.dot(er), v.dot(axis));
+    let from2 = |x: f64, z: f64| p0 + er * x + axis * z;
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
+    // each face's meridian curve: None is a straight line through the edge point (along its leg), Some((centre, radius)) a circle
+    let circle = |f: FaceId| match &b.face(f).surface {
+        Surface::Sphere { frame, r } => Some((to2(frame.o - p0), *r)),
+        _ => None,
+    };
+    let leg2d = [to2(legs[0]), to2(legs[1])];
+    let leg2d = [0, 1].map(|i| {
+        let l = leg2d[i];
+        let n = dot(l, l).sqrt().max(1e-300);
+        (l.0 / n, l.1 / n)
+    });
+    // the point of face `i` a straight-line `d` from the edge, on the leg's side
+    let at_distance = |i: usize, d: f64| -> Result<(f64, f64), (&'static str, String, &'static str)> {
+        match circle(faces[i]) {
+            None => Ok((leg2d[i].0 * d, leg2d[i].1 * d)),
+            Some((o, rr)) => {
+                if d > 2.0 * rr * (1.0 - 1e-12) {
+                    return Err(("blendOverflow", format!("the distance {d:.6} is longer than a chord of the ball of radius {rr:.6}"), "use a smaller distance: on a ball the distance is a straight chord from the edge"));
+                }
+                let th = 2.0 * (d / (2.0 * rr)).asin();
+                let v = sub((0.0, 0.0), o);
+                let rot = |s: f64| {
+                    let (sn, cs) = (s * th).sin_cos();
+                    (o.0 + v.0 * cs - v.1 * sn, o.1 + v.0 * sn + v.1 * cs)
+                };
+                let (x1, x2) = (rot(1.0), rot(-1.0));
+                if dot(x1, leg2d[i]) >= dot(x2, leg2d[i]) { Ok(x1) } else { Ok(x2) }
+            }
+        }
+    };
+    let (t1, t2) = match at {
+        ChamferAt::Dist([d1, d2]) => (at_distance(0, d1)?, at_distance(1, d2)?),
+        ChamferAt::Angle { start, a, al } => {
+            if circle(faces[start]).is_some() {
+                return Err((
+                    "blendUnsupported",
+                    "an angle measured from a ball is not supported".into(),
+                    "measure the angle from the flat or conical face (name it with `face`), or use two distances",
+                ));
+            }
+            let other = 1 - start;
+            let s = at_distance(start, a)?;
+            let to_edge = sub((0.0, 0.0), s);
+            let n = dot(to_edge, to_edge).sqrt();
+            if !(n > 1e-12) {
+                return Err(("invalidValue", "the distance is zero".into(), "give a distance greater than zero"));
+            }
+            let to_edge = (to_edge.0 / n, to_edge.1 / n);
+            let lo = (leg2d[other].0 * 1e-3, leg2d[other].1 * 1e-3);
+            let side = cross(to_edge, sub(lo, s));
+            let ang = if side >= 0.0 { al } else { -al };
+            let (sn, cs) = ang.sin_cos();
+            let u = (to_edge.0 * cs - to_edge.1 * sn, to_edge.0 * sn + to_edge.1 * cs);
+            let hit = match circle(faces[other]) {
+                None => {
+                    let l = leg2d[other];
+                    let den = cross(u, l);
+                    if den.abs() < 1e-12 {
+                        return Err(("blendFailed", "the chamfer line runs parallel to the other face".into(), NO_MEET));
+                    }
+                    let tt = cross(sub((0.0, 0.0), s), l) / den;
+                    if !(tt > 1e-12) {
+                        return Err(("blendFailed", "the chamfer line does not meet the other face".into(), NO_MEET));
+                    }
+                    (s.0 + u.0 * tt, s.1 + u.1 * tt)
+                }
+                Some((o, rr)) => {
+                    let w = sub(s, o);
+                    let bq = dot(u, w);
+                    let cq = dot(w, w) - rr * rr;
+                    let disc = bq * bq - cq;
+                    if disc < 0.0 {
+                        return Err(("blendFailed", "the chamfer line does not meet the ball".into(), NO_MEET));
+                    }
+                    let sq = disc.sqrt();
+                    let (r1, r2) = (-bq - sq, -bq + sq);
+                    let tt = [r1, r2].into_iter().filter(|&x| x > 1e-9).fold(f64::INFINITY, f64::min);
+                    if !tt.is_finite() {
+                        return Err(("blendFailed", "the chamfer line does not meet the ball".into(), NO_MEET));
+                    }
+                    (s.0 + u.0 * tt, s.1 + u.1 * tt)
+                }
+            };
+            if start == 0 { (s, hit) } else { (hit, s) }
+        }
+    };
+    Ok((from2(t1.0, t1.1), from2(t2.0, t2.1)))
 }
 
 /// The rolling ball of radius `r` between two coaxial faces at the circle edge through `p0` (centre `c`, axis `axis`), one of
@@ -1752,6 +2206,105 @@ fn g1_end(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId; 2]) -> Option<F
     };
     let ng = n(ends[0]);
     faces.iter().copied().find(|&f| (1.0 - n(f).dot(ng)).abs() < 1e-9)
+}
+
+/// Does the arc chain of the convex circle edge `e` (it and the arcs that carry it on between the same faces) end at a corner
+/// where two more picked straight edges meet, on the body the selection started from (earlier rounds of the feature may already have
+/// taken those edges away in `b`)? Such a corner's patch joins the rounds of the picks by name, one per arc.
+fn convex_chain_at_corner(b: &Body, e: EdgeId, junc: &EndConditions, tol: f64) -> bool {
+    let picks: Vec<Vec3> = junc.sel_pts.iter().copied().chain(ALL_PICKS.with(|a| a.borrow().clone())).collect();
+    let probe = |body: &Body, x: EdgeId| -> bool {
+        let xe = body.edge(x);
+        // (pick points lie on their edges; a loose tolerance would take a pick just past an arc's end for that arc)
+        let _ = tol;
+        picks.iter().any(|&q| crate::boolean::imprint::dist_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), q).1 <= 1e-6 * (1.0 + q.len()))
+    };
+    // (the arc must be one the user picked: the selection also lists the arcs it brings in, at their midpoints)
+    let own: Vec<Vec3> = ALL_PICKS.with(|a| a.borrow().clone());
+    let own_pick = |body: &Body, x: EdgeId| -> bool {
+        let xe = body.edge(x);
+        own.iter().any(|&q| crate::boolean::imprint::dist_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), q).1 <= 1e-6 * (1.0 + q.len()))
+    };
+    let at_corner = |body: &Body, x: EdgeId| -> bool {
+        let mut chain = super::chain::arc_chain_siblings(body, x);
+        chain.push(x);
+        // (the corner of two planes and a cylinder, `corner::cyl_corner_tool`: the arc there is itself a pick, and two picked
+        // straight edges meet it that do not carry it on; a picked edge that does, the straight side of a slot, makes no such
+        // corner, and an arc the selection only brings in, never picked, has no round the patch looks for by name)
+        chain.iter().flat_map(|&y| [(y, body.edge(y).v0), (y, body.edge(y).v1)]).any(|(y, v)| {
+            own_pick(body, y) && body.edge_ids()
+                .filter(|&z| !chain.contains(&z) && (body.edge(z).v0 == v || body.edge(z).v1 == v) && matches!(body.edge(z).curve, Curve::Line { .. }) && probe(body, z) && !super::freeform::continues_at(body, y, z, v))
+                .count()
+                >= 2
+        })
+    };
+    if at_corner(b, e) {
+        return true;
+    }
+    let ed = b.edge(e);
+    let mid = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+    FEATURE_START.with(|cell| {
+        let guard = cell.borrow();
+        let Some(o) = guard.as_ref() else { return false };
+        let hit = o
+            .edge_ids()
+            .find(|&x| {
+                let xe = o.edge(x);
+                matches!(xe.curve, Curve::Circle { .. }) && crate::boolean::imprint::dist_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), mid).1 <= 10.0 * tol * (1.0 + mid.len())
+            })
+            .is_some_and(|x| at_corner(o, x));
+        hit
+    })
+}
+
+/// Does an end of the arc chain of the convex circle edge `e` meet exactly one other picked edge at an angle (a two-edge junction,
+/// the third edge there unpicked)? Judged on the body the feature started from. The rounds of such a junction meet in a mitre that depends on
+/// the order the tools are built in (the bore-end arc of a slotted ring and the lip edge of the slot wall; the rim arc and the
+/// wall-top edge of a raised half disc): a tool over the whole chain would build that junction ahead of its turn, so such a chain
+/// keeps one tool per arc. Where two more picks meet the chain's end (a corner of three picked edges) the corner's own patch joins
+/// the rounds, and a pick that carries the chain on tangentially is no junction.
+fn convex_chain_meets_pick(b: &Body, e: EdgeId, junc: &EndConditions, tol: f64) -> bool {
+    let picks: Vec<Vec3> = junc.sel_pts.iter().copied().chain(ALL_PICKS.with(|a| a.borrow().clone())).collect();
+    let meets = |body: &Body, x: EdgeId| -> bool {
+        let mut chain = super::chain::arc_chain_siblings(body, x);
+        chain.push(x);
+        let mut ends: Vec<(EdgeId, ck_topo::body::VertexId)> = vec![];
+        for &y in &chain {
+            for v in [body.edge(y).v0, body.edge(y).v1] {
+                // (a chain end: no other arc of the chain goes on from it)
+                if chain.iter().filter(|&&z| body.edge(z).v0 == v || body.edge(z).v1 == v).count() == 1 && !ends.iter().any(|x| x.1 == v) {
+                    ends.push((y, v));
+                }
+            }
+        }
+        ends.into_iter().any(|(y, v)| {
+            body.edge_ids()
+                .filter(|&z| {
+                    let ze = body.edge(z);
+                    !chain.contains(&z)
+                        && (ze.v0 == v || ze.v1 == v)
+                        && picks.iter().any(|&q| crate::boolean::imprint::dist_in_range(&ze.curve, (ze.t0.min(ze.t1), ze.t0.max(ze.t1)), q).1 <= 1e-6 * (1.0 + q.len()))
+                        && !super::freeform::continues_at(body, y, z, v)
+                })
+                .count()
+                == 1
+        })
+    };
+    let ed = b.edge(e);
+    let mid = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+    FEATURE_START.with(|cell| {
+        let guard = cell.borrow();
+        let Some(o) = guard.as_ref() else { return meets(b, e) };
+        let hit = o.edge_ids().find(|&x| {
+            let xe = o.edge(x);
+            matches!(xe.curve, Curve::Circle { .. }) && crate::boolean::imprint::dist_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), mid).1 <= 10.0 * tol * (1.0 + mid.len())
+        });
+        let r = match hit {
+            Some(x) => meets(o, x),
+            None => meets(b, e),
+        };
+        r
+    })
 }
 
 /// Is the circle edge `e` between `faces` concave (the material angle is over 180 degrees), judged at its midpoint?

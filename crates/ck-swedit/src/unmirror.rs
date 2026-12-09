@@ -27,6 +27,17 @@ pub struct Found {
 /// The plane of a body mirror whose copies are the faces tagged `id`, the rest of the body their seeds; `None` when
 /// no plane carries every copy onto a face of the rest, or no copy is the image of a face of the sources (`src`).
 pub fn find(m: &Model, tags: &[Vec<(i64, i64)>], id: i64, src: &HashSet<i64>) -> Option<Found> {
+    find_among(m, tags, id, src, 6, false)
+}
+
+/// [`find`] trying the `cands` planes the most sampled copies agree on (a symmetric part puts its own symmetry planes
+/// first); with `across`, a copy that is its own image (a face the mirror joined across the plane with its seed) counts.
+pub fn find_among(m: &Model, tags: &[Vec<(i64, i64)>], id: i64, src: &HashSet<i64>, cands: usize, across: bool) -> Option<Found> {
+    find_loose(m, tags, id, src, cands, across, None)
+}
+
+/// [`find_among`] allowing `misses` copies with no image (default: one in twenty).
+pub fn find_loose(m: &Model, tags: &[Vec<(i64, i64)>], id: i64, src: &HashSet<i64>, cands: usize, across: bool, misses: Option<usize>) -> Option<Found> {
     let tagged = |g: FaceId, f: &dyn Fn(i64) -> bool| tags.get(g.idx()).is_some_and(|v| v.iter().any(|t| f(t.0)));
     let copies: Vec<FaceId> = m.faces.iter().copied().filter(|&g| tagged(g, &|t| t == id)).collect();
     let rest: Vec<FaceId> = m.faces.iter().copied().filter(|&g| !tagged(g, &|t| t == id)).collect();
@@ -58,12 +69,15 @@ pub fn find(m: &Model, tags: &[Vec<(i64, i64)>], id: i64, src: &HashSet<i64>) ->
     // (a plane every sampled copy has an image across: the full test below is the costly one)
     // (a copy a later step changed may have lost its seed: a few in a hundred may have no image, the checks of the
     // steps and the verification hold the plane to the rest)
-    let allowed = copies.len() / 20;
-    'cands: for ((nv, c), _) in groups.into_iter().take(6) {
+    let allowed = misses.unwrap_or(copies.len() / 20);
+    'cands: for ((nv, c), _) in groups.into_iter().take(cands) {
         let x = Xform::mirror(&Plane::new(nv * c, nv));
         let (mut from_src, mut miss) = (false, 0usize);
         for &p in &copies {
             let Some(s) = rest.iter().copied().find(|&s| m.kind(s).name() == m.kind(p).name() && crate::pattern::face_img(m, s, &x, p)) else {
+                if across && crate::pattern::face_img(m, p, &x, p) {
+                    continue;
+                }
                 miss += 1;
                 if miss > allowed {
                     continue 'cands;

@@ -171,10 +171,41 @@ pub fn missing_face<'a>(bodies: impl IntoIterator<Item = &'a Body>, id: &str) ->
         };
         (c, h)
     };
+    // a SubD face named by its cage face id (`F2.S7.1`) whose cage face has no faces left: the face was deleted from the
+    // cage (or the cage rebuilt); say so instead of pointing at a neighbour
+    if let Some((sfeat, key)) = subd_face_key(id) {
+        let prefix = format!("{sfeat}.S{key}.");
+        let stable = |n: &String| n.split('.').next() == Some(sfeat) && subd_face_key(n).is_some();
+        if names.iter().any(stable) && !names.iter().any(|n| n.starts_with(&prefix)) {
+            let c: Vec<String> = cands.iter().filter(|n| stable(*n)).cloned().collect();
+            let hint = format!(
+                "face {id} was made from cage face {key} of {sfeat}, which is no longer in its cage (deleted, or the cage was rebuilt): pick a face of a cage face that remains{}, or undo the cage edit",
+                if c.is_empty() { String::new() } else { format!(" ({})", c.join(", ")) }
+            );
+            return FeatureError::new(crate::regen::codes::MISSING_REFERENCE)
+                .with("ref", Json::Str(id.to_string()))
+                .with("candidates", Json::Arr(c.into_iter().map(Json::Str).collect()))
+                .with("subdFace", Json::Str(key.to_string()))
+                .with("hint", Json::Str(hint));
+        }
+    }
     FeatureError::new(crate::regen::codes::MISSING_REFERENCE)
         .with("ref", Json::Str(id.to_string()))
         .with("candidates", Json::Arr(cands.into_iter().map(Json::Str).collect()))
         .with("hint", Json::Str(hint))
+}
+
+/// `(feature, key)` of a SubD face named by its cage face id, `<feature>.S<key>.<sub>` (features/subd.rs: `key` a cage
+/// face id, `m<id>`, `i<key>` or `w<key>e<k>`; `sub` a whole number), an instance suffix (`@...`) allowed; None for any
+/// other name (`F2.S14`, a side face `F1.S.e2`).
+pub fn subd_face_key(id: &str) -> Option<(&str, &str)> {
+    let (feat, rest) = id.split_once('.')?;
+    let rest = rest.split('@').next().unwrap_or(rest);
+    let body = rest.strip_prefix('S')?;
+    let (key, sub) = body.rsplit_once('.')?;
+    let ok_key = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'm' | b'i' | b'w' | b'e')) && key.bytes().last().is_some_and(|b| b.is_ascii_digit());
+    let ok_sub = !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_digit());
+    (ok_key && ok_sub).then_some((feat, key))
 }
 
 /// `missingEdge` for the pick between faces `a` and `b` that no edge joins any more. Says why: a name that no face carries

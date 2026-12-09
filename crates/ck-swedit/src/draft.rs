@@ -639,7 +639,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
         o = o.put("flip", true);
     }
     if let Some(t) = target {
-        o = o.put("target", t.as_str());
+        o = o.put("target", t);
     }
     cx.tree.push(o.build());
     for &g in &r.sides {

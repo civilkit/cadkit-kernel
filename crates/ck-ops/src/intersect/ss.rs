@@ -56,6 +56,9 @@ const FREEFORM_PROOFS: usize = 8;
 /// Below this sine the surfaces are tangent along the curve itself (a ball in a tube, a cylinder
 /// on a plane), not near another branch: nothing to separate, and no step would certify.
 const FLAT_SIN: f64 = 1e-4;
+/// Cosine of the largest angle a marching chord may make with the curve's tangent at either end before the step is
+/// taken for a hop onto another branch and halved (30°; a step that turns under 15° keeps its chord within 8°).
+const HOP_COS: f64 = 0.866;
 
 thread_local! {
     static CERTIFY_STEPS: Cell<bool> = const { Cell::new(true) };
@@ -238,10 +241,60 @@ fn analytic(s1: &Surface, s2: &Surface, tol: f64) -> Option<SsResult> {
         (Plane { frame: p }, Torus { frame, major, minor }) => plane_torus(p, frame, *major, *minor, tol),
         (Plane { frame: p }, Extrusion { profile, dir }) => plane_extrusion_perp(p, profile, *dir, tol),
         (Cylinder { frame, r }, Extrusion { profile, dir }) => cylinder_extrusion_parallel(frame, *r, profile, *dir, tol),
-        (Cylinder { frame: a, r: ra }, Cylinder { frame: b, r: rb }) => cyl_cyl(a, *ra, b, *rb, tol),
+        (Cylinder { frame: a, r: ra }, Cylinder { frame: b, r: rb }) => cyl_cyl(a, *ra, b, *rb, tol).or_else(|| {
+            // tangent tubes (a node where two branches cross): the closed form, which ends both on the node
+            super::family::cylinder_cylinder((a, *ra), (b, *rb), s1, s2, tol).map(SsResult::Curves)
+        }),
+        (Cylinder { frame: c, r: rc }, Sphere { frame: s, r: rs }) => coaxial(s1, s2, tol).or_else(|| {
+            super::family::cylinder_sphere((c, *rc), (s, *rs), s1, s2, tol).map(SsResult::Curves)
+        }),
         (Sphere { frame: a, r: ra }, Sphere { frame: b, r: rb }) => Some(sphere_sphere(a.o, *ra, b.o, *rb, tol)),
+        (Cone { frame: a, r: ra, semi_angle: sa }, Cone { frame: b, r: rb, semi_angle: sb }) => {
+            cone_cone_apex(a, *ra, *sa, b, *rb, *sb, tol).or_else(|| coaxial(s1, s2, tol))
+        }
         _ => coaxial(s1, s2, tol),
     }
+}
+
+/// Two cones with one apex whose axes differ: they meet along the rays from the apex whose angles to both axes are the
+/// cones' half angles (a ray's direction `d` has `d.u1 = cos a1` and `d.u2 = cos a2`, `u` the axis of each nappe), so two
+/// lines, one when the cones touch along a ray (left to the marcher), none when they meet at the apex alone. The marcher
+/// has only the apex to start from and traces a spline through it, which the two faces then split differently (springrep
+/// `boolean/ssi/apex.rs` names the rule: a trace of such a pair spends its time at the apex).
+#[allow(clippy::too_many_arguments)]
+fn cone_cone_apex(a: &Frame, ra: f64, sa: f64, b: &Frame, rb: f64, sb: f64, tol: f64) -> Option<SsResult> {
+    let (ka, kb) = (sa.tan(), sb.tan());
+    if ka.abs() < 1e-9 || kb.abs() < 1e-9 || ka.abs() > 1e9 || kb.abs() > 1e9 {
+        return None;
+    }
+    let pa = a.o + a.z * (-ra / ka);
+    let pb = b.o + b.z * (-rb / kb);
+    if pa.dist(pb) > tol {
+        return None;
+    }
+    // the nappe's axis: the way the radius grows
+    let ua = if ka > 0.0 { a.z } else { -a.z };
+    let ub = if kb > 0.0 { b.z } else { -b.z };
+    let (ca, cb) = (sa.abs().cos(), sb.abs().cos());
+    let g = ua.dot(ub);
+    let det = 1.0 - g * g;
+    if det < 1e-9 {
+        return None; // axes (anti)parallel: coaxial cones
+    }
+    let (p, q) = ((ca - g * cb) / det, (cb - g * ca) / det);
+    let in_plane = ua * p + ub * q;
+    let c2 = 1.0 - in_plane.len2();
+    let n = ua.cross(ub).normalize();
+    // (sine of the angle between the rays: a graze under 1e-4 is a tangent contact, the marcher's)
+    if c2 < -1e-12 {
+        return Some(SsResult::Disjoint);
+    }
+    if c2 < 1e-8 {
+        return None;
+    }
+    let c = c2.sqrt();
+    let apex = (pa + pb) * 0.5;
+    Some(curves(vec![Curve::Line { o: apex, d: in_plane + n * c }, Curve::Line { o: apex, d: in_plane - n * c }]))
 }
 
 /// A plane perpendicular to the rulings of an extrusion whose profile lies in a plane perpendicular to
@@ -1480,17 +1533,28 @@ pub fn march(s1: &Surface, s2: &Surface, b: Bounds, tol: f64, step: f64) -> Vec<
             continue;
         }
         let Some(t0) = tangent_uv(s1, s2, seed.uv) else { continue };
-        let (fwd, closed) = trace(s1, s2, seed, t0, &b, tol, step, pad);
-        let pts = if closed {
-            let mut p = fwd;
-            p.push(seed);
-            p
-        } else {
-            let (bwd, _) = trace(s1, s2, seed, -t0, &b, tol, step, pad);
+        let both = |hops: bool| {
+            let (fwd, closed, cap_f) = trace(s1, s2, seed, t0, &b, tol, step, pad, hops);
+            if closed {
+                let mut p = fwd;
+                p.push(seed);
+                return (p, true, cap_f);
+            }
+            let (bwd, _, cap_b) = trace(s1, s2, seed, -t0, &b, tol, step, pad, hops);
             let mut p: Vec<MPt> = bwd.into_iter().rev().collect();
             p.pop(); // seed duplicated
             p.extend(fwd);
-            p
+            (p, false, cap_f || cap_b)
+        };
+        // a trace that neither closes nor leaves the box within its step cap has hopped between branches that pass
+        // within the corrector's reach (see `trace`): trace that seed again refusing such hops (a trace that ends
+        // normally is kept as it is)
+        let (pts, closed, capped) = both(false);
+        let (pts, closed) = if capped {
+            let (p, c, _) = both(true);
+            (p, c)
+        } else {
+            (pts, closed)
         };
         if pts.len() < 2 {
             // a seed the tracer cannot leave shadows its neighbours too (every seed along a tangent
@@ -1635,8 +1699,11 @@ fn free_form_pair(s1: &Surface, s2: &Surface) -> bool {
     ff(s1) || ff(s2)
 }
 
+/// March from `seed` along `t0` until the curve closes on the seed, leaves the box or cannot go on: (points, closed, whether
+/// it stopped at the step cap instead). `hops`: refuse a step whose chord leaves the tangent at either end by more than
+/// [`HOP_COS`] (a hop onto another branch of the intersection).
 #[allow(clippy::too_many_arguments)]
-fn trace(s1: &Surface, s2: &Surface, seed: MPt, t0: Vec3, b: &Bounds, tol: f64, step: f64, pad: f64) -> (Vec<MPt>, bool) {
+fn trace(s1: &Surface, s2: &Surface, seed: MPt, t0: Vec3, b: &Bounds, tol: f64, step: f64, pad: f64, hops: bool) -> (Vec<MPt>, bool, bool) {
     let mut pts = vec![seed];
     let mut cur = seed;
     let mut t = t0;
@@ -1655,6 +1722,17 @@ fn trace(s1: &Surface, s2: &Surface, seed: MPt, t0: Vec3, b: &Bounds, tol: f64, 
                 if tq.dot(t) < 0.966 && h > step / 64.0 {
                     h *= 0.5; // > 15° turn: refine
                     continue;
+                }
+                // a step along the arc leaves `cur` within half the turn of both tangents (under 8° here); a chord more
+                // than 30° off one of them is a hop onto another branch that passes within the corrector's reach (the
+                // two loops of a tube through a wider cylinder, some 24 mm apart, under a 14 mm step set by a long
+                // face's box): the trace would wander between the loops and never close
+                if hops && h > step / 64.0 {
+                    let chord = (q - cur.p) / q.dist(cur.p);
+                    if chord.dot(t) < HOP_COS || chord.dot(tq) < HOP_COS {
+                        h *= 0.5;
+                        continue;
+                    }
                 }
                 // near a tangent contact or branch point (the normals nearly parallel) two
                 // branches of the intersection pass close together and the corrector can hop
@@ -1687,7 +1765,7 @@ fn trace(s1: &Surface, s2: &Surface, seed: MPt, t0: Vec3, b: &Bounds, tol: f64, 
                 sin_cur = sq;
                 // closed loop?
                 if it > 2 && pts.len() >= 3 && q.dist(seed.p) < 0.75 * h {
-                    return (pts, true);
+                    return (pts, true, false);
                 }
                 cur = MPt { p: q, uv };
                 pts.push(cur);
@@ -1696,7 +1774,7 @@ fn trace(s1: &Surface, s2: &Surface, seed: MPt, t0: Vec3, b: &Bounds, tol: f64, 
                     h = (h * 1.5).min(step);
                 }
                 if !inside(b, q, pad) {
-                    break;
+                    return (pts, false, false);
                 }
             }
             _ => {
@@ -1704,11 +1782,12 @@ fn trace(s1: &Surface, s2: &Surface, seed: MPt, t0: Vec3, b: &Bounds, tol: f64, 
                     h *= 0.5;
                     continue;
                 }
-                break;
+                return (pts, false, false);
             }
         }
     }
-    (pts, false)
+    // the step cap
+    (pts, false, true)
 }
 
 #[cfg(test)]

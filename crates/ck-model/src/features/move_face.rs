@@ -266,6 +266,56 @@ pub(super) fn restore_pcurves(out: &mut Body, src: &Body) {
         }
         out.coedges[c].pcurve = Some(pc);
     }
+    // A new edge has no old pcurve to pick its lap, so its exact pcurve sits on the surface's first lap: the side line of a
+    // cylinder split into halves reads u = 0 in the half that runs from pi to 2 pi. Make every loop continuous in the parameter
+    // plane by moving such a pcurve a whole period onto the end of the coedge before it (seam twins lie a period apart on
+    // purpose; sphere loops past a pole have their own folds).
+    for f in out.face_ids().collect::<Vec<_>>() {
+        let surf = out.face(f).surface.clone();
+        let (pu, pv) = surf.periods();
+        if (pu.is_none() && pv.is_none()) || matches!(surf, Surface::Sphere { .. }) {
+            continue;
+        }
+        let ring: Vec<Vec<ck_topo::body::CoedgeId>> = out.face(f).loops.iter().map(|&l| out.lp(l).coedges.clone()).collect();
+        let used = |e: ck_topo::body::EdgeId| ring.iter().flatten().filter(|&&d| out.coedge(d).edge == e).count();
+        let twins: Vec<bool> = ring.iter().flatten().map(|&c| used(out.coedge(c).edge) > 1).collect();
+        let mut k = 0;
+        for cs in &ring {
+            let mut prev: Option<Vec2> = None;
+            for &c in cs {
+                let twin = twins[k];
+                k += 1;
+                let (ta, tb) = out.coedge_params(c);
+                let Some(pc) = out.coedge(c).pcurve.clone() else {
+                    prev = None;
+                    continue;
+                };
+                let start = pc.eval(ta);
+                let whole = |d: f64, per: Option<f64>| match per {
+                    Some(p) => {
+                        let n = (d / p).round();
+                        ((d - n * p).abs() <= 1e-9 * (1.0 + p)).then_some(n * p)
+                    }
+                    None => (d.abs() <= 1e-9 * (1.0 + start.x.abs() + start.y.abs())).then_some(0.0),
+                };
+                let moved = match prev {
+                    Some(q) if !twin => match (whole(q.x - start.x, pu), whole(q.y - start.y, pv)) {
+                        (Some(du), Some(dv)) if du != 0.0 || dv != 0.0 => Some(shift(&pc, Vec2::new(du, dv))),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let pc = match moved {
+                    Some(m) => {
+                        out.coedges[c.idx()].pcurve = Some(m.clone());
+                        m
+                    }
+                    None => pc,
+                };
+                prev = Some(pc.eval(tb));
+            }
+        }
+    }
 }
 
 fn shift(pc: &ck_geom::curve2::Curve2, d: ck_geom::Vec2) -> ck_geom::curve2::Curve2 {
@@ -274,7 +324,7 @@ fn shift(pc: &ck_geom::curve2::Curve2, d: ck_geom::Vec2) -> ck_geom::curve2::Cur
         Curve2::Line { o, d: dir } => Curve2::Line { o: *o + d, d: *dir },
         Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: *c + d, x: *x, r: *r, ccw: *ccw },
         Curve2::Ellipse { c, x, a, b, ccw } => Curve2::Ellipse { c: *c + d, x: *x, a: *a, b: *b, ccw: *ccw },
-        other => other.clone(),
+        Curve2::BSpline(bs) => Curve2::BSpline(ck_geom::nurbs::bspline::BSplineCurve { degree: bs.degree, knots: bs.knots.clone(), ctrl: bs.ctrl.iter().map(|p| *p + d).collect(), weights: bs.weights.clone() }),
     }
 }
 
@@ -374,8 +424,9 @@ pub fn move_faces(body: &Body, ids: &[FaceId], dist: &[f64]) -> Result<Body, Fea
 }
 
 /// The number of `TESSELLATION_OPEN` issues of `b`'s mesh.
-fn mesh_open(b: &Body) -> usize {
-    let m = ck_tess::mesh::tessellate(b).mesh;
+pub(super) fn mesh_open(b: &Body) -> usize {
+    // (memoised per face, bit-identical: the result's faces are meshed again for the view)
+    let m = ck_tess::mesh::tessellate_memo(b).mesh;
     ck_check::tessellation::check_mesh_why(b, &m.positions, &m.tri_face, &m.failed, &m.failed_why).len()
 }
 

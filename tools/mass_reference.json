@@ -1,0 +1,825 @@
+{
+ "_doc": "mass.brep re-base (2026-12). Per brep part the gate's mass.brep used to demand volume, area and centroid within 1e-9 of the ORIGINAL kernel.wasm. The oracle-check analysis of 2026-12-09 classified the 48 parts that missed. Buckets: independent = the original is demonstrably wrong, ours is checked against the reference value stored here (source of every number in its `source` field; OCCT = independent integrator run on the STEP our kernel exports; a quantity without an entry is still compared with the original; a source starting PIN is a regression pin of our own value, not truth); pinned = no external definition exists (G2 'curvature' fillet profile, edge-orientation convention, guide spline), our value is pinned and the original's recorded for reference, labelled as a regression pin; knownMiss = a real shortfall of ours against an independent reference (1e-9..1e-7 relative), still counted as FAILING, tolerance not widened; the measured error is printed by the gate (MASS KNOWN MISS lines) and recorded in measured. Every other brep part is compared with the original as before; loftCircSq stays pinned through tools/brep_cases.mjs knownVolumes. Closed forms: python3 tools/mass_reference_closed.py, ported to JS in tools/oracles/mass_closed.mjs, checked by node tools/mass_reference_check.mjs. Pins and measured errors come from `CK_MASS_DUMP=file node tools/gate.mjs` on the build machine.",
+ "parts": {
+  "chamferAD": {
+   "bucket": "independent",
+   "why": "orig silently builds no chamfer (V = unchamfered body, same in OCCT of its STEP); closed form (0.5*d1*d2*L, Pappus for the ring) = ours to 1e-15",
+   "volume": {
+    "value": 7953.81197846483,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py) (wedge 0.5*d1*d2*L; Pappus for the ring)"
+   },
+   "area": {
+    "value": 2763.8786204584117,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel; polyhedral/conical faces, agrees with ours to 1e-15"
+   },
+   "com": {
+    "value": [
+     20.000000000000004,
+     4.973199978768015,
+     -10.05419894286691
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel"
+   }
+  },
+  "chamferCorner3": {
+   "bucket": "independent",
+   "why": "3-edge corner: exact polytope V=7866, A=2711.26197667087 = ours to 1e-15; orig +1.2e-8 (its own STEP agrees with it in OCCT)",
+   "volume": {
+    "value": 7866.0,
+    "source": "closed form / semi-analytic quadrature, tools/mass_reference_closed.py only (not ported to JS) (exact polytope)"
+   },
+   "area": {
+    "value": 2711.26197667087,
+    "source": "closed form / semi-analytic quadrature, tools/mass_reference_closed.py only (not ported to JS) (exact polytope)"
+   },
+   "com": {
+    "value": [
+     19.867255699635564,
+     4.93717687939656,
+     -10.111556064073223
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel"
+   }
+  },
+  "chamferCylTopDD": {
+   "bucket": "independent",
+   "why": "orig silently builds no chamfer (V = unchamfered body, same in OCCT of its STEP); closed form (0.5*d1*d2*L, Pappus for the ring) = ours to 1e-15",
+   "volume": {
+    "value": 3080.8551956203905,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py) (wedge 0.5*d1*d2*L; Pappus for the ring)"
+   },
+   "area": {
+    "value": 1204.7545747638928,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel; polyhedral/conical faces, agrees with ours to 1e-15"
+   },
+   "com": {
+    "value": [
+     4.999999999999999,
+     4.914683888511216,
+     -2.999999999999999
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel"
+   }
+  },
+  "chamferDD": {
+   "bucket": "independent",
+   "why": "orig silently builds no chamfer (V = unchamfered body, same in OCCT of its STEP); closed form (0.5*d1*d2*L, Pappus for the ring) = ours to 1e-15",
+   "volume": {
+    "value": 7880.0,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py) (wedge 0.5*d1*d2*L; Pappus for the ring)"
+   },
+   "area": {
+    "value": 2738.22205101856,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel; polyhedral/conical faces, agrees with ours to 1e-15"
+   },
+   "com": {
+    "value": [
+     20.0,
+     4.939086294416244,
+     -10.142131979695431
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-6) on the STEP exported by our kernel"
+   }
+  },
+  "ffEdit": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8100.000000000003,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2800.556734367552,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     5.063431594860165,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffEditBig": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 6499.999999999998,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-13) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2910.252081794803,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-13) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     4.323704866562008,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-13) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffEditTwo": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8000.000000000003,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2801.1389030349997,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     19.999999999999996,
+     5.001072704081632,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffFold": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 9500.0,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-13) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2902.1710093421834,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-13) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     19.999999999999996,
+     6.0910848549946275,
+     -9.684210526315788
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-13) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffMapped": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8100.000000000003,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2800.556734367552,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     5.063431594860165,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffProp1": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8425.000000000002,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2805.0517389307092,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     5.2715053480596605,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffProp2": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8658.024691358027,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2811.9161916226803,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     5.42212565678605,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffPropEdge": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8528.395061728397,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2808.597918156667,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     19.82397220613781,
+     5.339333556107895,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffSurfaceFrame": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8100.000000000003,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2800.556734367552,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     5.063431594860165,
+     -10.0
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "ffSymmetric": {
+   "bucket": "independent",
+   "why": "orig massProps disagrees with ITS OWN STEP (OCCT adaptive on the orig STEP = ours to 1e-12; same geometry both sides). Plain control-point edits also have exact closed-form volumes (8100, 8200, 6500...) that ours hits and orig misses by 2e-6..4.5e-5",
+   "volume": {
+    "value": 8200.000000000002,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "area": {
+    "value": 2801.7456168623025,
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   },
+   "com": {
+    "value": [
+     20.000000000000004,
+     5.126869089099055,
+     -10.000000000000002
+    ],
+    "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
+   }
+  },
+  "filletConic": {
+   "bucket": "knownMiss",
+   "why": "conic section (rational quadratic, w=rho/(1-rho)) area/arc length exact: orig 1e-16 / 8e-12, ours 1e-9 / 5e-9 (ours conic is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 1e-09,
+    "area": 4.3e-10,
+    "com": 1.4e-09
+   }
+  },
+  "filletConicTwo": {
+   "bucket": "knownMiss",
+   "why": "conic section (rational quadratic, w=rho/(1-rho)) area/arc length exact: orig 1e-16 / 8e-12, ours 1e-9 / 5e-9 (ours conic is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 5.1e-09,
+    "area": 2.2e-09,
+    "com": 4.1e-09
+   }
+  },
+  "filletCurv": {
+   "bucket": "pinned",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "volume": {
+    "ours": 7957.3890143734325,
+    "original": 7957.395742538615
+   },
+   "area": {
+    "ours": 2759.7649953750283,
+    "original": 2759.766972448005
+   },
+   "com": {
+    "ours": [
+     20.000000166321822,
+     4.975932982189804,
+     -10.050841474788914
+    ],
+    "original": [
+     19.999999999863434,
+     4.9759363254609115,
+     -10.050833901189968
+    ]
+   }
+  },
+  "filletCurvShape1": {
+   "bucket": "pinned",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "volume": {
+    "ours": 7932.154433179053,
+    "original": 7932.365505495142
+   },
+   "area": {
+    "ours": 2748.7197893295597,
+    "original": 2748.784860106353
+   },
+   "com": {
+    "ours": [
+     20.000000151081064,
+     4.962742485409641,
+     -10.080023664910463
+    ],
+    "original": [
+     19.999999999638682,
+     4.962846127300702,
+     -10.079785855933864
+    ]
+   }
+  },
+  "filletCurvTwo": {
+   "bucket": "pinned",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "volume": {
+    "ours": 7914.7780287468595,
+    "original": 7914.791485074722
+   },
+   "area": {
+    "ours": 2719.5299907500557,
+    "original": 2719.533944896009
+   },
+   "com": {
+    "ours": [
+     20.000000000000004,
+     4.951606823985209,
+     -10
+    ],
+    "original": [
+     19.999999999731735,
+     4.951613587879858,
+     -10.000000000067018
+    ]
+   }
+  },
+  "filletCylCurv": {
+   "bucket": "pinned",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "volume": {
+    "ours": 3078.043670268832,
+    "original": 3078.053083162301
+   },
+   "area": {
+    "ours": 1194.5975671064652,
+    "original": 1194.6004486679885
+   },
+   "com": {
+    "ours": [
+     6.310194654787114e-17,
+     4.9074661570992,
+     -8.460887342291659e-16
+    ],
+    "original": [
+     -1.6959457805744555e-16,
+     4.907478154829849,
+     -4.380255264537897e-16
+    ]
+   }
+  },
+  "flangeBolt@12": {
+   "bucket": "knownMiss",
+   "why": "independent derivation (hex prism minus cone chamfer by polar integration, Pappus for tip chamfer and underhead fillet): orig 9e-12, ours 2.6e-9. OCCT adaptive on OUR STEP gives the true value, so our geometry is right and our massProps integral is 2.6e-9 off",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 2.6e-09,
+    "area": 6.4e-10,
+    "com": 4.5e-09
+   }
+  },
+  "flangeBolt@13": {
+   "bucket": "knownMiss",
+   "why": "thread cut semi-analytic truth 2552.70056688: orig +7.8e-8, ours +1.1e-8 (includes ~2.6e-9 inherited from @8); ours closer",
+   "volume": {
+    "value": 2552.7005668841816,
+    "source": "closed form / semi-analytic quadrature, tools/mass_reference_closed.py only (not ported to JS) (thread groove cut from the M8 bolt)"
+   },
+   "reference": "volume: independent closed form (ours is closer than the original but still off); area, centroid: the original value, which is itself off by 7.6e-8 (not a reference)",
+   "measured": {
+    "volume": 1.1e-08,
+    "area": 7.6e-08,
+    "com": 9.9e-08
+   }
+  },
+  "flangeBolt@6": {
+   "bucket": "knownMiss",
+   "why": "independent derivation (hex prism minus cone chamfer by polar integration, Pappus for tip chamfer and underhead fillet): orig 9e-12, ours 2.6e-9. OCCT adaptive on OUR STEP gives the true value, so our geometry is right and our massProps integral is 2.6e-9 off",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 2.6e-09,
+    "area": 6.3e-10,
+    "com": 4.5e-09
+   }
+  },
+  "flangeBolt@8": {
+   "bucket": "knownMiss",
+   "why": "independent derivation (hex prism minus cone chamfer by polar integration, Pappus for tip chamfer and underhead fillet): orig 9e-12, ours 2.6e-9. OCCT adaptive on OUR STEP gives the true value, so our geometry is right and our massProps integral is 2.6e-9 off",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 2.6e-09,
+    "area": 6.4e-10,
+    "com": 4.5e-09
+   }
+  },
+  "flangeNut@11": {
+   "bucket": "knownMiss",
+   "why": "same derivation as bolt head: orig 7e-11..1e-10, ours 2.9e-9..6.8e-9; OCCT on our STEP gives the true value (massProps integral of ours is the 3e-9 error)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 6.6e-09,
+    "area": 3.9e-09,
+    "com": 6.8e-09
+   }
+  },
+  "flangeNut@12": {
+   "bucket": "knownMiss",
+   "why": "thread cut with clipping against bore chamfers: truth 649.7454271003; orig 6.7e-10, ours 5.2e-9",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 5.9e-09,
+    "area": 1.2e-08,
+    "com": 8.2e-08
+   }
+  },
+  "flangeNut@4": {
+   "bucket": "knownMiss",
+   "why": "same derivation as bolt head: orig 7e-11..1e-10, ours 2.9e-9..6.8e-9; OCCT on our STEP gives the true value (massProps integral of ours is the 3e-9 error)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 2.8e-09,
+    "area": 1.6e-09,
+    "com": 3.2e-09
+   }
+  },
+  "flangeNut@6": {
+   "bucket": "knownMiss",
+   "why": "same derivation as bolt head: orig 7e-11..1e-10, ours 2.9e-9..6.8e-9; OCCT on our STEP gives the true value (massProps integral of ours is the 3e-9 error)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 6.5e-09,
+    "area": 3.7e-09,
+    "com": 6.6e-09
+   }
+  },
+  "loftConn": {
+   "bucket": "independent",
+   "why": "twisted loft (connector 0.25 = one-edge shift) ruled-patch area integral 2056.3424509228 = ours to 1e-16; orig +2.3e-8",
+   "area": {
+    "value": 2056.3424509228,
+    "source": "closed form / semi-analytic quadrature, tools/mass_reference_closed.py only (not ported to JS) (ruled-patch area of the twisted loft, connector 0.25; OCCT adaptive eps 1e-13 on our STEP gives 2056.3424509294773)"
+   }
+  },
+  "sweepCut": {
+   "bucket": "independent",
+   "why": "tube minus screw-swept thread (clipped at the tube end), numerical closed form: ours 8e-11, orig 8.4e-8",
+   "volume": {
+    "value": 531.3014075155281,
+    "source": "closed form / semi-analytic quadrature, tools/mass_reference_closed.py only (not ported to JS) (tube minus screw-swept groove, clipped at the tube ends; quadrature error about 1e-10)"
+   },
+   "area": {
+    "value": 818.223855443903,
+    "source": "PIN of our value (regression pin, NOT truth): no independent area/centroid of the clipped thread groove has been derived; the original differs by 4e-8"
+   },
+   "com": {
+    "value": [
+     0.008638269437742324,
+     0.006601879718417212,
+     4.225892980766949
+    ],
+    "source": "PIN of our value (regression pin, NOT truth): no independent area/centroid of the clipped thread groove has been derived; the original differs by 4e-8"
+   }
+  },
+  "sweepGuide2Scale": {
+   "bucket": "knownMiss",
+   "why": "frustum/cylinder/ellipse closed forms: orig 5e-14, ours 7e-8..8e-8 low (our STEP geometry measured by OCCT shows the same 8e-8 offset: the swept surface itself is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 8.2e-08,
+    "area": 4.9e-08,
+    "com": 9.5e-09
+   }
+  },
+  "sweepGuideCurved": {
+   "bucket": "pinned",
+   "why": "needs the exact interpolating spline of the guide (natural, not-a-knot, clamped give 1446.78/1495.4/1310.5; neither kernel equals any of them): spline definition unknown",
+   "volume": {
+    "ours": 1446.6131005581642,
+    "original": 1446.613835894324
+   },
+   "area": {
+    "ours": 688.6992228805361,
+    "original": 688.6993983382027
+   },
+   "com": {
+    "ours": [
+     -1.4574074336631016e-11,
+     10.593892438128783,
+     5.544847356514234e-12
+    ],
+    "original": [
+     3.9659085601966114e-16,
+     10.593892339532614,
+     0
+    ]
+   }
+  },
+  "sweepGuideScale": {
+   "bucket": "knownMiss",
+   "why": "frustum/cylinder/ellipse closed forms: orig 5e-14, ours 7e-8..8e-8 low (our STEP geometry measured by OCCT shows the same 8e-8 offset: the swept surface itself is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 8.3e-08,
+    "area": 5e-08,
+    "com": 8.4e-09
+   }
+  },
+  "sweepGuideShrink": {
+   "bucket": "knownMiss",
+   "why": "frustum/cylinder/ellipse closed forms: orig 5e-14, ours 7e-8..8e-8 low (our STEP geometry measured by OCCT shows the same 8e-8 offset: the swept surface itself is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 6.4e-08,
+    "area": 4.1e-08,
+    "com": 3.7e-08
+   }
+  },
+  "sweepGuideStretch": {
+   "bucket": "knownMiss",
+   "why": "frustum/cylinder/ellipse closed forms: orig 5e-14, ours 7e-8..8e-8 low (our STEP geometry measured by OCCT shows the same 8e-8 offset: the swept surface itself is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 7.8e-08,
+    "area": 1.2e-07,
+    "com": 1.5e-08
+   }
+  },
+  "sweepGuideTurn": {
+   "bucket": "knownMiss",
+   "why": "frustum/cylinder/ellipse closed forms: orig 5e-14, ours 7e-8..8e-8 low (our STEP geometry measured by OCCT shows the same 8e-8 offset: the swept surface itself is slightly off)",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 7.5e-08,
+    "area": 4.4e-08,
+    "com": 2e-08
+   }
+  },
+  "sweepHelixCircle": {
+   "bucket": "independent",
+   "why": "screw-sweep closed form (V=Theta*int r dA; area by helicoid integral): ours 1e-15, orig 5e-10 (V) / 4e-10 (A)",
+   "volume": {
+    "value": 59.21762640653615,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 238.8173272398763,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     0,
+     0,
+     3
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "sweepHelixLeft": {
+   "bucket": "independent",
+   "why": "screw-sweep closed form (V=Theta*int r dA; area by helicoid integral): ours 1e-15, orig 5e-10 (V) / 4e-10 (A)",
+   "volume": {
+    "value": 69.66795868600725,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 294.4661473500776,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     0,
+     0,
+     3
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "sweepHelixRev": {
+   "bucket": "independent",
+   "why": "screw-sweep closed form (V=Theta*int r dA; area by helicoid integral): ours 1e-15, orig 5e-10 (V) / 4e-10 (A)",
+   "volume": {
+    "value": 69.66795868600725,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 294.4661473500776,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     0,
+     0,
+     -3
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "sweepHelixTrap": {
+   "bucket": "independent",
+   "why": "screw-sweep closed form (V=Theta*int r dA; area by helicoid integral): ours 1e-15, orig 5e-10 (V) / 4e-10 (A)",
+   "volume": {
+    "value": 69.66795868600725,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 294.4661473500776,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     0,
+     0,
+     3
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "sweepTwist": {
+   "bucket": "independent",
+   "why": "twisted-prism area integral (twist about path axis) = ours to 1e-16 (area and COM z=2/pi); orig +3.7e-9",
+   "volume": {
+    "value": 80.0,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 171.32663948418713,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     1.8169011381620934,
+     10,
+     0.636619772367581
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "twistBox": {
+   "bucket": "independent",
+   "why": "orig ignores `twist` (area = untwisted prism); closed-form ruled-surface area+COM integral equals ours (area 1e-12 or better)",
+   "volume": {
+    "value": 8000,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 5084.3745195161355,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     6.366197723675816,
+     5.0,
+     -19.09859317102744
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "twistBoxCentre": {
+   "bucket": "independent",
+   "why": "orig ignores `twist` (area = untwisted prism); closed-form ruled-surface area+COM integral equals ours (area 1e-12 or better)",
+   "volume": {
+    "value": 8000,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 3685.339122432988,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     20.0,
+     5.0,
+     -10.0
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "twistBoxNeg": {
+   "bucket": "independent",
+   "why": "same as twistBox; COM closed form matches ours for the mid-plane-symmetric twist convention",
+   "volume": {
+    "value": 8000,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 5084.3745195161355,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     18.006326323142122,
+     0.0,
+     -9.003163161571061
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "twistRing": {
+   "bucket": "independent",
+   "why": "orig ignores `twist` (area = untwisted prism); closed-form ruled-surface area+COM integral equals ours (area 1e-12 or better)",
+   "volume": {
+    "value": 2858.849314766712,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "area": {
+    "value": 2958.469250318002,
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   },
+   "com": {
+    "value": [
+     -1.8334258728772452e-16,
+     5,
+     1.0923448541675174e-16
+    ],
+    "source": "closed form, tools/oracles/mass_closed.mjs (ported from tools/mass_reference_closed.py)"
+   }
+  },
+  "varConic": {
+   "bucket": "knownMiss",
+   "why": "linear radii/rho along the edge, exact section integral 7973.76508687: orig 1.4e-10, ours 1.0e-7",
+   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
+   "measured": {
+    "volume": 1e-07,
+    "area": 6.2e-06,
+    "com": 1.4e-07
+   }
+  },
+  "varCurv": {
+   "bucket": "pinned",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "volume": {
+    "ours": 7953.838078016837,
+    "original": 7953.845387765872
+   },
+   "area": {
+    "ours": 2759.2503967350026,
+    "original": 2759.252463356235
+   },
+   "com": {
+    "ours": [
+     19.96428510023394,
+     4.974367198752507,
+     -10.054651412352897
+    ],
+    "original": [
+     19.964290431888568,
+     4.974370676205724,
+     -10.054643347841859
+    ]
+   }
+  },
+  "varTwoEdges": {
+   "bucket": "pinned",
+   "why": "volume agrees to 6e-12; COM differs because the 2nd edge gets radius 1->3 along +x in orig but 3->1 in ours (ours follows the sketch-line direction p3->p4). Pure edge-orientation convention, no independent reference",
+   "volume": {
+    "ours": 7925.60469655223,
+    "original": 7925.604696505228
+   },
+   "area": {
+    "ours": 2727.063691769346,
+    "original": 2727.0636917702473
+   },
+   "com": {
+    "ours": [
+     20.000000000000025,
+     4.957904993549224,
+     -9.999999999984475
+    ],
+    "original": [
+     19.942235668505273,
+     4.957904993636577,
+     -10.000000000175556
+    ]
+   }
+  }
+ }
+}

@@ -1,5 +1,29 @@
 # Blend notes
 
+## NIST CTC 02: the exact joint of a straight round and an arc's round; the tower foot on a drafted wall (2026-12-05)
+
+- **Exact joint.** Where a straight round ends on the spring line of an earlier round that is not square to its edge, and the chain
+  goes on along the elliptical arc where that round meets the face (`mixed::staged_arcs`), the G1 joint of the two rounds is the
+  straight round's circular section square to its edge through the ball centre whose foot lies on the spring line: there the ball
+  touches both planes and the earlier round (`ends::spring_line_junction`). Both tools are now cut by that plane first; the plane
+  through the spring line square to the wall is the fallback. The file's own faces confirm it: CTC 02 Fillet1's straight rounds have
+  the file's areas (5249.003 vs 5249.0028; were 5.6 mm2 larger), its kink patches 688.101 (file 688.108; were 676.83), the feature's
+  volume change is 0.14 mm3 off (was 0.53). The same construction gives the file's contact points at the tower feet of Fillet3 to
+  1e-3 (529.5744 round: z_min -38.079, x_min 248.670, y_max 39.498).
+- **Tower foot on a drafted wall (Fillet3, open).** Two concave edges (wall-side, wall-bottom) and the convex edge between the
+  tower's side and its bottom, all picked, the wall drafted 2 degrees and the tower too: the file has a 294.07 mm2 spline patch
+  (the ball rolling on the wall and the convex round) between the two straight concave rounds. The kernel's tower path
+  (`mixed.rs`, taken when the selection has curved picks elsewhere, as Fillet3 has) rounds the convex edges first with a square end
+  at the foot vertex, so the round does not end on the wall; stage B then leaves stage-A tool faces and runs the foot rounds on to a
+  mitre (+2298.6 mm3 over the file for the 8 feet and 4 inner corners, 506 faces vs 437). Cutting the convex round by the wall
+  (`analytic::CONVEX_END_ON_PLANE`, as for the inner kink corner) plus the exact joint builds one foot of a tower exactly (529.5788 /
+  1694.4129 / 1090.9788 / 294.0646 vs the file's 529.5744 / 1694.4129 / 1090.9794 / 294.0681) but not the other: the joint's circle is
+  tangent to the wall at the ball's contact, and the free-form tool's imprint, welded at the loose free-form tolerance, merges about
+  0.14 mm of it into the wall (an edge used by three faces), or the arc tool's rail misses the spring line's split point by 0.01 mm
+  (open edges). Which foot closes changes with the run-on station spacing: not a fix. It needs the joint imprinted from known curves
+  (the joint circle and the rails ending exactly at the spring line's split points) or the patch spliced in place. One chain of
+  lines and arcs through the free-form builder refuses (`centre did not converge` where the ball changes from the plane to the round).
+
 ## NIST CTC 02 rounds: drafted pocket floor, mixed kinks, groups, fast refusals (2026-12-04)
 
 - **Planes a hair off parallel.** A concave round's tool face on a drafted wall turned 1.6e-12 rad against the wall about

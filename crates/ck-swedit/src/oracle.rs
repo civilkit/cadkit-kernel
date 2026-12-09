@@ -35,6 +35,8 @@ pub struct StateBody {
     pub sound: bool,
     /// Rule breaks met while rolling back to the mark (0 for a sound state).
     pub faults: usize,
+    /// The area of the solid's B-spline faces (the file's own fits: see [`mass_match`]).
+    pub freeform_area: f64,
 }
 
 struct Oracle {
@@ -122,11 +124,12 @@ fn built(o: &mut Oracle, st: &States, back: usize) -> Option<Rc<StateBody>> {
             }
         }
         let mp = ck_topo::mass::mass_props(&b.body);
-        let sound = {
+        let (sound, freeform_area) = {
             let m = Model::new(&b.body);
-            !m.faces.iter().any(|&f| m.area(f).abs() < 1e-8 * mp.area.abs())
+            let ff: f64 = m.faces.iter().filter(|&&f| matches!(b.body.face(f).surface, ck_geom::surface::Surface::BSpline(_))).map(|&f| m.area(f).abs()).sum();
+            (!m.faces.iter().any(|&f| m.area(f).abs() < 1e-8 * mp.area.abs()), ff)
         };
-        Rc::new(StateBody { faces: b.body.num_faces(), body: b.body, kinds, tags, keys, volume: mp.volume, com: mp.com, sound, faults: faults.total() })
+        Rc::new(StateBody { faces: b.body.num_faces(), body: b.body, kinds, tags, keys, volume: mp.volume, com: mp.com, sound, faults: faults.total(), freeform_area })
     });
     o.built.insert(back, b.clone());
     b
@@ -235,9 +238,48 @@ pub fn regen_order(body: &Body, features: &[SwFeature]) -> Option<Vec<SwFeature>
     moved.then(|| order.into_iter().map(|k| features[k].clone()).collect())
 }
 
-/// A rebuilt body is the file's solid `s` as far as its mass tells: the volume (1e-6 relative) and the centre of mass (a
-/// feature put on the wrong side of a symmetric part keeps the volume).
-pub fn same_mass(b: &Body, s: &StateBody) -> bool {
+/// Free-form faces of a saved state are the file's fits, a few micrometres off the exact surface in places: a drafted
+/// extruded ellipse (NIST CTC 02 Draft7/8) is kept as a cubic ruled B-spline up to 6.3e-3 mm (2.7e-3 mm on average) inside
+/// the exact constant-angle draft, always on the same side, 36 mm3 per wall (the drafted round bosses beside them, kept as
+/// cones, agree exactly). A step's volume may differ by this much per unit area of the state's B-spline faces; such a step
+/// is close, not exact. Only the history's step check (is the body rebuilt up to a step the file's solid after it) uses it.
+pub const STATE_FIT: f64 = 3e-3;
+
+/// How a rebuilt body compares with a saved state of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MassMatch {
+    /// Volume within 1e-6 relative and the centre of mass.
+    Exact,
+    /// The centre of mass, and the volume only within the state's own fit of its free-form faces (`STATE_FIT` times their
+    /// area on top of 1e-6 relative).
+    Close,
+    Differs,
+}
+
+/// The verdict from the numbers: the volume difference `dv`, the state's volume, the area of its B-spline faces, and the
+/// distance between the centres of mass.
+pub fn mass_verdict(dv: f64, volume: f64, freeform_area: f64, com_dist: f64) -> MassMatch {
+    if !(com_dist <= 1e-5 * (1.0 + volume.abs().cbrt())) {
+        return MassMatch::Differs;
+    }
+    let tol = 1e-6 * volume.abs().max(1e-9);
+    if dv.abs() <= tol {
+        MassMatch::Exact
+    } else if dv.abs() <= tol + STATE_FIT * freeform_area.max(0.0) {
+        MassMatch::Close
+    } else {
+        MassMatch::Differs
+    }
+}
+
+/// A rebuilt body against the file's solid `s` as far as its mass tells: the volume and the centre of mass (a feature put on
+/// the wrong side of a symmetric part keeps the volume). See [`mass_verdict`].
+pub fn mass_match(b: &Body, s: &StateBody) -> MassMatch {
     let mp = ck_topo::mass::mass_props(b);
-    (mp.volume - s.volume).abs() <= 1e-6 * s.volume.abs().max(1e-9) && mp.com.dist(s.com) <= 1e-5 * (1.0 + s.volume.abs().cbrt())
+    mass_verdict(mp.volume - s.volume, s.volume, s.freeform_area, mp.com.dist(s.com))
+}
+
+/// The rebuilt body is the file's solid `s`, exactly or within the state's fit ([`mass_match`] not `Differs`).
+pub fn same_mass(b: &Body, s: &StateBody) -> bool {
+    mass_match(b, s) != MassMatch::Differs
 }

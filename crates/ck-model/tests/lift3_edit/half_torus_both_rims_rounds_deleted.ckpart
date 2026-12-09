@@ -1,0 +1,16 @@
+{
+  "format": "ck-part",
+  "version": 1,
+  "name": "edit/half-torus-both-rims-rounds-deleted",
+  "description": "A torus (tube 2 about the circle of radius 6) with a block under z = 0 cut away; both rims rounded to radius 1/2; both rounds deleted together. Then the faces named are deleted with deleteFace (mode heal): the neighbours run on along their own surfaces until they meet.",
+  "features": [
+    {"type": "plane", "id": "F1", "mode": "frame", "origin": [0, 0, 0], "xDir": [1, 0, 0], "yDir": [0, 0, 1]},
+    {"type": "sketch", "id": "F2", "plane": {"kind": "feature", "id": "F1"}, "points": [{"id": "c0", "x": 6, "y": 0}, {"id": "a0", "x": 0, "y": -1}, {"id": "a1", "x": 0, "y": 1}], "entities": [{"type": "circle", "id": "e1", "c": "c0", "r": 2}, {"type": "line", "id": "ax", "p1": "a0", "p2": "a1", "construction": true}], "constraints": []},
+    {"type": "revolve", "id": "F3", "op": "add", "sketch": "F2", "axis": "ax", "angle": 360},
+    {"type": "plane", "id": "F4", "mode": "frame", "origin": [0, 0, -5], "xDir": [1, 0, 0], "yDir": [0, 1, 0]},
+    {"type": "sketch", "id": "F5", "plane": {"kind": "feature", "id": "F4"}, "points": [{"id": "p0", "x": -10, "y": -10}, {"id": "p1", "x": 10, "y": -10}, {"id": "p2", "x": 10, "y": 10}, {"id": "p3", "x": -10, "y": 10}], "entities": [{"type": "line", "id": "e1", "p1": "p0", "p2": "p1"}, {"type": "line", "id": "e2", "p1": "p1", "p2": "p2"}, {"type": "line", "id": "e3", "p1": "p2", "p2": "p3"}, {"type": "line", "id": "e4", "p1": "p3", "p2": "p0"}], "constraints": []},
+    {"type": "extrude", "id": "F6", "op": "cut", "sketch": "F5", "end": "blind", "depth": 5, "flip": true},
+    {"type": "fillet", "id": "F7", "radius": 0.5, "edges": [{"faces": ["F6.C1", "F3.S.e1"], "at": [8, 0, 0]}, {"faces": ["F6.C1", "F3.S.e1"], "at": [4, 0, 0]}]},
+    {"type": "deleteFace", "id": "F8", "faces": ["F7.B0", "F7.B1"], "mode": "heal"}
+  ]
+}

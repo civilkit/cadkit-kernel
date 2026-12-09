@@ -56,6 +56,12 @@ pub struct RegenOpts {
     pub regen_time_ms: Option<f64>,
     /// `opts.validate`: what the central result check does with a bad result (see [`ValidateMode`]).
     pub validate: ValidateMode,
+    /// `opts.foldFraction`: how far printed-hinge sheets are folded (0 the flat plate, 1 the target angles; `None`: 1). Checked
+    /// by the sheet features (a value outside 0..1 is refused there). Metal sheets ignore it.
+    pub fold_fraction: Option<f64>,
+    /// `opts.foldUnion: true`: unite the panels of a printed-hinge sheet at every fold fraction (by default only at 0 and 1; in
+    /// between the panels and webs are separate solids of one body, built without booleans).
+    pub fold_union: bool,
 }
 
 /// `opts.validate`: the central check of every feature result (`features/central_validate.rs`).
@@ -110,6 +116,9 @@ impl RegenOpts {
             feature_time_ms: ms("featureTimeMs"),
             regen_time_ms: ms("regenTimeMs"),
             validate: ValidateMode::from_json(j.and_then(|o| o.get("validate"))),
+            // any number is kept (also NaN): the sheet features refuse what is outside 0..1, so nothing is clamped
+            fold_fraction: j.and_then(|o| o.get("foldFraction")).and_then(|v| v.as_f64()),
+            fold_union: j.and_then(|o| o.get("foldUnion")).map_or(false, |v| matches!(v, Json::Bool(true))),
         }
     }
 }
@@ -167,11 +176,11 @@ pub mod codes {
 /// `rebuildFace`, `matchEdges`, `refCurve` are separate messages, not features.
 pub const KNOWN_TYPES: &[&str] = &[
     "sketch", "sketch3d", "plane", "axis", "connector", "extrude", "revolve", "sphere", "box", "sweep", "loft", "fillet", "chamfer", "shell", "rib",
-    "lip", "dome", "splitLine", "draft", "moveFace", "pressPull", "hole", "lpattern", "cpattern", "mirror", "spattern",
-    "fillpattern", "curvepattern", "moveBody", "mate", "insertPart", "scale", "surfaceExtrude", "surfaceRevolve",
-    "surfacePlanar", "surfaceOffset", "deleteFace", "fill", "knit", "extend", "freeform", "trimSurface", "thicken",
+    "lip", "dome", "splitLine", "draft", "moveFace", "offsetBody", "pressPull", "hole", "lpattern", "cpattern", "mirror", "spattern",
+    "fillpattern", "curvepattern", "moveBody", "sweepBody", "mate", "insertPart", "scale", "surfaceExtrude", "surfaceRevolve",
+    "surfacePlanar", "surfaceOffset", "deleteFace", "fill", "knit", "extend", "freeform", "matchSurface", "trimSurface", "thicken",
     "cutWithSurface", "pipeCut", "deleteBody", "editCurve", "projectCurve", "offsetCurve", "compositeCurve", "sweepSurface", "blendSurface", "helix", "thread", "combine", "bodyBoolean", "split", "lipJoint", "knurlBand", "cellGrid", "wrap", "importStep",
-    "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "subd",
+    "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "hingeLine", "foldCheck", "subd", "surfacePatch",
 ];
 
 /// The error the oracle reports for each known type when the payload is
@@ -195,6 +204,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("dome", "nothingToCut"),
     ("splitLine", "nothingToCut"),
     ("moveFace", "nothingToCut"),
+    ("offsetBody", "nothingToCut"),
     ("pressPull", "nothingToCut"),
     ("hole", "missingSketch"),
     ("lpattern", "missingReference"),
@@ -218,6 +228,8 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("fold", "nothingToCut"),
     ("contourFlange", "missingSketch"),
     ("sheetCorner", "nothingToCut"),
+    ("hingeLine", "nothingToCut"),
+    ("foldCheck", "nothingToCut"),
     ("sheetCut", "nothingToCut"),
     ("sheetConvert", "nothingToCut"),
     ("unfold", "nothingToCut"),
@@ -227,6 +239,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("meshToSolid", "meshToSolidInvalid"),
     ("repairPart", "repairTarget"),
     ("scale", "nothingToCut"),
+    ("sweepBody", "nothingToCut"),
     ("mate", "nothingToCut"),
     ("insertPart", "insertPartMissing"),
     ("plane", "missingReference"),
@@ -239,6 +252,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("knit", "missingReference"),
     ("extend", "missingReference"),
     ("freeform", "missingReference"),
+    ("matchSurface", "missingReference"),
     ("trimSurface", "missingReference"),
     ("thicken", "missingReference"),
     ("cutWithSurface", "missingReference"),
@@ -258,6 +272,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     ("pipe", "invalidValue"),
     ("coil", "invalidValue"),
     ("boundingSolid", "nothingToCut"),
+    ("surfacePatch", "invalidValue"),
 ];
 
 /// Sketch-driven types for which the driver checks `sketch` itself.
@@ -696,6 +711,9 @@ pub struct RegenState<'p> {
     pub solve_sketches: bool,
     /// `opts.validate`.
     pub validate: ValidateMode,
+    /// `opts.foldFraction` / `opts.foldUnion` (printed-hinge sheets).
+    pub fold_fraction: Option<f64>,
+    pub fold_union: bool,
 }
 
 impl<'p> RegenState<'p> {
@@ -1249,7 +1267,7 @@ pub fn regen(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec) -> Regen
 /// every feature.
 pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, resume: Option<Resume>, mut ck: Option<&mut dyn Checkpoint>) -> RegenResult {
     let res = expr::resolve_variables(&part.variables);
-    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate };
+    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate, fold_fraction: opts.fold_fraction, fold_union: opts.fold_union };
     let mut start = 0;
     if let Some(r) = resume {
         start = r.next;

@@ -20,6 +20,7 @@ use super::sheet_contour::Contour;
 use super::sheet_fold::{self, zone_of, Fold, FoldPos};
 use super::sheet_roles::{self, cyl_role, plane_role, Geo, RoleGeo};
 use super::sheet_tree::{self, Flat3, FlangeReq, FoldReq, Tree};
+use super::sheet_hinge;
 use super::sheet_tree3d;
 use super::Brep;
 use crate::expr::{self, Vars};
@@ -42,6 +43,8 @@ pub struct SheetState {
     pub rules: Vec<Rule>,
     pub active: Option<usize>,
     pub model: Option<Model>,
+    /// The regen's `foldFraction` and `foldUnion` (printed-hinge sheets are built folded that far), set by the sheet features.
+    pub fold: (Option<f64>, bool),
 }
 
 /// The sheet and what the solid is built from.
@@ -170,6 +173,54 @@ fn bend_table_of(raw: &Json, vars: &Vars) -> Result<Option<BendTable>, FeatureEr
     BendTable::new(out).map(Some).map_err(|d| invalid("bendTable", d, hint))
 }
 
+const METAL_KEYS: [&str; 9] = ["kFactor", "bendTable", "bendRadius", "reliefWidth", "reliefDepth", "cornerRelief", "cornerReliefShape", "hemGap", "gap"];
+const HINGE_KEYS: [&str; 5] = ["hingeThickness", "hingeShape", "hingeRadius", "minHinge", "layerHeight"];
+
+/// The fabrication process of a `sheetRules`: `kind` `metal` (also when missing) or `printedHinge`.
+fn process_of(raw: &Json) -> Result<bool, FeatureError> {
+    let hint = "kind: \"metal\" (bends with a bend allowance, the default) or \"printedHinge\" (a plate printed flat and folded along hinge lines)";
+    match raw.get("kind") {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Str(k)) => match k.as_str() {
+            "metal" => Ok(false),
+            "printedHinge" => Ok(true),
+            "scoredCard" | "fabricSeam" => Err(invalid("kind", format!("the fabrication process `{k}` is not available yet"), hint)),
+            other => Err(invalid("kind", format!("`{other}` is not a fabrication process"), hint)),
+        },
+        Some(_) => Err(invalid("kind", "`kind` must be text", hint)),
+    }
+}
+
+/// The `printedHinge` fields of a `sheetRules` of thickness `t`.
+fn hinge_spec_of(raw: &Json, vars: &Vars, t: f64) -> Result<HingeSpec, FeatureError> {
+    for k in METAL_KEYS {
+        if raw.get(k).map_or(false, |v| !matches!(v, Json::Null)) {
+            return Err(invalid(k, format!("`{k}` is a metal bend setting; a printedHinge rule has no bend allowance (the web keeps its length along its middle)"), "leave it out, or use kind \"metal\""));
+        }
+    }
+    let layer = num(raw, "layerHeight", vars)?.unwrap_or(0.2);
+    if !(layer > 0.0 && layer <= t) {
+        return Err(invalid("layerHeight", format!("layerHeight {layer} must be above 0 and at most the thickness {t}"), "the print layer height in mm, such as 0.2"));
+    }
+    let web = num(raw, "hingeThickness", vars)?.unwrap_or(2.0 * layer);
+    if !(web > 0.0 && web < t) {
+        return Err(invalid("hingeThickness", format!("hingeThickness {web} must be above 0 and below the thickness {t}"), "the web left under the groove, one or two layers (0.2 to 0.4 mm)"));
+    }
+    let shape = choice(raw, "hingeShape", HingeShape::parse, "vShape, round")?.unwrap_or(HingeShape::VShape);
+    let radius = num(raw, "hingeRadius", vars)?.unwrap_or(match shape {
+        HingeShape::VShape => 0.0,
+        HingeShape::Round => t - web,
+    });
+    if !(radius >= 0.0 && radius.is_finite()) {
+        return Err(invalid("hingeRadius", format!("hingeRadius {radius} must be 0 or above"), "the inside radius the web bends round at the target angle"));
+    }
+    let min_web = num(raw, "minHinge", vars)?.unwrap_or(layer);
+    if !(min_web >= 0.0) {
+        return Err(invalid("minHinge", format!("minHinge {min_web} must be 0 or above"), "the thinnest web the printer makes reliably"));
+    }
+    Ok(HingeSpec { web, shape, radius, min_web, layer })
+}
+
 /// `sheetRules`.
 pub fn exec_sheet_rules(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let mut vars = state.vars.clone();
@@ -179,6 +230,16 @@ pub fn exec_sheet_rules(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
     }
     vars.set("Thickness", t);
     let name = f.raw.get_str("name").filter(|n| !n.is_empty()).unwrap_or(&f.id).to_string();
+    if process_of(&f.raw)? {
+        let mut rule = Rule::new(&name, t);
+        rule.process = Process::PrintedHinge(hinge_spec_of(&f.raw, &vars, t)?);
+        return store_rule(br, state, f, rule);
+    }
+    for k in HINGE_KEYS {
+        if f.raw.get(k).map_or(false, |v| !matches!(v, Json::Null)) {
+            return Err(invalid(k, format!("`{k}` is a printed-hinge setting, this rule is a metal rule"), "add \"kind\": \"printedHinge\", or leave it out"));
+        }
+    }
     let mut rule = Rule::new(&name, t);
     let mut get = |key: &str, slot: &mut f64, min: f64, max: f64| -> Result<(), FeatureError> {
         if let Some(v) = num(&f.raw, key, &vars)? {
@@ -201,6 +262,10 @@ pub fn exec_sheet_rules(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
     if let Some(s) = choice(&f.raw, "cornerReliefShape", ReliefShape::parse, "notch, round, rectangular, tear")? {
         rule.corner_relief_shape = s;
     }
+    store_rule(br, state, f, rule)
+}
+
+fn store_rule(br: &mut Brep, state: &mut RegenState, f: &Feature, rule: Rule) -> Result<(), FeatureError> {
     let st = &mut br.sheet;
     let at = match st.rules.iter().position(|r| r.name == rule.name) {
         Some(k) => {
@@ -252,6 +317,10 @@ pub fn exec_base_flange(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
     let sk = f.raw.get_str("sketch").and_then(|s| state.sketch(s)).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
     let rule = rule_of(br, f)?;
     let t = rule.thickness;
+    if rule.hinge().is_some() {
+        // the regen's fold fraction, for the printed-hinge features that follow
+        br.sheet.fold = (state.fold_fraction, state.fold_union);
+    }
     let profile = extrude::selected_profile(sk, f)?.normalized();
     if profile.regions.len() != 1 {
         return Err(invalid("sketch", format!("the base flange needs one closed region, the sketch has {}", profile.regions.len()), "sketch a single closed outline (holes inside it are allowed)"));
@@ -276,7 +345,9 @@ pub fn exec_base_flange(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
 
 fn flat_of(m: &Model) -> Result<FlatPattern, FeatureError> {
     if let Some(t) = &m.tree {
-        return Ok(t.flat_pattern(&m.sheet.rule, m.unfolded));
+        let mut fp = t.flat_pattern(&m.sheet.rule, m.unfolded);
+        sheet_hinge::decorate(&mut fp, t, &m.sheet.rule);
+        return Ok(fp);
     }
     let mut fp = match &m.contour {
         Some(c) => {
@@ -291,7 +362,26 @@ fn flat_of(m: &Model) -> Result<FlatPattern, FeatureError> {
 
 fn report(br: &Brep, state: &mut RegenState, f: &Feature, kind: &str) {
     let Some(m) = &br.sheet.model else { return };
-    let Ok(fp) = flat_of(m) else { return };
+    let Ok(mut fp) = flat_of(m) else { return };
+    if let Some(spec) = m.sheet.rule.hinge() {
+        // a printed-hinge sheet: the flat pattern of a plain plate is printed too, and where every panel is at the fold fraction
+        fp.printed = true;
+        let frac = br.sheet.fold.0.unwrap_or(1.0);
+        let pose = m.tree.as_ref().map(|t| sheet_hinge::pose_json(t, spec, m.sheet.rule.thickness, frac)).unwrap_or(Json::Arr(vec![]));
+        state.result.put_sheet_metal(
+            &f.id,
+            Obj::new()
+                .put("id", f.id.as_str())
+                .put("type", kind)
+                .put("rule", m.sheet.rule.to_json())
+                .put("flatPattern", fp.to_json())
+                .put("foldFraction", frac)
+                .put("foldPose", pose)
+                .put("roles", sheet_roles::roles_json(br.body.as_ref(), &m.roles))
+                .build(),
+        );
+        return;
+    }
     state.result.put_sheet_metal(
         &f.id,
         Obj::new()
@@ -415,6 +505,17 @@ fn live_model(br: &Brep, what: &str) -> Result<Model, FeatureError> {
     }
     let _ = what;
     Ok(model)
+}
+
+/// Refuse a metal bend feature on a printed-hinge sheet.
+pub(super) fn metal_only(rule: &Rule, what: &str) -> Result<(), FeatureError> {
+    if rule.hinge().is_some() {
+        return Err(unsupported(
+            format!("{what} is a metal bend feature, and this sheet's fabrication process is printedHinge"),
+            "fold a printed-hinge sheet along hingeLine features (the printed plate is foldFraction 0)",
+        ));
+    }
+    Ok(())
 }
 
 fn height_error(j: usize, min: f64) -> FeatureError {
@@ -565,6 +666,7 @@ fn parse_holes(j: &Json) -> Result<Vec<Vec<P>>, FeatureError> {
 
 fn exec_flange(br: &mut Brep, state: &mut RegenState, f: &Feature, hem: bool) -> Result<(), FeatureError> {
     let mut model = live_model(br, if hem { "a hem" } else { "an edge flange" })?;
+    metal_only(&model.sheet.rule, if hem { "a hem" } else { "an edge flange" })?;
     // the legacy forms: the plate of the base with flanges on its edges. Anything else is a panel tree.
     let off_plate = picks(&f.raw)?.iter().any(|pk| {
         pk.role.as_deref().and_then(|r| sheet_roles::parse_edge_role(r).ok()).map_or(pk.panel.unwrap_or(0), |er| er.panel) != 0
@@ -780,6 +882,7 @@ pub fn exec_contour_flange(br: &mut Brep, state: &mut RegenState, f: &Feature) -
     }
     let sk = f.raw.get_str("sketch").and_then(|s| state.sketch(s)).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
     let rule = rule_of(br, f)?;
+    metal_only(&rule, "a contour flange")?;
     let mut vars = state.vars.clone();
     vars.set("Thickness", rule.thickness);
     let distance = num(&f.raw, "distance", &vars)?.ok_or_else(|| invalid("distance", "the contour flange needs a distance", "distance: how far the chain is extruded, in mm"))?;
@@ -841,6 +944,7 @@ fn fold_line(state: &RegenState, raw: &Json, m: &Model) -> Result<(P, P), Featur
 /// (oblique folds, concave panels, folds beside flanges, folds on any panel) is a fold of the panel tree.
 pub fn exec_fold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let model = live_model(br, "a fold")?;
+    metal_only(&model.sheet.rule, "a fold")?;
     if model.tree.is_none() && model.contour.is_none() && model.sheet.flanges.is_empty() {
         match exec_fold_legacy(br, state, f) {
             Err(e) if e.code == UNSUPPORTED => {}
@@ -949,6 +1053,7 @@ fn exec_fold_legacy(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
 /// `unfold`: the body becomes the flat sheet.
 pub fn exec_unfold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let Some(mut model) = br.sheet.model.clone() else { return Err(crate::messages::no_sheet()) };
+    metal_only(&model.sheet.rule, "unfold")?;
     if br.body.as_ref().map(body_sig) != Some(model.sig) {
         return Err(unsupported("another feature changed the sheet body", "unfold directly after the sheet features"));
     }
@@ -965,6 +1070,7 @@ pub fn exec_unfold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
 /// `refold`: the folded sheet again, rebuilt from the bend rows of the model.
 pub fn exec_refold(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let Some(mut model) = br.sheet.model.clone() else { return Err(crate::messages::no_sheet()) };
+    metal_only(&model.sheet.rule, "refold")?;
     if !model.unfolded {
         return Err(unsupported("there is no unfolded sheet to refold", "unfold the sheet first"));
     }
@@ -1388,7 +1494,10 @@ fn slab(m: &Model) -> Result<Body, FeatureError> {
 }
 
 /// The pieces of the solid in the order they are united, with their roles.
-fn build_parts(m: &Model, roles: &mut Vec<RoleGeo>) -> Result<Vec<Body>, FeatureError> {
+fn build_parts(m: &Model, frac: f64, roles: &mut Vec<RoleGeo>) -> Result<Vec<Body>, FeatureError> {
+    if let (Some(t), Some(spec)) = (&m.tree, m.sheet.rule.hinge()) {
+        return sheet_hinge::parts(m, t, spec, frac, roles);
+    }
     if let Some(t) = &m.tree {
         if m.unfolded {
             return Ok(vec![sheet_tree3d::slab(m, t, &m.sheet.rule)?]);
@@ -1420,15 +1529,29 @@ fn build_parts(m: &Model, roles: &mut Vec<RoleGeo>) -> Result<Vec<Body>, Feature
 fn rebuild(br: &mut Brep, m: &mut Model) -> Result<(), FeatureError> {
     let before = br.body.take();
     let mut roles = vec![];
+    // a printed-hinge sheet is built at the regen's fold fraction; between flat and folded its panels and webs are separate
+    // solids of one body (no booleans), unless `foldUnion`
+    let hinged = m.sheet.rule.hinge().is_some();
+    let (frac, union) = (br.sheet.fold.0.unwrap_or(1.0), br.sheet.fold.1);
+    let separate = hinged && frac > 0.0 && frac < 1.0 && !union;
     let mut run = || -> Result<(), FeatureError> {
         br.body = None;
-        for p in build_parts(m, &mut roles)? {
-            br.combine(&p, Combine::Add, false)?;
+        if hinged {
+            sheet_hinge::fraction_of(br.sheet.fold.0)?;
+            if let Some(t) = &m.tree {
+                sheet_hinge::check_zones(t)?;
+            }
         }
-        if let (Some(t), false) = (&m.tree, m.unfolded) {
+        for p in build_parts(m, frac, &mut roles)? {
+            br.combine(&p, if separate { Combine::Separate } else { Combine::Add }, false)?;
+        }
+        if let (Some(t), false, false) = (&m.tree, m.unfolded, hinged) {
             for tool in sheet_tree3d::cut_tools(m, t)? {
                 br.combine(&tool, Combine::Cut, false)?;
             }
+        }
+        if let (true, Some(t), Some(spec), Some(body)) = (hinged, &m.tree, m.sheet.rule.hinge(), br.body.as_ref()) {
+            sheet_hinge::check_body(m, t, spec, frac, body)?;
         }
         Ok(())
     };
@@ -1780,6 +1903,140 @@ fn exec_fold_tree(br: &mut Brep, state: &mut RegenState, f: &Feature, mut model:
     Ok(())
 }
 
+/// A point of a `hingeLine` or `fixed`: `[x, y]` in the flat plate (the base sketch's coordinates) or a world point `[x, y, z]`.
+fn flat_point(tree: &Tree, j: &Json) -> Option<P> {
+    let a = j.as_arr()?;
+    let v: Option<Vec<f64>> = a.iter().map(|x| x.as_f64()).collect();
+    match v?.as_slice() {
+        [x, y] => Some([*x, *y]),
+        [x, y, z] => Some(tree.flat.flat_of(Vec3::new(*x, *y, *z)).0),
+        _ => None,
+    }
+}
+
+/// `hingeLine`: a printed hinge along a line drawn on the flat plate of a printed-hinge sheet.
+///
+/// ```json
+/// {"type":"hingeLine","id":"H1","line":[[0,30],[80,30]],"angle":90,"direction":"valley","position":"start","fixed":[40,10]}
+/// ```
+pub fn exec_hinge_line(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    br.sheet.fold = (state.fold_fraction, state.fold_union);
+    let mut model = live_model(br, "a hinge")?;
+    let rule = model.sheet.rule.clone();
+    let Some(spec) = rule.hinge().cloned() else {
+        return Err(unsupported(
+            "a hingeLine needs a sheet whose rule is a printed-hinge rule",
+            "make the base flange with a sheetRules of kind \"printedHinge\"; a metal sheet folds with the fold feature",
+        ));
+    };
+    sheet_hinge::fraction_of(state.fold_fraction)?;
+    let t = rule.thickness;
+    let mut vars = state.vars.clone();
+    vars.set("Thickness", t);
+    let raw = &f.raw;
+    let angle = num(raw, "angle", &vars)?.unwrap_or(90.0);
+    let dir = choice(raw, "direction", |s| match s {
+        "valley" => Some(true),
+        "mountain" => Some(false),
+        _ => None,
+    }, "valley, mountain")?;
+    if angle == 0.0 || angle.abs() > 180.0 {
+        return Err(invalid("angle", format!("the hinge angle {angle} must be above 0 and at most 180 degrees (negative: a mountain fold)"), "angle: the degrees the panel turns through, such as 90"));
+    }
+    let valley = match dir {
+        Some(true) if angle < 0.0 => {
+            return Err(invalid("direction", "the angle is negative (a mountain fold) but the direction says valley", "give a positive angle with a direction, or a signed angle alone"));
+        }
+        Some(v) => v,
+        None => angle > 0.0,
+    };
+    let a = angle.abs().to_radians();
+    let geo = spec.geo(t, a).map_err(|d| {
+        sheet_hinge::err(sheet_hinge::TOO_WIDE, d, "for a fold to 180 degrees use hingeShape \"round\" (or a hingeRadius of at least thickness - hingeThickness), else a smaller angle")
+    })?;
+    let mut tree = tree_of(&model)?;
+    let hint = "line: [[x,y],[x,y]] on the flat plate (the base sketch's coordinates), [[x,y,z],[x,y,z]] world points, or {\"sketch\":\"S2\",\"curve\":\"e5\"}";
+    let (pa, pb) = match raw.get("line").or_else(|| raw.get("points")) {
+        Some(l @ Json::Obj(_)) => {
+            let (wa, wb) = fold_line_world(state, &Obj::new().put("line", l.clone()).build())?;
+            (tree.flat.flat_of(wa).0, tree.flat.flat_of(wb).0)
+        }
+        Some(Json::Arr(a)) if a.len() == 2 => {
+            let p = |j: &Json| flat_point(&tree, j).ok_or_else(|| invalid("line", "a point is [x, y] or [x, y, z]", hint));
+            (p(&a[0])?, p(&a[1])?)
+        }
+        _ => return Err(invalid("line", "the hinge needs a line", hint)),
+    };
+    let dv = [pb[0] - pa[0], pb[1] - pa[1]];
+    let dl = dv[0].hypot(dv[1]);
+    if dl < 1e-9 {
+        return Err(invalid("line", "the hinge line has no length", "give two different points"));
+    }
+    let d = [dv[0] / dl, dv[1] / dl];
+    let best = tree.panels.iter().enumerate().map(|(i, p)| (chord_length(&p.poly, pa, d), i)).fold((0.0, usize::MAX), |a, b| if b.0 > a.0 + 1e-9 { b } else { a });
+    if best.1 == usize::MAX {
+        return Err(unsupported("the hinge line does not cross a panel of the plate (it is off the plate or inside the web of another hinge)", "draw the line across the plate"));
+    }
+    let position = choice(raw, "position", FoldPos::parse, "start, centerline, end")?.unwrap_or(FoldPos::Start);
+    if position == FoldPos::Mould {
+        return Err(invalid("position", "a printed hinge has no mould line", "position: start (the web starts at the line, default), centerline or end"));
+    }
+    let fixed: Option<P> = match raw.get("fixed") {
+        None | Some(Json::Null) => None,
+        Some(j) => match flat_point(&tree, j) {
+            Some(p) => Some(p),
+            None => {
+                let r = j.as_str().or_else(|| j.get_str("role")).ok_or_else(|| invalid("fixed", "`fixed` is a point or a wall by role", "fixed: a point [x,y] on the side that stays"))?;
+                let er = sheet_roles::parse_edge_role(r).map_err(|d| invalid("fixed", d, "fixed: a point [x,y] on the side that stays, or a wall P<n>.side.<name>"))?;
+                let pn = tree.panels.get(er.panel).ok_or_else(|| invalid("fixed", format!("no panel P{}", er.panel), "name an existing panel"))?;
+                let e = pn.edge_with(&er.side).ok_or_else(|| invalid("fixed", format!("panel P{} has no wall `{}`", er.panel, er.side), "name a wall of the panel"))?;
+                let (a, b) = (pn.poly[e].0, pn.poly[(e + 1) % pn.poly.len()].0);
+                Some([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
+            }
+        },
+    };
+    let req = FoldReq { panel: best.1, o: pa, d, angle: a, radius: geo.radius, up: valley, position, fixed };
+    let cuts = tree.cuts.len();
+    let before = tree.panels[best.1].poly.clone();
+    tree.add_fold_zone(&f.id, &req, zone_of(position, geo.w, 0.0)).map_err(tree_error)?;
+    sheet_hinge::true_extents(&mut tree, &before, &f.id);
+    if tree.cuts.len() > cuts {
+        return Err(sheet_hinge::err(sheet_hinge::MEETS_CUTOUT, format!("a hole of the panel crosses the web of hinge {} (the strip {:.3} mm wide along the line)", f.id, geo.w), "keep holes clear of the hinge line, or move the hinge"));
+    }
+    model.tree = Some(tree);
+    rebuild(br, &mut model)?;
+    br.sheet.model = Some(model);
+    report(br, state, f, "hingeLine");
+    Ok(())
+}
+
+/// `foldCheck`: can the printed-hinge sheet be folded? Collisions over the whole fold (the first fraction where two panels meet)
+/// and printability hints, in the `foldCheck` of its `sheetMetal` entry; with `strict` the first error is the feature's error.
+pub fn exec_fold_check(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    br.sheet.fold = (state.fold_fraction, state.fold_union);
+    let model = live_model(br, "a fold check")?;
+    let rule = model.sheet.rule.clone();
+    if rule.hinge().is_none() {
+        return Err(unsupported("foldCheck checks printed-hinge sheets", "make the sheet with a sheetRules of kind \"printedHinge\""));
+    }
+    let tree = tree_of(&model)?;
+    let (ok, issues, steps) = sheet_hinge::fold_check(&tree, &rule)?;
+    let strict = flag(&f.raw, "strict");
+    let first = issues.iter().find(|j| j.get_str("severity") == Some("error")).cloned();
+    let fc = Obj::new().put("ok", ok).put("strict", strict).put("steps", steps as f64).put("issues", Json::Arr(issues.clone())).build();
+    state.result.put_sheet_metal(&f.id, Obj::new().put("id", f.id.as_str()).put("type", "foldCheck").put("foldCheck", fc).build());
+    if let (true, Some(e)) = (strict, first) {
+        let mut fe = FeatureError::new(e.get_str("code").unwrap_or(sheet_hinge::COLLISION));
+        for k in ["detail", "hint", "panels", "fraction"] {
+            if let Some(v) = e.get(k) {
+                fe = fe.with(k, v.clone());
+            }
+        }
+        return Err(fe.with("issues", Json::Arr(issues)));
+    }
+    Ok(())
+}
+
 /// Turn the legacy model of the part into its panel tree and rebuild the solid from the tree. The solid, the flat pattern and the
 /// bend table do not change (the conversion is exact); features made afterwards work on the tree. For tests and tools.
 pub fn convert_to_tree(br: &mut Brep) -> Result<(), FeatureError> {
@@ -1806,6 +2063,9 @@ pub fn mirror_sheet(br: &mut Brep, pl: &Plane, replace: bool) -> Result<bool, Fe
     let Some(mut model) = br.sheet.model.clone() else { return Ok(false) };
     if model.unfolded || br.body.as_ref().map(body_sig) != Some(model.sig) {
         return Ok(false);
+    }
+    if model.sheet.rule.hinge().is_some() {
+        return Err(unsupported("mirroring a printed-hinge sheet is not available yet", "draw the mirrored plate in the base sketch and add its hinges"));
     }
     let tree = tree_of(&model)?;
     let fl = tree.flat;
@@ -1901,10 +2161,14 @@ pub(super) fn report_mirror(br: &Brep, state: &mut RegenState, f: &Feature) {
 /// `sheetCorner`: round or chamfer corners of the panels (free walls only).
 /// `{"type":"sheetCorner","corners":[[x,y,z] | {"panel":k,"vertex":i}],"mode":"round"|"chamfer","radius":r | "distance":d}`
 pub fn exec_sheet_corner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    br.sheet.fold = (state.fold_fraction, state.fold_union);
     let mut model = live_model(br, "a corner")?;
     let t = model.sheet.rule.thickness;
     let mut tree = tree_of(&model)?;
-    let xfs = sheet_tree3d::xforms(&tree, t);
+    let xfs = match model.sheet.rule.hinge() {
+        Some(spec) => sheet_hinge::xforms_at(&tree, t, spec, sheet_hinge::fraction_of(state.fold_fraction)?),
+        None => sheet_tree3d::xforms(&tree, t),
+    };
     let mut vars = state.vars.clone();
     vars.set("Thickness", t);
     let raw = &f.raw;
@@ -2003,6 +2267,7 @@ pub fn sheet_cut_fallback_warning(refusal: &FeatureError) -> FeatureError {
 /// zones they cross (the cut is mapped through the bend, so it runs across bends).
 /// `{"type":"sheetCut","sketch":"S2","regions":[...]}`
 pub fn exec_sheet_cut(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    br.sheet.fold = (state.fold_fraction, state.fold_union);
     let mut model = live_model(br, "a cut")?;
     let sk = f.raw.get_str("sketch").and_then(|s| state.sketch(s)).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
     let profile = extrude::selected_profile(sk, f)?.normalized();

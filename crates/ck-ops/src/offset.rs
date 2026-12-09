@@ -1633,9 +1633,19 @@ pub fn offset_body(src: &Body, dist: &dyn Fn(FaceId) -> f64) -> Result<Body, Off
     move_faces_body(src, &|f| FaceMove::Offset(dist(f)))
 }
 
-/// Radius (mm) of the stand-in for a convex round that an inward offset makes vanish: the cavity then has a sharp
-/// corner, which is kept as a round this small so that the faces, edges and corners of the offset body stay those of the body.
-const VANISHED_RADIUS: f64 = 1e-3;
+/// The straight convex rounds of `src` (cylinders running tangent into two planes along their sides) that the offset
+/// `dist` (signed, along the outward normal) closes up: an inward move of at least the radius. Their two planes would meet
+/// in a sharp edge, which changes the topology: [`move_faces_body`] refuses them (`offsetDegenerate`); a caller that wants
+/// the sharp result removes the rounds first (the shell deletes them and offsets the healed body).
+pub fn vanishing_rounds(src: &Body, dist: &dyn Fn(FaceId) -> f64) -> Vec<FaceId> {
+    src.face_ids()
+        .filter(|&f| {
+            let face = src.face(f);
+            let nat = if face.sense { dist(f) } else { -dist(f) };
+            matches!(&face.surface, Surface::Cylinder { r, .. } if face.sense && nat < 0.0 && r + nat <= EPS) && vanishing_round_planes(src, f).is_some()
+        })
+        .collect()
+}
 
 /// The two planes a straight convex round runs tangent into along its sides (their normals square to its axis):
 /// `None` when the face does not have exactly those two.
@@ -1688,18 +1698,20 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
     let mixed = src.face_ids().any(|f| shift_of(f).is_some() || (dist(f) - dist(src.face_ids().next().unwrap())).abs() > 1e-12);
     let dbg_clock = std::env::var_os("CK_OFFSET_DEBUG").is_some().then(std::time::Instant::now);
     let mut moved: Vec<Option<Surface>> = vec![None; src.faces.len()];
-    // convex cylinder rounds the inward offset makes vanish: their surfaces follow once the planes beside them have moved
-    let mut vanished: Vec<FaceId> = vec![];
+    // A convex cylinder round the inward offset closes up (radius at most the distance) leaves its two neighbours meeting
+    // in a sharp edge: a change of topology this face-by-face offset does not make. It is refused, never kept as a small
+    // stand-in round (that body is off the true offset by the stand-in's corner, a wrong body).
+    if let Some(&f) = vanishing_rounds(src, &|f| if shift_of(f).is_some() { 0.0 } else { dist(f) }).first() {
+        let Surface::Cylinder { r, .. } = &src.face(f).surface else { unreachable!() };
+        return Err(OffsetError::new(
+            "offsetDegenerate",
+            format!("{} (a round of radius {r}) closes up under an offset of {}: its neighbours would meet in a sharp edge, which this offset does not build", src.face_id_str(f), dist(f)),
+        ));
+    }
     for f in src.face_ids() {
         let face = src.face(f);
         let d = dist(f);
         let nat = if face.sense { d } else { -d };
-        if let Surface::Cylinder { r, .. } = &face.surface {
-            if shift_of(f).is_none() && face.sense && nat < 0.0 && r + nat <= EPS && vanishing_round_planes(src, f).is_some() {
-                vanished.push(f);
-                continue;
-            }
-        }
         let r = if let Some(s) = shift_of(f) {
             Ok(ck_topo::body::transform_surface(&face.surface, &ck_core::xform::Xform::translation(s)))
         } else if is_freeform(&face.surface) {
@@ -1730,25 +1742,6 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
         })?);
     }
 
-    for &f in &vanished {
-        let Surface::Cylinder { frame, .. } = &src.face(f).surface else { unreachable!() };
-        let proxy = vanishing_round_planes(src, f)
-            .and_then(|(a, b)| {
-                // an axis at VANISHED_RADIUS inside both moved planes (cavity side), still on the old axis' normal plane
-                let out_n = |g: FaceId, m: &Surface| match m {
-                    Surface::Plane { frame } => Some((frame.o, if src.face(g).sense { frame.z } else { -frame.z })),
-                    _ => None,
-                };
-                let ((oa, na), (ob, nb)) = (out_n(a, moved[a.idx()].as_ref()?)?, out_n(b, moved[b.idx()].as_ref()?)?);
-                let q = crate::intersect::solve3([na, nb, frame.z], [oa.dot(na) - VANISHED_RADIUS, ob.dot(nb) - VANISHED_RADIUS, frame.o.dot(frame.z)])?;
-                Some(Surface::Cylinder { frame: Frame { o: q, ..*frame }, r: VANISHED_RADIUS })
-            })
-            .ok_or_else(|| OffsetError::new("offsetDegenerate", format!("{} collapses and cannot be removed", src.face_id_str(f))))?;
-        if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
-            eprintln!("vanished round {}: stand-in {:?}", src.face_id_str(f), proxy);
-        }
-        moved[f.idx()] = Some(proxy);
-    }
 
     if let Some(t) = dbg_clock {
         eprintln!("offset_body: surfaces {:.2}s", t.elapsed().as_secs_f64());
@@ -1904,12 +1897,7 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
                         _ => false,
                     })
                     .map_or(Vec3::ZERO, |(_, s)| s);
-                // (the stand-in of a vanished round has its own axis: the arcs on it are about that axis)
-                let stand_in = fs.iter().find(|&&f| vanished.contains(&f)).and_then(|&f| match moved[f.idx()].as_ref() {
-                    Some(Surface::Cylinder { frame: cf, .. }) if cf.z.cross(z).len() < 1e-9 => Some(cf.o),
-                    _ => None,
-                });
-                let fo = stand_in.unwrap_or(frame.o + carried);
+                let fo = frame.o + carried;
                 let c = fo + z.scale((p0 - fo).dot(z));
                 let r2 = (p0 - c).len();
                 if r2 <= EPS {

@@ -191,10 +191,30 @@ fn a_block_with_a_hole_along_y() {
 }
 
 #[test]
-fn a_sphere_scales_uniformly_only() {
+fn a_sphere_scales_uniformly_or_becomes_an_ellipsoid() {
     check_exact(SPHERE, r#""factor":2,"at":[0,0,0]"#, [2.0, 2.0, 2.0]);
     check_exact(SPHERE, r#""factor":0.3,"at":[1,2,3]"#, [0.3, 0.3, 0.3]);
-    check_refused(SPHERE, r#""factor":[1,2,1],"at":[0,0,0]"#);
+    // unequal factors: the exact rational B-spline form of the sphere with its net mapped
+    let r = scaled(SPHERE, r#""factor":[1,2,1],"at":[0,0,0]"#);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert!(r.valid(), "{:?}", ck_check::validate(r.body.as_ref().unwrap(), 1e-6));
+    assert!(close(r.volume, 4.0 / 3.0 * std::f64::consts::PI * 1000.0 * 2.0, 1e-6), "{}", r.volume);
+}
+
+/// The ellipsoid of semi-axes 6, 4, 3 (volume 96 pi) and its upper half (48 pi): a unit ball, cut at its equator, scaled.
+#[test]
+fn an_ellipsoid_and_its_half() {
+    let ball = r#"{"type":"sphere","id":"F1","op":"add","center":[0,0,0],"radius":1}"#;
+    let r = scaled(ball, r#""factor":[6,4,3],"at":[0,0,0]"#);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert!(r.valid(), "{:?}", ck_check::validate(r.body.as_ref().unwrap(), 1e-6));
+    let pi = std::f64::consts::PI;
+    assert!(close(r.volume, 96.0 * pi, 1e-6), "{}", r.volume);
+    let cut = format!(r#"{ball},{{"type":"box","id":"F2","op":"cut","center":[0,0,-2],"size":[8,8,4]}}"#);
+    let r = scaled(&cut, r#""factor":[6,4,3],"at":[0,0,0]"#);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert!(r.valid(), "{:?}", ck_check::validate(r.body.as_ref().unwrap(), 1e-6));
+    assert!(close(r.volume, 48.0 * pi, 1e-6), "{}", r.volume);
 }
 
 #[test]

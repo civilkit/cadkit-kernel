@@ -10,7 +10,8 @@
 //! profile (`noClosedProfile`) -> `nothingToCut` -> geometry codes.
 //! A `{kind:"sketch"}` path may also name a `sketch3d` holding one `spline` entity (natural cubic
 //! spline, end tangents from `tangent` constraints to lines): the section is carried along it by a
-//! rotation-minimizing frame (ck_ops::sweep::sweep_spline).
+//! rotation-minimizing frame (ck_ops::sweep::sweep_spline). It may also hold an open chain of `line` and `arc`
+//! entities in space (a tube bent in several planes): swept piece by piece like a planar chain (ck_ops::sweep::sweep_pieces).
 //! `cut` sweeps are not flipped (unlike extrude). GUESS: `twist`, `guides`
 //! (guide.rs) and `surface` sweeps are not reconstructed yet.
 
@@ -224,6 +225,31 @@ pub(crate) fn sketch3_path(j: &Json) -> Result<Vec<PathSeg>, FeatureError> {
         let p = points.iter().find(|p| p.get_str("id") == Some(id))?;
         Some(Vec3::new(p.get_f64("x").unwrap_or(0.0), p.get_f64("y").unwrap_or(0.0), p.get_f64("z").unwrap_or(0.0)))
     };
+    // one cubic Bezier curve (a `cvspline` of degree 3 on four points) as the whole path
+    let cvs: Vec<&Json> = all.iter().filter(live).filter(|e| e.get_str("type") == Some("cvspline")).collect();
+    if let [e] = cvs[..] {
+        let eid = e.get_str("id").unwrap_or("?");
+        if all.iter().filter(live).any(|o| !matches!(o.get_str("type"), Some("point")) && o.get_str("id") != Some(eid)) {
+            return Err(unsupported(
+                format!("the 3D sketch mixes the cvspline {eid} with other curves ({}): a Bezier path cannot be joined to lines, arcs or splines", types.join(", ")),
+                "draw the whole path as one cubic cvspline, or make it lines and arcs only (mark helper entities as construction)",
+            ));
+        }
+        let ids: Vec<&str> = e.get_arr("pts").unwrap_or(&[]).iter().filter_map(|i| i.as_str()).collect();
+        let degree = e.get("degree").and_then(|d| d.as_f64()).unwrap_or(1.0);
+        let plain = e.get("knots").is_none_or(|k| matches!(k, Json::Null)) && e.get("closed").and_then(|c| c.as_bool()) != Some(true);
+        if ids.len() != 4 || degree != 3.0 || !plain {
+            return Err(unsupported(
+                format!("the cvspline {eid} has {} points, degree {degree}{}: only a cubic Bezier path (degree 3 on exactly 4 points, open, default knots) is swept", ids.len(), if plain { "" } else { ", custom knots or closed" }),
+                "use a cvspline of degree 3 through four control points, or draw the path as lines and arcs or a spline through points",
+            ));
+        }
+        let p: Vec<Vec3> = ids.iter().map(|id| point(id)).collect::<Option<_>>().ok_or_else(bad)?;
+        let sp = ck_ops::spline_path::SplinePath::from_cubic_bezier([p[0], p[1], p[2], p[3]]).ok_or_else(|| {
+            path_err(PATH_INVALID, &format!("the cvspline {eid} starts and ends at the same point"), "move the end point away from the start", None, None, &[])
+        })?;
+        return Ok(vec![PathSeg::Spline { sp: std::sync::Arc::new(sp), rev: false }]);
+    }
     if splines.is_empty() {
         // a chain of lines and arcs
         let mut pieces = vec![];
@@ -241,9 +267,14 @@ pub(crate) fn sketch3_path(j: &Json) -> Result<Vec<PathSeg>, FeatureError> {
                     let (Some(c), Some(a), Some(b)) = (pt("c"), pt("p1"), pt("p2")) else {
                         return Err(unsupported(format!("the arc {id} of the 3D sketch has a point that is not in the sketch"), "check the arc's centre and end points"));
                     };
+                    // a 3D arc is the shorter arc from p1 to p2 about c, in the plane of the three points; like a 2D arc its radius is
+                    // |p1 - c| and it ends on the ray from c through p2 (a p2 off that circle shows as a gap to the next piece)
                     let (u, w) = (a - c, b - c);
                     let (Some(x), Some(z)) = (u.try_normalize(), u.cross(w).try_normalize()) else {
-                        return Err(unsupported(format!("the arc {id} of the 3D sketch is degenerate (its end points and centre are on one line)"), "move the arc's centre off the line through its end points"));
+                        return Err(unsupported(
+                            format!("the arc {id} of the 3D sketch is degenerate: its end points and centre are on one line (a half circle, or a zero-length arc), so its plane is not defined"),
+                            "move the arc's centre off the line through its end points; draw a 180 deg bend as two arcs of 90 deg",
+                        ));
                     };
                     let ang = u.cross(w).len().atan2(u.dot(w));
                     pieces.push(PathSeg::Arc { frame: Frame { o: c, x, y: z.cross(x), z }, r: u.len(), a0: 0.0, a1: ang });
@@ -362,7 +393,7 @@ pub fn exec_sweep(br: &Brep, state: &mut RegenState, f: &Feature) -> Result<Tool
     let segs = path_segs(br, state, path.as_ref())?;
     let profile = sketch_profile(sk)?;
     let combine = Combine::of(*op);
-    if combine == Combine::Cut && br.body.is_none() {
+    if combine.needs_body() && br.body.is_none() {
         return Err(crate::messages::no_body());
     }
     if *surface {

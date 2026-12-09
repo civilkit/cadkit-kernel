@@ -1,0 +1,110 @@
+[
+ {
+  "name": "a1_one_surface_freeform",
+  "what": "(a) one bicubic surface, freeform point move",
+  "file": "a1_one_surface_freeform.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "a2_one_surface_patch_point",
+  "what": "(a) one bicubic surface, its own control point moved",
+  "file": "a2_one_surface_patch_point.ckpart",
+  "drag": {
+   "close": "]",
+   "key": "[-15,15,",
+   "text": "[-15,15,6.0001]",
+   "base": 6,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "b_chain_match_trim_intersect",
+  "what": "(b) freeform + 5 dependents: matchSurface G2, trimSurface (curved tool), knit, thicken, box intersect",
+  "file": "b_chain_match_trim_intersect.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "c_50_early",
+  "what": "(c) 50 tiles, the dragged freeform 2nd in the tree (49 independent tiles after it)",
+  "file": "c_50_early.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "c_50_late",
+  "what": "(c) 50 tiles, the dragged freeform last (only it re-runs)",
+  "file": "c_50_late.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "c_50_knit",
+  "what": "(c) 50 tiles, freeform last, then a knit of all 50 (one 50-face body re-tessellated)",
+  "file": "c_50_knit.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "d_300_early",
+  "what": "(d) 300 tiles, the dragged freeform 2nd in the tree (299 independent tiles after it)",
+  "file": "d_300_early.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "d_300_late",
+  "what": "(d) 300 tiles, the dragged freeform last (only it re-runs)",
+  "file": "d_300_late.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ },
+ {
+  "name": "d_300_knit",
+  "what": "(d) 300 tiles, freeform last, then a knit of all 300 (one 300-face body re-tessellated)",
+  "file": "d_300_knit.ckpart",
+  "drag": {
+   "close": "",
+   "key": "\"dz\":",
+   "text": "\"dz\":1.0001",
+   "base": 1,
+   "step": 0.02
+  }
+ }
+]

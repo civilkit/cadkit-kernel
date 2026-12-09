@@ -129,7 +129,14 @@ fn diagnose_cut_failure(body: &Body, is_open: &dyn Fn(FaceId) -> bool, t: f64, o
 /// not name one it is found by halving the wall until the shell succeeds.
 pub fn shell(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64) -> Result<Body, ShellError> {
     let first_try = ck_core::budget::mark();
-    let first = shell_once(body, open, thickness, outward, tol);
+    let mut first = shell_once(body, open, thickness, outward, tol);
+    // a turned convex body whose cavity is empty, or closes below the opening, where the general shell refuses it:
+    // closed form (shell_turned.rs)
+    if first.is_err() && !outward {
+        if let Some(r) = crate::shell_turned::shell_turned(body, open, thickness, tol) {
+            first = r;
+        }
+    }
     // A failing attempt that itself took longer than the search window (a loft's offset surfaces fitted to the
     // validator's tolerance take many seconds on a slow host) is not followed by the search for a wall that works:
     // each search build would cost as much again, and the refusal would come back after minutes (or after the host
@@ -162,7 +169,8 @@ pub fn shell_per_face(body: &Body, open: &[FaceId], thickness: f64, over: &[(Fac
             return Err(ShellError::code("invalidValue"));
         }
     }
-    shell_try(body, open, thickness, false, tol, 6.0, over)
+    let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(thickness, |&(_, v)| v);
+    checked_polyhedral(body, open, &wall, || shell_try(body, open, thickness, false, tol, 6.0, over))
 }
 
 /// Wall-clock a failing first attempt may take (ms of the host clock) before the search for a wall that works is skipped.
@@ -274,6 +282,32 @@ fn largest_working_n(body: &Body, open: &[FaceId], thickness: f64, outward: bool
 /// One shell attempt at exactly this wall, without the search for a wall that works (`shell` does that on a
 /// failure). Callers that search themselves use this to keep each try to one shell.
 pub fn shell_once(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64) -> Result<Body, ShellError> {
+    if outward {
+        return shell_once_built(body, open, thickness, outward, tol);
+    }
+    checked_polyhedral(body, open, &|_| thickness, || shell_once_built(body, open, thickness, outward, tol))
+}
+
+/// An inward shell of a convex polyhedron checked against its closed form, independent of how it was built: the cavity is
+/// the points at least the wall inside every kept face's plane (`shell_turned::convex_polyhedral_cavity`). When there is no
+/// such point the walls have passed through each other and the shell is refused before any build; otherwise the hollowed
+/// body must hold the body's volume less the cavity's (a cavity turned inside out, or walls that passed through each other,
+/// give another volume). Any other body: `build` as it is.
+fn checked_polyhedral(body: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, build: impl FnOnce() -> Result<Body, ShellError>) -> Result<Body, ShellError> {
+    let Some(cavity) = crate::shell_turned::convex_polyhedral_cavity(body, open, wall) else { return build() };
+    let Some(v) = cavity else {
+        return Err(ShellError::detail("shellTooThick", format!("{WALLS_MEET} (walls on opposite sides of the body pass through each other: no cavity is left)")));
+    };
+    let b = build()?;
+    let v0 = ck_topo::mass::mass_props(body).volume;
+    let (got, want) = (ck_topo::mass::mass_props(&b).volume, v0 - v);
+    if !((got - want).abs() <= 1e-6 * v0) {
+        return Err(ShellError::detail("shellFailed", format!("{INVALID_RESULT}: the hollowed body holds {got:.6} mm3 where this wall leaves {want:.6} mm3")));
+    }
+    Ok(b)
+}
+
+fn shell_once_built(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64) -> Result<Body, ShellError> {
     let cuts = if outward { vec![] } else { near_pole_cuts(body, thickness, 6.0 * thickness) };
     if cuts.is_empty() {
         return shell_try(body, open, thickness, outward, tol, 6.0, &[]);
@@ -713,11 +747,43 @@ fn shell_tangent_dome(body: &Body, open: &[FaceId], t: f64, tol: f64) -> Option<
 }
 
 fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64, cut_factor: f64, over: &[(FaceId, f64)]) -> Result<Body, ShellError> {
+    // Where a wall of the body rises past an opened face (the concave edge of a step), the cavity cannot overshoot the opened
+    // plane: the overshoot would cut into that wall. The cavity then ends flush on the plane (its face on the opened face);
+    // when that does not build, the usual overshoot is tried.
+    if over.is_empty() && open.iter().any(|&f| wall_rises_past(body, open, f)) {
+        match shell_try_ov(body, open, thickness, outward, tol, cut_factor, over, true) {
+            Ok(b) => return Ok(b),
+            Err(e) => {
+                if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
+                    eprintln!("shell: flush opening failed: {} {:?}", e.code, e.detail);
+                }
+            }
+        }
+    }
+    let first = shell_try_ov(body, open, thickness, outward, tol, cut_factor, over, false);
+    // The overshoot of an opened face is a plane a little outside it: a cavity that meets the opened face's plane in a
+    // circle barely inside its edge (a ball's pinhole), or never reaches it (the cavity is a void), does not reach the
+    // overshoot plane and the offset's edges reverse. The cavity then ends flush on the opened plane: it meets it where
+    // it does, and where it does not the cut leaves it as a void. (shell/sphere-pinhole-opening, sphere-opening-sealed)
+    if first.is_err() && over.is_empty() && !outward && !open.is_empty() && !open.iter().any(|&f| wall_rises_past(body, open, f)) {
+        if let Ok(b) = shell_try_ov(body, open, thickness, outward, tol, cut_factor, over, true) {
+            // never a body that is not a smaller positive solid than the one shelled (a flush cut that went wrong)
+            let (v0, v1) = (ck_topo::mass::mass_props(body).volume, ck_topo::mass::mass_props(&b).volume);
+            if v0 > 0.0 && v1 > 1e-9 * v0 && v1 < v0 * (1.0 - 1e-9) {
+                return Ok(b);
+            }
+        }
+    }
+    first
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shell_try_ov(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64, cut_factor: f64, over: &[(FaceId, f64)], flush: bool) -> Result<Body, ShellError> {
     if !(thickness > 0.0) || !thickness.is_finite() {
         return Err(ShellError::code("invalidValue"));
     }
     for &f in open {
-        if !matches!(body.face(f).surface, Surface::Plane { .. } | Surface::BSpline(_)) && !(!outward && (is_through_hole_wall(body, f) || is_convex_cap(body, f))) {
+        if !matches!(body.face(f).surface, Surface::Plane { .. } | Surface::BSpline(_)) && !((!outward && is_through_hole_wall(body, f)) || is_convex_cap(body, f) || is_convex_cylinder_side(body, f)) {
             return Err(ShellError::detail("shellUnsupported", format!("opened face {} is not planar", body.face_id_str(f))));
         }
     }
@@ -821,7 +887,7 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     // (second-order, so neighbouring fillets and walls drift apart with the
     // square of the distance) inside the fit tolerance for thick walls.
     let tmax = over.iter().fold(t, |m, &(_, v)| m.max(v));
-    let ov = (0.25 * tmax).max(tmax.min(10.0 * tol));
+    let ov = if flush { 0.0 } else { (0.25 * tmax).max(tmax.min(10.0 * tol)) };
     // volume of the body beyond the cutting plane(s): the cavity lost to the cut is part of it
     let mut tail_vol = 0.0;
     let (base, cavity, trim_pairs) = if outward {
@@ -831,6 +897,13 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     } else if near_poles.is_empty() {
         let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(t, |&(_, v)| v);
         let cav = offset_body(body, &|f| if is_open(f) { ov } else { -wall(f) }).map_err(from_offset)?;
+        // ended flush on the opened faces, a cavity whose walls have passed through each other (a box 20 wide with a wall of
+        // 12) can come out turned inside out without an edge collapsing: an edge of it runs backwards. No cavity is there.
+        if flush {
+            if let Some(e) = reversed_edge(body, &cav) {
+                return Err(ShellError::detail("shellTooThick", format!("{WALLS_MEET} (the offset of the edge between {} runs backwards: the walls on either side have passed through each other)", body.edge_faces(e).iter().map(|&f| body.face_id_str(f)).collect::<Vec<_>>().join(" and "))));
+            }
+        }
         (body.clone(), cav, None)
     } else {
         // the open faces and the cut planes, as (outward normal, plane constant)
@@ -972,6 +1045,88 @@ fn shell_try(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     Ok(b)
 }
 
+/// Inward shell of `body` whose cavity is the offset of `sharp` instead of `body` itself: `sharp` is `body` with the convex
+/// rounds the wall consumes (radius at most their wall) deleted and their neighbours run on to meet sharply. A ball of radius
+/// the wall rolled inside `body` reaches no point of the corner a round cut off that it would not reach in `sharp`, so the
+/// cavity of the two is the same set, and the offset of `sharp` has no face that closes up. Faces are matched by name:
+/// `sharp_open` are the opened faces in `sharp`, `wall(f)` the wall of face `f` of `sharp`. The cavity is cut from `body`
+/// itself, so the outside keeps its rounds. The checks are those of the ordinary shell (walls that cross or touch, a body
+/// less valid than the one shelled).
+pub fn shell_with_cavity_of(body: &Body, sharp: &Body, sharp_open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, tol: f64) -> Result<Body, ShellError> {
+    let freeform = body.face_ids().any(|f| matches!(body.face(f).surface, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Revolution { .. } | Surface::Extrusion { .. } | Surface::Offset { .. }));
+    let tol = if freeform { tol.max(1e-3) } else { tol };
+    let tmax = sharp.face_ids().filter(|f| !sharp_open.contains(f)).map(|f| wall(f)).fold(0.0f64, f64::max);
+    if !(tmax > 0.0) || !tmax.is_finite() {
+        return Err(ShellError::code("invalidValue"));
+    }
+    let ov = (0.25 * tmax).max(tmax.min(10.0 * tol));
+    let cav = offset_body(sharp, &|f| if sharp_open.contains(&f) { ov } else { -wall(f) }).map_err(from_offset)?;
+    // a face of `body` and the offset of the face of `sharp` with its name are parallel: they never intersect
+    let pairs: Vec<(FaceId, FaceId)> = body
+        .face_ids()
+        .filter_map(|a| {
+            let m: Vec<FaceId> = cav.face_ids().filter(|&b| cav.face(b).name == body.face(a).name).collect();
+            (m.len() == 1).then(|| (a, m[0]))
+        })
+        .collect();
+    let _skip = crate::boolean::imprint::skip_pairs(pairs);
+    let out = boolean(body, &cav, Op::Cut, tol).map_err(|e| ShellError::detail("shellFailed", format!("the cavity could not be cut: {e}")))?;
+    if out.no_effect || out.body.num_faces() == 0 {
+        return Err(ShellError::detail("shellFailed", "the cavity removed nothing from the body"));
+    }
+    let mut b = out.body;
+    b.number_split_faces();
+    tolerate_offset_seams(&mut b, body);
+    let crossing = ck_check::loop_issues(&b, 1e-6).into_iter().find(|i| matches!(i.code, "LOOP_CROSS" | "LOOP_SELF_INTERSECT"));
+    let touching = if crossing.is_none() { crate::shell_check::pinched_wall(&b, 2e-4) } else { None };
+    if crossing.is_some() || touching.is_some() {
+        let at = crossing.map(|i| i.entity).or(touching).unwrap_or_default();
+        return Err(ShellError::detail("shellTooThick", format!("{WALLS_MEET} (at {at})")));
+    }
+    let issues = ck_check::validate(&b, 1e-6);
+    if !issues.is_empty() && issues.len() > ck_check::validate(body, 1e-6).len() {
+        return Err(ShellError::detail("shellFailed", format!("{INVALID_RESULT}: {} {} ({} issues in all)", issues[0].code, issues[0].detail, issues.len())));
+    }
+    Ok(b)
+}
+
+/// An edge of `src` whose offset in `cav` (the same topology, element for element) runs the other way: the chord from its
+/// first to its last vertex has turned around. A closed edge (one vertex) or one that shrank to a point is not looked at.
+fn reversed_edge(src: &Body, cav: &Body) -> Option<ck_topo::body::EdgeId> {
+    src.edge_ids().find(|&e| {
+        if e.idx() >= cav.edges.len() {
+            return false;
+        }
+        let (a, b) = (src.edge(e), cav.edge(e));
+        if a.v0 == a.v1 || b.v0 == b.v1 {
+            return false;
+        }
+        let ca = src.vertex(a.v1).p - src.vertex(a.v0).p;
+        let cb = cav.vertex(b.v1).p - cav.vertex(b.v0).p;
+        ca.len() > 1e-9 && cb.len() > 1e-9 && ca.dot(cb) < 0.0
+    })
+}
+
+/// Does a closed wall beside opened planar face `f` reach past its plane (a step: the wall rises from the opening's edge)?
+fn wall_rises_past(body: &Body, open: &[FaceId], f: FaceId) -> bool {
+    let Some((n, c)) = plane_of(body, f) else { return false };
+    let lim = 1e-6 * (1.0 + c.abs());
+    for e in body.face_edges(f) {
+        for g in body.edge_faces(e) {
+            if g == f || open.contains(&g) {
+                continue;
+            }
+            for ge in body.face_edges(g) {
+                let ed = body.edge(ge);
+                if [ed.v0, ed.v1].iter().any(|&v| body.vertex(v).p.dot(n) - c > lim) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Largest gap (mm) between the offset surfaces of two faces that meet tangentially in the shelled body that is recorded as
 /// an edge tolerance instead of refused.
 const SEAM_TOL: f64 = 3e-3;
@@ -1038,6 +1193,37 @@ struct PoleCut {
 /// A sphere or cone face (a dome, or a tapered wall). Cylinders and tori stay refused: they are the walls of rounds and holes.
 pub fn is_convex_cap(body: &Body, f: FaceId) -> bool {
     matches!(body.face(f).surface, Surface::Sphere { .. } | Surface::Cone { .. })
+}
+
+/// The outside of a cylinder: a convex cylinder face whose rims all lie on planar faces (the curved side of a turned part
+/// between its end faces). Opened, the end faces are the walls and nothing joins them.
+pub fn is_convex_cylinder_side(body: &Body, f: FaceId) -> bool {
+    let face = body.face(f);
+    let Surface::Cylinder { frame, .. } = &face.surface else { return false };
+    let mut rims = 0;
+    // (a whole turn: its seam is an edge of the face; a partial cylinder, such as a round of an edge, is not this)
+    if !body.face_edges(f).into_iter().any(|e| body.is_seam(e)) {
+        return false;
+    }
+    for e in body.face_edges(f) {
+        if body.is_seam(e) {
+            continue;
+        }
+        let fs = body.edge_faces(e);
+        let Some(&g) = fs.iter().find(|&&g| g != f) else { return false };
+        if fs.len() != 2 || !matches!(body.face(g).surface, Surface::Plane { .. }) {
+            return false;
+        }
+        rims += 1;
+    }
+    if rims < 2 {
+        return false;
+    }
+    let ed = body.edge(body.face_edges(f).into_iter().find(|&e| !body.is_seam(e)).unwrap());
+    let p = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
+    let (u, v, _) = face.surface.closest_point(p);
+    let radial = p - frame.o - frame.z * (p - frame.o).dot(frame.z);
+    body.outward_normal(f, u, v).dot(radial) > 0.0
 }
 
 pub fn is_through_hole_wall(body: &Body, f: FaceId) -> bool {

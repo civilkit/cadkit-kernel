@@ -29,7 +29,8 @@ only, `"chamfer"` the `chamfer` group only, omitted both. A pick that names no e
     "chordal":        { "ok": true },
     "curvature":      { "ok": false, "reason": "Curvature continuous needs a single edge or edges that are not next to each other." },
     "variableRadius": { "ok": true },
-    "fullRound":      { "ok": false, "reason": "Full round needs two straight edges on opposite sides of one flat face." } },
+    "fullRound":      { "ok": false, "reason": "Full round needs two straight edges on opposite sides of one flat face." },
+    "cornerStyle":    { "ok": false, "reason": "Corner style applies only to the top or bottom edges of a profile with curved and straight sides; at other corners the fillets already meet in a rounded ball or a crease." } },
   "chamfer": {
     "equal":     { "ok": true },
     "distances": { "ok": true },
@@ -55,6 +56,7 @@ builders do not patch, or sizes at adjacent edges that disagree (variable) are s
 | fillet.curvature (G2) | `profile: "curvature"`, `shape` | a spline edge; or two picked edges share a vertex | Not available on spline edges yet. / Curvature continuous needs a single edge or edges that are not next to each other. |
 | fillet.variableRadius | `filletType: "variable"`, `radii` | any edge that is not straight between two flat faces | Variable radius is not available on spline edges yet. / Variable radius is not available on elliptical or free-form edges yet. / Variable radius needs straight edges between two flat faces. |
 | fillet.fullRound | `filletType: "fullRound"`, `side1`, `center`, `side2` | the picks are not exactly two straight edges that share one flat face, each also on one other flat face (the two differ) | Full round needs two straight edges on opposite sides of one flat face. |
+| fillet.cornerStyle (a setting, not a profile) | `cornerStyle: "smooth"` | a pick that is not an edge of the rim of an extruded free-form profile, or a rim that is a closed smooth ring (no corner) | Corner style applies only to the top or bottom edges of a profile with curved and straight sides; at other corners the fillets already meet in a rounded ball or a crease. |
 | chamfer.equal | `chamferType: "equal"`, `distance` | never | |
 | chamfer.distances | `chamferType: "distances"`, `distance`, `distance2` | an edge that is neither straight nor a circle, unless every pick is an edge of the rim of an extruded free-form profile (built in place; not together with that profile's vertical edges) | Not available on spline edges yet. / Not available on elliptical or free-form edges yet. |
 | chamfer.angle | `chamferType: "angle"`, `distance`, `angle` | as distances | as distances |
@@ -72,7 +74,7 @@ an extruded profile.
    fall back to `circular` (fillet) or `equal` (chamfer).
 3. Mapping to the panel: Fillet type *Constant radius* uses `circular` / `conic` / `chordal` / `curvature` as the profile
    (`profile: circular | conic | chord | curvature`); *Variable radius* is `variableRadius`; *Full round* is `fullRound`
-   (use its `side1` / `center` / `side2`). Chamfer types *Equal distance* / *Two distances* / *Distance and angle* / *Variable* are
+   (use its `side1` / `center` / `side2`). The *Sharp corners* setting (Crease / Smooth, `cornerStyle`) is greyed when `fillet.cornerStyle.ok` is false: a `fillet` asked for `"smooth"` there builds the mitre's body and warns `cornerStyleIgnored`. Chamfer types *Equal distance* / *Two distances* / *Distance and angle* / *Variable* are
    `equal` / `distances` / `angle` / `variable`.
 4. The query is cheap (edge classification only), so it can run on every pick change. It does not give a largest size: that still
    comes from a refused build (`maxSize` in the error).
