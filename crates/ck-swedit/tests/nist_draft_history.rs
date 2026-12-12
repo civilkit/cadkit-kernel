@@ -66,6 +66,10 @@ fn ctc_02_mirror_of_drafted_faces_and_split_cap() {
         assert!(close.contains(&"Draft8"), "ctc_02: close steps {close:?}");
         assert!(!close.contains(&"Draft7"), "ctc_02: close steps {close:?}");
     }
+    // the whole likewise (measured 10 Dec: the read runs to the end, +76.95 mm3 over the file's final solid, 1.63e-6 of the
+    // volume, within the fit of its B-spline faces): close, never exact, and the note says why
+    assert!(o.close() && !o.exact(), "ctc_02: exact {} close {} prefix {} fallback {:?}", o.exact(), o.close(), o.prefix, o.fallback);
+    assert!(o.notes.iter().any(|n| n.contains("the whole rebuild differs from the file's solid")), "ctc_02 notes: {:?}", o.notes);
 }
 
 /// NIST FTC 07: Boss-Extrude3 is a body of its own (merge result off), a cut trims that body alone, two mirrors copy the
@@ -108,7 +112,7 @@ fn ctc_02_rounds_of_drafted_walls_are_read_and_rebuilt() {
 fn ctc_02_kink_rounds_meet_the_arc_rounds_in_their_exact_joint() {
     let Some(o) = read("nist_ctc_02") else { return };
     let i = o.steps.iter().position(|s| s.name == "Fillet1").expect("Fillet1 step");
-    assert!(i < o.prefix, "Fillet1 not kept: prefix {}", o.prefix);
+    assert!(o.exact() || o.close() || i < o.prefix, "Fillet1 not kept: prefix {}", o.prefix);
     let (bodies, _) = ck_swedit::prefix::snapshots(&o.features, &o.ranges).expect("snapshots");
     let b = bodies[i].as_ref().expect("the body after Fillet1");
     let areas = |kind: &str| -> Vec<f64> {

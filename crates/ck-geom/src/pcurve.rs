@@ -364,20 +364,51 @@ fn extrusion_rim_line(profile: &Curve, dir: Vec3, c: &Curve) -> Option<Curve2> {
     if !(t1 > t0) || !(dd > 0.0) || t0 < p0 - 1e-12 || t1 > p1 + 1e-12 {
         return None;
     }
-    let mut h = 0.0;
-    for k in 0..=16 {
-        let t = t0 + (t1 - t0) * k as f64 / 16.0;
-        let d = c.eval(t) - profile.eval(t);
-        let hk = d.dot(dir) / dd;
-        if k == 0 {
-            h = hk;
+    let check = |rev: bool| -> Option<f64> {
+        let mut h = 0.0;
+        for k in 0..=16 {
+            let t = t0 + (t1 - t0) * k as f64 / 16.0;
+            let u = if rev { p0 + p1 - t } else { t };
+            let d = c.eval(t) - profile.eval(u);
+            let hk = d.dot(dir) / dd;
+            if k == 0 {
+                h = hk;
+            }
+            let tol = 1e-9 * (1.0 + c.eval(t).len());
+            if (hk - h).abs() * dd.sqrt() > tol || (d - dir * hk).len() > tol {
+                return None;
+            }
         }
-        let tol = 1e-9 * (1.0 + c.eval(t).len());
-        if (hk - h).abs() * dd.sqrt() > tol || (d - dir * hk).len() > tol {
-            return None;
+        Some(h)
+    };
+    if let Some(h) = check(false) {
+        return Some(Curve2::Line { o: Vec2::new(0.0, h), d: Vec2::new(1.0, 0.0) });
+    }
+    if let Some(h) = check(true) {
+        return Some(Curve2::Line { o: Vec2::new(p0 + p1, h), d: Vec2::new(-1.0, 0.0) });
+    }
+    None
+}
+
+/// [`exact_pcurve`] of `c` over `[t0, t1]`, taken only where it follows the curve there: a line accepted as a generator of a
+/// cylinder or cone (its direction within `tol` of the generator's, which the cosine of a small angle `a` always is) is
+/// checked at the range's ends and middle against the foot of the curve on the surface, within `check`. A line skewed by `a`
+/// leaves the generator by `a L` over a length `L`, and its constant-u image puts the edge that far off its face: a round's
+/// rail ending on a vertex that slid 4.8e-3 mm along a tangent contact (`a` = 4.8e-5 over 98 mm) got a pcurve 4.8e-3 off,
+/// while the line lay 1.1e-6 from the cylinder. `None` then (the caller fits a pcurve instead).
+pub fn exact_pcurve_over(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64, check: f64) -> Option<Curve2> {
+    let p = exact_pcurve(surf, c, tol)?;
+    if matches!((surf, c), (Surface::Cylinder { .. } | Surface::Cone { .. }, Curve::Line { .. })) && t0.is_finite() && t1.is_finite() {
+        for t in [t0, 0.5 * (t0 + t1), t1] {
+            let uv = p.eval(t);
+            let foot = surf.closest_point(c.eval(t)).2;
+            let gap = surf.eval(uv.x, uv.y).dist(foot);
+            if gap > check {
+                return None;
+            }
         }
     }
-    Some(Curve2::Line { o: Vec2::new(0.0, h), d: Vec2::new(1.0, 0.0) })
+    Some(p)
 }
 
 pub fn exact_pcurve(surf: &Surface, c: &Curve, tol: f64) -> Option<Curve2> {
@@ -433,6 +464,15 @@ pub fn exact_pcurve(surf: &Surface, c: &Curve, tol: f64) -> Option<Curve2> {
             }
             let s = if cf.z.dot(frame.z) > 0.0 { 1.0 } else { -1.0 };
             Some(Curve2::Line { o: Vec2::new(u0, v0), d: Vec2::new(s, 0.0) })
+        }
+        // a (rational) B-spline lying in the plane: the plane's parameters are an affine image of space, so the pcurve is
+        // the same spline with its control points mapped (same knots, weights and parameter). A sampled fit of a small
+        // closed section far from the origin (a loft's end cap rebuilt by a boolean) could overshoot and cross itself.
+        (Surface::Plane { frame }, Curve::BSpline(bs)) => {
+            if bs.ctrl.iter().any(|p| (*p - frame.o).dot(frame.z).abs() > tol) {
+                return None;
+            }
+            Some(Curve2::BSpline(bs.map(|p| Vec2::new((p - frame.o).dot(frame.x), (p - frame.o).dot(frame.y)))))
         }
         (Surface::Extrusion { profile, dir }, Curve::BSpline(_)) if matches!(**profile, Curve::BSpline(_)) => extrusion_rim_line(profile, *dir, c),
         (Surface::Revolution { axis_o, axis, .. }, Curve::Circle { frame: cf, r: cr }) => {
@@ -532,7 +572,7 @@ pub fn pcurve_of_dense(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64, de
 }
 
 fn pcurve_of_n(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64, n_min: Option<usize>) -> Result<Curve2, String> {
-    if let Some(p) = exact_pcurve(surf, c, tol) {
+    if let Some(p) = exact_pcurve_over(surf, c, t0, t1, tol, tol) {
         return Ok(p);
     }
     // sample count: 32, more for a curve winding many times round a
@@ -660,6 +700,26 @@ mod tests {
         }
     }
 
+    /// A rational B-spline in a tilted plane far from the origin gets its control points mapped (exact, same parameter);
+    /// one with a control point off the plane gets no exact pcurve.
+    #[test]
+    fn plane_bspline_is_exact() {
+        let f = frame_from(Vec3::new(160., 2., 15.), Vec3::new(0.99, 0., 0.12), Vec3::new(0., 1., 0.));
+        let pl = Surface::Plane { frame: f };
+        let at = |u: f64, v: f64| f.o + f.x * u + f.y * v;
+        let ctrl = vec![at(1., 0.), at(1., 1.), at(-0.5, 1.2), at(-1., 0.), at(-0.6, -1.1), at(1., -1.), at(1., 0.)];
+        let knots = vec![0., 0., 0., 0.25, 0.5, 0.5, 0.75, 1., 1., 1.];
+        let bs = crate::nurbs::bspline::BSplineCurve::new_rational(2, knots.clone(), ctrl.clone(), vec![1., 0.7, 1., 1.3, 1., 0.8, 1.]).unwrap();
+        let c = Curve::BSpline(bs);
+        let p = exact_pcurve(&pl, &c, 1e-9).expect("plane spline");
+        let cs = CurveOnSurface::new(&p, &pl);
+        assert!(cs.deviation((0.0, 1.0), &c, (0.0, 1.0), 50) < 1e-10);
+        let mut off = ctrl;
+        off[2] = off[2] + f.z * 1e-3;
+        let c2 = Curve::BSpline(crate::nurbs::bspline::BSplineCurve::new(2, knots, off).unwrap());
+        assert!(exact_pcurve(&pl, &c2, 1e-7).is_none());
+    }
+
     #[test]
     fn exact_pairs() {
         let f = frame_from(Vec3::new(1., 2., 3.), Vec3::new(0., 0., 1.), Vec3::new(1., 1., 0.));
@@ -676,6 +736,27 @@ mod tests {
             let cs = CurveOnSurface::new(&p, s);
             assert!(cs.deviation((0.3, 2.5), c, (0.3, 2.5), 20) < 1e-9, "{} on {}", c.kind(), s.kind());
         }
+    }
+
+    /// A line that touches a cylinder at one point and runs off its generator by a small angle (a round's rail between two
+    /// vertices on a tangent contact, one of them slid along it) is not a generator: its constant-u image would be off the
+    /// line by the angle times the length (4.8e-5 rad over 98 mm: 4.7e-3 on NIST CTC 02 Fillet3), though the angle's cosine
+    /// differs from 1 by only 1.2e-9. A true generator still gets its exact line.
+    #[test]
+    fn skewed_line_on_a_cylinder_is_not_a_generator() {
+        let f = Frame::identity();
+        let cyl = Surface::Cylinder { frame: f, r: 10.0 };
+        let p = cyl.eval(1.4312, 0.0);
+        let side = cyl.derivs2(1.4312, 0.0).du.normalize();
+        let skew = Curve::line(p, (f.z + side * 4.8e-5).normalize());
+        // (the cosine test alone takes it, even at a tight tolerance; over its 98 mm it is not the generator)
+        assert!(exact_pcurve(&cyl, &skew, 1e-6).is_some());
+        assert!(exact_pcurve_over(&cyl, &skew, 0.0, 98.0, 1e-2, 1e-3).is_none());
+        // (over 1 mm it is: 4.8e-5 off at the far end)
+        assert!(exact_pcurve_over(&cyl, &skew, 0.0, 1.0, 1e-2, 1e-3).is_some());
+        let gen = Curve::line(p, f.z);
+        let pc = exact_pcurve_over(&cyl, &gen, 0.0, 98.0, 1e-2, 1e-9).expect("a generator");
+        assert!(CurveOnSurface::new(&pc, &cyl).deviation((0.0, 98.0), &gen, (0.0, 98.0), 20) < 1e-9);
     }
 
     /// A curve range so long that the turn count is infinite (a mutated STEP file) must not overflow the sample count

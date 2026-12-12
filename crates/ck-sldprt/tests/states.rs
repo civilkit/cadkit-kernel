@@ -93,3 +93,18 @@ fn nist_ftc_07_keeps_a_state_for_every_body_feature() {
     // the last feature's state is the partition
     assert_eq!(st.marks.iter().filter_map(|m| m.back).min(), Some(0));
 }
+
+/// The states of a file built one after another with the reader's content memos kept between the builds (as the history
+/// read builds them: `build::keeping_memos`) are the very bodies built each on its own.
+#[test]
+fn states_built_with_the_memos_kept_are_the_states_built_alone() {
+    let lim = Limits::default();
+    for name in ["sw2022_cube_hole_5mm", "sw2022_cube_10mm", "sw2022_cone", "sw2011_cube_10mm_ole2"] {
+        let Ok(st) = States::open(&fixture(name), &lim) else { continue };
+        let backs: Vec<usize> = st.marks.iter().filter_map(|m| m.back).chain([0]).collect();
+        let alone: Vec<_> = backs.iter().map(|&k| st.tagged_at(k, &lim).ok().map(|(b, tags, _)| (b.body, tags))).collect();
+        let kept: Vec<_> = ck_sldprt::build::keeping_memos(|| backs.iter().map(|&k| st.tagged_at(k, &lim).ok().map(|(b, tags, _)| (b.body, tags))).collect());
+        assert!(alone.iter().any(|b| b.is_some()), "{name}: no state builds");
+        assert!(alone == kept, "{name}: a state differs when built with the memos kept");
+    }
+}

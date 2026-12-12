@@ -53,3 +53,24 @@ fn probe_all() {
     probe("wedge cut (want 1.25e-4)", &cube, &prism(fr, 10.0, -20.0, 0.0), Op::Cut);
     let _ = (PI,);
 }
+
+/// tangent/cylinder-bored-to-a-ten-thousandth-wall and ...-thirty-thousandth-wall: V = pi h (R^2 - r^2), A = 2 pi (R^2 - r^2) + 2 pi h (R + r).
+/// Never the empty body, which is what a welding distance as wide as the wall gave: the wall, or a refusal.
+#[test]
+fn cylinder_bored_to_a_thin_wall() {
+    for r in [4.9999, 4.99997] {
+        let (big, h) = (5.0f64, 10.0f64);
+        match boolean(&cyl(big, 0.0, h), &cyl(r, 0.0, h), Op::Cut, 1e-6) {
+            Ok(o) => {
+                assert!(o.mismatch.is_some() || o.body.num_faces() > 0, "r {r}: empty result with no mismatch");
+                if o.mismatch.is_none() {
+                    let mp = mass_props(&o.body);
+                    let (v, a) = (PI * h * (big * big - r * r), 2.0 * PI * (big * big - r * r) + 2.0 * PI * h * (big + r));
+                    assert!((mp.volume - v).abs() <= 1e-6 * v, "r {r}: volume {} against {v}", mp.volume);
+                    assert!((mp.area - a).abs() <= 1e-6 * a, "r {r}: area {} against {a}", mp.area);
+                }
+            }
+            Err(e) => eprintln!("r {r}: refused {e}"),
+        }
+    }
+}

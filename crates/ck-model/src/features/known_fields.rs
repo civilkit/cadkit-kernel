@@ -69,7 +69,7 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ("unfold", &[]),
     ("refold", &[]),
     ("offsetCurve", &["curves", "curve", "sketch", "gapTolerance", "distance", "normal", "plane", "face"]),
-    ("compositeCurve", &["curves", "curve", "sketch", "gapTolerance"]),
+    ("compositeCurve", &["curves", "curve", "sketch", "gapTolerance", "bridge"]),
     ("sweepSurface", &["profile", "path", "frame", "up", "caps", "gapTolerance"]),
     ("blendSurface", &["faces", "radius", "sides", "from", "to", "at"]),
     ("chamfer", &["chamferType", "distance", "distance2", "distance3", "angle", "face", "flip", "propagate", "edges", "startOffset", "endOffset", "startDistance", "endDistance", "startDistance2", "endDistance2", "cornerStyle"]),

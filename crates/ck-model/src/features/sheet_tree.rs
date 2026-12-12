@@ -450,6 +450,19 @@ pub struct Tree {
     /// Cut-outs (`sheetCut`) in flat coordinates: already removed from the panels; the bends they cross carry them to the flat
     /// pattern and the solid.
     pub cuts: Vec<Vec<P>>,
+    /// Exact circular arcs of the outlines and holes (from source edges that are true circles, `sheetConvert`): the flat
+    /// solid and pattern turn runs of their samples back into one arc or circle. Empty: every ring is read as lines.
+    pub arcs: Vec<FlatArc>,
+}
+
+/// A true circular arc of the flat layout: the samples (flat points, in travel order) of a source edge that is an exact circle,
+/// and that circle. `closed`: the samples go round the whole circle (the last joins the first).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatArc {
+    pub c: P,
+    pub r: f64,
+    pub pts: Vec<P>,
+    pub closed: bool,
 }
 
 fn rect_poly(o: P, d: P, nu: P, v: [f64; 2], u: [f64; 2], tags: [&str; 4]) -> Poly {
@@ -467,7 +480,7 @@ impl Tree {
                 return Err("the base outline has curved edges".into());
             }
             let poly: Poly = (0..sheet.outline.len()).map(|i| (sheet.outline[i], if sheet.line[i] { sheet.tags[i].clone() } else { format!("ra{}", sheet.tags[i]) })).collect();
-            return Ok(Tree { flat, panels: vec![Panel { poly, holes: sheet.holes.clone(), via: None }], bends: vec![], folds: 0, reliefs: 0, cuts: vec![] });
+            return Ok(Tree { flat, panels: vec![Panel { poly, holes: sheet.holes.clone(), via: None }], bends: vec![], folds: 0, reliefs: 0, cuts: vec![], arcs: vec![] });
         }
         if !sheet.folds.is_empty() {
             return Tree::from_folds(sheet, flat);
@@ -475,7 +488,7 @@ impl Tree {
         let q = sheet.straight_part();
         let n = q.len();
         let poly: Poly = (0..n).map(|i| (q[i], sheet.tags[i].clone())).collect();
-        let mut tree = Tree { flat, panels: vec![Panel { poly, holes: sheet.holes.clone(), via: None }], bends: vec![], folds: 0, reliefs: 0, cuts: vec![] };
+        let mut tree = Tree { flat, panels: vec![Panel { poly, holes: sheet.holes.clone(), via: None }], bends: vec![], folds: 0, reliefs: 0, cuts: vec![], arcs: vec![] };
         for f in &sheet.flanges {
             let ch = sheet.chain(f);
             if ch.is_empty() {
@@ -561,7 +574,7 @@ impl Tree {
         }
         let bends: Option<Vec<TBend>> = bends.into_iter().collect();
         let bends = bends.ok_or("the folds do not hang together as a chain of bends")?;
-        Ok(Tree { flat, panels, bends, folds: sheet.folds.len(), reliefs: 0, cuts: vec![] })
+        Ok(Tree { flat, panels, bends, folds: sheet.folds.len(), reliefs: 0, cuts: vec![], arcs: vec![] })
     }
 
     /// The tree of a contour flange: one panel per segment, one bend per corner. `flat` must be the layout of the strip (see
@@ -616,7 +629,7 @@ impl Tree {
                 return Err("a contour flange chain with a straight vertex".into());
             }
         }
-        Ok(Tree { flat, panels, bends, folds: 0, reliefs: 0, cuts: vec![] })
+        Ok(Tree { flat, panels, bends, folds: 0, reliefs: 0, cuts: vec![], arcs: vec![] })
     }
 
     // ------------------------------------------------------------------------------------------ flat pattern
@@ -838,7 +851,9 @@ impl Tree {
             })
             .collect();
         let bends = self.bends.iter().map(|b| TBend { o: pt(b.o), d: vec(b.d), nu: vec(b.nu), ..b.clone() }).collect();
-        Tree { flat, panels, bends, folds: self.folds, reliefs: self.reliefs, cuts: self.cuts.iter().map(&ring).collect() }
+        // a reflection keeps a circle a circle: centre and samples move with the points
+        let arcs = self.arcs.iter().map(|a| FlatArc { c: pt(a.c), r: a.r, pts: a.pts.iter().map(|p| pt(*p)).collect(), closed: a.closed }).collect();
+        Tree { flat, panels, bends, folds: self.folds, reliefs: self.reliefs, cuts: self.cuts.iter().map(&ring).collect(), arcs }
     }
 
     /// The same sheet with panel `new_root` as its base: the bends on the way from the old base to it change sides (parent and
@@ -936,7 +951,9 @@ impl Tree {
         bends.extend(other.bends.iter().map(|b| TBend { parent: map(b.parent), child: map(b.child), ..b.clone() }));
         let mut cuts = self.cuts.clone();
         cuts.extend(other.cuts.iter().cloned());
-        Ok(Tree { flat: self.flat, panels, bends, folds: self.folds.max(other.folds), reliefs: self.reliefs.max(other.reliefs), cuts })
+        let mut arcs = self.arcs.clone();
+        arcs.extend(other.arcs.iter().cloned());
+        Ok(Tree { flat: self.flat, panels, bends, folds: self.folds.max(other.folds), reliefs: self.reliefs.max(other.reliefs), cuts, arcs })
     }
 
     /// The tag of an edge of a panel that no wall roles should name (the strip side of a bend, tags of zones).

@@ -6,7 +6,8 @@
 //!  "tolerance":1e-5,"autoFuzzy":true}
 //! ```
 //!
-//! * `op`: `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`) or `split`.
+//! * `op`: `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`), `split`, `exclude` (`xor`) or
+//!   `divide` (`fragments`).
 //! * `target` (also `a`): which lump is operated on: a face name (the bare string or `{face}`; the lump holding
 //!   that face), `{lump: n}` (index in `components` order, as `massProps {bodies:true}` lists them) or `{body: name}`
 //!   (every lump with that body name: a body is the set of lumps that carry its name; a `split` needs one lump, and
@@ -20,6 +21,30 @@
 //!   `cut`: target minus every tool. `intersect`: target inside every tool (a lump of a several-lump target that no
 //!   tool overlaps is gone; `combineEmpty` only when nothing is left). `split`: the target cut into the part outside
 //!   all tools and the part inside them, two lumps. A several-lump target is cut and intersected lump by lump.
+//! * `exclude`: the symmetric difference, pairwise in the listed order: `((target xor t1) xor t2) ...`, i.e. every
+//!   point that lies in an odd number of the operands (for one tool: the target outside the tool plus the tool outside
+//!   the target). The result is one body of several lumps (two boxes overlapping in the middle: two lumps; a tool wholly
+//!   inside the target: the target with a sealed void; a tool that overlaps nothing: target and tool unchanged, warning
+//!   `combineNoOverlap {op, tools}`); every lump takes the result name. Lumps are never fused: two pieces that touch
+//!   on a face (bodies that only touch, or tools whose walls coincide) stay two lumps. Tools equal to the target leave
+//!   nothing: `combineEmpty`.
+//! * `divide`: every cell of the arrangement of the target and the tools, each its own lump. Built tool by tool in the
+//!   listed order: every cell so far (at first the target's lumps) is split into its part outside the tool and its part
+//!   inside, and the part of the tool outside every cell becomes a new cell, so with n tools the cells are the non-empty
+//!   regions of the Venn diagram of the n + 1 bodies (a region that falls apart is several lumps). For one tool:
+//!   target outside the tool, target inside the tool, tool outside the target. Neighbouring pieces share their walls
+//!   exactly (they come from the same intersection curves). `pieces` (optional, an array of `outside`, `inside`,
+//!   `tool`; default all three) keeps only those kinds: `outside` = target cells in no tool, `inside` = target cells in
+//!   at least one tool, `tool` = tool cells outside the target; the others are dropped. Pieces come in that order
+//!   (outside, inside, tool); the first takes the result name, the k-th (k >= 2) `<name>.<k>` (no name when the result
+//!   has none). A target that overlaps no tool is `cutNoEffect` (as for `split`); no piece of the kinds asked for is
+//!   `combineEmpty`.
+//! * `exclude` and `divide` always consume their tools; `keepTools: true` is `invalidValue`. Neither moves a tool to
+//!   rescue a boolean (no perturbation retry, no sliver nudge), so that the pieces of their several booleans fit each
+//!   other. Every step is checked independently of the booleans: each cell's part outside a tool plus its part inside
+//!   must give the cell's volume, the tool's parts inside the cells plus its rest must give the tool's volume, and each
+//!   piece must be a closed solid with a positive volume and no more check issues than the operands; otherwise
+//!   `combineCheckFailed {detail, expected, got}` and the body stays as it was.
 //! * `keepTools` (default false): the tool lumps stay as they were next to the result; otherwise they are consumed.
 //! * `union` of tools that do not touch the target (or each other): a boolean union cannot fuse them, so the result is
 //!   one body of several lumps: the tools are consumed and every lump of the result takes the result name (`body`, else
@@ -40,8 +65,11 @@
 //!   the faces of both operands survive; the result lumps come after the untouched lumps.
 //! * `tolerance` / `autoFuzzy`: the fuzzy value of the boolean, as on every other boolean-capable feature.
 //! * Errors: `nothingToCut` (no body), `missingReference` (selection not found), `invalidValue {detail}` (unknown op,
-//!   no tools, a tool that is the target), `booleanFailed`, `booleanVolumeMismatch`, `cutNoEffect` (split changed
-//!   nothing; for `cut` it is the warning above), `combineEmpty {detail}` (intersect of lumps that do not overlap).
+//!   no tools, a tool that is the target, `pieces` on another op, `keepTools` with `exclude` / `divide`),
+//!   `booleanFailed`, `booleanVolumeMismatch`, `cutNoEffect` (split or divide changed nothing; for `cut` it is the
+//!   warning above), `combineEmpty {detail}` (intersect of lumps that do not overlap, exclude of equal bodies, divide
+//!   with no piece of the kinds asked for), `combineCheckFailed` (exclude / divide pieces failed the check above),
+//!   `bodyNameConflict` (also for a `<name>.<k>` of a divide).
 
 use super::{boolean_span, fuzzy_boolean, volume_mismatch, Brep, CUT_NO_EFFECT, TOL};
 use crate::regen::{codes, FeatureError, RegenState};
@@ -58,7 +86,14 @@ pub enum CombineOp {
     Cut,
     Intersect,
     Split,
+    /// Symmetric difference: what lies in an odd number of the operands.
+    Exclude,
+    /// Every cell of the arrangement of the operands as its own lump.
+    Divide,
 }
+
+/// Which cells of a `divide` are kept: `[outside, inside, tool]` (see the module doc).
+pub type Pieces = [bool; 3];
 
 fn invalid(detail: &str) -> FeatureError {
     FeatureError::new(codes::INVALID_VALUE).with("detail", Json::Str(detail.into()))
@@ -108,6 +143,8 @@ pub struct Spec {
     pub op: CombineOp,
     pub target: Vec<Sel>,
     pub tools: Vec<Sel>,
+    /// `divide` only: the cells kept (default all three kinds).
+    pub pieces: Pieces,
     pub keep_tools: bool,
     /// Name of the result lump.
     pub body: Option<String>,
@@ -136,8 +173,33 @@ pub fn parse_with(raw: &Json, legacy: bool) -> Result<Spec, FeatureError> {
         "cut" | "subtract" | "minus" => CombineOp::Cut,
         "intersect" | "common" => CombineOp::Intersect,
         "split" => CombineOp::Split,
-        other => return Err(invalid(&format!("unknown op {other:?} (union, cut, intersect, split)"))),
+        "exclude" | "xor" => CombineOp::Exclude,
+        "divide" | "fragments" => CombineOp::Divide,
+        other => return Err(invalid(&format!("unknown op {other:?} (union, cut, intersect, split, exclude, divide)"))),
     };
+    let pieces = match raw.get("pieces") {
+        None | Some(Json::Null) => [true; 3],
+        Some(_) if op != CombineOp::Divide => return Err(invalid("pieces is an option of op divide")),
+        Some(Json::Arr(a)) => {
+            let mut p = [false; 3];
+            for v in a {
+                match v.as_str() {
+                    Some("outside") => p[0] = true,
+                    Some("inside") => p[1] = true,
+                    Some("tool") => p[2] = true,
+                    _ => return Err(invalid("pieces lists outside, inside and/or tool")),
+                }
+            }
+            if p == [false; 3] {
+                return Err(invalid("pieces lists at least one of outside, inside, tool"));
+            }
+            p
+        }
+        Some(_) => return Err(invalid("pieces is an array of outside, inside, tool")),
+    };
+    if matches!(op, CombineOp::Exclude | CombineOp::Divide) && crate::sketch::jtruthy(raw.get("keepTools")) {
+        return Err(invalid("exclude and divide always consume the tools: keepTools is not accepted with them"));
+    }
     let target = sels(raw.get("target").or_else(|| raw.get("a")))?;
     let tools = sels(raw.get("tools").or_else(|| raw.get("tool")).or_else(|| raw.get("b")))?;
     if target.len() != 1 {
@@ -146,7 +208,7 @@ pub fn parse_with(raw: &Json, legacy: bool) -> Result<Spec, FeatureError> {
     if tools.is_empty() {
         return Err(invalid("tools lists at least one lump"));
     }
-    Ok(Spec { op, target, tools, keep_tools: crate::sketch::jtruthy(raw.get("keepTools")), body: super::bodies::body_name(raw)?, join_disjoint: match raw.get_str("disjoint") {
+    Ok(Spec { op, target, tools, pieces, keep_tools: crate::sketch::jtruthy(raw.get("keepTools")), body: super::bodies::body_name(raw)?, join_disjoint: match raw.get_str("disjoint") {
             Some("keep") => false,
             Some("join") => true,
             _ => !legacy,
@@ -174,7 +236,19 @@ pub struct Out {
     pub absorbed: Vec<(String, String)>,
     /// Lumps of the target (name, or `lump n`) that a `cut` or an `intersect` left nothing of (see [`LUMP_DROPPED`]).
     pub dropped: Vec<String>,
+    /// `exclude` tools that overlap nothing (see [`NO_OVERLAP`]).
+    pub no_overlap: Vec<String>,
 }
+
+/// Warning of an `exclude` whose tools (all or some) overlap neither the target nor an earlier tool: such a tool is
+/// in the result unchanged, as a lump of its own. `{op: "exclude", tools: [name or "lump n", ..]}`.
+pub const NO_OVERLAP: &str = "combineNoOverlap";
+
+/// Error of an `exclude` or a `divide` whose pieces fail the check that is independent of the booleans that made
+/// them: the volumes of the pieces of every step must add up to the volumes of the operands (a cell = its part outside
+/// the tool + its part inside; a tool = its parts inside the cells + its rest), and every piece must be a closed solid
+/// no less valid than the operands. `{detail, expected, got}`.
+pub const COMBINE_CHECK_FAILED: &str = "combineCheckFailed";
 
 /// Warning of a `cut` or an `intersect` that leaves nothing of one or more lumps of its target (a lump no tool
 /// overlaps in an intersect, a lump wholly inside the tools of a cut): the volume of those lumps is gone.
@@ -374,8 +448,11 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     let mut used: Option<f64> = None;
     let mut perturb_used: Option<ck_ops::boolean::perturb::Perturbation> = None;
 
+    // `exclude` and `divide` put the pieces of several booleans side by side: a tool moved to rescue one of them
+    // (perturbation, the sliver nudge) would leave its pieces overlapping or apart from the others', so neither runs
+    let shift_ok = !matches!(spec.op, CombineOp::Exclude | CombineOp::Divide);
     let mut run = |a: &Body, b: &Body, op: BOp| -> Result<ck_ops::boolean::BoolOut, FeatureError> {
-        let (mut r, u, p) = fuzzy_boolean(a, b, op, TOL, fuzz, auto, retry_perturb);
+        let (mut r, u, p) = fuzzy_boolean(a, b, op, TOL, fuzz, auto, retry_perturb && shift_ok);
         if u.is_some() {
             used = u;
         }
@@ -386,7 +463,7 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
         // thinner than the tolerance in the result (a dovetail tail whose slanted wall ends on the corner of its
         // blank), which the next boolean on that body cannot close: move the tool a hair off the edge instead
         if let Ok(out) = &r {
-            if !out.no_effect && fuzz == 0.0 && sliver_faces(&out.body) > sliver_faces(a).max(sliver_faces(b)) {
+            if shift_ok && !out.no_effect && fuzz == 0.0 && sliver_faces(&out.body) > sliver_faces(a).max(sliver_faces(b)) {
                 if let Some(better) = unsliver(a, b, op, out) {
                     r = Ok(better);
                 }
@@ -421,6 +498,11 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     };
     // union tools that touched nothing they were united with
     let mut was_disjoint = vec![false; tool_ix.len()];
+    let mut no_overlap: Vec<String> = vec![];
+    let tool_label = |i: usize| match &body.lump(body.face_lump(comps[i][0])).name {
+        Some(n) => n.clone(),
+        None => format!("lump {i}"),
+    };
     match spec.op {
         CombineOp::Union => {
             let mut cur = target;
@@ -524,6 +606,32 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             pieces.push(outside.body);
             pieces.push(inside.body);
         }
+        CombineOp::Exclude | CombineOp::Divide => {
+            let start: Vec<Body> = if target_lumps.is_empty() { vec![target] } else { target_lumps };
+            let cells = arrangement(start, &tools, &mut run, &boxes_meet)?;
+            let overlapped = cells.overlapped;
+            let kept: Vec<Body> = if spec.op == CombineOp::Exclude {
+                for (k, &i) in tool_ix.iter().enumerate() {
+                    if !overlapped[k] {
+                        no_overlap.push(tool_label(i));
+                    }
+                }
+                cells.cells.into_iter().filter(|c| c.count % 2 == 1).map(|c| c.body).collect()
+            } else {
+                if !cells.cells.iter().any(|c| c.in_target && c.in_tool) {
+                    return Err(FeatureError::new(CUT_NO_EFFECT).with("detail", Json::Str("the target overlaps no tool: there is nothing to divide".into())));
+                }
+                let kind = |c: &Cell| if !c.in_target { 2 } else if c.in_tool { 1 } else { 0 };
+                let mut cs = cells.cells;
+                cs.sort_by_key(kind);
+                cs.into_iter().filter(|c| spec.pieces[kind(c)]).map(|c| c.body).collect()
+            };
+            if kept.is_empty() {
+                let detail = if spec.op == CombineOp::Exclude { "every point lies in an even number of the bodies (the tools fill the target exactly)" } else { "no cell of the kinds asked for in pieces" };
+                return Err(FeatureError::new(COMBINE_EMPTY).with("detail", Json::Str(detail.into())));
+            }
+            pieces.extend(kept);
+        }
     }
 
     // untouched lumps first, then the result pieces, then (keepTools) the tools as they were
@@ -580,7 +688,8 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     // union kept a disjoint tool under its own name; a several-lump target was refused then, so it follows the current
     // rules.
     let name_all = match spec.op {
-        CombineOp::Split => false,
+        CombineOp::Split | CombineOp::Divide => false,
+        CombineOp::Exclude => true,
         CombineOp::Union => spec.join_disjoint || (spec.legacy && !spec.disjoint_given && t_ixs.len() > 1),
         CombineOp::Cut | CombineOp::Intersect => !spec.legacy || t_ixs.len() > 1,
     };
@@ -600,7 +709,102 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             }
         }
     }
-    Ok(Out { body: out, tolerance_used: used, perturb_used, spans, disjoint, no_effect, absorbed, dropped })
+    // `divide`: every piece is a body of its own: the first takes the result name, the k-th (k >= 2) `<name>.<k>`
+    if let (CombineOp::Divide, Some(n)) = (spec.op, &result_name) {
+        for (k, &l) in result_lumps.iter().enumerate().skip(1) {
+            let name = format!("{n}.{}", k + 1);
+            super::bodies::check_free(Some(&out), &name, fid, &result_lumps)?;
+            out.lumps[l.idx()].name = Some(name);
+        }
+    }
+    Ok(Out { body: out, tolerance_used: used, perturb_used, spans, disjoint, no_effect, absorbed, dropped, no_overlap })
+}
+
+/// One cell of the arrangement of a target and its tools ([`arrangement`]).
+struct Cell {
+    body: Body,
+    /// How many of the operands (the target and the tools) hold the cell.
+    count: usize,
+    in_target: bool,
+    in_tool: bool,
+}
+
+struct Arrangement {
+    cells: Vec<Cell>,
+    /// Per tool: it overlaps at least one cell that was there before it (the target or an earlier tool).
+    overlapped: Vec<bool>,
+}
+
+/// The cells of the arrangement of `start` (the lumps of the target) and `tools`, built tool by tool in the listed
+/// order: every cell is split into its part outside the tool and its part inside, and the part of the tool outside
+/// every cell becomes a new cell. Each step is checked independently of the booleans that made it (by the volumes of
+/// the operands it started from) and every cell must be a closed solid with a positive volume and no more check
+/// issues than the operands have: anything else is [`COMBINE_CHECK_FAILED`].
+fn arrangement(
+    start: Vec<Body>,
+    tools: &[Body],
+    run: &mut dyn FnMut(&Body, &Body, BOp) -> Result<ck_ops::boolean::BoolOut, FeatureError>,
+    boxes_meet: &dyn Fn(&Body, &Body) -> bool,
+) -> Result<Arrangement, FeatureError> {
+    let vol = |b: &Body| if b.num_faces() == 0 { 0.0 } else { ck_topo::mass::mass_props(b).volume };
+    let issues = |b: &Body| ck_topo::check::check(b, TOL).len();
+    let base: usize = start.iter().chain(tools).map(issues).sum();
+    let scale: f64 = start.iter().chain(tools).map(|b| vol(b).abs()).sum();
+    // the face integrals of a piece and of its operands agree to about 1e-9 of the volume on analytic faces and 1e-6
+    // on free-form ones; a dropped or doubled region is far larger
+    let eps = 1e-6 * scale + 1e-12;
+    let fail = |detail: String, expected: f64, got: f64| FeatureError::new(COMBINE_CHECK_FAILED).with("detail", Json::Str(detail)).with("expected", Json::Num(expected)).with("got", Json::Num(got));
+    let mut cells: Vec<Cell> = start.into_iter().map(|body| Cell { body, count: 1, in_target: true, in_tool: false }).collect();
+    let mut overlapped = vec![false; tools.len()];
+    for (k, t) in tools.iter().enumerate() {
+        let vt = vol(t);
+        let mut rem = t.clone();
+        let mut inside = 0.0;
+        let mut next: Vec<Cell> = vec![];
+        for c in cells {
+            if !boxes_meet(&c.body, t) {
+                next.push(c);
+                continue;
+            }
+            let vc = vol(&c.body);
+            let i = run(&c.body, t, BOp::Intersect)?.body;
+            let o = run(&c.body, t, BOp::Cut)?.body;
+            let (vi, vo) = (vol(&i), vol(&o));
+            if (vc - vo - vi).abs() > eps {
+                return Err(fail(format!("tool {}: a piece's part outside the tool and its part inside do not add up to the piece", k + 1), vc, vo + vi));
+            }
+            if i.num_faces() == 0 || vi.abs() <= eps {
+                // the tool does not overlap this cell (it misses, or touches it on a face, an edge or a point)
+                next.push(c);
+                continue;
+            }
+            overlapped[k] = true;
+            inside += vi;
+            rem = run(&rem, &c.body, BOp::Cut)?.body;
+            if o.num_faces() > 0 {
+                next.push(Cell { body: o, count: c.count, in_target: c.in_target, in_tool: c.in_tool });
+            }
+            next.push(Cell { body: i, count: c.count + 1, in_target: c.in_target, in_tool: true });
+        }
+        let vr = vol(&rem);
+        if (vt - inside - vr).abs() > eps {
+            return Err(fail(format!("tool {}: its parts inside the pieces and its rest do not add up to the tool", k + 1), vt, inside + vr));
+        }
+        if rem.num_faces() > 0 {
+            next.push(Cell { body: rem, count: 1, in_target: false, in_tool: true });
+        }
+        cells = next;
+    }
+    for (n, c) in cells.iter().enumerate() {
+        let v = vol(&c.body);
+        if v <= eps {
+            return Err(fail(format!("piece {} has no volume", n + 1), 0.0, v));
+        }
+        if issues(&c.body) > base {
+            return Err(FeatureError::new(COMBINE_CHECK_FAILED).with("detail", Json::Str(format!("piece {} is not a valid closed solid", n + 1))));
+        }
+    }
+    Ok(Arrangement { cells, overlapped })
 }
 
 fn renumber(b: &mut Body) {
@@ -624,6 +828,10 @@ pub fn exec_combine(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> Resu
         let w = FeatureError::new(LUMP_DROPPED)
             .with("op", Json::Str(if spec.op == CombineOp::Cut { "cut" } else { "intersect" }.into()))
             .with("lumps", Json::Arr(out.dropped.iter().map(|n| Json::Str(n.clone())).collect()));
+        _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+    }
+    if !out.no_overlap.is_empty() {
+        let w = FeatureError::new(NO_OVERLAP).with("op", Json::Str("exclude".into())).with("tools", Json::Arr(out.no_overlap.iter().map(|n| Json::Str(n.clone())).collect()));
         _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
     if !out.no_effect.is_empty() {

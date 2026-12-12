@@ -1,0 +1,175 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "name": "shell_tray_inner8_r5",
+ "features": [
+  {
+   "type": "sketch",
+   "id": "F1",
+   "plane": {
+    "kind": "std",
+    "id": "front"
+   },
+   "points": [
+    {
+     "id": "p1",
+     "x": 0,
+     "y": 0
+    },
+    {
+     "id": "p2",
+     "x": 100,
+     "y": 0
+    },
+    {
+     "id": "p3",
+     "x": 100,
+     "y": 60
+    },
+    {
+     "id": "p4",
+     "x": 0,
+     "y": 60
+    }
+   ],
+   "entities": [
+    {
+     "id": "e1",
+     "type": "line",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "id": "e2",
+     "type": "line",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "id": "e3",
+     "type": "line",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "id": "e4",
+     "type": "line",
+     "p1": "p4",
+     "p2": "p1"
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F2",
+   "op": "add",
+   "sketch": "F1",
+   "end": "blind",
+   "depth": 15
+  },
+  {
+   "type": "shell",
+   "id": "F3",
+   "faces": [
+    "F2.C1"
+   ],
+   "thickness": 2
+  },
+  {
+   "type": "fillet",
+   "id": "F4",
+   "radius": 5,
+   "edges": [
+    {
+     "faces": [
+      "F2.S.e1~2",
+      "F2.S.e4~2"
+     ],
+     "at": [
+      2,
+      2,
+      8.5
+     ]
+    },
+    {
+     "faces": [
+      "F2.S.e1~2",
+      "F2.S.e2~1"
+     ],
+     "at": [
+      98,
+      2,
+      8.5
+     ]
+    },
+    {
+     "faces": [
+      "F2.S.e2~1",
+      "F2.S.e3~1"
+     ],
+     "at": [
+      98,
+      58,
+      8.5
+     ]
+    },
+    {
+     "faces": [
+      "F2.S.e3~1",
+      "F2.S.e4~2"
+     ],
+     "at": [
+      2,
+      58,
+      8.5
+     ]
+    },
+    {
+     "faces": [
+      "F2.C0~2",
+      "F2.S.e1~2"
+     ],
+     "at": [
+      50,
+      2,
+      2
+     ]
+    },
+    {
+     "faces": [
+      "F2.C0~2",
+      "F2.S.e2~1"
+     ],
+     "at": [
+      98,
+      30,
+      2
+     ]
+    },
+    {
+     "faces": [
+      "F2.C0~2",
+      "F2.S.e3~1"
+     ],
+     "at": [
+      50,
+      58,
+      2
+     ]
+    },
+    {
+     "faces": [
+      "F2.C0~2",
+      "F2.S.e4~2"
+     ],
+     "at": [
+      2,
+      30,
+      2
+     ]
+    }
+   ]
+  }
+ ]
+}

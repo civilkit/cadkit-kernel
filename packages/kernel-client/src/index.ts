@@ -22,6 +22,27 @@ export interface RegenBody {
 export interface RegenReply {
   errors?: KernelErrorRef[];
   body?: RegenBody;
+  /** Non-fatal findings, same shape as `errors`. */
+  warnings?: KernelErrorRef[];
+  /** One entry per sheet metal feature (docs/sheet-metal.md); a `foldCheck` feature's entry is a `FoldCheckEntry`. */
+  sheetMetal?: Array<FoldCheckEntry | { id: string; type: string; [key: string]: unknown }>;
+}
+
+/** One finding of a `foldCheck` (docs/sheet-metal.md, "foldCheck"). `panels` and `fraction` come with `foldCollision`. */
+export interface FoldCheckIssue {
+  code: string;
+  severity: 'error' | 'warning' | 'hint';
+  detail: string;
+  hint: string;
+  panels?: string[];
+  fraction?: number;
+}
+
+/** The `sheetMetal` entry of a `foldCheck` feature (it has no `flatPattern`). `ok` is false when an issue is an error. */
+export interface FoldCheckEntry {
+  id: string;
+  type: 'foldCheck';
+  foldCheck: { ok: boolean; strict: boolean; steps: number; issues: FoldCheckIssue[] };
 }
 
 export interface MassProps {

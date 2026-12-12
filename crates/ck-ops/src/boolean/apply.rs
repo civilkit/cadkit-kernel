@@ -891,7 +891,7 @@ fn dropped(op: Op, side: usize) -> Class {
 /// their seam (their circles start at c + r·x).
 pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
     use ck_geom::curve::Curve;
-    use ck_geom::pcurve::{exact_pcurve, pcurve_of};
+    use ck_geom::pcurve::{exact_pcurve_over, pcurve_of};
     use ck_geom::surface::Surface;
     use std::f64::consts::TAU;
     let mut out = b.clone();
@@ -1059,7 +1059,7 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
                 for c in out.lp(l).coedges.clone() {
                     let ce = out.coedge(c).clone();
                     let ed = out.edge(ce.edge).clone();
-                    let pc = exact_pcurve(&surf, &ed.curve, tol * 10.0).or_else(|| pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, tol).ok());
+                    let pc = exact_pcurve_over(&surf, &ed.curve, ed.t0, ed.t1, tol * 10.0, tol).or_else(|| pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, tol).ok());
                     let pc = pc.map(|mut pc| {
                         let (ta, tb) = if ce.rev { (ed.t1, ed.t0) } else { (ed.t0, ed.t1) };
                         if let Some(prev) = prev_end {

@@ -195,7 +195,9 @@ export interface LoftFeature {
   body?: string;
   sketches: string[];
   surface?: boolean;
+  /** The spine: `{sketch}` (a planar open chain) or `{curve}` (a curve feature, also a 3D path: compositeCurve, sketch3d, helix, editCurve, projectCurve, offsetCurve). */
   centreLine?: unknown;
+  /** Guide curves: items `{sketch}` (an open chain of one sketch) or `{curve}` (a curve feature, e.g. a compositeCurve). */
   guides?: unknown;
   /** Per profile, the fraction (0 to 1) of a closed profile's length where its start point sits; null = chosen by the kernel (0 is the fraction 0, not "automatic"). */
   connectors?: Array<number | null>;
@@ -709,13 +711,16 @@ export interface CombineFeature {
   type: 'combine';
   id: string;
   name?: string;
-  op: 'union' | 'cut' | 'intersect' | 'split';
-  /** names the result body */
+  /** `exclude`: symmetric difference (in the listed order); `divide`: every cell of the arrangement as its own body */
+  op: 'union' | 'cut' | 'intersect' | 'split' | 'exclude' | 'divide';
+  /** names the result body (`divide`: the first piece; the k-th is `<body>.<k>`) */
   body?: string;
   target: BodyRef;
   tools: BodyRef[];
-  /** keep the tool bodies after the operation (default false) */
+  /** keep the tool bodies after the operation (default false; refused with `exclude` and `divide`) */
   keepTools?: boolean;
+  /** `divide` only: which cells to keep (default all three) */
+  pieces?: Array<'outside' | 'inside' | 'tool'>;
   [key: string]: unknown;
 }
 
@@ -923,6 +928,8 @@ export interface CompositeCurveFeature {
   curve?: string | null;
   sketch?: string | null;
   gapTolerance?: Expr;
+  /** With `curves`: fill every gap between neighbouring curves by a blend curve tangent to both (a cubic Bezier). */
+  bridge?: boolean;
   tolerance?: Expr;
   [key: string]: unknown;
 }

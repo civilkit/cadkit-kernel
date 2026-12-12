@@ -10,7 +10,7 @@ fn main() {
     let f = t.features.iter().find(|f| f.name == a[1]).expect("feature");
     let st = oracle::after(&imp.body, f.id).expect("state");
     let b = &st.body;
-    println!("state after {}: volume {:.3} faces {}", a[1], st.volume, b.num_faces());
+    println!("state after {}: volume {:.3} faces {}", a[1], st.volume(), b.num_faces());
     for g in b.face_ids() {
         if !st.tags.get(g.idx()).is_some_and(|v| v.iter().any(|x| x.0 == f.id)) {
             continue;

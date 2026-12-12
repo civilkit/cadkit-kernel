@@ -141,6 +141,17 @@ export function createMcpServer(): { server: McpServer; sessions: Map<string, Se
     return text(await get(session).verify(expect as Array<Record<string, unknown>> | undefined));
   });
 
+  server.tool('fold', 'Fold printed-hinge sheets part way in everything the session builds (0 the printed plate .. 1 the target angles; the document is unchanged), then regen: errors, hints, warnings and foldIssues (the foldCheck findings)', {
+    session: z.string(),
+    foldFraction: z.number().min(0).max(1).optional(),
+    foldUnion: z.boolean().optional(),
+  }, async ({ session, foldFraction, foldUnion }) => {
+    const s = get(session);
+    s.setFold({ foldFraction, foldUnion });
+    const r = await s.regenReport();
+    return text({ fold: s.foldOpts, errors: r.errors, hints: r.hints, warnings: r.warnings, foldIssues: r.foldIssues });
+  });
+
   server.tool('render', 'Render the body to PNG with highlighted faces + legend', {
     session: z.string(),
     view: z.enum(['iso', 'front', 'top', 'right']).optional(),

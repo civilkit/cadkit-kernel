@@ -29,7 +29,7 @@ use super::Op;
 use crate::intersect::ss::{self, SsResult};
 use ck_geom::curve::Curve;
 use ck_geom::curve2::Curve2;
-use ck_geom::pcurve::{exact_pcurve, pcurve_of, pcurve_of_dense};
+use ck_geom::pcurve::{exact_pcurve_over, pcurve_of, pcurve_of_dense};
 use ck_geom::surface::Surface;
 use ck_geom::{Vec2, Vec3};
 use ck_topo::body::{Body, FaceName, VertexId};
@@ -452,6 +452,45 @@ fn sample_point_with(arr: &Arrangement, f: &Fragment, epss: &[f64]) -> Option<(V
                 }
                 return Some((q, outward(s, af.sense, q)));
             }
+        }
+    }
+    // A band thinner than the offsets above can reach (a wall of 1e-4 on a disc of 10): the uv polygons of its loops are a
+    // chord's sagitta apart, so the point is taken from the exact curves instead: half way from a point of a boundary piece
+    // to the nearest other boundary piece, on the fragment's side.
+    for h in &cand {
+        let e = &arr.edges[h.0];
+        let (ta, tb) = he_params(arr, *h);
+        let tm = ta + (tb - ta) * 0.5;
+        let pm = e.curve.eval(tm);
+        let td = (e.curve.deriv(tm) * (tb - ta).signum()).normalize();
+        let left = outward(s, af.sense, pm).cross(td).normalize();
+        let mut dmin = f64::INFINITY;
+        for g in f.loops.iter().flatten().filter(|g| g.0 != h.0) {
+            let ge = &arr.edges[g.0];
+            if ge.curve.may_be_within(pm, dmin) {
+                dmin = dmin.min(super::imprint::dist_in_range(&ge.curve, (ge.t0, ge.t1), pm).1);
+            }
+        }
+        if !(dmin.is_finite() && dmin > 4.0 * arr.tol) {
+            continue;
+        }
+        let (u, v, q) = s.closest_point(pm + left * (0.5 * dmin));
+        let ok = in_loops(s, Vec2::new(u, v), &polys) || {
+            // For a thin curved band (e.g. annulus narrower than the polygon chord sagitta), verify `q` against the exact
+            // curves: strictly on the interior side of `h` and at least `0.25 * dmin` from every boundary edge of `f`.
+            matches!(e.curve, Curve::Circle { .. } | Curve::Ellipse { .. })
+                && super::imprint::dist_in_range(&e.curve, (e.t0, e.t1), q).1 >= 0.25 * dmin
+                && f.loops
+                    .iter()
+                    .flatten()
+                    .filter(|g| g.0 != h.0)
+                    .all(|g| {
+                        let ge = &arr.edges[g.0];
+                        !ge.curve.may_be_within(q, 0.25 * dmin) || super::imprint::dist_in_range(&ge.curve, (ge.t0, ge.t1), q).1 >= 0.25 * dmin
+                    })
+        };
+        if ok {
+            return Some((q, outward(s, af.sense, q)));
         }
     }
     // degenerate loops (a revolve sphere: one meridian seam between two
@@ -1261,31 +1300,43 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
                 fix_pole_jump(&mut b, lp, &of.surface, &ends);
                 sphere_meridian_loop(&mut b, lp, &of.surface, of.sense);
             }
-            // a loop made only of seam twins (revolve sphere meridian): the
-            // twins' pcurves must lie one period apart, the loop CCW about
-            // the outward normal (positive uv area when sense)
+            // a loop made only of seam twins (revolve sphere meridian, or two
+            // merged hemispheres whose equator cancelled): the twins' pcurves
+            // must lie one period apart with every coedge going one way on one
+            // side and every coedge going the other way on the opposite side,
+            // so the loop is CCW about the outward normal (positive uv area
+            // when sense) instead of crossing into a zero-area figure-eight.
             if !l.is_empty() && l.iter().all(|&(e, r)| l.contains(&(e, !r))) {
                 // (a torus has two seams: the continuity chaining above already
                 // places the four twins one period apart, so it is left alone)
                 if let (Some(p), None) | (None, Some(p)) = (pu, pv) {
                     let cs = b.lp(lp).coedges.clone();
-                    let mut seen: Vec<usize> = vec![];
+                    let shift_dir = if pu.is_some() { Vec2::new(p, 0.0) } else { Vec2::new(0.0, p) };
+                    let mut shifted = vec![false; l.len()];
+                    // Pair each seam edge with its twin: assign every coedge that
+                    // advances along the non-periodic axis in the "right side"
+                    // direction to +p, and its twin to 0.
                     for (k, &(e, _)) in l.iter().enumerate() {
-                        if seen.contains(&e) {
-                            if let Some(pc) = b.coedges[cs[k].idx()].pcurve.clone() {
-                                let d = if pu.is_some() { Vec2::new(p, 0.0) } else { Vec2::new(0.0, p) };
-                                b.coedges[cs[k].idx()].pcurve = Some(shift2(&pc, d));
-                            }
+                        let Some(pc) = b.coedges[cs[k].idx()].pcurve.clone() else { continue };
+                        let (ta, tb) = b.coedge_params(cs[k]);
+                        let (qa, qb) = (pc.eval(ta), pc.eval(tb));
+                        let adv = if pu.is_some() { qb.y - qa.y } else { qb.x - qa.x };
+                        let want_pos = if pu.is_some() { of.sense } else { !of.sense };
+                        let shift = if adv.abs() > 1e-12 {
+                            (adv > 0.0) == want_pos
                         } else {
-                            seen.push(e);
+                            l.iter().position(|&(x, _)| x == e) != Some(k)
+                        };
+                        if shift {
+                            b.coedges[cs[k].idx()].pcurve = Some(shift2(&pc, shift_dir));
+                            shifted[k] = true;
                         }
                     }
                     if (ck_topo::orient::loop_uv_area(&b, lp) > 0.0) != of.sense {
-                        for (k, &(e, _)) in l.iter().enumerate() {
-                            if l.iter().position(|&(x, _)| x == e) != Some(k) {
+                        for (k, &sh) in shifted.iter().enumerate() {
+                            if sh {
                                 if let Some(pc) = b.coedges[cs[k].idx()].pcurve.clone() {
-                                    let d = if pu.is_some() { Vec2::new(-2.0 * p, 0.0) } else { Vec2::new(0.0, -2.0 * p) };
-                                    b.coedges[cs[k].idx()].pcurve = Some(shift2(&pc, d));
+                                    b.coedges[cs[k].idx()].pcurve = Some(shift2(&pc, shift_dir * -2.0));
                                 }
                             }
                         }
@@ -1337,7 +1388,8 @@ fn edge_pcurve(s: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<Cur
     c.push_key(&mut key);
     key.extend([t0.to_bits(), t1.to_bits(), tol.to_bits()]);
     let fit = || {
-        exact_pcurve(s, c, tol * 10.0).or_else(|| {
+        // (an analytic line on a cylinder or cone only where it follows the edge over its range: `exact_pcurve_over`)
+        exact_pcurve_over(s, c, t0, t1, tol * 10.0, tol).or_else(|| {
             let conic = matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. });
             if matches!(s, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Plane { .. }) && matches!(c, Curve::BSpline(_)) {
                 // (a long cut curve turning round inside a sweep face is ~1 mm off its

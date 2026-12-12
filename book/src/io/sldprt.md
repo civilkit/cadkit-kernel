@@ -269,6 +269,13 @@ The file stores the transform as 16 numbers for row vectors (rows 0 to 2 are the
 
 With `"asPart":true` the reply also has `part`: a `ck-part` document of one `insertPart` feature per placed part (sub-assemblies flattened, each part's `place` frame `{o,x,y,z}` composed through its parents; suppressed components skipped and counted in `suppressedSkipped`; `hidden` and `configuration` kept on the feature). A referenced part is a file the reply does not hold, so each feature's nested `part` is an empty `ck-part` stand-in with `"unresolved":true` and `source` the file name; it regenerates to nothing and without an error, and `unresolved` (top level) lists the file names to supply. To resolve them pass `"parts":{"<file name>":<ck-part document>}` (for example the `part` of `sldprtHistory` for that file); a supplied document replaces the stand-in (names compared without case).
 
+More `asPart` options and fields (docs/sldprt.md, "Assembly structure in the part document"):
+
+- `"subassemblies":"nested"` keeps each rigid sub-assembly as one `insertPart` (`subassembly: true`) whose `part` is a nested assembly document; flexible ones are flattened with a note. The default `"flatten"` places every part on its own; `partNotes` says when sub-assemblies were flattened. Any other value answers `{ok:false, code:"request.option"}`.
+- `grounded: {name, by:"first-component"}` (also without `asPart`): the first component that is not suppressed; the file has no fixed flag that was confirmed. Its `insertPart` has `fixed: true`.
+- `referenced: [{file, kind, supplied}]`: every document the components that are not suppressed refer to.
+- `hidden` on an `insertPart` is also set when a parent sub-assembly is hidden (flattened mode).
+
 ### Mates
 
 `mates` lists the mates of the selected configuration (read from `Contents/Config-N-MatesList`, where `N` is the configuration's `id`; `matesStream` names the stream, `null` when the configuration stores none). `"mates":false` leaves the block out. Each entry:
@@ -282,7 +289,18 @@ With `"asPart":true` the reply also has `part`: a `ck-part` document of one `ins
 | `value`, `alignment` | always `null`: distance, angle and alignment are not decoded |
 | `check` | `{status, reason, residual}`: `holds`, `violated` (the tree's transforms break the mate) or `unchecked` with a `reason` (`suppressed`, `operand-unresolved`, `component-missing`, `component-suppressed`, `face-operand`, `value-not-decoded`, `type-not-checked`). Only coincident, parallel and perpendicular mates between two principal planes are checked; `residual` is the plane distance in mm or the angle error in degrees |
 
-`mateSummary` gives `total`, `suppressed`, `folders`, `byType`, `holds`, `violated`, `unchecked`; `mateNotes` lists what the reply cannot say. With `asPart`, the reply has `mateMapping: {mapped: 0, reason}`: the kernel `mate` feature joins faces of the inserted parts by persistent name, and a SolidWorks mate names its faces by the feature that made them, so no mate feature is written yet (the placements already satisfy the mates the file stores). See `docs/sldprt.md` (Mates) for how the stream was decoded.
+`mateSummary` gives `total`, `suppressed`, `folders`, `byType`, `holds`, `violated`, `unchecked`; `mateNotes` lists what the reply cannot say. Each mate also has `sides`, the number of side records found in its record. With `asPart`, the reply has `mateMapping: {mapped: 0, reason}`: the kernel face `mate` joins faces of the inserted parts by persistent name, and a SolidWorks mate names its faces by the feature that made them, so no face mate is written (the placements already satisfy the mates the file stores). See `docs/sldprt.md` (Mates) for how the stream was decoded.
+
+### Mates as joints: `"joints":true`
+
+With `"asPart":true,"joints":true` (and the mates not switched off; otherwise `{ok:false, code:"request.option"}`) the mates whose stored side geometry gives an exact kernel connector joint are converted (docs/sldprt.md, "Mates to joints"): one joint per pair of rigid bodies (`fastened`, `revolute`, `slider`, `cylindrical` or `planar`), written as a `connector` feature (a fixed frame) in each body's part document and a `mate` of that kind between the two connectors (`J1`, `J2`, ... after the `insertPart` features). Each mate gets
+
+| `outcome` | Meaning |
+|---|---|
+| `{status:"converted", joint, components, residual}` | part of joint `joint`; `components` the tree paths of its two sides, `residual` `{distance (mm), angle (rad)}` of the mate at the stored placement |
+| `{status:"skipped", reason, components?, residual?}` | not converted, and why (no counterpart for the kind, side layout not read with its version, a side not at its component's placement, does not hold, the pair's mates leave freedom no joint kind has, another mate of the same pair was skipped so the joint would leave the pair freer than the file, a part not supplied, both bodies grounded, ...) |
+
+`mateSummary` adds `converted` and `skipped`; `mateMapping` becomes `{mapped, skipped, joints, reason}` where each joint is `{id, kind, a:{component, name, connector}, b:{...}, mates:[names], frame:{o,x,y,z}, residual:{distance, angle}}` (`component` the `insertPart` feature id, `frame` in the assembly, mm; `residual` the kernel's own check of the joint at the stored placements). Only mates whose sides were read and checked are converted; a wrong joint is worse than a skipped mate, so on any doubt the mate is skipped.
 
 A file that is not a readable assembly answers `{ok:false, code, reason}` with a stable code: `container.*` (not a SolidWorks file), `asm.no_tree` (a part, or the tree block is damaged), `asm.format`, `asm.not_assembly`, `asm.configuration` (unknown name), `asm.cycle`, `limit.depth` (sub-assemblies nested over 64 levels), `limit.components` (over 100 000 component instances in the expanded tree, or four times that many references), and the container's own `limit.*`. Malformed input never panics.
 

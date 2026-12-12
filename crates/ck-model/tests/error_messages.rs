@@ -217,7 +217,7 @@ fn source_codes() -> BTreeSet<String> {
     let mut files = vec![];
     walk(&root().join("crates/ck-model/src"), &mut files);
     walk(&root().join("crates/ck-ops/src"), &mut files);
-    let not_codes = ["rimBound", "rimRefusal", "main", "Format", "O", "surfaceModel"];
+    let not_codes = ["rimBound", "rimRefusal", "exactBound", "main", "Format", "O", "surfaceModel"];
     let mut out = BTreeSet::new();
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();

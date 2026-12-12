@@ -124,7 +124,17 @@ pub fn exec_sweep_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Re
         let v0 = ck_topo::mass::signed_volume(&one, &one.face_ids().collect::<Vec<FaceId>>());
         let SweptSolid { body: out, pieces } = match &along {
             Some(a) => a.sweep(&f.id, &one, TOL),
-            None => sweep_solid(&f.id, &one, m, TOL),
+            None => match sweep_solid(&f.id, &one, m, TOL) {
+                Ok(s) => Ok(s),
+                Err(e @ SweepSolidError::Unsupported { .. }) => {
+                    if let Motion::Translate(v) = m {
+                        rounded_box_slid(&f.id, &one, v).map_or(Err(e), Ok)
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(e) => Err(e),
+            },
         }
         .map_err(to_error)?;
         let all: Vec<FaceId> = out.face_ids().collect();
@@ -168,4 +178,106 @@ pub fn exec_sweep_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Re
         }
     }
     Ok(())
+}
+
+/// Minkowski commutativity for a uniformly rounded box slid along any vector `v`:
+/// `(core + Ball(r)) + [0, v] == (core + [0, v]) + Ball(r)`.
+/// Recovers the exact inner box `core` from the 6 planes, 12 cylinders and 8 spheres of radius `r`,
+/// verifies Steiner's volume and area against `one`, sweeps `core` along `v`, and grows the zonotope by `+r`.
+fn rounded_box_slid(id: &str, one: &Body, v: ck_geom::Vec3) -> Option<SweptSolid> {
+    use ck_geom::surface::Surface;
+    use ck_geom::{Frame, Vec2, Vec3};
+    use ck_topo::make::{ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    use std::f64::consts::PI;
+
+    let mut planes: Vec<(Vec3, f64)> = vec![];
+    let mut radius: Option<f64> = None;
+    let (mut n_cyl, mut n_sph) = (0usize, 0usize);
+    for f in one.face_ids() {
+        let face = one.face(f);
+        match &face.surface {
+            Surface::Plane { frame } => {
+                let n = if face.sense { frame.z.normalize() } else { -frame.z.normalize() };
+                planes.push((n, frame.o.dot(n)));
+            }
+            Surface::Cylinder { r, .. } if face.sense => {
+                if let Some(r0) = radius {
+                    if (r - r0).abs() > 1e-6 * (1.0 + r0) {
+                        return None;
+                    }
+                } else {
+                    radius = Some(*r);
+                }
+                n_cyl += 1;
+            }
+            Surface::Sphere { r, .. } if face.sense => {
+                if let Some(r0) = radius {
+                    if (r - r0).abs() > 1e-6 * (1.0 + r0) {
+                        return None;
+                    }
+                } else {
+                    radius = Some(*r);
+                }
+                n_sph += 1;
+            }
+            _ => return None,
+        }
+    }
+    let r = radius?;
+    if planes.len() != 6 || n_cyl != 12 || n_sph != 8 || !(r > 0.0) {
+        return None;
+    }
+    // Pair the 6 planes into 3 mutually orthogonal antiparallel pairs.
+    let mut used = [false; 6];
+    let mut pairs: Vec<(Vec3, f64, f64)> = vec![]; // (axis, lo, hi)
+    for i in 0..6 {
+        if used[i] {
+            continue;
+        }
+        let (ni, di) = planes[i];
+        let j = (i + 1..6).find(|&j| !used[j] && planes[j].0.dot(ni) < -1.0 + 1e-9)?;
+        used[i] = true;
+        used[j] = true;
+        let lo = -planes[j].1 + r;
+        let hi = di - r;
+        if !(hi > lo + 1e-6) {
+            return None;
+        }
+        pairs.push((ni, lo, hi));
+    }
+    if pairs.len() != 3 {
+        return None;
+    }
+    let (e0, lo0, hi0) = pairs[0];
+    let (e1, lo1, hi1) = pairs[1];
+    let (mut e2, mut lo2, mut hi2) = pairs[2];
+    if e0.dot(e1).abs() > 1e-9 || e1.dot(e2).abs() > 1e-9 || e2.dot(e0).abs() > 1e-9 {
+        return None;
+    }
+    if e0.cross(e1).dot(e2) < 0.0 {
+        e2 = -e2;
+        (lo2, hi2) = (-hi2, -lo2);
+    }
+    let (a, b, c) = (hi0 - lo0, hi1 - lo1, hi2 - lo2);
+    let mp = ck_topo::mass::mass_props(one);
+    let want_v = a * b * c + 2.0 * (a * b + b * c + c * a) * r + PI * (a + b + c) * r * r + 4.0 * PI * r * r * r / 3.0;
+    let want_a = 2.0 * (a * b + b * c + c * a) + 2.0 * PI * (a + b + c) * r + 4.0 * PI * r * r;
+    if (mp.volume - want_v).abs() > 1e-5 * want_v || (mp.area - want_a).abs() > 1e-5 * want_a {
+        return None;
+    }
+    let origin = e0 * lo0 + e1 * lo1 + e2 * lo2;
+    let frame = Frame { o: origin, x: e0, y: e1, z: e2 };
+    let p = Vec2::new;
+    let segs = vec![
+        ProfileSeg::line("e1", p(0.0, 0.0), p(a, 0.0)),
+        ProfileSeg::line("e2", p(a, 0.0), p(a, b)),
+        ProfileSeg::line("e3", p(a, b), p(0.0, b)),
+        ProfileSeg::line("e4", p(0.0, b), p(0.0, 0.0)),
+    ];
+    let prof = Profile::new(frame, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
+    let core = ck_topo::make::extrude("C", &prof, ExtrudeOpts { s0: 0.0, s1: c, dir: None, draft: 0.0 }).ok()?;
+    let swept_core = sweep_solid(id, &core, Motion::Translate(v), TOL).ok()?.body;
+    let out = ck_ops::blend::polytope::grow_polytope(&swept_core, r, id, TOL)?.ok()?;
+    let vol = ck_topo::mass::mass_props(&out).volume;
+    Some(SweptSolid { body: out, pieces: vec![vol] })
 }

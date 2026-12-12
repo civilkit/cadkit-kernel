@@ -1516,6 +1516,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     let mut cells: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::default();
     let key = |p: Vec3| -> (i64, i64, i64) { ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64) };
     let is_cone = matches!(surf, Surface::Cone { .. });
+    let mut dropped_slivers: Vec<(u32, u32, u32)> = vec![];
     for (_, v) in tri.cdt.inside_tris() {
         if strict_plane {
             let c = (0..3).fold(Vec2::ZERO, |acc, k| acc + from_c(tri.cdt.pts[v[k] as usize]) * (1.0 / 3.0));
@@ -1587,9 +1588,46 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         // noise kept one and dropped the other (a mesh edge used once, a different one for different last bits of the uv). Both
         // go, together: the segment then belongs to no triangle on either side.
         if is_cone && cr.sqrt() <= 1e-6 * apex_sliver_scale(pa, pb, pc) && ids.iter().any(|&i| at_pole(surf, out.uv[i as usize], true, false)) {
+            let (dab, dbc, dca) = (pa.dist(pb), pb.dist(pc), pc.dist(pa));
+            let (u, m, v) = if dab >= dbc && dab >= dca {
+                (ids[0], ids[2], ids[1])
+            } else if dbc >= dca {
+                (ids[1], ids[0], ids[2])
+            } else {
+                (ids[2], ids[1], ids[0])
+            };
+            dropped_slivers.push((u, m, v));
             continue;
         }
         out.tris.push(if sense { ids } else { [ids[0], ids[2], ids[1]] });
+    }
+    // Dropping a collinear cone-apex sliver (u, m, v) removes the bridge between the long edge (u, v)
+    // and the two short edges (u, m) + (m, v); split the adjacent triangle's edge (u, v) at m so the
+    // mesh stays closed without adding degenerate triangles.
+    if !dropped_slivers.is_empty() {
+        for (u, m, v) in dropped_slivers {
+            let (pu, pv) = (out.pts[u as usize], out.pts[v as usize]);
+            let tol = 1e-9 * (1.0 + pu.dist(pv));
+            let mut next = Vec::with_capacity(out.tris.len() + 2);
+            for t in out.tris.drain(..) {
+                let mut split = None;
+                for e in 0..3 {
+                    let (a, b, k) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                    let (pa, pb) = (out.pts[a as usize], out.pts[b as usize]);
+                    if (pa.dist(pu) <= tol && pb.dist(pv) <= tol) || (pa.dist(pv) <= tol && pb.dist(pu) <= tol) {
+                        split = Some((a, b, k));
+                        break;
+                    }
+                }
+                if let Some((a, b, k)) = split {
+                    next.push([a, m, k]);
+                    next.push([m, b, k]);
+                } else {
+                    next.push(t);
+                }
+            }
+            out.tris = next;
+        }
     }
     if is_cone {
         if let (Some(c), Some(per)) = (cu, pu) {

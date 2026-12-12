@@ -33,6 +33,7 @@ each session holds one document (the feature tree) and the kernel state.
 | `render` | session, view(s), highlight names | PNG image(s) and the mapping from highlights to names (see below) |
 | `export` / `import` | format (`step`, `sat`), data | file or new document; import returns validate and heal results |
 | `history` / `undo` | session | edit log; revert the last N edits |
+| `fold` | session, `foldFraction?` (0..1), `foldUnion?` | sets the session's fold (below), then the regen report: errors, hints, warnings, `foldIssues` |
 
 ### Edit ops
 
@@ -52,6 +53,65 @@ reviewable. `reason` is free text supplied by the agent.
   edit tasks).
 - Warnings, including "reference changed after reorder or delete".
 - Timing, so the agent can notice slow features.
+
+### What a preview returns (`@ck/session`)
+
+`Session.preview(ops, opts)` regens a copy of the document with `ops` applied on a scratch tag and answers a
+`PreviewResult`. The view parts have the same shape as `Session.bodyForView()` (`ViewBody`), which is what the committed
+document gives; both are built by one function, so a preview and the view after the commit cannot differ in shape.
+
+- `body: ViewBody | null`: the view of the candidate when it has a solid (mesh, edges, box, and its sketches, curves,
+  planes and markers); `null` when it has none.
+- `sketches`, `curves`, `planes`, `markers` (on every successful preview, with or without a solid; `[]` when there are none):
+  the same entries as the `ViewBody` fields of those names. `curves` holds the polylines of helices, 3D sketches and other
+  wire features, `planes` the frames of datum planes.
+- `layers?: ViewBody`: only on a successful preview with no solid that still has sketches, curves or planes (a sketch and a
+  helix, a datum plane, `upTo` stopping before the first solid). It is exactly what `bodyForView` returns for that document
+  once committed: an empty mesh (no positions, `faceIds: []`), `edges: []`, `box` `{min:[0,0,0], max:[0,0,0]}`, and the
+  layers. Absent when there is a solid (`body` is the view) or nothing to show. A viewer shows `body ?? layers`.
+- `surfaces`, `threads`, `warnings`, `foldIssues` of the same regen; `errors` and `hints` when it failed (`ok: false`,
+  `body: null`, no view fields); `stale: true` when a newer preview superseded this one.
+
+A circle sketch on `front` and a helix on it (pitch 2, 2 turns), no solid. The helix polyline has 65 points (two shown);
+`positions` / `normals` are empty `Float32Array`s and `triFace` an empty `Int32Array`:
+
+```json
+{"ok":true,"errors":[],"hints":[],"body":null,
+ "sketches":[{"id":"F1","frame":{"o":[0,0,0],"x":[1,0,0],"y":[0,1,0],"z":[0,0,1]},"sketch":{"type":"sketch","id":"F1","...":"..."}}],
+ "curves":[{"id":"F2","pts":[[4,0,0],[3.9231,0.7804,0.0625],"..."]}],"planes":[],"markers":[],
+ "layers":{"mesh":{"positions":[],"normals":[],"triFace":[],"faceIds":[]},"edges":[],"box":{"min":[0,0,0],"max":[0,0,0]},
+   "sketches":["(the same entries as sketches)"],"curves":["(the same entries as curves)"],"planes":[],"markers":[]},
+ "surfaces":[],"threads":[],"warnings":[],"foldIssues":[]}
+```
+
+### Printed hinges in a session: `foldFraction` and `foldIssues` (`@ck/session`)
+
+How far printed-hinge sheets are folded (docs/sheet-metal.md, "Fold fraction") is a regen option, not part of the document:
+
+- `RegenCallOpts.foldFraction?: number` (0 the printed plate .. 1 the target angles; the kernel's default is 1) and
+  `RegenCallOpts.foldUnion?: boolean`, for one `preview(ops, opts)`.
+- `Session.setFold({foldFraction?, foldUnion?})` sets them for every regen the session makes from then on: the committed
+  document's regen (`bodyForView`, `mesh`, `facts`, `regenReport`, `verify`), edits, undo, previews (a preview's own option
+  wins) and the commit of a previewed edit. `setFold({})` goes back to the kernel's default. `Session.foldOpts` reads them.
+  The document is unchanged: a part is always saved folded. A slider needs no editor open: `setFold` then `bodyForView`.
+- Values the kernel would refuse (outside 0..1, or above 0 and below 0.001; `foldUnion` not a boolean) are refused before
+  the kernel is asked: `setFold` throws, `preview` returns `schemaError`. `checkFoldOpts(opts)` gives the reason or null.
+- The MCP tool `fold` sets the session's fold and returns the regen report.
+
+The findings of `foldCheck` features are in ONE place: `foldIssues: FoldIssue[]` on `Session.regenReport()` and on a
+successful `PreviewResult` (beside `warnings`; `[]` when there are none). The kernel puts them in the `foldCheck` of the
+feature's `sheetMetal` entry (which has no `flatPattern`); the session reads every such entry, adds the feature id, and lists
+them in document order (`foldIssuesOf(sheetMetal, featureIds)` does the same for a raw reply):
+
+```json
+{"feature":"C1","code":"foldCollision","severity":"error","detail":"panels P1 and P4 overlap from 41.3 percent of the fold on (by 0.500 mm when folded)",
+ "hint":"shorten or move the panel that swings into the other, ...","panels":["P1","P4"],"fraction":0.4127}
+```
+
+`severity` is `error`, `warning` or `hint`; `panels` and `fraction` come with `foldCollision`. A `foldCheck` with
+`strict: true` also fails with its first error in `errors`. `hingeTooWide`, `hingeMeetsCutout`, `hingeCheckFailed` and a
+`foldCollision` at the built fraction are errors of the `hingeLine` (or `sheetCut` / `sheetCorner`) feature: they are in
+`errors` (with `detail`, `hint`, and for a collision `panels` / `fraction` in `params`), never in `foldIssues`.
 
 ## Visual feedback
 
@@ -851,7 +911,7 @@ A document can hold several lumps (separate bodies: a feature that does not touc
  "keepTools":false,"tolerance":1e-5,"autoFuzzy":true}
 ```
 
-- `op`: `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`), `split`.
+- `op`: `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`), `split`, `exclude` (`xor`), `divide` (`fragments`).
 - `target` (also `a`): a face name (bare string or `{face}`: the lump holding that face), `{lump: n}` (index in
   `massProps {bodies:true}` order) or `{body: name}`: every lump with the name (a body is the set of lumps that carry its
   name; a cut or an intersect acts on each lump, a union fuses what it can). `split` takes one lump only
@@ -862,6 +922,26 @@ A document can hold several lumps (separate bodies: a feature that does not touc
   order; tools that overlap each other still end up in one lump). `cut`: target minus each tool. `intersect`: target inside
   every tool. `split`: the target cut into the part outside all tools and the part inside them (two lumps; the tools are
   united first).
+- `exclude` (alias `xor`): the symmetric difference, pairwise in the listed order, `((target xor t1) xor t2) ...`: the
+  points that lie in an odd number of the operands (one tool: the target outside the tool plus the tool outside the
+  target). One body of several lumps, every lump with the result name; lumps are never fused (two pieces that touch on a
+  face stay two lumps). Two boxes overlapping in the middle give two lumps; a tool wholly inside the target gives the
+  target with a sealed void; a tool that overlaps nothing stays unchanged in the result with the warning
+  `combineNoOverlap {op, tools}`; tools equal to the target are `combineEmpty`.
+- `divide` (alias `fragments`): every cell of the arrangement of the target and the tools as its own lump, built tool by
+  tool in the listed order (each cell so far split into its part outside the tool and its part inside, the tool's part
+  outside every cell a new cell), so the cells are the non-empty regions of the Venn diagram of the bodies. One tool:
+  target outside the tool, target inside it, tool outside the target. Neighbouring pieces share their walls exactly.
+  `pieces` (array of `outside`, `inside`, `tool`; default all) keeps only those kinds (`outside`: target cells in no tool,
+  `inside`: target cells in a tool, `tool`: tool cells outside the target). Pieces come in that order; the first takes
+  the result name, the k-th `<name>.<k>`. A target that overlaps no tool is `cutNoEffect`; no piece of the kinds asked
+  for is `combineEmpty`. Example:
+  `{"type":"combine","id":"F9","op":"divide","target":{"body":"Block"},"tools":[{"body":"Pin"}],"body":"Part","pieces":["outside","inside","tool"]}`.
+- `exclude` and `divide` always consume their tools (`keepTools: true` is `invalidValue`) and never move a tool to rescue
+  a boolean (no perturbation, no sliver nudge). Every step is checked by volumes independent of the booleans (a cell =
+  its part outside the tool + its part inside; a tool = its parts inside the cells + its rest), and every piece must be
+  a closed solid with a positive volume: otherwise `combineCheckFailed {detail, expected, got}`. Tests:
+  `crates/ck-model/tests/combine_exclude_divide.rs`.
 - `keepTools` (default false): tool lumps stay as they were next to the result; otherwise they are consumed.
 - `union` of tools that do not touch the target (or each other): a boolean union cannot fuse them, so the union is ONE
   body of several lumps: the tools are consumed, every lump of the result takes the result name (`body`, else the
@@ -890,8 +970,10 @@ A document can hold several lumps (separate bodies: a feature that does not touc
   feature ids; a face split by the operation gets the usual `~k` suffix), so references on both operands survive. Lumps not
   involved stay untouched and first in lump order; the result lumps follow.
 - Errors: `nothingToCut` (no body), `missingReference`, `invalidValue {detail}` (unknown op, not exactly one target, no
-  tools, tool is the target), `booleanFailed`, `booleanVolumeMismatch`, `cutNoEffect` (a `split` changed nothing; a
-  `cut` that removes nothing is the warning below), `combineEmpty` (intersect of lumps that do not overlap). An error leaves the body as it was.
+  tools, tool is the target, `pieces` on another op, `keepTools` with exclude / divide), `booleanFailed`, `booleanVolumeMismatch`, `cutNoEffect` (a `split` changed nothing; a
+  `cut` that removes nothing is the warning below; a `divide` whose target overlaps no tool), `combineEmpty` (intersect of
+  lumps that do not overlap, exclude of equal bodies, divide with no piece of the kinds asked for), `combineCheckFailed`
+  (exclude / divide), `bodyNameConflict`. An error leaves the body as it was.
 - Kit-facing JSON shape: exactly the object above; the kit builds it from the selected lumps' face names or lump indices.
 
 ### `bodyBoolean` request (preview, nothing committed)

@@ -252,13 +252,25 @@ pub(super) fn restore_pcurves(out: &mut Body, src: &Body) {
         let ed = out.edge(out.coedge(cid).edge).clone();
         let surf = out.face(f).surface.clone();
         let new = ck_geom::pcurve::exact_pcurve(&surf, &ed.curve, TOL * 10.0)
-            .or_else(|| ck_geom::pcurve::pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, TOL).ok());
+            .or_else(|| ck_geom::pcurve::pcurve_of_dense(&surf, &ed.curve, ed.t0, ed.t1, TOL, TOL).ok());
         let Some(mut pc) = new else { continue };
         if let Some(old) = &src.coedge(cid).pcurve {
             let (pu, pv) = surf.periods();
+            let (old_pu, _) = src.face(f).surface.periods();
             let t = 0.5 * (ed.t0 + ed.t1);
             let (a, b) = (old.eval(t), pc.eval(t));
-            let du = pu.map_or(0.0, |p| ((a.x - b.x) / p).round() * p);
+            let du = if let Some(p) = pu {
+                ((a.x - b.x) / p).round() * p
+            } else if let (Some(op), Surface::Extrusion { profile, .. }) = (old_pu, &surf) {
+                let (u0, u1) = profile.range();
+                if u1 > u0 && (u1 - u0).is_finite() && profile.eval(u0).dist(profile.eval(u1)) < 1e-7 * (1.0 + profile.eval(u0).len()) && (a.x / op).round().abs() >= 1.0 {
+                    (u1 - u0) * (a.x / op).round().signum()
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             let dv = pv.map_or(0.0, |p| ((a.y - b.y) / p).round() * p);
             if du != 0.0 || dv != 0.0 {
                 pc = shift(&pc, Vec2::new(du, dv));

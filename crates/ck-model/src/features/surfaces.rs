@@ -539,7 +539,19 @@ pub fn exec_delete_face(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> 
     let body = br.slot_body(slot).ok_or_else(missing)?.clone();
     let mut del = vec![];
     for n in &names {
-        del.push(body.find_face(n).ok_or_else(|| crate::refs::missing_face([&body], n))?);
+        let exact: Vec<FaceId> = body.face_ids().filter(|&f| body.face(f).name.id() == *n).collect();
+        if !exact.is_empty() {
+            for f in exact {
+                if !del.contains(&f) {
+                    del.push(f);
+                }
+            }
+        } else {
+            let f = body.find_face(n).ok_or_else(|| crate::refs::missing_face([&body], n))?;
+            if !del.contains(&f) {
+                del.push(f);
+            }
+        }
     }
     // a mode that is not a text is invalid, never read as "delete" (absent or null is the default)
     let mode = match f.raw.get("mode") {

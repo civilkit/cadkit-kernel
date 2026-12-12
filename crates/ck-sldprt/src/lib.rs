@@ -17,8 +17,11 @@ pub mod classes;
 pub mod container;
 pub mod display;
 pub mod error;
+pub mod implode;
 pub mod inflate;
 pub mod ir;
+pub mod joints;
+pub mod mate_sides;
 pub mod mates;
 pub mod meta;
 pub mod sketch;
@@ -224,6 +227,10 @@ fn sheets_from_partition(stream: &str, solid_faces: usize, sheet_faces: usize, p
 fn import_container(c: &container::Container, limits: &Limits) -> Result<SldprtImport, SldprtError> {
     let ts = c.transmits(limits)?;
     if ts.is_empty() {
+        // (an old save whose body stream does not decompress: that is the reason)
+        if let Some((name, e)) = c.body_stream_errors(limits).into_iter().next() {
+            return Err(SldprtError::new("container.corrupt", format!("the body stream `{name}` of this old save cannot be read: {e}")));
+        }
         return Err(SldprtError::new("container.no_parasolid", "no Parasolid transmit found in the file"));
     }
     // (the deltas are not bodies; they are kept with the import for the feature states, see `states`)

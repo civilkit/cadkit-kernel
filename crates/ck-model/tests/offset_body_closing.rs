@@ -234,3 +234,13 @@ fn ellipsoid_offset_is_refused_with_the_reason() {
         refused(&format!("ellipsoid {corners}"), &r, "moveFaceUnsupported", "closes to a point", v0);
     }
 }
+
+#[test]
+fn rounded_hemisphere_shrunk_past_its_round() {
+    let base = r#"{"type":"plane","id":"F1","mode":"frame","origin":[0,0,0],"xDir":[1,0,0],"yDir":[0,0,1]},{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"p0","x":0,"y":0},{"id":"p1","x":5,"y":0},{"id":"p2","x":0,"y":5},{"id":"c1","x":0,"y":0},{"id":"a0","x":0,"y":-1},{"id":"a1","x":0,"y":1}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"arc","id":"e2","c":"c1","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p0"},{"type":"line","id":"ax","p1":"a0","p2":"a1","construction":true}],"constraints":[]},{"type":"revolve","id":"F3","op":"add","sketch":"F2","axis":"ax","angle":360},{"type":"fillet","id":"F4","radius":1,"edges":[{"faces":["F3.S.e1","F3.S.e2"],"at":[5,0,0]}]}"#;
+    let r = offset(base, -1.5, "round");
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    assert!(r.valid() && r.closed_mesh());
+    let want = 35.60471674068432;
+    assert!((r.volume() - want).abs() < 1e-6 * want, "vol {} vs {want}", r.volume());
+}

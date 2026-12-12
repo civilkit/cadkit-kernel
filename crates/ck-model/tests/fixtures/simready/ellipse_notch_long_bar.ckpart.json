@@ -1,0 +1,270 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "name": "elliptic notch along a long bar",
+ "upAxis": "z",
+ "material": "steel",
+ "rollback": null,
+ "counters": {},
+ "variables": [],
+ "features": [
+  {
+   "type": "plane",
+   "id": "F1003",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "front"
+   },
+   "offset": "=192",
+   "visible": false
+  },
+  {
+   "type": "sketch",
+   "id": "F1004",
+   "plane": {
+    "kind": "feature",
+    "id": "F1003"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": -300,
+     "y": -3377
+    },
+    {
+     "id": "p2",
+     "x": 300,
+     "y": -3377
+    },
+    {
+     "id": "p3",
+     "x": 300,
+     "y": 3377
+    },
+    {
+     "id": "p4",
+     "x": -300,
+     "y": 3377
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p3",
+     "p2": "p4"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "p4",
+     "p2": "p1"
+    }
+   ],
+   "constraints": [
+    {
+     "id": "k1",
+     "type": "horizontal",
+     "refs": [
+      "e1"
+     ]
+    },
+    {
+     "id": "k2",
+     "type": "vertical",
+     "refs": [
+      "e2"
+     ]
+    },
+    {
+     "id": "k3",
+     "type": "horizontal",
+     "refs": [
+      "e3"
+     ]
+    },
+    {
+     "id": "k4",
+     "type": "vertical",
+     "refs": [
+      "e4"
+     ]
+    },
+    {
+     "id": "k5",
+     "type": "hdist",
+     "refs": [
+      "O",
+      "p1"
+     ],
+     "value": 300,
+     "expr": "=abs(-300)"
+    },
+    {
+     "id": "k6",
+     "type": "vdist",
+     "refs": [
+      "O",
+      "p1"
+     ],
+     "value": 3377,
+     "expr": "=abs(-3377)"
+    },
+    {
+     "id": "k7",
+     "type": "hdist",
+     "refs": [
+      "O",
+      "p3"
+     ],
+     "value": 300,
+     "expr": "=abs(300)"
+    },
+    {
+     "id": "k8",
+     "type": "vdist",
+     "refs": [
+      "O",
+      "p3"
+     ],
+     "value": 3377,
+     "expr": "=abs(3377)"
+    }
+   ]
+  },
+  {
+   "type": "extrude",
+   "id": "F1005",
+   "name": "upper_profile",
+   "op": "add",
+   "sketch": "F1004",
+   "end": "blind",
+   "depth": "=161"
+  },
+  {
+   "type": "plane",
+   "id": "F1006",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "top"
+   },
+   "offset": "=0",
+   "visible": false,
+   "flip": true
+  },
+  {
+   "type": "sketch",
+   "id": "F1017",
+   "plane": {
+    "kind": "feature",
+    "id": "F1006"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 298.5,
+     "y": -172
+    },
+    {
+     "id": "p2",
+     "x": 326,
+     "y": -172
+    }
+   ],
+   "entities": [
+    {
+     "type": "ellipse",
+     "id": "e1",
+     "c": "p1",
+     "p": "p2",
+     "r": 32.5
+    }
+   ],
+   "constraints": [
+    {
+     "id": "k1",
+     "type": "horizontal",
+     "refs": [
+      "p1",
+      "p2"
+     ]
+    },
+    {
+     "id": "k2",
+     "type": "distance",
+     "refs": [
+      "p1",
+      "p2"
+     ],
+     "value": 27.5,
+     "expr": "=27.5"
+    },
+    {
+     "id": "k3",
+     "type": "radius",
+     "refs": [
+      "e1"
+     ],
+     "value": 32.5,
+     "expr": "=32.5"
+    },
+    {
+     "id": "k4",
+     "type": "hdist",
+     "refs": [
+      "O",
+      "p1"
+     ],
+     "value": 298.5,
+     "expr": "=abs(298.5)"
+    },
+    {
+     "id": "k5",
+     "type": "vdist",
+     "refs": [
+      "O",
+      "p1"
+     ],
+     "value": 172,
+     "expr": "=abs(-172)"
+    }
+   ]
+  },
+  {
+   "type": "extrude",
+   "id": "F1018",
+   "name": "web_cell",
+   "op": "cut",
+   "sketch": "F1017",
+   "end": "mid",
+   "depth": "=6764",
+   "flip": true
+  }
+ ]
+}

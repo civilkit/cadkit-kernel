@@ -134,6 +134,7 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     // from the half-section (offsetBody's turned path) and cut from the body
     let shelled = match shelled {
         Err(e) if !*outward && open.is_empty() && over.is_empty() => turned_closed_shell(target, t).map_or(Err(e), Ok),
+        Err(e) if !*outward && !open.is_empty() && over.is_empty() => turned_open_shell_fallback(target, &open, t).map_or(Err(e), Ok),
         r => r,
     };
     let out = shelled.map_err(|e| {
@@ -237,28 +238,55 @@ fn vanishing_ring_rounds(src: &Body, wall: &dyn Fn(ck_topo::body::FaceId) -> f64
     src.face_ids()
         .filter(|&f| {
             let face = src.face(f);
-            let Surface::Torus { frame, minor, major } = &face.surface else { return false };
             let w = wall(f);
-            if !face.sense || !(w > 0.0) || w + 1e-9 < *minor || *major <= *minor {
+            if !(w > 0.0) {
                 return false;
             }
-            let (o, z) = (frame.o, frame.z);
-            let mut n = 0;
-            for e in src.face_edges(f) {
-                let fs = src.edge_faces(e);
-                // (the round's own seam)
-                let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
-                let ok = match &src.face(g).surface {
-                    Surface::Plane { frame: pf } => pf.z.cross(z).len() < 1e-9,
-                    Surface::Cylinder { frame: cf, .. } | Surface::Cone { frame: cf, .. } => cf.z.cross(z).len() < 1e-9 && (cf.o - o).cross(z).len() < 1e-9 * (1.0 + major),
-                    _ => false,
-                };
-                if !ok {
+            if let Surface::Torus { frame, minor, major } = &face.surface {
+                if !face.sense || w + 1e-9 < *minor || *major <= *minor {
                     return false;
                 }
-                n += 1;
+                let (o, z) = (frame.o, frame.z);
+                let mut n = 0;
+                for e in src.face_edges(f) {
+                    let fs = src.edge_faces(e);
+                    // (the round's own seam)
+                    let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+                    let ok = match &src.face(g).surface {
+                        Surface::Plane { frame: pf } => pf.z.cross(z).len() < 1e-9,
+                        Surface::Cylinder { frame: cf, .. } | Surface::Cone { frame: cf, .. } => cf.z.cross(z).len() < 1e-9 && (cf.o - o).cross(z).len() < 1e-9 * (1.0 + major),
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    n += 1;
+                }
+                return n >= 2;
             }
-            n >= 2
+            if matches!(face.surface, Surface::BSpline(_)) && matches!(face.name.role, ck_topo::body::Role::Blend(_)) {
+                let Some(r) = ck_ops::offset::face_min_radius(src, f, -w) else { return false };
+                if r > w + 1e-6 * (1.0 + r) {
+                    return false;
+                }
+                let mut sides: Vec<ck_topo::body::FaceId> = vec![];
+                for e in src.face_edges(f) {
+                    let fs = src.edge_faces(e);
+                    let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+                    if src.face(g).name == face.name {
+                        continue;
+                    }
+                    let m = src.edge_mid(e);
+                    if super::offset_body::normal_at(src, f, m).dot(super::offset_body::normal_at(src, g, m)) <= 1.0 - 1e-5 {
+                        return false;
+                    }
+                    if !sides.contains(&g) {
+                        sides.push(g);
+                    }
+                }
+                return sides.len() == 2;
+            }
+            false
         })
         .collect()
 }
@@ -309,6 +337,108 @@ fn turned_closed_shell(target: &Body, t: f64) -> Option<Body> {
     Some(out.body)
 }
 
+/// The open inward shell of a turned body none of whose edges is concave, built from the half-section and independently checked.
+fn turned_open_shell_fallback(target: &Body, open: &[ck_topo::body::FaceId], t: f64) -> Option<Body> {
+    if !open.iter().all(|&f| matches!(target.face(f).surface, ck_geom::surface::Surface::Plane { .. })) || !ck_ops::offset_turned::is_turned(target) {
+        return None;
+    }
+    for e in target.edge_ids() {
+        if super::offset_body::edge_convex(target, e) == Some(false) {
+            let fs = target.edge_faces(e);
+            let m = target.edge_mid(e);
+            if fs.len() == 2 && super::offset_body::normal_at(target, fs[0], m).dot(super::offset_body::normal_at(target, fs[1], m)) < 1.0 - 1e-6 {
+                return None;
+            }
+        }
+    }
+    let closed_faces: Vec<ck_topo::body::FaceId> = target.face_ids().filter(|f| !open.contains(f)).collect();
+    let cs = ck_ops::contain::Containment::new(target, super::TOL);
+    // An interior wall point must be at least `t` from every trimmed closed face (no wall thinner than `t`)
+    // and lie on the exact `-t` offset surface of at least one closed face (its carrier distance equals `t`).
+    let wall_ok = |p: ck_geom::Vec3| -> bool {
+        let tol_w = 2e-3 * t + 1e-6;
+        let trimmed = match cs.nearest(p) {
+            Some((d, f, _)) if !open.contains(&f) => d,
+            _ => closed_faces
+                .iter()
+                .map(|&f| {
+                    let s = &target.face(f).surface;
+                    let (u, v) = s.closest_param(p);
+                    let foot = s.eval(u, v);
+                    if ck_ops::boolean::classify::point_in_face(target, f, foot, super::TOL) != ck_ops::boolean::classify::Where::Out {
+                        return foot.dist(p);
+                    }
+                    target
+                        .face_edges(f)
+                        .into_iter()
+                        .map(|e| {
+                            let ed = target.edge(e);
+                            ck_ops::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p).1
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .fold(f64::INFINITY, f64::min),
+        };
+        if trimmed < t - tol_w {
+            return false;
+        }
+        closed_faces.iter().any(|&f| {
+            let s = &target.face(f).surface;
+            let (u, v) = s.closest_param(p);
+            (s.eval(u, v).dist(p) - t).abs() <= tol_w
+        })
+    };
+    let v_body = ck_topo::mass::mass_props(target).volume;
+    let built = ck_ops::offset_turned::turned_open_shell(target, open, t, "S").ok()?;
+    match built {
+        ck_ops::offset_turned::TurnedShell::Cavity(cavity) => {
+            let v_cav = ck_topo::mass::mass_props(&cavity).volume;
+            if !(v_cav > 0.0 && v_cav < v_body) {
+                return None;
+            }
+            let mesh = ck_tess::mesh::tessellate(&cavity).mesh;
+            let n = mesh.positions.len() / 3;
+            for i in (0..n).step_by((n / 500).max(1)) {
+                let p = ck_geom::Vec3::new(mesh.positions[3 * i] as f64, mesh.positions[3 * i + 1] as f64, mesh.positions[3 * i + 2] as f64);
+                if cs.classify_point(p, super::TOL) != ck_ops::contain::Loc::In || !wall_ok(p) {
+                    return None;
+                }
+            }
+            let out = ck_ops::boolean::boolean(target, &cavity, ck_ops::boolean::Op::Cut, super::TOL).ok()?;
+            let v_out = ck_topo::mass::mass_props(&out.body).volume;
+            if out.mismatch.is_some() || ((v_body - v_cav) - v_out).abs() > 1e-9 * v_body || !ck_check::validate(&out.body, super::TOL).is_empty() {
+                return None;
+            }
+            if super::move_face::mesh_open(&out.body) > super::move_face::mesh_open(target) {
+                return None;
+            }
+            Some(out.body)
+        }
+        ck_ops::offset_turned::TurnedShell::Direct(out) => {
+            let v_out = ck_topo::mass::mass_props(&out).volume;
+            if !(v_out > 0.0 && v_out < v_body) || !ck_check::validate(&out, super::TOL).is_empty() {
+                return None;
+            }
+            if super::move_face::mesh_open(&out) > super::move_face::mesh_open(target) {
+                return None;
+            }
+            let mesh = ck_tess::mesh::tessellate(&out).mesh;
+            let n = mesh.positions.len() / 3;
+            for i in (0..n).step_by((n / 500).max(1)) {
+                let p = ck_geom::Vec3::new(mesh.positions[3 * i] as f64, mesh.positions[3 * i + 1] as f64, mesh.positions[3 * i + 2] as f64);
+                let (dist_any, _, _) = cs.nearest(p)?;
+                if dist_any > 1e-3 * t + 1e-6 {
+                    // interior wall point: must lie inside target at distance t from its closed faces
+                    if cs.classify_point(p, super::TOL) != ck_ops::contain::Loc::In || !wall_ok(p) {
+                        return None;
+                    }
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
 fn consumed_failed(detail: String) -> ck_ops::shell::ShellError {
     ck_ops::shell::ShellError { code: "shellFailed".into(), detail: Some(detail), limit: None }
 }
@@ -331,12 +461,26 @@ fn consumed_rounds_shell(target: &Body, open: &[ck_topo::body::FaceId], t: f64, 
         return None;
     }
     let names = || rounds.iter().map(|&f| target.face_id_str(f)).collect::<Vec<_>>().join(", ");
+    // a consumed round that is a fitted free-form blend between two analytic faces (the rim of a ball on a plane, rounded by
+    // the free-form builder): its exact form is analytic (a torus about the axis) and the fitted one is about 1e-6 off it. The
+    // hollowed body keeps that round on its outside, and the check below only compares the cavity, so the result would carry
+    // an error no check here measures: refused with the reason
+    if let Some(f) = rounds.iter().copied().find(|&f| fitted_round_between_analytic_faces(target, f)) {
+        return Some(Err(consumed_failed(format!(
+            "the wall ({}) consumes the round {}, a fitted free-form surface between faces whose exact round is a torus: the hollowed body would keep that fitted round, which is not the exact round and cannot be checked against it here, so the result is not returned; hollow the body before rounding the rim",
+            wall(f),
+            target.face_id_str(f)
+        ))));
+    }
     // every edge of a round other than its two tangent sides is convex (it stays sharp when the faces move in), and no face
     // beside a round is opened
     for &f in &rounds {
         for e in target.face_edges(f) {
             let fs = target.edge_faces(e);
             let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+            if rounds.contains(&g) {
+                continue;
+            }
             let m = target.edge_mid(e);
             let tangent = super::offset_body::normal_at(target, f, m).dot(super::offset_body::normal_at(target, g, m)) > 1.0 - 1e-6;
             if tangent && open.contains(&g) {
@@ -419,6 +563,29 @@ fn consumed_rounds_shell(target: &Body, open: &[ck_topo::body::FaceId], t: f64, 
         ))));
     }
     Some(Ok(out))
+}
+
+/// `f` is a B-spline blend face of `b` (a fitted round) whose tangent neighbours other than its own patches are all analytic
+/// surfaces (plane, cylinder, cone, sphere, torus): a round whose exact form is analytic, stored fitted.
+fn fitted_round_between_analytic_faces(b: &Body, f: ck_topo::body::FaceId) -> bool {
+    use ck_geom::surface::Surface;
+    let face = b.face(f);
+    if !matches!(face.surface, Surface::BSpline(_)) || !matches!(face.name.role, ck_topo::body::Role::Blend(_)) {
+        return false;
+    }
+    let mut sides = 0;
+    for e in b.face_edges(f) {
+        let fs = b.edge_faces(e);
+        let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+        if b.face(g).name == face.name {
+            continue;
+        }
+        if !matches!(b.face(g).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) {
+            return false;
+        }
+        sides += 1;
+    }
+    sides >= 2
 }
 
 /// `detail` with the number after its last "use at most" replaced by `m` (a thickness that was built).

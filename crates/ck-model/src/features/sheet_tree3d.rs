@@ -8,7 +8,7 @@
 use super::sheet::{Rule, P};
 use super::sheet_features::{strip, unsupported, xform_role, Model, Sec, Step};
 use super::sheet_roles::{plane_role, RoleGeo};
-use super::sheet_tree::{Flat3, Poly, TBend, Tree};
+use super::sheet_tree::{Flat3, FlatArc, Poly, TBend, Tree};
 use crate::regen::FeatureError;
 use ck_core::linalg::{Frame, Mat3, Vec3};
 use ck_core::xform::Xform;
@@ -323,6 +323,106 @@ pub fn parts(m: &Model, tree: &Tree, roles: &mut Vec<RoleGeo>) -> Result<Vec<Bod
     Ok(out)
 }
 
+/// A closed loop of the flat pattern as profile segments: lines, except where consecutive points are consecutive samples of one
+/// of the tree's exact arcs (`Tree::arcs`). Such a run, joined with the runs next to it on the same circle, is one true arc; a
+/// loop that goes round one circle is a circle. Only the recorded samples of an edge that was a true circle count: a run of
+/// points that merely lies on a circle stays lines.
+pub fn exact_loop(l: &[P], arcs: &[FlatArc], tag: &str) -> ProfileLoop {
+    let n = l.len();
+    let lines = || ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("{tag}{i}"), v2(l[i]), v2(l[(i + 1) % n]))).collect());
+    if arcs.is_empty() || n < 2 {
+        return lines();
+    }
+    const T: f64 = 1e-7;
+    let key = |p: P| ((p[0] / T).round() as i64, (p[1] / T).round() as i64);
+    let mut at: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (a, arc) in arcs.iter().enumerate() {
+        for (k, p) in arc.pts.iter().enumerate() {
+            at.entry(key(*p)).or_default().push((a, k));
+        }
+    }
+    let hits = |p: P| -> Vec<(usize, usize)> {
+        let (kx, ky) = key(p);
+        let mut out = vec![];
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(v) = at.get(&(kx + dx, ky + dy)) {
+                    out.extend(v.iter().copied().filter(|(a, k)| {
+                        let q = arcs[*a].pts[*k];
+                        (q[0] - p[0]).hypot(q[1] - p[1]) <= T
+                    }));
+                }
+            }
+        }
+        out
+    };
+    let hp: Vec<Vec<(usize, usize)>> = l.iter().map(|p| hits(*p)).collect();
+    // edge i (l[i] to l[i+1]) lies on the arc whose samples it joins (adjacent sample indices, round the end of a closed one)
+    let on: Vec<Option<usize>> = (0..n)
+        .map(|i| {
+            hp[i].iter().find_map(|&(a, k)| {
+                let m = arcs[a].pts.len();
+                let wrap = arcs[a].closed && m > 2;
+                let next = |k2: usize| k2 + 1 == k || k + 1 == k2 || (wrap && ((k2 + 1) % m == k || (k + 1) % m == k2));
+                hp[(i + 1) % n].iter().any(|&(a2, k2)| a2 == a && k2 != k && next(k2)).then_some(a)
+            })
+        })
+        .collect();
+    if on.iter().all(|o| o.is_none()) {
+        return lines();
+    }
+    let c_of = |a: usize| (arcs[a].c, arcs[a].r);
+    let same = |a: usize, b: usize| {
+        let ((ca, ra), (cb, rb)) = (c_of(a), c_of(b));
+        (ca[0] - cb[0]).hypot(ca[1] - cb[1]) <= T && (ra - rb).abs() <= T
+    };
+    let step = |i: usize, c: P| {
+        let (p, q) = (l[i], l[(i + 1) % n]);
+        let (u, w) = ([p[0] - c[0], p[1] - c[1]], [q[0] - c[0], q[1] - c[1]]);
+        (u[0] * w[1] - u[1] * w[0]).atan2(u[0] * w[0] + u[1] * w[1])
+    };
+    // edges i and i + 1 continue one arc: both on the same circle, turning the same way about it
+    let joins = |i: usize| match (on[i], on[(i + 1) % n]) {
+        (Some(a), Some(b)) => same(a, b) && step(i, arcs[a].c).signum() == step((i + 1) % n, arcs[a].c).signum(),
+        _ => false,
+    };
+    // a loop that is one circle
+    if (0..n).all(joins) {
+        if let Some(a) = on[0] {
+            let sweep: f64 = (0..n).map(|i| step(i, arcs[a].c)).sum();
+            if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-6 {
+                return ProfileLoop::new(vec![ProfileSeg::circle(&format!("{tag}0"), v2(arcs[a].c), arcs[a].r)]);
+            }
+        }
+        return lines();
+    }
+    let start = (0..n).find(|&i| !joins((i + n - 1) % n)).unwrap_or(0);
+    let mut segs = vec![];
+    let mut k = 0;
+    while k < n {
+        let i = (start + k) % n;
+        match on[i] {
+            Some(a) => {
+                let mut m = 1;
+                while k + m < n && joins((i + m - 1) % n) {
+                    m += 1;
+                }
+                let c = arcs[a].c;
+                let sweep: f64 = (0..m).map(|q| step((i + q) % n, c)).sum();
+                let (pa, pb) = (l[i], l[(i + m) % n]);
+                let name = format!("{tag}{i}");
+                segs.push(if sweep > 0.0 { ProfileSeg::arc(&name, v2(c), v2(pa), v2(pb)) } else { ProfileSeg::arc(&name, v2(c), v2(pb), v2(pa)).reversed() });
+                k += m;
+            }
+            None => {
+                segs.push(ProfileSeg::line(&format!("{tag}{i}"), v2(l[i]), v2(l[(i + 1) % n])));
+                k += 1;
+            }
+        }
+    }
+    ProfileLoop::new(segs)
+}
+
 /// The flat sheet: the flat pattern extruded by the thickness.
 pub fn slab(m: &Model, tree: &Tree, rule: &Rule) -> Result<Body, FeatureError> {
     let fp = tree.flat_pattern(rule, true);
@@ -330,10 +430,7 @@ pub fn slab(m: &Model, tree: &Tree, rule: &Rule) -> Result<Body, FeatureError> {
         .outline
         .iter()
         .enumerate()
-        .map(|(k, l)| {
-            let n = l.len();
-            ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("u{k}_{i}"), v2(l[i]), v2(l[(i + 1) % n]))).collect())
-        })
+        .map(|(k, l)| exact_loop(l, &tree.arcs, &format!("u{k}_")))
         .collect();
     let mut it = loops.into_iter();
     let outer = it.next().ok_or_else(|| unsupported("empty flat pattern", "check the sheet"))?;

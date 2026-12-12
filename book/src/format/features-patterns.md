@@ -360,16 +360,31 @@ A boolean between whole bodies of one part. `bodyBoolean` is accepted as a secon
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `op` | string | required | `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`) or `split`. Anything else is `invalidValue`. |
+| `op` | string | required | `union` (`add`, `join`), `cut` (`subtract`), `intersect` (`common`), `split`, `exclude` (`xor`) or `divide` (`fragments`). Anything else is `invalidValue`. |
 | `target` | selector | required | Exactly one body (`a` is a synonym): `{"face": ..}`, `{"face": .., "at": [x, y, z]}`, `{"lump": n}` or `{"body": name}`. Several bodies with the name are `ambiguousBody`. A face name that a later feature cut in pieces (a face a `split` crossed) selects the bodies holding its pieces, or with `at` the body of the piece under the point; see [split](features-edits.md#split). |
 | `tools` | list of selectors | required | One or more bodies (`tool` or `b`). A tool may not be the target. |
-| `keepTools` | boolean | `false` | Keep the tool bodies; otherwise they are consumed. |
+| `keepTools` | boolean | `false` | Keep the tool bodies; otherwise they are consumed. Not accepted with `exclude` and `divide` (`invalidValue`): they always consume the tools. |
+| `pieces` | list of strings | all three | `divide` only: which cells to keep, any of `outside` (target cells in no tool), `inside` (target cells in a tool) and `tool` (tool cells outside the target). |
 | `body` | string | the target's name | Name of the result body. |
 | `tolerance`, `autoFuzzy` | | | See [features](features.md#fields-every-feature-reads). |
 
 `union` joins the target with each tool in turn, `cut` subtracts them, `intersect` keeps what lies inside all, `split` cuts the target into the part outside all tools and the part inside them (two bodies). Faces keep their names; a face divided by the operation gets `~k`. The bodies that take no part come first, then the result.
 
-Errors: `nothingToCut` (no body), `missingReference`, `ambiguousBody`, `invalidValue {detail}`, `bodyNameConflict`, `booleanFailed`, `booleanVolumeMismatch`, `cutNoEffect` (a cut or split changed nothing), `combineEmpty` (an intersect of bodies that do not overlap).
+`exclude` keeps what lies in the target or a tool but not in both: the symmetric difference, taken in the listed order, `((target xor tool1) xor tool2) ...`, which is every point inside an odd number of the bodies. The result is one body of several pieces, all with the result name; pieces are never fused, so two that touch on a face stay two. Two boxes overlapping in the middle give two pieces; a tool wholly inside the target gives the target with a sealed hollow; a tool that overlaps nothing is kept unchanged, with the warning `combineNoOverlap`; a tool equal to the target leaves nothing (`combineEmpty`).
+
+`divide` keeps every piece: each cell of the arrangement of the target and the tools becomes a body of its own. It works tool by tool in the listed order: every cell so far is split into its part outside the tool and its part inside, and the part of the tool outside every cell becomes a new cell, so the cells are the regions of the Venn diagram of all the bodies. With one tool that is the target outside the tool, the target inside it, and the tool outside the target. Neighbouring pieces share their walls exactly. The pieces come in the order outside, inside, tool; the first takes the result name and the k-th `<name>.<k>` (`Part`, `Part.2`, `Part.3`). A target that overlaps no tool is `cutNoEffect`.
+
+```json
+{"type": "combine", "id": "F5", "op": "exclude", "target": {"face": "F2.C1"}, "tools": [{"body": "Tool"}]}
+```
+
+```json
+{"type": "combine", "id": "F5", "op": "divide", "target": {"face": "F2.C1"}, "tools": [{"body": "Tool"}], "body": "Part", "pieces": ["outside", "inside", "tool"]}
+```
+
+Both check every step against volumes measured apart from the booleans (a cell is its part outside the tool plus its part inside; a tool is its parts inside the cells plus the rest) and every piece must be a closed solid; otherwise the feature is refused with `combineCheckFailed` and the body is left as it was. Neither moves a tool by a hair to rescue a boolean, as the other ops may, because the pieces of the separate booleans must fit each other.
+
+Errors: `nothingToCut` (no body), `missingReference`, `ambiguousBody`, `invalidValue {detail}`, `bodyNameConflict`, `booleanFailed`, `booleanVolumeMismatch`, `cutNoEffect` (a split or divide changed nothing), `combineEmpty` (an intersect of bodies that do not overlap, an exclude of equal bodies, a divide with no piece of the kinds asked for), `combineCheckFailed` (exclude or divide pieces failed the volume check).
 
 A disc and a second body `Tool` made with `newBody`, overlapping it:
 

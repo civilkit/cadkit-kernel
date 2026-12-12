@@ -32,7 +32,15 @@
 //!
 //! `centreLine {sketch}`: the loft follows a planar open chain (hulls, bottles, ducts, handles); see
 //! [`check_centre_line`] and ck-ops `loft::centre` (a moving frame carries the sections; a straight chain is a
-//! no-op). Refusals: `loftCentreLineInvalid`, `Kink`, `Reach`, `Tight`, `Apex`, `Guides`, each with `detail` + `hint`.
+//! no-op; the frame turns at each profile so the matched sections line up). Refusals: `loftCentreLineInvalid`, `Kink`, `Reach`, `Tight`, `Apex`, `Guides`, each with `detail` + `hint`.
+//! `centreLine {curve}` (or `{kind:"curve", id}`): a curve feature as the spine (compositeCurve joining curves of
+//! several sketches, sketch3d, helix, editCurve, projectCurve, offsetCurve), also non-planar: a planar one uses the
+//! planar frame of a sketch chain, a space curve carries the sections on a rotation-minimising frame
+//! ([`curve_centre_line`]); both turn the frame at each profile so the matched sections line up. An id that is no curve feature is `missingReference {field, name, detail, hint}`; a closed
+//! curve `loftCentreLineInvalid`; a corner between its pieces `loftCentreLineKink`.
+//!
+//! `guides[]`: items `{sketch}` (an open chain of one sketch) or `{curve}` / `{kind:"curve", id}` (a curve feature,
+//! [`curve_guide`]); `edges` guides stay `loftGuideInvalid`.
 //!
 //! A `sketches` entry may also be a flat body face, `{"kind":"face","id":"F2.C1"}`: its outline is the section (see
 //! [`face_section`], [`check_face_pair`]). `twist` (degrees or `"auto"`, see [`twist_of`]) builds the spiral loft of ck-ops
@@ -285,12 +293,61 @@ fn loop_samples(p: &ProfileIn) -> Json {
     )
 }
 
+/// The id of a curve-feature reference: `{curve: id}` or `{kind: "curve", id}` (`None`: another kind of reference).
+fn curve_ref_id(j: &Json) -> Option<&str> {
+    j.get_str("curve").or_else(|| if j.get_str("kind") == Some("curve") { j.get_str("id") } else { None })
+}
+
+/// One piece of a curve feature: a point at every fraction `u` in `[0, 1]`, and its length when known.
+type CurvePiece<'a> = Box<dyn Fn(f64) -> Vec3 + 'a>;
+
+/// A curve feature (`compositeCurve`, `offsetCurve`, `projectCurve`, `editCurve`, `helix`, a `sketch3d` chain) as its
+/// pieces in order, each a parametric point function over `[0, 1]`: a procedural curve by the pieces of its exact
+/// definition, a helix exactly, a `sketch3d` by its path pieces (lines, arcs, splines), any other curve feature as the
+/// natural cubic spline through its points (like a sweep path). `None`: no curve feature of that id.
+fn curve_feature_pieces<'a>(br: &'a Brep, state: &'a RegenState, id: &str) -> Result<Option<Vec<CurvePiece<'a>>>, FeatureError> {
+    if let Some((_, pc)) = br.proc_curves.iter().rev().find(|(i, _)| i == id) {
+        let parts: Vec<(ck_geom::curve::Curve, f64, f64)> = match &pc.curve {
+            ck_geom::curve::Curve::Composite(cc) => cc.segs.iter().map(|g| (g.curve.clone(), g.t0, g.t1)).collect(),
+            c => vec![(c.clone(), pc.t0, pc.t1)],
+        };
+        return Ok(Some(parts.into_iter().map(|(c, a, b)| Box::new(move |u: f64| c.eval(a + (b - a) * u)) as CurvePiece<'a>).collect()));
+    }
+    if let Some(h) = br.helices.iter().rev().find(|(i, _)| i == id).map(|(_, h)| *h) {
+        return Ok(Some(vec![Box::new(move |u: f64| h.eval(h.angle * u))]));
+    }
+    let segs = if let Some(j) = state.result.sketches3.iter().find(|s| s.0 == id).map(|s| &s.1) {
+        super::sweep::sketch3_path(j)?
+    } else {
+        match super::curve_ref::curve_path(state, id) {
+            Some(p) => vec![p],
+            None => return Ok(None),
+        }
+    };
+    Ok(Some(segs.into_iter().map(|g| Box::new(move |u: f64| super::sweep::path_point(&g, u)) as CurvePiece<'a>).collect()))
+}
+
+/// Approximate length of a piece (64 chords).
+fn piece_length(p: &CurvePiece) -> f64 {
+    (0..64).map(|k| p(k as f64 / 64.0).dist(p((k + 1) as f64 / 64.0))).sum()
+}
+
+/// A curve-feature reference that does not name a curve feature.
+fn missing_curve(field: &str, id: &str) -> FeatureError {
+    FeatureError::new(codes::MISSING_REFERENCE)
+        .with("field", Json::Str(field.into()))
+        .with("name", Json::Str(id.into()))
+        .with("detail", Json::Str(format!("{id} is not a curve feature (compositeCurve, helix, editCurve, projectCurve, offsetCurve or sketch3d) before this loft")))
+        .with("hint", Json::Str("pick a curve feature that comes before the loft in the history".into()))
+}
+
 /// The guide curves of `guides[]` as polylines. Items: `{sketch}` (an open
-/// chain of sketch curves; a bare id string is the same), with `influence`
+/// chain of sketch curves; a bare id string is the same) or `{curve}` / `{kind:"curve", id}`
+/// (a curve feature, see [`curve_guide`]), with `influence`
 /// (`next` default; `sharp` / `global` are refused: `loftFailed`) and
-/// `tangency` (edge guides only). Edge and curve-feature guides are refused
+/// `tangency` (edge guides only). Edge guides are refused
 /// (`loftGuideInvalid`); an unusable sketch is `loftGuideInvalid`.
-fn guides_of(state: &RegenState, f: &Feature) -> Result<Vec<ck_ops::loft::guides::GuideIn>, FeatureError> {
+fn guides_of(br: &Brep, state: &RegenState, f: &Feature) -> Result<Vec<ck_ops::loft::guides::GuideIn>, FeatureError> {
     let Some(arr) = f.raw.get("guides").and_then(|g| g.as_arr()) else { return Ok(vec![]) };
     let bad = |detail: &str| FeatureError::new("loftGuideInvalid").with("detail", Json::Str(detail.into()));
     let mut out = vec![];
@@ -303,6 +360,10 @@ fn guides_of(state: &RegenState, f: &Feature) -> Result<Vec<ck_ops::loft::guides
             if inf != "next" {
                 return Err(FeatureError::new(ck_ops::loft::FAILED).with("detail", Json::Str(format!("guide influence '{inf}' is not supported"))).with("hint", Json::Str("use influence 'next' (the default)".into())));
             }
+        }
+        if let (None, Some(cid)) = (id, curve_ref_id(g)) {
+            out.push(curve_guide(br, state, cid)?);
+            continue;
         }
         let Some(id) = id else { return Err(bad("only sketch guides are supported")) };
         let sk = state.sketch(id).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
@@ -332,6 +393,43 @@ fn guides_of(state: &RegenState, f: &Feature) -> Result<Vec<ck_ops::loft::guides
         out.push(ck_ops::loft::guides::GuideIn { pts, exact });
     }
     Ok(out)
+}
+
+/// A `{curve: id}` guide: the curve feature as a polyline (every 0.5 mm, 32..4096 points per piece, like a sketch
+/// guide), with its exact curve when it is one non-rational B-spline. A closed curve or one without length is
+/// `loftGuideInvalid {detail, hint}`.
+fn curve_guide(br: &Brep, state: &RegenState, id: &str) -> Result<ck_ops::loft::guides::GuideIn, FeatureError> {
+    let bad = |detail: String, hint: &str| FeatureError::new("loftGuideInvalid").with("detail", Json::Str(detail)).with("hint", Json::Str(hint.into()));
+    let pieces = curve_feature_pieces(br, state, id)?.ok_or_else(|| missing_curve("guides", id))?;
+    let mut pts: Vec<Vec3> = vec![];
+    for p in &pieces {
+        let n = ((piece_length(p) / 0.5).ceil() as usize).clamp(32, 4096);
+        for k in 0..=n {
+            if k == 0 && !pts.is_empty() {
+                continue;
+            }
+            pts.push(p(k as f64 / n as f64));
+        }
+    }
+    let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    if !(len > 1e-9) {
+        return Err(bad(format!("the guide curve {id} has no length"), "pick a curve feature with length"));
+    }
+    if pts[0].dist(pts[pts.len() - 1]) < 1e-9 * (1.0 + len) {
+        return Err(bad(format!("the guide curve {id} is closed; a guide runs from the first profile to the last"), "use an open curve that touches every profile"));
+    }
+    // one non-rational B-spline (alone, or the only piece of a composite): its exact curve goes along
+    let exact = br.proc_curves.iter().rev().find(|(i, _)| i == id).and_then(|(_, pc)| {
+        let (c, a, b) = match &pc.curve {
+            ck_geom::curve::Curve::Composite(cc) if cc.segs.len() == 1 => (&cc.segs[0].curve, cc.segs[0].t0, cc.segs[0].t1),
+            c => (c, pc.t0, pc.t1),
+        };
+        match c {
+            ck_geom::curve::Curve::BSpline(bs) if !bs.is_rational() => Some(bs.segment(a, b)),
+            _ => None,
+        }
+    });
+    Ok(ck_ops::loft::guides::GuideIn { pts, exact })
 }
 
 /// `startNormal` / `endNormal`: the tension (a number), `true` = 1.
@@ -414,9 +512,12 @@ fn conditions_of(f: &Feature, nprof: usize) -> Result<[Option<EndCond>; 2], Feat
 /// (`loftCentreLineKink`). ck-ops adds `loftCentreLineReach` (the chain does not reach a profile),
 /// `loftCentreLineTight {detail}` (bends tighter than the sections allow), `loftCentreLineApex` and
 /// `loftCentreLineGuides` (a curved centre line with a point end section / with guides).
-fn check_centre_line(state: &RegenState, f: &Feature) -> Result<Option<ck_ops::loft::centre::Spine>, FeatureError> {
+fn check_centre_line(br: &Brep, state: &RegenState, f: &Feature) -> Result<Option<ck_ops::loft::centre::Spine>, FeatureError> {
     let Some(c) = f.raw.get("centreLine").filter(|c| !matches!(c, Json::Null)) else { return Ok(None) };
     let bad = |code: &str, detail: &str, hint: &str| FeatureError::new(code).with("detail", Json::Str(detail.into())).with("hint", Json::Str(hint.into()));
+    if let (None, Some(cid)) = (c.get_str("sketch"), curve_ref_id(c)) {
+        return curve_centre_line(br, state, cid).map(Some);
+    }
     let Some(id) = c.get_str("sketch") else {
         return Err(bad("loftCentreLineInvalid", "only sketch centre lines are supported", "draw the centre line as an open chain in a sketch and select that sketch"));
     };
@@ -438,7 +539,7 @@ fn check_centre_line(state: &RegenState, f: &Feature) -> Result<Option<ck_ops::l
             pts.push(g.at(k as f64 / CENTRE_SAMPLES as f64));
         }
     }
-    let Some(sp) = ck_ops::loft::centre::Spine::new(&ck_ops::loft::centre::CentreIn { pts, joints, normal: sk.frame.z }) else {
+    let Some(sp) = ck_ops::loft::centre::Spine::new(&ck_ops::loft::centre::CentreIn { pts, joints, normal: sk.frame.z }).map(|sp| sp.aligned(true)) else {
         return Err(bad("loftCentreLineInvalid", "the centre line has no length", "draw a centre line with at least one curve of non-zero length"));
     };
     if !sp.kinks.is_empty() {
@@ -449,6 +550,40 @@ fn check_centre_line(state: &RegenState, f: &Feature) -> Result<Option<ck_ops::l
 
 /// Samples per sketch entity of the centre line.
 const CENTRE_SAMPLES: usize = 128;
+
+/// `centreLine: {curve: id}`: a curve feature (also non-planar) as the spine, sampled like a sketch chain (128 points
+/// per piece, joints between pieces for the kink test). A planar curve gives the planar spine of a sketch chain (the
+/// same loft as the chain in a sketch: both turn the sections to line them up); a space curve carries the sections on a rotation-minimising frame (ck-ops `loft::centre`). Refused: an id
+/// that is no curve feature (`missingReference`), a closed curve or one without length (`loftCentreLineInvalid`), a
+/// corner between its pieces (`loftCentreLineKink`), each with `detail` + `hint`.
+fn curve_centre_line(br: &Brep, state: &RegenState, id: &str) -> Result<ck_ops::loft::centre::Spine, FeatureError> {
+    let bad = |code: &str, detail: String, hint: &str| FeatureError::new(code).with("detail", Json::Str(detail)).with("hint", Json::Str(hint.into()));
+    let pieces = curve_feature_pieces(br, state, id)?.ok_or_else(|| missing_curve("centreLine", id))?;
+    let mut pts: Vec<Vec3> = vec![];
+    let mut joints: Vec<usize> = vec![];
+    for p in &pieces {
+        if !pts.is_empty() {
+            joints.push(pts.len().saturating_sub(1));
+        }
+        for k in 0..=CENTRE_SAMPLES {
+            if k == 0 && !pts.is_empty() {
+                continue;
+            }
+            pts.push(p(k as f64 / CENTRE_SAMPLES as f64));
+        }
+    }
+    let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    if pts.len() >= 2 && pts[0].dist(pts[pts.len() - 1]) < 1e-9 * (1.0 + len) {
+        return Err(bad("loftCentreLineInvalid", format!("the centre line {id} is a closed curve"), "use an open curve that runs from the first profile to the last"));
+    }
+    let Some(sp) = ck_ops::loft::centre::Spine::new_space(pts, joints) else {
+        return Err(bad("loftCentreLineInvalid", format!("the centre line {id} has no length"), "pick a curve feature with length"));
+    };
+    if !sp.kinks.is_empty() {
+        return Err(bad("loftCentreLineKink", format!("the centre line {id} has a corner where two of its pieces meet"), "join the pieces tangentially (a tangent arc or a blend between them) or split the loft at the corner"));
+    }
+    Ok(sp)
+}
 
 /// `tension[]` of the marker: one entry per end constraint (`p` the station centroid,
 /// `d` the unit direction into the loft, `reach` a quarter of the loft length: RECONSTRUCTED
@@ -572,9 +707,9 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     if !*surface && matches!(op, Op::Cut | Op::Intersect) && br.body.is_none() {
         return Err(crate::messages::no_body());
     }
-    let guides = guides_of(state, f)?;
+    let guides = guides_of(br, state, f)?;
     let guided = !guides.is_empty();
-    let centre = check_centre_line(state, f)?;
+    let centre = check_centre_line(br, state, f)?;
     // tangency to the adjacent faces needs profiles made of body edges
     for k in ["startTangent", "endTangent", "startContinuity", "endContinuity"] {
         if f.raw.get(k).map_or(false, |v| !matches!(v, Json::Null | Json::Bool(false))) {

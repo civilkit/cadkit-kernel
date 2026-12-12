@@ -40,7 +40,9 @@
 //! * a turned body (every face a plane square to one axis, or a cylinder, cone, sphere or torus about it) whose regular build
 //!   fails or fails its checks (a ball tip shrunk past its radius, a torus grown past its hole, a cone apex grown into a
 //!   spherical cap, a groove that closes): built from its half-section, offset in the plane and turned (see
-//!   `ck_ops::offset_turned`), held to the same checks.
+//!   `ck_ops::offset_turned`), held to the same checks. The turned build is tried first; when it fails and the regular build
+//!   rounds a rim with a fitted free-form surface (the exact round is a torus), that result cannot be checked against the
+//!   exact offset and is refused (`offsetBodyInexact`).
 //!
 //! Refused (the model is unchanged on any): `nothingToCut` (no solid), `invalidValue` with `field` (`distance` missing, not
 //! finite or zero; `corners` not `round` / `sharp`), `moveFaceUnsupported` / `moveFaceFailed` (the sharp offset cannot be made:
@@ -97,6 +99,24 @@ fn corner_picks(b: &Body, convex: bool) -> Vec<(String, String, Vec3)> {
 
 /// The offset of `body` by `d` (sharp or rounded corners), verified. The pure geometric core, also used by the tests.
 pub fn offset_body(body: &Body, d: f64, round: bool, id: &str) -> Result<Body, FeatureError> {
+    // Exact analytic Minkowski sum `K + Ball(d)` for any convex polyhedron (checked against Steiner volume & area to 1e-6).
+    if round && d > 0.0 {
+        if let Some(Ok(out)) = ck_ops::blend::polytope::grow_polytope(body, d, id, super::TOL) {
+            return Ok(out);
+        }
+    }
+    // Exact analytic half-section offset for turned (axisymmetric) bodies: avoids running
+    // the general 3D move-face + fillet + 3D Steiner build (which either fails or produces
+    // fitted B-spline rounds). Held to the exact same `verify_with` checks; falls back to the
+    // general 3D path on any error.
+    let is_turned = round && ck_ops::offset_turned::is_turned(body);
+    let mut turned_err = None;
+    if is_turned {
+        match build(body, d, round, id, true).and_then(|out| verify_with(body, &out, d, id, true).map(|_| out)) {
+            Ok(out) => return Ok(out),
+            Err(e) => turned_err = Some(e),
+        }
+    }
     let first: Result<Body, FeatureError> = (|| {
         let out = build(body, d, round, id, false)?;
         if round {
@@ -107,18 +127,53 @@ pub fn offset_body(body: &Body, d: f64, round: bool, id: &str) -> Result<Body, F
         }
         Ok(out)
     })();
-    match first {
-        // a turned body whose faces the offset closes, crosses or runs past the axis: its offset from the half-section
-        // (ck_ops::offset_turned), held to the same checks
-        Err(e) if round && ck_ops::offset_turned::is_turned(body) => {
-            let turned = build(body, d, round, id, true).and_then(|out| verify_with(body, &out, d, id, true).map(|_| out));
-            if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
-                eprintln!("offsetBody: turned fallback after {}: {:?}", e.describe(), turned.as_ref().err().map(|e| e.describe()));
-            }
-            turned.map_err(|_| e)
-        }
-        r => r,
+    match (first, turned_err) {
+        // a turned body whose exact build failed and whose general build rounds an edge with a fitted free-form surface: the
+        // exact round is a torus (or sphere) about the axis, the fitted one is within about 1e-6 of it, which the checks above
+        // cannot tell apart, and there is no exact offset to check it against, so it is refused rather than returned
+        (Ok(out), Some(te)) if has_fitted_face(&out) => Err(FeatureError::new("offsetBodyInexact").with(
+            "detail",
+            Json::Str(format!(
+                "the rounds of this turned body's offset were built as fitted free-form surfaces ({}) where the exact rounds are tori about its axis, and the exact build from its half-section failed ({}), so the fitted result cannot be checked against the exact offset and is not returned",
+                fitted_faces(&out).join(", "),
+                te.describe()
+            )),
+        )),
+        (r, _) => r,
     }
+}
+
+/// The faces of `b` on a surface that is not a plane, cylinder, cone, sphere or torus (fitted rounds).
+fn fitted_faces(b: &Body) -> Vec<String> {
+    use ck_geom::surface::Surface;
+    b.face_ids()
+        .filter(|&f| !matches!(b.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }))
+        .map(|f| b.face_id_str(f))
+        .collect()
+}
+
+fn has_fitted_face(b: &Body) -> bool {
+    !fitted_faces(b).is_empty()
+}
+
+thread_local! {
+    /// Set by [`with_turned_build_refused`] on this thread.
+    static TURNED_REFUSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Test seam: run `f` with the exact build of a turned body's offset from its half-section refused on this thread (as when
+/// the half-section offset cannot be made), so the path taken after it fails can be tested on a body where it builds.
+#[doc(hidden)]
+pub fn with_turned_build_refused<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TURNED_REFUSED.with(|n| n.set(n.get() - 1));
+        }
+    }
+    TURNED_REFUSED.with(|n| n.set(n.get() + 1));
+    let _g = Guard;
+    f()
 }
 
 /// The name of a cone face of `b` whose apex is a vertex of the body (the offset there is a spherical cap about the apex, which the
@@ -203,6 +258,11 @@ fn closing_faces(b: &Body, d: f64, round: bool) -> Vec<(FaceId, Result<Closing, 
             Surface::Cylinder { r, .. } => (r + nat <= 1e-9 * (1.0 + r)).then_some((*r, "cylinder")),
             Surface::Torus { minor, .. } => (minor + nat <= 1e-9 * (1.0 + minor)).then_some((*minor, "torus")),
             Surface::Sphere { r, .. } => (r + nat <= 1e-9 * (1.0 + r)).then_some((*r, "sphere")),
+            Surface::BSpline(_) if matches!(face.name.role, ck_topo::body::Role::Blend(_)) => {
+                ck_ops::offset::face_min_radius(b, f, d)
+                    .filter(|&r| r <= d.abs() + 1e-6 * (1.0 + r))
+                    .map(|r| (r, "blend"))
+            }
             _ => None,
         }
     };
@@ -218,6 +278,9 @@ fn closing_faces(b: &Body, d: f64, round: bool) -> Vec<(FaceId, Result<Closing, 
         for e in b.face_edges(f) {
             let fs = b.edge_faces(e);
             let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+            if kind == "blend" && b.face(g).name == face.name {
+                continue;
+            }
             let m = b.edge_mid(e);
             if normal_at(b, f, m).dot(normal_at(b, g, m)) > TANGENT_DOT {
                 if !sides.contains(&g) {
@@ -361,6 +424,9 @@ fn without_closing(body: &Body, d: f64, round: bool) -> Result<Option<Body>, Fea
 
 fn build(body: &Body, d: f64, round: bool, id: &str, turned: bool) -> Result<Body, FeatureError> {
     if turned {
+        if TURNED_REFUSED.with(|n| n.get() > 0) {
+            return Err(round_failed("the offset of the turned body from its half-section: refused by the test seam"));
+        }
         return ck_ops::offset_turned::turned_offset(body, d, id).map_err(|m| round_failed(format!("the offset of the turned body from its half-section: {m}")));
     }
     let healed = without_closing(body, d, round)?;

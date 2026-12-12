@@ -367,3 +367,19 @@ fn cone_grown_rounds_its_apex_and_shrunk_is_exact() {
     assert!(r.valid());
     assert!(near(r.volume(), 32.0 * PI / 9.0), "{} vs {}", r.volume(), 32.0 * PI / 9.0);
 }
+
+#[test]
+fn elliptic_cylinder_shrunk_and_grown_match_closed_form() {
+    let cyl = r#"{"type":"sketch","id":"S1","plane":{"kind":"std","id":"front"},"points":[{"id":"c","x":0,"y":0},{"id":"p","x":5,"y":0}],"entities":[{"type":"ellipse","id":"e1","c":"c","p":"p","r":3}],"constraints":[]},{"type":"extrude","id":"F2","op":"add","sketch":"S1","end":"blind","depth":10}"#;
+    let r = offset(cyl, -1.0, "round");
+    assert!(r.errors().is_empty(), "shrunk: {:?}", r.errors());
+    assert!(r.valid());
+    assert!(near(r.volume(), 197.90786870615475), "shrunk vol {}", r.volume());
+    assert!(near(r.area(), 203.42747564551596), "shrunk area {}", r.area());
+
+    let r = offset(cyl, 1.0, "round");
+    assert!(r.errors().is_empty(), "grown: {:?}", r.errors());
+    assert!(r.valid());
+    assert!(near(r.volume(), 896.4590990713672), "grown vol {}", r.volume());
+    assert!(near(r.area(), 505.1114240147949), "grown area {}", r.area());
+}

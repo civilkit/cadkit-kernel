@@ -235,6 +235,9 @@ export class NativeKernel {
       if (epoch !== this.epoch) return { ok: false, error: 'cancelled' };
       return e instanceof SessionError ? this.fail(e.kind, e.message) : this.fail('unreachable', 'no answer from the service');
     }
+    // A cancel() while the session was opening found nothing in flight to abort (this request is not in `inflight` yet): it must not go
+    // out now. From here to the fetch there is no await, so a later cancel() always finds the token below.
+    if (epoch !== this.epoch) return { ok: false, error: 'cancelled' };
     const tok = { ac: new AbortController(), why: null as 'cancel' | 'timeout' | null };
     this.inflight.add(tok);
     const timer = this.timeoutMs > 0 ? setTimeout(() => { tok.why = 'timeout'; tok.ac.abort(); }, this.timeoutMs) : null;
@@ -252,6 +255,7 @@ export class NativeKernel {
         // A connection the service closed while it sat idle fails on first use, before the service saw the request. If we were idle for a
         // while and the service still answers, send the request once more; a service that is really gone fails the check and is reported.
         if (tok.why !== null || idleFor < 1000 || !(await this.alive())) throw e;
+        if (tok.why !== null) throw e;   // cancelled or timed out during the check: do not send again
         res = await post();
       }
       if (res.status === 401 || res.status === 403) return this.fail('unauthorized', 'the service refused the token');

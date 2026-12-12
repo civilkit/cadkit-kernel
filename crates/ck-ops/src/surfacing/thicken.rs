@@ -524,8 +524,76 @@ fn planes_facing_out(sheet: &Body, faces: &[FaceId], tol: f64) -> Option<(Body, 
     Some((out, all_turned))
 }
 
-/// Thicken an open sheet into a solid.
+/// Thicken an open sheet into a solid. A sheet of planes, cylinders and cones thickened by layers (not the free-form,
+/// revolved or turned builds) is checked against the sheet by [`side_check`], independently of how it was built.
 pub fn thicken(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64) -> Result<Body, ThickenError> {
+    thicken_built(sheet, feature, thickness, side, tol)
+}
+
+/// The check every thickened body passes, from the sheet and the result alone: the material lies on one side of the
+/// sheet. For each face of the sheet a point inside it, moved half the thickness along the face's oriented normal and
+/// against it, is classified against the result: with `front` or `back` exactly one of the two is inside, and it is the
+/// same side (along the oriented normal, or against it) for every face; with `both` the points a quarter of the
+/// thickness each way are both inside. A body whose faces were moved to different sides (a bend moved to the inside of
+/// a sheet whose flats moved to the outside) is refused. Faces where a probe is on the result's boundary, or where both
+/// or neither probe is inside (a wall that runs into another part of the sheet), tell nothing and are skipped.
+fn side_check(sheet: &Body, out: &Body, thickness: f64, side: Side, tol: f64) -> Result<(), ThickenError> {
+    use crate::contain::{Containment, Loc};
+    let ptol = tol.max(1e-9 * (1.0 + thickness));
+    let cont = Containment::new(out, ptol);
+    let depth = match side {
+        Side::Both => 0.25 * thickness,
+        _ => 0.5 * thickness,
+    };
+    // (face, which side the material is on: +1 along the oriented normal, -1 against it)
+    let mut seen: Vec<(FaceId, i8)> = vec![];
+    for f in sheet.face_ids() {
+        let Some((p, n)) = crate::draft::interior_point(sheet, f, ptol) else { continue };
+        let Some(n) = n.try_normalize() else { continue };
+        let (plus, minus) = (cont.classify_point(p + n.scale(depth), ptol), cont.classify_point(p - n.scale(depth), ptol));
+        if plus == Loc::On || minus == Loc::On {
+            continue;
+        }
+        let name = sheet.face_id_str(f);
+        match side {
+            Side::Both => {
+                if plus != Loc::In || minus != Loc::In {
+                    return Err(ThickenError::detail(
+                        "thickenFailed",
+                        format!("the thickened body does not hold the sheet's face {name} on both sides (the points {depth:.6} off it either way must be inside); it is not built"),
+                    ));
+                }
+            }
+            _ => match (plus, minus) {
+                (Loc::In, Loc::Out) => seen.push((f, 1)),
+                (Loc::Out, Loc::In) => seen.push((f, -1)),
+                (Loc::Out, Loc::Out) => {
+                    return Err(ThickenError::detail(
+                        "thickenFailed",
+                        format!("the thickened body does not lie against the sheet's face {name} (no point {depth:.6} off it on either side is inside); it is not built"),
+                    ))
+                }
+                _ => {}
+            },
+        }
+    }
+    if let (Some(&(f0, s0)), Some(&(f1, _))) = (seen.first(), seen.iter().find(|x| x.1 != seen[0].1)) {
+        let along = |s: i8| if s > 0 { "along" } else { "against" };
+        return Err(ThickenError::detail(
+            "thickenFailed",
+            format!(
+                "the thickened body lies on different sides of the sheet: {} {} its normal, {} {} its normal (the faces were moved to different sides); it is not built",
+                sheet.face_id_str(f0),
+                along(s0),
+                sheet.face_id_str(f1),
+                along(-s0)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn thicken_built(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64) -> Result<Body, ThickenError> {
     if !(thickness > 0.0) || !thickness.is_finite() {
         return Err(ThickenError::code("invalidValue"));
     }
@@ -542,8 +610,10 @@ pub fn thicken(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64
     if let Some(r) = turned::thicken_turned(sheet, feature, thickness, side) {
         return r;
     }
+    let given = sheet;
     let normalized = planes_facing_out(sheet, &faces, tol);
     let sheet = normalized.as_ref().map_or(sheet, |(b, _)| b);
+    let asked = side;
     let side = match (normalized.as_ref().is_some_and(|(_, t)| *t), side) {
         (true, Side::Front) => Side::Back,
         (true, Side::Back) => Side::Front,
@@ -627,6 +697,8 @@ pub fn thicken(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64
             format!("the thickened body has no positive volume ({vol:e}); hint: reduce the thickness, or flip `side`, so the offset does not pass through the sheet's own geometry"),
         ));
     }
+    // (the side the caller asked for, before the turn-over of `planes_facing_out` swapped it)
+    side_check(given, &out, thickness, asked, tol)?;
     Ok(out)
 }
 
@@ -1845,6 +1917,23 @@ mod tests {
         let mp = ck_topo::mass::mass_props(&b);
         assert!((mp.volume - 960.0).abs() < 1e-6, "volume {}", mp.volume);
         assert!((mp.area - 1152.0).abs() < 1e-6, "area {}", mp.area);
+    }
+
+    /// The side check refuses a body that does not lie on one side of the sheet: the tube thickened to its front, checked
+    /// against the tube with one face turned over (that face's material is then against its normal, the rest along it),
+    /// and checked as a thickening to both sides (the points inside the tube are not in it).
+    #[test]
+    fn side_check_refuses_material_on_mixed_sides() {
+        let sheet = tube_square("F2", 0.0, 10.0);
+        let b = thicken(&sheet, "F3", 2.0, Side::Front, 1e-6).unwrap();
+        assert!(side_check(&sheet, &b, 2.0, Side::Front, 1e-6).is_ok());
+        let mut turned = sheet.clone();
+        let f0 = turned.face_ids().next().unwrap();
+        ck_topo::orient::flip_face(&mut turned, f0);
+        let e = side_check(&turned, &b, 2.0, Side::Front, 1e-6).unwrap_err();
+        assert!(e.detail.contains("different sides"), "{e}");
+        let e = side_check(&sheet, &b, 2.0, Side::Both, 1e-6).unwrap_err();
+        assert!(e.detail.contains("both sides"), "{e}");
     }
 
     #[test]

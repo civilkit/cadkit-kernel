@@ -89,7 +89,7 @@ fn restore_pcurves(out: &mut Body, src: &Body) {
         let f = out.coedge_face(cid);
         let ed = out.edge(out.coedge(cid).edge).clone();
         let surf = out.face(f).surface.clone();
-        let new = ck_geom::pcurve::exact_pcurve(&surf, &ed.curve, 1e-5).or_else(|| ck_geom::pcurve::pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, 1e-6).ok());
+        let new = ck_geom::pcurve::exact_pcurve_over(&surf, &ed.curve, ed.t0, ed.t1, 1e-5, 1e-6).or_else(|| ck_geom::pcurve::pcurve_of(&surf, &ed.curve, ed.t0, ed.t1, 1e-6).ok());
         let Some(mut pc) = new else { continue };
         if let Some(old) = &src.coedge(cid).pcurve {
             let (pu, pv) = surf.periods();

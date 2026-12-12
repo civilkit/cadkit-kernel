@@ -262,7 +262,13 @@ fn recs_connector(asm: &super::mate::Assembly, m: &MateRec, e: &Ext) -> Result<V
     let ep_m = e.conn_m.as_ref().ok_or_else(|| FeatureError::new(regen::codes::MISSING_REFERENCE))?;
     let fm = conn_world_frame(asm, ep_m);
     let ft = target_conn_frame(asm, m, e).ok_or_else(|| FeatureError::new(regen::codes::MISSING_REFERENCE))?;
-    Ok(match m.kind {
+    connector_recs(m.kind, fm, ft).ok_or_else(|| FeatureError::new(MATE_GEOMETRY))
+}
+
+/// The constraint records of a connector joint of `kind` between the mover's world frame `fm` and the target's `ft`
+/// (`None` for a kind that is not a connector joint).
+fn connector_recs(kind: K, fm: Frame, ft: Frame) -> Option<Vec<Rec>> {
+    Some(match kind {
         K::Fastened => vec![
             Rec::Dir { a: fm.z, b: ft.z, s: 1.0 },
             Rec::Dir { a: fm.x, b: ft.x, s: 1.0 },
@@ -291,8 +297,27 @@ fn recs_connector(asm: &super::mate::Assembly, m: &MateRec, e: &Ext) -> Result<V
             Rec::Dir { a: fm.z, b: ft.z, s: 1.0 },
             Rec::PtPlane { p: fm.o, q: ft.o, n: ft.z, d: 0.0 },
         ],
-        _ => return Err(FeatureError::new(MATE_GEOMETRY)),
+        _ => return None,
     })
+}
+
+/// The residual of a connector joint (`fastened`, `revolute`, `slider`, `cylindrical`, `planar`) with its two connectors at
+/// the world frames `fm` (mover) and `ft` (target), from the same records the solver uses: the largest positional row (mm)
+/// and the largest angular row (radians). `None` for another kind. An importer checks a joint it writes against the
+/// placements it writes with this, before the solver ever sees it (ck-wasm `sldasmTree`).
+pub fn connector_joint_residual(kind: K, fm: Frame, ft: Frame) -> Option<(f64, f64)> {
+    let recs = connector_recs(kind, fm, ft)?;
+    let (mut pos, mut ang) = (0.0f64, 0.0f64);
+    for r in &recs {
+        let v = eval_recs(std::slice::from_ref(r), 1.0);
+        let m = v.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+        if matches!(r, Rec::Dir { .. } | Rec::DirDot { .. }) {
+            ang = ang.max(m);
+        } else {
+            pos = pos.max(m);
+        }
+    }
+    Some((pos, ang))
 }
 
 /// `center`: the part's two faces (`moving`, `m2`) centred between the reference's two faces (`target`, `t2`).

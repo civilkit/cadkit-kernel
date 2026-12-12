@@ -35,7 +35,7 @@ impl FeatureExec for Exec {
     }
 }
 
-const DOC: &str = include_str!("fixtures/rope_ring_lashing.ckpart.json");
+const DOC: &str = include_str!("fixtures/rope_ring_lashing.ckpart");
 
 #[test]
 fn rope_ring_lashing_thirty_tubes_in_time() {

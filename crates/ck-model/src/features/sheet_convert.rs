@@ -7,11 +7,12 @@
 
 use super::sheet::{Sheet, P};
 use super::sheet_features::{rule_of, unsupported, Model};
-use super::sheet_tree::{ccw, BendKind, Flat3, Panel, Poly, TBend, Tree};
+use super::sheet_tree::{ccw, BendKind, Flat3, FlatArc, Panel, Poly, TBend, Tree};
 use super::Brep;
 use crate::regen::{codes, FeatureError, RegenState};
 use crate::Feature;
 use ck_core::linalg::{Frame, Vec3};
+use ck_geom::curve::Curve;
 use ck_geom::surface::Surface;
 use ck_topo::body::{Body, EdgeId, FaceId};
 use ck_topo::make::Profile;
@@ -26,6 +27,38 @@ struct Pf {
     holes: Vec<Vec<Vec3>>,
     /// The edge leaving each point of each hole.
     hole_seg: Vec<Vec<EdgeId>>,
+}
+
+/// The exact arcs of a ring of a panel face: every run of samples of one edge that is a true circle in the face's plane (`n`),
+/// mapped to the flat layout by the panel's map (a rigid motion, so the circle stays one: its centre maps to the centre). An edge
+/// of any other kind (a line, an ellipse, a spline) gives nothing and stays lines. A run whose mapped samples stray from the
+/// circle (an imported vertex off its curve) is left out too.
+fn ring_arcs(body: &Body, n: Vec3, pts: &[Vec3], seg: &[EdgeId], map: &dyn Fn(Vec3) -> P, out: &mut Vec<FlatArc>) {
+    let m = pts.len();
+    let mut i = 0;
+    while i < m {
+        let e = seg[i];
+        let mut j = i;
+        while j + 1 < m && seg[j + 1] == e {
+            j += 1;
+        }
+        let ed = body.edge(e);
+        if let Curve::Circle { frame, r } = &ed.curve {
+            if frame.z.normalize().cross(n).len() < 1e-9 && *r > 0.0 {
+                let closed = i == 0 && j == m - 1 && ed.v0 == ed.v1;
+                let mut run: Vec<P> = (i..=j).map(|q| map(pts[q])).collect();
+                if !closed {
+                    run.push(map(pts[(j + 1) % m]));
+                }
+                let c = map(frame.o);
+                let on = run.iter().all(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() <= 1e-6 * r.max(1.0));
+                if on && run.len() >= 2 {
+                    out.push(FlatArc { c, r: *r, pts: run, closed });
+                }
+            }
+        }
+        i = j + 1;
+    }
 }
 
 struct Cyl {
@@ -213,7 +246,7 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
         /// The bend (cylinder pair, bend index) the panel hangs on.
         via: Option<(usize, usize)>,
     }
-    let mut tree = Tree { flat, panels: vec![], bends: vec![], folds: 0, reliefs: 0, cuts: vec![] };
+    let mut tree = Tree { flat, panels: vec![], bends: vec![], folds: 0, reliefs: 0, cuts: vec![], arcs: vec![] };
     let mut seen_panel = vec![false; planes.len()];
     let mut seen_bend = vec![false; cyls.len()];
     let mut queue: std::collections::VecDeque<Item> = std::collections::VecDeque::new();
@@ -401,6 +434,11 @@ pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
         // the polygon of this panel
         let poly: Poly = (0..n).map(|q| ((item.map)(pf.ring[q]), tags[q].clone())).collect();
         let holes: Vec<Vec<P>> = pf.holes.iter().map(|h| h.iter().map(|p| (item.map)(*p)).collect()).collect();
+        // the true circles among its edges, for the flat solid and pattern
+        ring_arcs(&body, pf.n, &pf.ring, &pf.seg, &*item.map, &mut tree.arcs);
+        for (h, hs) in pf.holes.iter().zip(&pf.hole_seg) {
+            ring_arcs(&body, pf.n, h, hs, &*item.map, &mut tree.arcs);
+        }
         tree.panels[item.index].poly = ccw(poly);
         tree.panels[item.index].holes = holes;
     }

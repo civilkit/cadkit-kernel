@@ -97,6 +97,8 @@ pub fn fillet_mixed(b: &Body, edges: &[(String, String, Vec3)], radii: &[f64], f
     // rounded in the first stage too, its round cut by the floor it stands on, and the arc where it meets the floor joins the
     // floor rounds' chain in the second stage, as the concave corner's arc joins the foot rounds
     let mut end_planes: Vec<(Vec3, Vec3, Vec3)> = vec![];
+    // (the feet: each convex corner edge, the wall it stands on, the vertex)
+    let mut feet: Vec<(usize, FaceId, Vec3)> = vec![];
     if !tops.is_empty() {
         for v in b.vertex_ids() {
             let inc: Vec<EdgeId> = b.edge_ids().filter(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v).collect();
@@ -119,6 +121,13 @@ pub fn fillet_mixed(b: &Body, edges: &[(String, String, Vec3)], radii: &[f64], f
             tops.push((cx, common[0]));
             let _ = frame;
             end_planes.push((b.vertex(v).p, b.vertex(v).p, b.planar_normal(common[0])));
+            feet.push((cx, common[0], b.vertex(v).p));
+        }
+    }
+    // a foot's convex edge that ends at a corner of three convex picks: built in three steps (see [`convex_corners_first`])
+    if !feet.is_empty() && !APART_CORNERS.with(|c| c.get()) {
+        if let Some(out) = convex_corners_first(b, edges, &eids, &conc, &feet, radii, feature, tol) {
+            return Some(Ok(out));
         }
     }
     // (the tower path below: its convex rounds end square at the foot, not on the wall, so the arcs stage B finds are not where a
@@ -340,6 +349,173 @@ fn towers_apart(b: &Body, edges: &[(String, String, Vec3)], eids: &[EdgeId], rad
     })();
     APART.with(|c| c.set(prev));
     out
+}
+
+thread_local! {
+    /// Set while [`convex_corners_first`] builds its first step (which does not split again).
+    static APART_CORNERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tower feet on a wall (`feet`: the convex edge of each concave-concave-convex vertex, the wall, the vertex) whose convex edge
+/// ends, at its other end, at a corner of three convex picks (a bracket on a wall: the round along the bracket's foot meets the
+/// rounds of its outer corner). The two-stage build rounds that edge first, with the inner corners' concave edges, so the
+/// corner's other two rounds meet a finished round and the corner gets no ball (a mitre that runs on: NIST CTC 02 Fillet3,
+/// 1214.83 mm2 where the file has 1090.98 and a 122.75 sphere, at eight corners). Built in three steps instead:
+/// 1. every pick but the concave ones on the walls, the feet's convex edges cut by their walls (`CONVEX_END_ON_PLANE`): the
+///    convex corners round together (a ball at each), the inner corners as before (concave edge first);
+/// 2. each concave chain along a wall, its picks and the arcs where the feet's rounds meet the wall, as one free-form chain
+///    (as [`whole_chain_stage`]), checked against its swept estimate ([`check_wall_chain`]).
+/// `None` where it does not apply or a step fails (the caller goes on as before).
+#[allow(clippy::too_many_arguments)]
+fn convex_corners_first(b: &Body, edges: &[(String, String, Vec3)], eids: &[EdgeId], conc: &[bool], feet: &[(usize, FaceId, Vec3)], radii: &[f64], feature: &str, tol: f64) -> Option<Body> {
+    use ck_topo::body::{FaceName, VertexId};
+    let n = edges.len();
+    let r = radii[0];
+    if radii.iter().any(|&x| (x - r).abs() > 1e-12 * (1.0 + r.abs())) {
+        return None;
+    }
+    let at = |v: VertexId| -> Vec<usize> { (0..n).filter(|&i| b.edge(eids[i]).v0 == v || b.edge(eids[i]).v1 == v).collect() };
+    let degree = |v: VertexId| b.edge_ids().filter(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v).count();
+    let applies = feet.iter().any(|&(cx, _, p)| {
+        let ed = b.edge(eids[cx]);
+        let other = if b.vertex(ed.v0).p.dist(p) <= b.vertex(ed.v1).p.dist(p) { ed.v1 } else { ed.v0 };
+        let ps = at(other);
+        degree(other) == 3 && ps.len() == 3 && ps.iter().all(|&i| !conc[i])
+    });
+    if !applies {
+        return None;
+    }
+    let walls: Vec<FaceId> = feet.iter().map(|x| x.1).collect();
+    let chain: Vec<usize> = (0..n).filter(|&i| conc[i] && b.edge_faces(eids[i]).iter().any(|f| walls.contains(f))).collect();
+    let first: Vec<usize> = (0..n).filter(|i| !chain.contains(i)).collect();
+    if chain.is_empty() || first.is_empty() {
+        return None;
+    }
+    let say = |m: String| super::diag::dbg_fail(&format!("mixed: convex corners first: {m}"));
+    // 1. everything but the wall chains
+    let tmp1 = format!("{feature}_c");
+    let sel1: Vec<(String, String, Vec3)> = first.iter().map(|&i| edges[i].clone()).collect();
+    let planes: Vec<(Vec3, Vec3, Vec3)> = feet.iter().map(|&(_, w, p)| (p, p, b.planar_normal(w))).collect();
+    let prev_planes = super::analytic::CONVEX_END_ON_PLANE.with(|c| std::mem::replace(&mut *c.borrow_mut(), planes));
+    let prev = APART_CORNERS.with(|c| c.replace(true));
+    let r1 = match fillet_mixed(b, &sel1, &vec![r; sel1.len()], &tmp1, tol) {
+        Some(x) => x,
+        None => blend_edges(b, &sel1, Spec::Fillet(r, FilletProfile::Circular), &tmp1, tol),
+    };
+    APART_CORNERS.with(|c| c.set(prev));
+    super::analytic::CONVEX_END_ON_PLANE.with(|c| *c.borrow_mut() = prev_planes);
+    let body1 = match r1 {
+        Ok(x) => x,
+        Err(e) => {
+            say(format!("the first step: {} {:?}", e.code, e.detail));
+            return None;
+        }
+    };
+    // 2. the wall chains: their picks' edges (every piece) and the arcs where the feet's rounds meet the walls
+    let same = |x: &FaceName, y: &FaceName| x.feature == y.feature && x.role == y.role && x.region == y.region;
+    let wall_faces: Vec<FaceId> = body1.face_ids().filter(|&f| walls.iter().any(|&w| same(&body1.face(f).name, &b.face(w).name))).collect();
+    let mut foot_faces: Vec<FaceId> = vec![];
+    for &(cx, _, _) in feet {
+        let Some(j) = first.iter().position(|&i| i == cx) else { continue };
+        let nm = FaceName::blend(&tmp1, j as u32);
+        foot_faces.extend(body1.face_ids().filter(|&f| same(&body1.face(f).name, &nm)));
+    }
+    let between = |fa: FaceId, fb: FaceId| -> Vec<EdgeId> {
+        body1.edge_ids().filter(|&e| {
+            let fs = body1.edge_faces(e);
+            fs.len() == 2 && fs.contains(&fa) && fs.contains(&fb)
+        }).collect()
+    };
+    // (pick or arc owner, edge)
+    let mut all: Vec<(usize, EdgeId)> = vec![];
+    for &i in &chain {
+        let Some(e0) = find_edge(&body1, &edges[i].0, &edges[i].1, edges[i].2) else {
+            say(format!("pick {i} not found after the first step"));
+            return None;
+        };
+        let fs = body1.edge_faces(e0);
+        if fs.len() != 2 {
+            return None;
+        }
+        for e in between(fs[0], fs[1]) {
+            if !all.iter().any(|x| x.1 == e) {
+                all.push((i, e));
+            }
+        }
+    }
+    let mut k = 0;
+    for &w in &wall_faces {
+        for &f in &foot_faces {
+            for e in between(w, f) {
+                if !all.iter().any(|x| x.1 == e) {
+                    // (past the first step's own extra faces, which take n + j)
+                    all.push((n + 64 + k, e));
+                    k += 1;
+                }
+            }
+        }
+    }
+    if k == 0 {
+        say("no arc where a foot's round meets its wall".into());
+        return None;
+    }
+    // connected chains, each by its picks' faces and a point on each piece
+    let ends = |e: EdgeId| [body1.edge(e).v0, body1.edge(e).v1];
+    let mut comps: Vec<Vec<(usize, EdgeId)>> = vec![];
+    let mut left = all;
+    while let Some(x) = left.pop() {
+        let mut comp = vec![x];
+        loop {
+            let vs: Vec<VertexId> = comp.iter().flat_map(|x| ends(x.1)).collect();
+            let Some(j) = left.iter().position(|x| ends(x.1).iter().any(|v| vs.contains(v))) else { break };
+            comp.push(left.remove(j));
+        }
+        comps.push(comp);
+    }
+    let tmp2 = format!("{feature}_w");
+    let mut cur = body1.clone();
+    for comp in &comps {
+        let csel: Vec<(String, String, Vec3)> = comp
+            .iter()
+            .map(|&(_, e)| {
+                let fs = body1.edge_faces(e);
+                let ed = body1.edge(e);
+                (body1.face_id_str(fs[0]), body1.face_id_str(fs[1]), ed.curve.eval(0.5 * (ed.t0 + ed.t1)))
+            })
+            .collect();
+        let ces: Option<Vec<EdgeId>> = csel.iter().map(|(fa, fb, p)| find_edge(&cur, fa, fb, *p)).collect();
+        let Some(ces) = ces else {
+            say("a chain piece is gone before its round".into());
+            return None;
+        };
+        if super::diag::on() {
+            for (j, &(o, e)) in comp.iter().enumerate() {
+                let ed = body1.edge(e);
+                eprintln!("mixed: convex corners first: chain piece {j} owner {o} {}|{} {} {:?} -> {:?}", csel[j].0, csel[j].1, ed.curve.kind(), body1.vertex(ed.v0).p, body1.vertex(ed.v1).p);
+            }
+        }
+        let p1 = super::freeform::LOCAL_FEET.with(|c| c.replace(true));
+        let p2 = super::freeform::MULTI_CUT.with(|c| c.replace(true));
+        let out = blend_edges(&cur, &csel, Spec::Fillet(r, FilletProfile::Circular), &tmp2, tol);
+        super::freeform::LOCAL_FEET.with(|c| c.set(p1));
+        super::freeform::MULTI_CUT.with(|c| c.set(p2));
+        let mut out = match out {
+            Ok(x) => x,
+            Err(e) => {
+                say(format!("a wall chain: {} {:?}", e.code, e.detail));
+                return None;
+            }
+        };
+        if let Err(e) = check_wall_chain(&cur, &ces, &cur, &out, &tmp2, r) {
+            say(format!("a wall chain's check: {:?}", e.detail));
+            return None;
+        }
+        let map: Vec<usize> = comp.iter().map(|x| x.0).collect();
+        relabel(&mut out, &tmp2, feature, &map, n);
+        cur = out;
+    }
+    relabel(&mut cur, &tmp1, feature, &first, n);
+    Some(cur)
 }
 
 /// After a part `map` of a selection of `n` picks was built as feature `tmp` (number `t` of the parts): its blend faces become
@@ -731,16 +907,156 @@ fn staged_arcs(b: &Body, sel: &[(String, String, Vec3)], arcs: usize, spec: Spec
     })
 }
 
+/// Two edges of face `f` on one circle or ellipse, met at a vertex no other edge uses where the curve's parameter wraps (the
+/// first ends at 2 pi, the second starts at 0), become one edge: the curve written with its frame turned half a turn (x and y
+/// negated: the same points, the parameter less pi), so the joined range stays inside one period. A face mirrored from another
+/// keeps the mirrored frame, whose wrap can fall inside an edge, and the edge is then split there (NIST CTC 02 Fillet3: the
+/// boundary ellipse of a bracket corner's round, on one side of the part only); the arc's round, whose contact meets that
+/// ellipse, then does not cut the face apart. The geometry is unchanged; the pcurves are fitted again in their old period.
+fn join_wrapped_conics(b: &mut Body, f: FaceId) {
+    use crate::surfacing::knit::BodyExt;
+    use std::f64::consts::{PI, TAU};
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9;
+    'again: loop {
+        for e_hi in b.face_edges(f) {
+            let ed_hi = b.edge(e_hi).clone();
+            if !ed_hi.alive || !near(ed_hi.t1, TAU) || ed_hi.t0 < PI {
+                continue;
+            }
+            let v = ed_hi.v1;
+            let users: Vec<EdgeId> = b.edge_ids().filter(|&e| b.edge(e).alive && (b.edge(e).v0 == v || b.edge(e).v1 == v)).collect();
+            if users.len() != 2 {
+                continue;
+            }
+            let Some(&e_lo) = users.iter().find(|&&e| e != e_hi) else { continue };
+            let ed_lo = b.edge(e_lo).clone();
+            if ed_lo.v0 != v || !near(ed_lo.t0, 0.0) || ed_lo.t1 > PI || ed_lo.curve != ed_hi.curve || ed_lo.v1 == ed_hi.v0 {
+                continue;
+            }
+            let mut fa = b.edge_faces(e_hi);
+            let mut fb = b.edge_faces(e_lo);
+            fa.sort();
+            fb.sort();
+            if fa != fb || ed_hi.coedges.len() != ed_lo.coedges.len() {
+                continue;
+            }
+            let turned = match &ed_hi.curve {
+                Curve::Circle { frame, r } => {
+                    let mut fr = *frame;
+                    fr.x = frame.x * -1.0;
+                    fr.y = frame.y * -1.0;
+                    Curve::Circle { frame: fr, r: *r }
+                }
+                Curve::Ellipse { frame, a, b: bb } => {
+                    let mut fr = *frame;
+                    fr.x = frame.x * -1.0;
+                    fr.y = frame.y * -1.0;
+                    Curve::Ellipse { frame: fr, a: *a, b: *bb }
+                }
+                _ => continue,
+            };
+            let (t0, t1) = (ed_hi.t0 - PI, ed_lo.t1 + PI);
+            // where each coedge of the joined edge started in its face's parameter plane (the period its loop is written in)
+            let starts: Vec<(ck_topo::body::CoedgeId, Option<ck_geom::Vec2>)> = ed_hi.coedges.iter().map(|&c| (c, b.coedge(c).pcurve.as_ref().map(|pc| pc.eval(ed_hi.t0)))).collect();
+            // the second edge, its coedges and the vertex go; the first runs on over its range
+            for &c in &ed_lo.coedges {
+                let l = b.coedge(c).lp;
+                b.loops[l.idx()].coedges.retain(|&x| x != c);
+                b.coedge_mut(c).alive = false;
+            }
+            b.edge_mut(e_lo).alive = false;
+            b.edge_mut(e_lo).coedges.clear();
+            b.vertex_mut(v).alive = false;
+            {
+                let em = b.edge_mut(e_hi);
+                em.curve = turned.clone();
+                em.t0 = t0;
+                em.t1 = t1;
+                em.v1 = ed_lo.v1;
+                em.tol = ed_hi.tol.max(ed_lo.tol);
+            }
+            for (c, st) in starts {
+                let face = b.lp(b.coedge(c).lp).face;
+                let surf = b.face(face).surface.clone();
+                let mut pc = ck_geom::pcurve::pcurve_of(&surf, &turned, t0, t1, 1e-7).ok();
+                if let (Some(q), Some(st)) = (pc.as_mut(), st) {
+                    let per = surf.periods();
+                    let s0 = q.eval(t0);
+                    let du = per.0.map_or(0.0, |p| ck_geom::pcurve::unwrap_near(s0.x, st.x, p) - s0.x);
+                    let dv = per.1.map_or(0.0, |p| ck_geom::pcurve::unwrap_near(s0.y, st.y, p) - s0.y);
+                    if du != 0.0 || dv != 0.0 {
+                        *q = crate::boolean::assemble::shift2(q, ck_geom::Vec2::new(du, dv));
+                    }
+                }
+                b.coedge_mut(c).pcurve = pc;
+            }
+            continue 'again;
+        }
+        break;
+    }
+}
+
 /// [`staged_arcs`] with the exact joints (`exact`) or the spring-line planes and the flush fallback.
-fn staged_arcs_with(b: &Body, sel: &[(String, String, Vec3)], arcs: usize, spec: Spec, feature: &str, tol: f64, exact: bool) -> Result<Body, BlendError> {
+fn staged_arcs_with(b0: &Body, sel: &[(String, String, Vec3)], arcs: usize, spec: Spec, feature: &str, tol: f64, exact: bool) -> Result<Body, BlendError> {
     let k = sel.len() - arcs;
+    // the faces the arcs run between with their conic edges whole (see [`join_wrapped_conics`])
+    let mut whole = b0.clone();
+    for (fa, fb, at) in &sel[k..] {
+        if let Some(e) = find_edge(b0, fa, fb, *at) {
+            for f in b0.edge_faces(e) {
+                join_wrapped_conics(&mut whole, f);
+            }
+        }
+    }
+    let b = &whole;
     // the arcs' ends, each with the plane the straight round that goes on from it there is cut by: the arc's tool runs on to
     // the same plane
     let picks: Vec<EdgeId> = sel[..k].iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
     let mut arc_ends: Vec<(Vec3, Option<(Vec3, Vec3)>)> = vec![];
     let mut joints = 0;
-    for e in sel[k..].iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)) {
+    // the arcs, each with the pieces an earlier step split it in (a short piece between the same two faces, beyond a vertex
+    // where some other edge ends: picked as one, the arc's round would stop at that vertex in a flush end and leave the
+    // piece's corner unrounded; NIST CTC 02 Fillet3, 210 mm3 over the file at one corner); the pieces join the selection
+    let mut arc_sel: Vec<(String, String, Vec3)> = sel[k..].to_vec();
+    let mut arc_edges: Vec<EdgeId> = vec![];
+    for (fa, fb, at) in &sel[k..] {
+        let Some(e) = find_edge(b, fa, fb, *at) else { continue };
+        let fs = b.edge_faces(e);
+        let same = |y: EdgeId| {
+            let g = b.edge_faces(y);
+            g.len() == fs.len() && g.iter().all(|f| fs.contains(f))
+        };
+        let mut chain = vec![e];
+        let mut i = 0;
+        while i < chain.len() {
+            let x = b.edge(chain[i]);
+            for y in b.edge_ids().filter(|&y| same(y) && !chain.contains(&y)).collect::<Vec<_>>() {
+                let ey = b.edge(y);
+                if [ey.v0, ey.v1].iter().any(|&w| w == x.v0 || w == x.v1) {
+                    chain.push(y);
+                }
+            }
+            i += 1;
+        }
+        for &y in &chain {
+            if arc_edges.contains(&y) {
+                continue;
+            }
+            arc_edges.push(y);
+            if y != e {
+                let ey = b.edge(y);
+                arc_sel.push((fa.clone(), fb.clone(), ey.curve.eval(0.5 * (ey.t0 + ey.t1))));
+            }
+        }
+    }
+    // (an arc in pieces: the vertex between two pieces is inside the arc's chain, not an end of it; a flush end there would
+    // build the pieces as separate tools, each ending in its own section)
+    let inside = |v: ck_topo::body::VertexId| arc_edges.iter().filter(|&&x| b.edge(x).v0 == v || b.edge(x).v1 == v).count() > 1;
+    for &e in &arc_edges {
         for v in [b.edge(e).v0, b.edge(e).v1] {
+            if inside(v) {
+                continue;
+            }
             let pv = b.vertex(v).p;
             let cut = picks.iter().find_map(|&x| {
                 let ex = b.edge(x);
@@ -782,10 +1098,10 @@ fn staged_arcs_with(b: &Body, sel: &[(String, String, Vec3)], arcs: usize, spec:
     // the straight rounds may end short of the arcs' ends)
     let flush: Vec<(Vec3, Option<(Vec3, Vec3)>)> = arc_ends.iter().map(|(p, _)| (*p, None)).collect();
     let prev = super::freeform::FLUSH_SECTION_ENDS.with(|c| std::mem::replace(&mut *c.borrow_mut(), arc_ends));
-    let mut body3 = blend_edges(&body2, &sel[k..], spec, &second, tol);
+    let mut body3 = blend_edges(&body2, &arc_sel, spec, &second, tol);
     if body3.is_err() && !exact {
         super::freeform::FLUSH_SECTION_ENDS.with(|c| *c.borrow_mut() = flush);
-        body3 = blend_edges(&body2, &sel[k..], spec, &second, tol);
+        body3 = blend_edges(&body2, &arc_sel, spec, &second, tol);
     }
     super::freeform::FLUSH_SECTION_ENDS.with(|c| *c.borrow_mut() = prev);
     let mut out = body3?;

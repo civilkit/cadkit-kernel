@@ -30,6 +30,9 @@
 //!   file, so the names are the same on every run and after the part is saved and opened again.
 //! * Error: `importStepInvalid {detail, reason?, entity?}` (no data, the key does not match the text, the file cannot be read,
 //!   the file holds no solid). The feature never panics on bad data.
+//! * A time limit (`featureTimeMs`) that runs out while the file is read, healed or checked refuses the read (`importStepInvalid`
+//!   with `reason: "budget"`, reported by the regen as `featureBudgetExceeded`): the checks behind the sort are not reliable once
+//!   a limit has passed (a signed volume stops at 0), so a part is never kept, or demoted to a surface body, on their word.
 
 use super::{extrude::Combine, Brep};
 use crate::regen::{FeatureError, RegenState};
@@ -120,6 +123,18 @@ pub fn read_parts(id: &str, text: &str, heal: bool) -> Result<ReadOut, FeatureEr
         o
     });
     let r = sort_step(imp, Some(id), opts.as_ref());
+    // A time limit that ran out while the file was read, healed or judged leaves the measures behind the sort unreliable
+    // (a signed volume stops at 0, so every solid fails `VOLUME_NONPOSITIVE` and comes in as a surface body): the sort
+    // cannot be trusted, so nothing is kept. Inside a regen the error is reported as the budget that ran out.
+    if ck_core::budget::ran_out() {
+        return Err(FeatureError::new(IMPORT_STEP_INVALID).with("reason", Json::Str("budget".into())).with(
+            "detail",
+            Json::Str(format!(
+                "the time limit ran out while the file was read and its {} part(s) checked, so no part could be confirmed as a solid; nothing is kept",
+                r.sorted.parts.len()
+            )),
+        ));
+    }
     if r.sorted.solid.num_faces() == 0 && r.sorted.surfaces.is_empty() {
         return Err(invalid("the file holds no solid (no MANIFOLD_SOLID_BREP)"));
     }

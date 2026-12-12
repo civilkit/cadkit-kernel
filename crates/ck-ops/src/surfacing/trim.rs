@@ -826,6 +826,21 @@ fn shifted_ends(curve: &Curve3, t0: f64, t1: f64, a: Vec3, b: Vec3) -> Option<ck
     Some(n)
 }
 
+/// `pc` moved by `s` in the parameter plane.
+fn shift_pcurve(pc: &ck_geom::curve2::Curve2, s: Vec2) -> ck_geom::curve2::Curve2 {
+    use ck_geom::curve2::Curve2;
+    match pc {
+        Curve2::Line { o, d } => Curve2::Line { o: *o + s, d: *d },
+        Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: *c + s, x: *x, r: *r, ccw: *ccw },
+        Curve2::Ellipse { c, x, a, b, ccw } => Curve2::Ellipse { c: *c + s, x: *x, a: *a, b: *b, ccw: *ccw },
+        Curve2::BSpline(bs) => {
+            let mut n = bs.clone();
+            n.ctrl.iter_mut().for_each(|p| *p = *p + s);
+            Curve2::BSpline(n)
+        }
+    }
+}
+
 /// After the endpoint welds/snaps, an edge's end vertex can sit off its
 /// curve (a fitted SSI curve stops short of the face boundary; a weld moved
 /// a shared vertex). Re-fit such an edge so it passes through both vertices:
@@ -868,13 +883,39 @@ pub fn snap_edge_ends(out: &mut Body, tol: f64) {
                 (Curve3::BSpline(c), a, b)
             })
         };
+        // where the edge started in each coedge's parameter plane (the period its face's loop is written in)
+        let old_starts: Vec<Option<Vec2>> = ed.coedges.iter().map(|&c| out.coedge(c).pcurve.as_ref().map(|pc| pc.eval(ed.t0))).collect();
         let set = |out: &mut Body, (curve, t0, t1): (Curve3, f64, f64)| {
             let em = out.edge_mut(e);
             em.curve = curve;
             em.t0 = t0;
             em.t1 = t1;
-            for c in out.edge(e).coedges.clone() {
+            for (k, c) in out.edge(e).coedges.clone().into_iter().enumerate() {
                 out.coedge_mut(c).pcurve = None;
+                // on a periodic face the pcurve is fitted again, in the period the old one was in: without one the face's
+                // boundary is derived from the 3D curve, whose period is a guess, and a rail moved 9e-5 mm along the spring
+                // line of a round's cylinder (NIST CTC 02, Fillet3) then changed the part's volume by 2e4 mm3
+                let Some(st) = old_starts.get(k).copied().flatten() else { continue };
+                let surf = out.face(out.lp(out.coedge(c).lp).face).surface.clone();
+                let per = surf.periods();
+                if per.0.is_none() && per.1.is_none() {
+                    continue;
+                }
+                let cv = out.edge(e).curve.clone();
+                let Ok(pc) = ck_geom::pcurve::pcurve_of(&surf, &cv, t0, t1, 1e-7) else { continue };
+                let s0 = pc.eval(t0);
+                let shift = |x: f64, near: f64, p: Option<f64>| p.map_or(0.0, |p| ck_geom::pcurve::unwrap_near(x, near, p) - x);
+                let s = Vec2::new(shift(s0.x, st.x, per.0), shift(s0.y, st.y, per.1));
+                let moved = shift_pcurve(&pc, s);
+                // (kept only where it lies on the curve: a fit that misses stays None, as before)
+                let ok = (0..=8).all(|i| {
+                    let t = t0 + (t1 - t0) * i as f64 / 8.0;
+                    let uv = moved.eval(t);
+                    surf.eval(uv.x, uv.y).dist(cv.eval(t)) <= 1e-5
+                });
+                if ok && (moved.eval(t0) - st).len() <= 1e-2 {
+                    out.coedge_mut(c).pcurve = Some(moved);
+                }
             }
         };
         if std::env::var("TRIM_DEBUG").is_ok() {

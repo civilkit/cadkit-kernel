@@ -90,36 +90,337 @@ fn near_boundary(b: &Body, q: Vec3, tol: f64) -> bool {
     false
 }
 
+/// Box certain to hold edge `e`: a line by its ends, any other curve by 65 samples padded by the longest step between
+/// two of them (a smooth curve strays from its chord by less than the chord's length); none for a sinusoid, whose
+/// samples can miss its wiggles. Memoised by the exact curve and range.
+fn edge_sure_box(b: &Body, e: EdgeId) -> Option<(Vec3, Vec3)> {
+    let ed = b.edge(e);
+    let (pa, pb) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
+    match &ed.curve {
+        Curve::Line { .. } => return Some((pa.min(pb), pa.max(pb))),
+        Curve::Sinusoid { .. } => return None,
+        _ => {}
+    }
+    thread_local! {
+        static MEMO: std::cell::RefCell<ck_core::memo::Memo<Option<(Vec3, Vec3)>>> = std::cell::RefCell::new(ck_core::memo::Memo::new(1 << 16));
+    }
+    let mut key = Vec::with_capacity(32);
+    ed.curve.push_key(&mut key);
+    key.extend([ed.t0.to_bits(), ed.t1.to_bits(), pa.x.to_bits(), pa.y.to_bits(), pa.z.to_bits(), pb.x.to_bits(), pb.y.to_bits(), pb.z.to_bits()]);
+    ck_core::memo::cached(&MEMO, key, || {
+        let pts = ed.curve.sample(ed.t0, ed.t1, 64);
+        let (mut lo, mut hi) = (pa.min(pb), pa.max(pb));
+        let mut step: f64 = 0.0;
+        for (i, &p) in pts.iter().enumerate() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+            if i > 0 {
+                step = step.max(p.dist(pts[i - 1]));
+            }
+        }
+        let pad = Vec3::new(step, step, step);
+        (lo.x.is_finite() && lo.y.is_finite() && lo.z.is_finite() && hi.x.is_finite() && hi.y.is_finite() && hi.z.is_finite() && step.is_finite())
+            .then(|| (lo - pad, hi + pad))
+    })
+}
+
+/// Box certain to hold face `f`, or none. A plane, cylinder or extrusion face lies in the hull of its boundary (every
+/// point is on a ruling segment between two boundary points), a cone face too once its apex is added; a sphere or torus
+/// face lies in its whole surface's box; a B-spline face in its control net's (weights positive). Other surfaces, and a
+/// face without edges where its boundary would bound it: none.
+fn face_sure_box(b: &Body, f: FaceId) -> Option<(Vec3, Vec3)> {
+    use ck_geom::surface::Surface;
+    let edges_box = || -> Option<(Vec3, Vec3)> {
+        let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = -lo;
+        let es = b.face_edges(f);
+        if es.is_empty() {
+            return None;
+        }
+        for e in es {
+            let (a, c) = edge_sure_box(b, e)?;
+            lo = lo.min(a);
+            hi = hi.max(c);
+        }
+        Some((lo, hi))
+    };
+    let cube = |o: Vec3, r: f64| (r.is_finite() && o.x.is_finite() && o.y.is_finite() && o.z.is_finite()).then(|| (o - Vec3::new(r, r, r), o + Vec3::new(r, r, r)));
+    match &b.face(f).surface {
+        Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Extrusion { .. } => edges_box(),
+        Surface::Cone { frame, r, semi_angle } => {
+            let (lo, hi) = edges_box()?;
+            let t = semi_angle.tan();
+            if t.abs() < 1e-12 {
+                return Some((lo, hi));
+            }
+            let apex = frame.o - frame.z * (r / t);
+            (apex.x.is_finite() && apex.y.is_finite() && apex.z.is_finite()).then(|| (lo.min(apex), hi.max(apex)))
+        }
+        Surface::Sphere { frame, r } => cube(frame.o, r.abs()),
+        Surface::Torus { frame, major, minor } => cube(frame.o, major.abs() + minor.abs()),
+        Surface::BSpline(bs) => {
+            if bs.weights.as_ref().is_some_and(|w| w.iter().any(|&w| !(w > 0.0))) || bs.ctrl.is_empty() {
+                return None;
+            }
+            let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut hi = -lo;
+            for &p in &bs.ctrl {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            (lo.x.is_finite() && lo.y.is_finite() && lo.z.is_finite() && hi.x.is_finite() && hi.y.is_finite() && hi.z.is_finite()).then_some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
+/// Distance from `q` to the box `(lo, hi)` (0 inside).
+fn box_dist((lo, hi): (Vec3, Vec3), q: Vec3) -> f64 {
+    Vec3::new((lo.x - q.x).max(q.x - hi.x).max(0.0), (lo.y - q.y).max(q.y - hi.y).max(0.0), (lo.z - q.z).max(q.z - hi.z).max(0.0)).len()
+}
+
+/// A lower bound of the distance from `q` to the whole untrimmed surface `s`, so to any face on it: exact for a plane,
+/// sphere, cylinder and torus (the distance to the core circle less the minor radius), the nearer of the two lines of a
+/// double cone's meridian section, the nearest knot-span control box of a B-spline (positive weights), the base's bound
+/// less the distance of an offset; 0 (no bound) otherwise.
+fn surface_lower_bound(s: &ck_geom::surface::Surface, q: Vec3) -> f64 {
+    use ck_geom::surface::Surface;
+    let axial = |frame: &ck_geom::Frame| {
+        let w = q - frame.o;
+        let h = w.dot(frame.z);
+        ((w - frame.z * h).len(), h)
+    };
+    let lb = match s {
+        Surface::Plane { frame } => (q - frame.o).dot(frame.z).abs(),
+        Surface::Sphere { frame, r } => ((q - frame.o).len() - r.abs()).abs(),
+        Surface::Cylinder { frame, r } => {
+            let (rho, _) = axial(frame);
+            (rho - r.abs()).abs()
+        }
+        Surface::Torus { frame, major, minor } => {
+            let (rho, h) = axial(frame);
+            ((rho - major).hypot(h) - minor.abs()).abs()
+        }
+        Surface::Cone { frame, r, semi_angle } => {
+            // the double cone rho = |r + t h|: in the meridian plane (signed rho) the lines rho = r + t h and rho = -(r + t h)
+            let (rho, h) = axial(frame);
+            let t = semi_angle.tan();
+            let n = (1.0 + t * t).sqrt();
+            ((rho - r - t * h).abs() / n).min((rho + r + t * h).abs() / n)
+        }
+        Surface::BSpline(bs) => spline_lower_bound(bs, q),
+        Surface::Offset { base, dist } => (surface_lower_bound(base, q) - dist.abs()).max(0.0),
+        _ => 0.0,
+    };
+    if lb.is_finite() {
+        lb.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// [`surface_lower_bound`] of a B-spline surface: the distance to the nearest box of the control points of one knot span
+/// (each span lies in the hull of its (p+1) x (q+1) control points when the weights are positive); 0 for a net that does
+/// not match its knots or has a weight that is not positive.
+fn spline_lower_bound(bs: &ck_geom::nurbs::bsurf::BSplineSurface, q: Vec3) -> f64 {
+    let (pu, pv, nu, nv) = (bs.deg_u, bs.deg_v, bs.nu, bs.nv);
+    if bs.ctrl.len() != nu * nv || bs.knots_u.len() != nu + pu + 1 || bs.knots_v.len() != nv + pv + 1 || nu <= pu || nv <= pv {
+        return 0.0;
+    }
+    if bs.weights.as_ref().is_some_and(|w| w.len() != bs.ctrl.len() || w.iter().any(|&w| !(w > 0.0))) {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for i in pu..nu {
+        if !(bs.knots_u[i + 1] > bs.knots_u[i]) {
+            continue;
+        }
+        for j in pv..nv {
+            if !(bs.knots_v[j + 1] > bs.knots_v[j]) {
+                continue;
+            }
+            let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut hi = -lo;
+            for a in i - pu..=i {
+                for c in j - pv..=j {
+                    let p = bs.ctrl[a * nv + c];
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+            best = best.min(box_dist((lo, hi), q));
+        }
+    }
+    if best.is_finite() {
+        best
+    } else {
+        0.0
+    }
+}
+
+/// Parameters `t` in [0, 1] where the segment `q + t (p - q)` meets the untrimmed surface `s` (a tangent touch counts as a
+/// meeting): a plane, sphere, cylinder or double cone, whose implicit equations are linear or quadratic along a line;
+/// `None` for any other surface, or a segment lying in the surface.
+fn segment_roots(s: &ck_geom::surface::Surface, q: Vec3, p: Vec3) -> Option<Vec<f64>> {
+    use ck_geom::surface::Surface;
+    let dv = p - q;
+    // the quadratic A t^2 + B t + C of an implicit quadric along the segment
+    let quad = |a: f64, bq: f64, c: f64| -> Option<Vec<f64>> {
+        let scale = a.abs() + bq.abs() + c.abs();
+        if !(scale > 0.0) || !scale.is_finite() {
+            return None;
+        }
+        if a.abs() <= 1e-14 * scale {
+            if bq.abs() <= 1e-14 * scale {
+                return None;
+            }
+            return Some(vec![-c / bq]);
+        }
+        let disc = bq * bq - 4.0 * a * c;
+        if disc < -1e-12 * (bq * bq + (4.0 * a * c).abs()) {
+            return Some(vec![]);
+        }
+        let sq = disc.max(0.0).sqrt();
+        Some(vec![(-bq - sq) / (2.0 * a), (-bq + sq) / (2.0 * a)])
+    };
+    // the perpendicular part (to unit axis z) of the segment start and direction
+    let perp = |o: Vec3, z: Vec3| {
+        let w = q - o;
+        (w - z * w.dot(z), dv - z * dv.dot(z), w.dot(z), dv.dot(z))
+    };
+    let roots = match s {
+        Surface::Plane { frame } => {
+            let (a, c) = ((q - frame.o).dot(frame.z), dv.dot(frame.z));
+            if c.abs() <= 1e-14 * (a.abs() + dv.len()) {
+                return if a.abs() <= 1e-14 * (q - frame.o).len().max(1.0) { None } else { Some(vec![]) };
+            }
+            vec![-a / c]
+        }
+        Surface::Sphere { frame, r } => {
+            let w = q - frame.o;
+            quad(dv.len2(), 2.0 * w.dot(dv), w.len2() - r * r)?
+        }
+        Surface::Cylinder { frame, r } => {
+            let (w, e, _, _) = perp(frame.o, frame.z);
+            quad(e.len2(), 2.0 * w.dot(e), w.len2() - r * r)?
+        }
+        Surface::Cone { frame, r, semi_angle } => {
+            // rho^2 = (r + t h)^2 along the segment: |w + s e|^2 - (r + t (h0 + s h1))^2
+            let (w, e, h0, h1) = perp(frame.o, frame.z);
+            let t = semi_angle.tan();
+            let (k0, k1) = (r + t * h0, t * h1);
+            quad(e.len2() - k1 * k1, 2.0 * (w.dot(e) - k0 * k1), w.len2() - k0 * k0)?
+        }
+        _ => return None,
+    };
+    Some(roots.into_iter().filter(|t| t.is_finite() && *t >= -1e-9 && *t <= 1.0 + 1e-9).collect())
+}
+
+/// The live faces of `b` by closed shell, each with a box certain to hold the shell (none: the shell is open, or one of
+/// its faces has no sure box). One group without a box when the shell lists do not partition the live faces.
+fn shell_groups(b: &Body, all: &[FaceId]) -> Vec<(Vec<FaceId>, Option<(Vec3, Vec3)>)> {
+    let mut seen = vec![false; b.faces.len()];
+    for &f in all {
+        seen[f.idx()] = true;
+    }
+    let mut out = vec![];
+    let mut count = 0usize;
+    for s in b.shell_ids() {
+        let faces = &b.shell(s).faces;
+        for &f in faces {
+            if f.idx() >= seen.len() || !seen[f.idx()] || b.face(f).shell != s {
+                return vec![(all.to_vec(), None)];
+            }
+            seen[f.idx()] = false;
+        }
+        count += faces.len();
+        if faces.is_empty() {
+            continue;
+        }
+        let closed = faces.iter().all(|&f| b.face_edges(f).into_iter().all(|e| b.edge_coedges(e).len() == 2));
+        let mut bx: Option<(Vec3, Vec3)> = None;
+        if closed {
+            let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut hi = -lo;
+            let mut ok = true;
+            for &f in faces {
+                match face_sure_box(b, f) {
+                    Some((a, c)) => {
+                        lo = lo.min(a);
+                        hi = hi.max(c);
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                bx = Some((lo, hi));
+            }
+        }
+        out.push((faces.clone(), bx));
+    }
+    if count != all.len() {
+        return vec![(all.to_vec(), None)];
+    }
+    out
+}
+
+/// Is `q` within `pad` of the box?
+fn in_box_padded(q: Vec3, (lo, hi): (Vec3, Vec3), pad: f64) -> bool {
+    q.x >= lo.x - pad && q.y >= lo.y - pad && q.z >= lo.z - pad && q.x <= hi.x + pad && q.y <= hi.y + pad && q.z <= hi.z + pad
+}
+
 /// Classify `q` against the whole body.
 ///
-/// Near the boundary (closer than 1% of the bbox diagonal) the winding
-/// number's quadrature is unreliable (it misclassified points 1e-3 from an
-/// edge), so the side is read off the NEAREST boundary feature instead:
-/// a face interior point by its outward normal, an edge point by the sum
-/// of its faces' normals, a vertex by the angle-weighted normal sum of its
-/// face corners (the pseudo-normal test of Bærentzen & Aanæs, exact for
-/// polyhedra and locally for smooth faces). Far from it the winding number
-/// is accurate and decides.
+/// A point outside the sure box of every closed shell is outside (exact). Near the boundary (closer than 1% of the bbox
+/// diagonal) the winding number's quadrature is unreliable (it misclassified points 1e-3 from an edge), so the side is
+/// read off the NEAREST boundary feature instead: a face interior point by its outward normal, an edge point by the sum
+/// of its faces' normals, a vertex by the angle-weighted normal sum of its face corners (the pseudo-normal test of
+/// Bærentzen & Aanæs, exact for polyhedra and locally for smooth faces). Farther away the nearest feature's side is
+/// taken only when [`far_side_certain`] proves it (no face crosses the segment to the feature, and every face at the
+/// feature puts the point on the same side); otherwise the winding number decides, integrated over the shells whose
+/// sure box holds the point (a closed shell winds 0 about any point outside it). `CK_FAR_NEAREST=0` turns both
+/// shortcuts off (every far point integrates the winding number over every face).
 pub fn classify(b: &Body, q: Vec3, tol: f64) -> Containment {
+    classify_with(b, q, tol, far_shortcuts())
+}
+
+/// [`classify`] with the far-point shortcuts on or off (`fast`).
+fn classify_with(b: &Body, q: Vec3, tol: f64, fast: bool) -> Containment {
     let faces: Vec<FaceId> = b.face_ids().collect();
     if faces.is_empty() {
         return Containment::Outside;
     }
+    let pad = tol.max(0.0) + 1e-12 * (1.0 + q.len());
+    let groups = if fast { shell_groups(b, &faces) } else { vec![] };
+    if fast && groups.iter().all(|(_, bx)| bx.is_some_and(|bx| !in_box_padded(q, bx, pad))) {
+        return Containment::Outside;
+    }
     let (lo, hi) = b.bbox();
     let diag = (hi - lo).len();
-    if let Some((d, side)) = nearest_feature(b, q) {
-        if d <= tol {
+    if let Some(n) = nearest_in(b, &faces, q) {
+        if n.d <= tol {
             return Containment::On;
         }
         // (a body with a long multi-span spline face -- a screw sweep -- trusts
         // the nearest feature at any distance: its winding number costs
         // seconds per face and the closest-point search is global)
         let long_spline = || b.face_ids().any(|f| b.face(f).surface.is_long_sweep());
-        if d < 0.01 * diag || !diag.is_finite() || long_spline() {
-            return if side < 0.0 { Containment::Inside } else { Containment::Outside };
+        if n.d < 0.01 * diag || !diag.is_finite() || long_spline() {
+            return if n.side < 0.0 { Containment::Inside } else { Containment::Outside };
+        }
+        if fast && far_side_certain(b, &faces, q, &n, tol) {
+            return if n.side < 0.0 { Containment::Inside } else { Containment::Outside };
         }
     }
-    let w = winding_number(b, &faces, q);
+    let near: Vec<FaceId> = if fast {
+        groups.into_iter().filter(|(_, bx)| bx.is_none_or(|bx| in_box_padded(q, bx, pad))).flat_map(|(fs, _)| fs).collect()
+    } else {
+        faces
+    };
+    let w = winding_number(b, &near, q);
     if (w - 0.5).abs() < 0.3 && near_boundary(b, q, tol) {
         return Containment::On;
     }
@@ -130,20 +431,92 @@ pub fn classify(b: &Body, q: Vec3, tol: f64) -> Containment {
     }
 }
 
+/// The far-point shortcuts of [`classify`] (the sure-box exterior test, the proven nearest-feature side, the shell
+/// filter of the winding number) are on unless `CK_FAR_NEAREST=0`.
+fn far_shortcuts() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CK_FAR_NEAREST").map_or(true, |v| v != "0"))
+}
+
+/// Is the side of `q` that its nearest feature `n` gives certain, without the winding number? It is when (1) the open
+/// segment from `q` to the feature point `p` meets no face, so `q` lies on the side the segment leaves `p` by, and (2)
+/// every face at the feature (the face, the edge's faces, the vertex's faces) has its outward normal at `p` on the same
+/// side of the segment's direction by a clear margin, which fixes that side whatever the shape of the corner (a direction
+/// outside every face's tangent half-space is outside the local cone, inside every one is inside). The segment check
+/// uses only bounds that do not come from the nearest-feature search: a face is clear of the segment when a lower bound
+/// of its distance (its surface's, exact for planes and quadrics, from knot-span control boxes for B-splines; its sure
+/// box's) reaches the segment's length, or when the segment does not meet its untrimmed surface (planes, spheres,
+/// cylinders, cones; at `p` itself only for a face at the feature). Anything else (a face that may come closer on a
+/// surface without a bound, a grazing direction) leaves the decision to the winding number. A wrong nearest feature (a
+/// face point the search missed) shows as a face crossing the segment and is caught here.
+fn far_side_certain(b: &Body, faces: &[FaceId], q: Vec3, n: &Nearest, tol: f64) -> bool {
+    let (d, p) = (n.d, n.p);
+    if !(d > 0.0 && d.is_finite()) || !(d > 1e3 * tol.max(0.0)) {
+        return false;
+    }
+    let w = q - p;
+    let mut at: Vec<FaceId> = match n.feat {
+        Feat::Face(f) => vec![f],
+        Feat::Edge(e) => b.edge_faces(e),
+        Feat::Vertex(v) => b.edge_ids().filter(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v).flat_map(|e| b.edge_faces(e)).collect(),
+    };
+    at.sort();
+    at.dedup();
+    if at.is_empty() {
+        return false;
+    }
+    let outside = n.side > 0.0;
+    for &f in &at {
+        let s = w.dot(normal_at(b, f, p));
+        if !(s.abs() >= 1e-6 * d) || (s > 0.0) != outside {
+            return false;
+        }
+    }
+    // (a root of the segment at `p` itself, within the kernel tolerance)
+    let at_p = 1e-9 + 10.0 * tol.max(0.0) / d;
+    for &f in faces {
+        let mine = at.binary_search(&f).is_ok();
+        let s = &b.face(f).surface;
+        let need = if mine { d * (1.0 - 1e-9) } else { d * (1.0 + 1e-9) + tol.max(0.0) };
+        let mut lb = surface_lower_bound(s, q);
+        if lb < need {
+            if let Some(bx) = face_sure_box(b, f) {
+                lb = lb.max(box_dist(bx, q));
+            }
+        }
+        if lb >= need {
+            continue;
+        }
+        match segment_roots(s, q, p) {
+            Some(roots) if roots.iter().all(|&t| mine && t >= 1.0 - at_p) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// uv polygons of a face's loops from the coedge pcurves, each kept
-/// continuous across periodic wraps.
+/// continuous across periodic wraps. A seam traversed twice in a row (the
+/// two sides of a sphere's or a pointed cone's seam, joined at a pole where
+/// no coedge moves the parameter) would unwrap onto itself and close the
+/// polygon to nothing: its second traversal goes to the next period copy.
 fn face_uv_loops(b: &Body, f: FaceId) -> Vec<Vec<Vec2>> {
     let face = b.face(f);
     let (pu, pv) = face.surface.periods();
     let mut out = vec![];
     for &l in &face.loops {
         let mut poly: Vec<Vec2> = vec![];
+        // the first traversal of each edge of this loop: its uv at both ends (coedge start, end)
+        let mut first: Vec<(EdgeId, Vec2, Vec2)> = vec![];
         for &c in &b.lp(l).coedges {
             let (ta, tb) = b.coedge_params(c);
-            let n = match b.edge(b.coedge(c).edge).curve {
+            let e = b.coedge(c).edge;
+            let n = match b.edge(e).curve {
                 Curve::Line { .. } => 2,
                 _ => 32,
             };
+            let start = poly.len();
             for k in 0..n {
                 let mut uv = b.coedge_uv(c, ta + (tb - ta) * k as f64 / n as f64, poly.last().copied());
                 if let Some(prev) = poly.last() {
@@ -154,7 +527,38 @@ fn face_uv_loops(b: &Body, f: FaceId) -> Vec<Vec<Vec2>> {
                         uv.y = unwrap_near(uv.y, prev.y, p);
                     }
                 }
+                if k == 0 {
+                    // the second side of a seam starts where the first ended: if it landed on the same copy, move it
+                    if let Some(&(_, a0, a1)) = first.iter().find(|(fe, _, _)| *fe == e) {
+                        let same = |a: Vec2| (a.x - uv.x).abs() <= 1e-9 * (1.0 + a.x.abs()) && (a.y - uv.y).abs() <= 1e-9 * (1.0 + a.y.abs());
+                        if same(a1) || same(a0) {
+                            // (the unshifted point stays as a corner: the polygon then runs along the pole line to the
+                            // copy, not on a chord that cuts off the cap next to the pole)
+                            let here = uv;
+                            if let (Some(p), true) = (pu, (a0.x - a1.x).abs() <= 1e-9 * (1.0 + a0.x.abs())) {
+                                uv.x += p;
+                                poly.push(here);
+                            } else if let (Some(p), true) = (pv, (a0.y - a1.y).abs() <= 1e-9 * (1.0 + a0.y.abs())) {
+                                uv.y += p;
+                                poly.push(here);
+                            }
+                        }
+                    }
+                }
                 poly.push(uv);
+            }
+            if !first.iter().any(|(fe, _, _)| *fe == e) {
+                let end = b.coedge_uv(c, tb, poly.last().copied());
+                let mut end = end;
+                if let Some(prev) = poly.last() {
+                    if let Some(p) = pu {
+                        end.x = unwrap_near(end.x, prev.x, p);
+                    }
+                    if let Some(p) = pv {
+                        end.y = unwrap_near(end.y, prev.y, p);
+                    }
+                }
+                first.push((e, poly[start], end));
             }
         }
         out.push(poly);
@@ -289,12 +693,28 @@ fn nearest_feature(b: &Body, q: Vec3) -> Option<(f64, f64)> {
 
 /// [`nearest_feature`] over a subset of the faces (one shell of a multi-shell body).
 fn nearest_feature_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<(f64, f64)> {
-    #[derive(Clone, Copy)]
-    enum Feat {
-        Face(FaceId),
-        Edge(EdgeId),
-        Vertex(VertexId),
-    }
+    nearest_in(b, faces, q).map(|n| (n.d, n.side))
+}
+
+/// A boundary feature: a face (interior point), an edge (interior point) or a vertex.
+#[derive(Clone, Copy, Debug)]
+enum Feat {
+    Face(FaceId),
+    Edge(EdgeId),
+    Vertex(VertexId),
+}
+
+/// The nearest boundary feature of a point `q`: its distance `d`, the point `p` on it, and `side`, the dot of `q - p`
+/// with the feature's (pseudo-)normal (< 0 inside).
+struct Nearest {
+    d: f64,
+    side: f64,
+    p: Vec3,
+    feat: Feat,
+}
+
+/// Nearest boundary feature of `q` among `faces` and their edges and vertices.
+fn nearest_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<Nearest> {
     let mut best: Option<(f64, Vec3, Feat)> = None;
     let mut take = |d: f64, p: Vec3, f: Feat| {
         if best.map_or(true, |(bd, _, _)| d < bd) {
@@ -326,7 +746,7 @@ fn nearest_feature_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<(f64, f64)>
         Feat::Edge(e) => b.edge_faces(e).iter().fold(Vec3::ZERO, |a, &f| a + normal_at(b, f, p)),
         Feat::Vertex(v) => vertex_pseudo_normal(b, v),
     };
-    Some((d, (q - p).dot(n)))
+    Some(Nearest { d, side: (q - p).dot(n), p, feat })
 }
 
 /// Connected face components (faces linked through shared edges).
@@ -846,5 +1266,295 @@ mod tests {
         c.add_coedge(lp, e, false, None);
         let (lo, hi) = sure_box(&c, &[f]).unwrap();
         assert!(hi.y - lo.y < 1.0, "{lo:?} {hi:?}");
+    }
+
+    /// Sphere of radius 10 about the origin (one face with a seam and two poles), revolved about +y.
+    fn sphere10() -> Body {
+        let semi = ProfileLoop::new(vec![
+            ProfileSeg::arc("e1", Vec2::ZERO, Vec2::new(0.0, -10.0), Vec2::new(0.0, 10.0)),
+            ProfileSeg::line("e2", Vec2::new(0.0, 10.0), Vec2::new(0.0, -10.0)),
+        ]);
+        let p = Profile::new(Frame::identity(), vec![ProfileRegion { outer: semi, holes: vec![] }]);
+        crate::make::revolve::revolve("F2", &p, Vec3::ZERO, Vec3::Y, 0.0, std::f64::consts::TAU).unwrap()
+    }
+
+    /// Both classify paths (the far-point shortcuts on and off) give `want`.
+    #[track_caller]
+    fn both(b: &Body, q: Vec3, tol: f64, want: Containment, what: &str) {
+        assert_eq!(classify_with(b, q, tol, true), want, "fast: {what} {q:?}");
+        assert_eq!(classify_with(b, q, tol, false), want, "exact: {what} {q:?}");
+    }
+
+    /// Points 1e-3, 1e-6 and 1e-9 off a sphere, inside and out, in directions across the face, by the seam and by the
+    /// poles: the nearest feature is the face point (not the seam, whose side is wrong across the sphere), and far
+    /// points are certified only when no face crosses the way to the feature.
+    #[test]
+    fn classify_a_sphere_at_tiny_offsets() {
+        use Containment::*;
+        let sp = sphere10();
+        let dirs = [
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 1e-9),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.3, -0.2, -0.9),
+            Vec3::new(1.0, 0.0, 1e-7),
+            Vec3::new(1.0, 0.0, -1e-7),
+            Vec3::new(-0.5, 0.5, 0.0),
+        ];
+        for dir in dirs {
+            let u = dir.normalize();
+            for d in [1e-3, 1e-6, 1e-9] {
+                let tol = d * 1e-2;
+                both(&sp, u * (10.0 - d), tol, Inside, &format!("in {d}"));
+                both(&sp, u * (10.0 + d), tol, Outside, &format!("out {d}"));
+                let n = nearest_in(&sp, &sp.face_ids().collect::<Vec<_>>(), u * (10.0 + d)).unwrap();
+                assert!((n.d - d).abs() < 1e-9 + 1e-6 * d, "{dir:?} {d}: nearest at {} ({:?})", n.d, n.feat);
+            }
+            // far points: inside near the centre, outside well away
+            both(&sp, u * 3.0, 1e-6, Inside, "centre");
+            both(&sp, u * 25.0, 1e-6, Outside, "far out");
+        }
+    }
+
+    /// A box x 0..40, y 0..10, z -20..0: far points by a face, an edge and a corner are certified from the nearest
+    /// feature (no winding number); a point in the plane of a face beyond its edge (a grazing direction) is not, and
+    /// both paths agree everywhere.
+    #[test]
+    fn far_points_by_a_face_edge_and_corner_of_a_box() {
+        use Containment::*;
+        let b = box_body();
+        let faces: Vec<FaceId> = b.face_ids().collect();
+        let certain = |q: Vec3| far_side_certain(&b, &faces, q, &nearest_in(&b, &faces, q).unwrap(), 1e-6);
+        for (q, want) in [
+            (Vec3::new(20.0, 15.0, -10.0), Outside),
+            (Vec3::new(45.0, 15.0, -10.0), Outside),
+            (Vec3::new(45.0, 15.0, 5.0), Outside),
+            (Vec3::new(-3.0, -4.0, 6.0), Outside),
+            (Vec3::new(20.0, 5.0, -10.0), Inside),
+            (Vec3::new(36.0, 6.0, -10.0), Inside),
+            (Vec3::new(36.0, 6.0, -4.0), Inside),
+        ] {
+            both(&b, q, 1e-6, want, "box");
+            assert!(certain(q), "{q:?} not certified");
+        }
+        // in the plane of the top face (y = 10), beyond the x = 40 edge: the top face's normal is square to the way to
+        // the edge, so the side is left to the winding number
+        let q = Vec3::new(45.0, 10.0, -10.0);
+        both(&b, q, 1e-6, Outside, "grazing");
+        assert!(!certain(q));
+    }
+
+    /// A thin plate (0.01 thick): a point above it whose nearest feature were taken on the far (bottom) side of the
+    /// wall is refused, because the top face crosses the way to it; the real nearest feature is certified. Points in and
+    /// by the wall classify alike on both paths.
+    #[test]
+    fn a_feature_on_the_far_side_of_a_thin_wall_is_refused() {
+        use Containment::*;
+        let fr = Frame::identity();
+        let p = Profile::new(fr, vec![ProfileRegion { outer: rect(["a", "b", "c", "d"], 0.0, 0.0, 40.0, 20.0), holes: vec![] }]);
+        let plate = extrude("F2", &p, ExtrudeOpts::blind(0.01)).unwrap(); // z 0..0.01
+        let faces: Vec<FaceId> = plate.face_ids().collect();
+        let q = Vec3::new(20.0, 10.0, 3.0);
+        let real = nearest_in(&plate, &faces, q).unwrap();
+        assert!((real.d - 2.99).abs() < 1e-9 && far_side_certain(&plate, &faces, q, &real, 1e-6));
+        let bottom = faces.iter().copied().find(|&f| plate.face(f).surface.closest_point(Vec3::new(20.0, 10.0, -1.0)).2.z.abs() < 1e-12).unwrap();
+        let pb = Vec3::new(20.0, 10.0, 0.0);
+        let wrong = Nearest { d: q.dist(pb), side: (q - pb).dot(normal_at(&plate, bottom, pb)), p: pb, feat: Feat::Face(bottom) };
+        assert!(wrong.side < 0.0, "the far side reads inside");
+        assert!(!far_side_certain(&plate, &faces, q, &wrong, 1e-6));
+        for (q, want) in [
+            (Vec3::new(20.0, 10.0, 0.005), Inside),
+            (Vec3::new(20.0, 10.0, 0.0101), Outside),
+            (Vec3::new(20.0, 10.0, -0.0001), Outside),
+            (Vec3::new(20.0, 10.0, 3.0), Outside),
+            (Vec3::new(20.0, 10.0, -3.0), Outside),
+            (Vec3::new(39.99, 19.99, 0.005), Inside),
+            (Vec3::new(40.5, 10.0, 0.005), Outside),
+        ] {
+            both(&plate, q, 1e-6, want, "plate");
+        }
+    }
+
+    /// A U-shaped block (x 0..30, y 0..20, notch x 10..20 above y 5), z 0..10: far points in the notch, beside the
+    /// arms, in the arms and at the reflex edges of the notch's floor, inside and out.
+    #[test]
+    fn far_points_about_a_non_convex_block() {
+        use Containment::*;
+        let v = Vec2::new;
+        let pts = [v(0.0, 0.0), v(30.0, 0.0), v(30.0, 20.0), v(20.0, 20.0), v(20.0, 5.0), v(10.0, 5.0), v(10.0, 20.0), v(0.0, 20.0)];
+        let tags = ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"];
+        let outer = ProfileLoop::new((0..8).map(|i| ProfileSeg::line(tags[i], pts[i], pts[(i + 1) % 8])).collect());
+        let u = extrude("F2", &Profile::new(Frame::identity(), vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(10.0)).unwrap();
+        let faces: Vec<FaceId> = u.face_ids().collect();
+        for (q, want) in [
+            (Vec3::new(15.0, 15.0, 5.0), Outside),
+            (Vec3::new(15.0, 7.0, 5.0), Outside),
+            // by the reflex edge of the notch floor, outside (nearest: a face) and inside (nearest: the edge)
+            (Vec3::new(12.0, 7.0, 5.0), Outside),
+            (Vec3::new(15.0, 25.0, 5.0), Outside),
+            (Vec3::new(35.0, 15.0, 5.0), Outside),
+            (Vec3::new(5.0, 15.0, 5.0), Inside),
+            (Vec3::new(25.0, 10.0, 5.0), Inside),
+            (Vec3::new(15.0, 2.5, 5.0), Inside),
+            (Vec3::new(8.0, 3.0, 5.0), Inside),
+        ] {
+            both(&u, q, 1e-6, want, "U");
+            let n = nearest_in(&u, &faces, q).unwrap();
+            if far_side_certain(&u, &faces, q, &n, 1e-6) {
+                assert_eq!(n.side < 0.0, want == Inside, "{q:?}");
+            }
+        }
+    }
+
+    /// A body of three shells (two boxes and a sphere): the sure box of the sphere's shell is the sphere's, not its seam
+    /// curve's (the edge box is a flat half disc), so a point inside the sphere off the seam's plane is still inside;
+    /// points outside every shell's box are outside, points between the parts are outside.
+    #[test]
+    fn classify_a_body_of_several_shells() {
+        use Containment::*;
+        let cuboid = |o: Vec3, sz: Vec3| {
+            let fr = Frame { o: Vec3::new(0.0, 0.0, o.z), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+            let p = Profile::new(fr, vec![ProfileRegion { outer: rect(["e0", "e1", "e2", "e3"], o.x, o.y, o.x + sz.x, o.y + sz.y), holes: vec![] }]);
+            extrude("F1", &p, ExtrudeOpts::blind(sz.z)).unwrap()
+        };
+        let mut b = cuboid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0));
+        b.append(&cuboid(Vec3::new(-40.0, -5.0, -5.0), Vec3::new(10.0, 10.0, 10.0)));
+        b.append(&sphere10());
+        rebuild_lumps(&mut b);
+        assert_eq!(b.num_lumps(), 3);
+        let groups = shell_groups(&b, &b.face_ids().collect::<Vec<_>>());
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().all(|(_, bx)| bx.is_some()));
+        for (q, want) in [
+            (Vec3::new(0.0, 0.0, 5.0), Inside),
+            (Vec3::new(3.0, -4.0, -6.0), Inside),
+            (Vec3::new(35.0, 5.0, 5.0), Inside),
+            (Vec3::new(-35.0, 0.0, 0.0), Inside),
+            (Vec3::new(20.0, 0.0, 0.0), Outside),
+            (Vec3::new(0.0, 0.0, 30.0), Outside),
+            (Vec3::new(9.0, 9.0, 9.0), Outside),
+            (Vec3::new(100.0, 0.0, 0.0), Outside),
+        ] {
+            both(&b, q, 1e-6, want, "shells");
+        }
+    }
+
+    /// Box of edge and face: a sure box holds every sample of its face (a sphere face holds its whole sphere; a cone
+    /// face its apex), and the surface lower bound never exceeds the true distance.
+    #[test]
+    fn sure_boxes_and_lower_bounds_hold_their_faces() {
+        let sp = sphere10();
+        for f in sp.face_ids() {
+            let bx = face_sure_box(&sp, f).unwrap();
+            for p in [Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -10.0), Vec3::new(-10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)] {
+                assert!(in_box_padded(p, bx, 1e-9), "{p:?} {bx:?}");
+            }
+        }
+        use ck_geom::surface::Surface;
+        let fr = Frame { o: Vec3::new(1.0, 2.0, 3.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let surfs = [
+            Surface::Plane { frame: fr },
+            Surface::Sphere { frame: fr, r: 4.0 },
+            Surface::Cylinder { frame: fr, r: 4.0 },
+            Surface::Cone { frame: fr, r: 4.0, semi_angle: 0.4 },
+            Surface::Cone { frame: fr, r: 4.0, semi_angle: -0.7 },
+            Surface::Torus { frame: fr, major: 5.0, minor: 1.5 },
+        ];
+        let qs = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(9.0, -3.0, 2.0), Vec3::new(1.0, 2.0, 30.0), Vec3::new(1.0, 2.0, -30.0), Vec3::new(4.0, 6.0, -1.0)];
+        for s in &surfs {
+            for &q in &qs {
+                let lb = surface_lower_bound(s, q);
+                // the true distance is at most that to any sampled surface point
+                let mut dmin = f64::INFINITY;
+                for i in 0..=96 {
+                    for j in 0..=96 {
+                        let (u, v) = (std::f64::consts::TAU * i as f64 / 96.0, -40.0 + 80.0 * j as f64 / 96.0);
+                        let v = match s {
+                            Surface::Sphere { .. } => -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * j as f64 / 96.0,
+                            Surface::Torus { .. } => std::f64::consts::TAU * j as f64 / 96.0,
+                            Surface::Plane { .. } => -40.0 + 80.0 * i as f64 / 96.0 + 0.0 * u,
+                            _ => v,
+                        };
+                        let uu = if matches!(s, Surface::Plane { .. }) { -40.0 + 80.0 * j as f64 / 96.0 } else { u };
+                        dmin = dmin.min(s.eval(uu, v).dist(q));
+                    }
+                }
+                assert!(lb <= dmin + 1e-9, "{} {q:?}: bound {lb} > {dmin}", s.kind());
+            }
+        }
+        // a segment through a sphere meets it twice, one beside it never
+        let s = Surface::Sphere { frame: fr, r: 4.0 };
+        assert_eq!(segment_roots(&s, Vec3::new(-10.0, 2.0, 3.0), Vec3::new(10.0, 2.0, 3.0)).unwrap().len(), 2);
+        assert!(segment_roots(&s, Vec3::new(-10.0, 9.0, 3.0), Vec3::new(10.0, 9.0, 3.0)).unwrap().is_empty());
+        // both nappes of a cone count
+        let c = Surface::Cone { frame: fr, r: 0.0 + 1e-9, semi_angle: 0.5 };
+        let r = segment_roots(&c, Vec3::new(1.0, 2.0 - 5.0, 3.0 - 5.0), Vec3::new(1.0, 2.0 + 5.0, 3.0 - 5.0)).unwrap();
+        assert_eq!(r.len(), 2, "{r:?}");
+    }
+
+    /// `CK_FAR_NEAREST=0` turns the far-point shortcuts off.
+    #[test]
+    fn the_far_switch_follows_its_environment_variable() {
+        assert_eq!(far_shortcuts(), std::env::var("CK_FAR_NEAREST").map_or(true, |v| v != "0"));
+    }
+
+    /// A plate of n x n through holes (a stand-in for a big casting: many faces, two caps with many loops) and query
+    /// points far from every face (on hole axes, between holes): the far-point shortcuts must answer as the exact path
+    /// does, and much faster. Timing is printed, not asserted.
+    #[test]
+    fn far_points_of_a_many_holed_plate_are_classified_fast() {
+        use Containment::*;
+        let n = 8usize;
+        let pitch = 100.0;
+        let w = pitch * n as f64;
+        let mut holes = vec![];
+        for i in 0..n {
+            for j in 0..n {
+                let c = Vec2::new(pitch * (i as f64 + 0.5), pitch * (j as f64 + 0.5));
+                holes.push(ProfileLoop::new(vec![ProfileSeg::circle(&format!("h{i}_{j}"), c, 30.0).reversed()]));
+            }
+        }
+        let p = Profile::new(Frame::identity(), vec![ProfileRegion { outer: rect(["a", "b", "c", "d"], 0.0, 0.0, w, w), holes }]);
+        let plate = extrude("F2", &p, ExtrudeOpts::blind(100.0)).unwrap(); // z 0..100
+        let mut pts = vec![];
+        for k in 0..8 {
+            let (i, j) = (k % n, (k * 5 + 1) % n);
+            let z = 20.0 + 7.0 * k as f64;
+            pts.push((Vec3::new(pitch * (i as f64 + 0.5), pitch * (j as f64 + 0.5), z), Outside));
+            if i + 1 < n && j + 1 < n {
+                pts.push((Vec3::new(pitch * (i as f64 + 1.0), pitch * (j as f64 + 1.0), z), Inside));
+            }
+        }
+        let faces: Vec<FaceId> = plate.face_ids().collect();
+        let mut certified = 0;
+        for &(q, _) in &pts {
+            if far_side_certain(&plate, &faces, q, &nearest_in(&plate, &faces, q).unwrap(), 1e-6) {
+                certified += 1;
+            }
+        }
+        let t = std::time::Instant::now();
+        for &(q, want) in &pts {
+            assert_eq!(classify_with(&plate, q, 1e-6, true), want, "fast {q:?}");
+        }
+        let fast = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        for &(q, want) in &pts {
+            assert_eq!(classify_with(&plate, q, 1e-6, false), want, "exact {q:?}");
+        }
+        let exact = t.elapsed().as_secs_f64();
+        let line = format!("many-holed plate: {} faces, {} points ({certified} certified): fast {fast:.4} s, exact {exact:.4} s, ratio {:.1}\n", faces.len(), pts.len(), exact / fast.max(1e-9));
+        eprint!("{line}");
+        // (CK_TIMING_OUT: a file to append the timing to, for a run whose output is not shown)
+        if let Ok(path) = std::env::var("CK_TIMING_OUT") {
+            use std::io::Write;
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        assert_eq!(certified, pts.len());
     }
 }

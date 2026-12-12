@@ -60,8 +60,10 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
         let mut found = vec![];
         let Some(a) = angle(d) else { continue };
         let sin = a.abs().to_radians().sin();
-        // the file's solids before and after the draft, where the file keeps them and they show the draft at work
-        let known = crate::oracle::tilts(m, d.id);
+        // the file's solids before and after the draft, where the file keeps them and they show the draft at work (asked
+        // for the first face that may be the draft's: each is a full build of the part at that state, and a draft none of
+        // whose faces is of an earlier feature needs neither)
+        let mut known: Option<bool> = None;
         let later_only = |g: FaceId| tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| pos.get(&t.0).map_or(true, |&p| p > pd)));
         for &g in &m.faces {
             // (a face a later draft tilted is that draft's: an earlier draft of the same angle does not tilt it again)
@@ -124,7 +126,7 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
                 // (an earlier feature made it at that angle), and of the planes the face can have turned from, the one it
                 // lay on then is the one
                 let mut list = list;
-                if let Some(Some(was)) = if known { crate::oracle::plane_before(m, d.id, g) } else { None } {
+                if let Some(Some(was)) = if *known.get_or_insert_with(|| crate::oracle::tilts(m, d.id)) { crate::oracle::plane_before(m, d.id, g) } else { None } {
                     if crate::oracle::same_plane(was, (n, dn)) {
                         break;
                     }

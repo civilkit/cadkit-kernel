@@ -430,3 +430,73 @@ fn a_surface_model_file_comes_in_as_a_surface_body() {
     assert_eq!(o.surfs.len(), 1);
     assert_eq!(o.surfs[0].1.num_faces(), 5);
 }
+
+/// A clock that moves 1 s each time it is read (thread-local: each test thread starts at 0).
+fn stepping_clock() -> f64 {
+    thread_local! { static T: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
+    T.with(|t| {
+        t.set(t.get() + 1000.0);
+        t.get()
+    })
+}
+
+/// Three separate blocks (500 mm3 each) as one STEP text, and the sum of their volumes.
+fn three_blocks() -> (String, f64) {
+    let o = run(&format!(
+        "{},{},{},{},{},{}",
+        rect("S1", 0.0, 10.0, false),
+        extrude("E1", "S1"),
+        rect("S2", 30.0, 40.0, false),
+        extrude("E2", "S2"),
+        rect("S3", 60.0, 70.0, false),
+        extrude("E3", "S3")
+    ));
+    assert!(o.errors.is_empty(), "{:?}", o.errors);
+    let b = o.body.unwrap();
+    assert_eq!(b.num_lumps(), 3);
+    let sum: f64 = ck_topo::mass::lump_moments(&b).iter().map(|m| m.volume).sum();
+    assert!((sum - 1500.0).abs() < 1e-6, "{sum}");
+    (step_text(&b), sum)
+}
+
+/// A multi-body STEP held with `heal` regenerated to volume 0 when the feature's time limit ran out while the file was
+/// read: the signed volumes behind the solid check stop at 0 once a limit has passed, so every solid failed
+/// `VOLUME_NONPOSITIVE`, came in as a surface body, and the feature returned no solid and no error. Now a limit that
+/// ran out refuses the read, and the regen reports the budget; with time to spare the volume is the sum of the solids.
+#[test]
+fn a_time_limit_that_runs_out_during_a_multi_body_read_is_refused_not_a_volume_0_part() {
+    let (step, want) = three_blocks();
+    let healed = doc_with_blob(&step, "").replace(r#""blob":"#, r#""heal":true,"blob":"#);
+    assert!(healed.contains(r#""heal":true"#));
+    // no limit: every solid, with the sum of the source volumes
+    let o = run_doc(&healed);
+    assert!(o.errors.is_empty() && o.warnings.is_empty(), "{:?} {:?}", o.errors, o.warnings);
+    let b = o.body.expect("a body");
+    assert_eq!(b.num_lumps(), 3);
+    assert!((volume(&b) - want).abs() < 1e-6 * want, "{} vs {want}", volume(&b));
+    std::thread::spawn(move || {
+        ck_core::budget::set_clock(stepping_clock);
+        // the read itself, inside a feature limit that runs out after its first clock reading
+        for heal in [true, false] {
+            let _s = ck_core::budget::Scope::start(ck_core::budget::Which::Feature, Some(1500.0));
+            match ck_model::features::import_step::read_parts("F1", &step, heal) {
+                Ok(r) => panic!("heal {heal}: a read whose time ran out was kept: {} solid face(s), {} surface bod(ies)", r.sorted.solid.num_faces(), r.sorted.surfaces.len()),
+                Err(e) => {
+                    assert_eq!(e.code, "importStepInvalid");
+                    assert_eq!(e.params.iter().find(|(k, _)| k == "reason").map(|(_, v)| v.clone()), Some(Json::Str("budget".into())));
+                }
+            }
+        }
+        // the part: the budget error, never a body with less than the file's solids
+        let part = Part::parse(&healed).unwrap();
+        let mut ex = Exec(Brep::new());
+        let r = regen::regen(&part, &RegenOpts { feature_time_ms: Some(1500.0), ..RegenOpts::default() }, &mut ex);
+        let codes: Vec<&str> = r.errors.iter().map(|e| e.error.code.as_str()).collect();
+        assert_eq!(codes, vec!["featureBudgetExceeded"], "{codes:?}");
+        if let Some(b) = &ex.0.body {
+            assert_eq!(b.num_faces(), 0, "a body came in although the read ran out of time");
+        }
+    })
+    .join()
+    .unwrap();
+}

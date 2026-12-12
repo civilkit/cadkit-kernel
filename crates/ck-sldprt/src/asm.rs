@@ -34,6 +34,9 @@ use std::collections::HashMap;
 /// Deepest nesting of sub-assemblies followed.
 pub const MAX_DEPTH: usize = 64;
 
+/// How [`AsmTree::grounded`] picks the grounded component (wire value).
+pub const GROUNDED_BY: &str = "first-component";
+
 /// One configuration of the top assembly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AsmConfig {
@@ -95,6 +98,32 @@ pub struct AsmTree {
 }
 
 impl AsmTree {
+    /// The component taken as grounded (fixed): the first top-level component that is not suppressed. The tree stream has no
+    /// fixed flag (none was found in `COMPINSTANCETREE`, and the mate list's candidate byte is unconfirmed, see
+    /// docs/sldprt.md); SolidWorks fixes the first component placed in a new assembly, and the tree keeps the order the
+    /// components were placed in. Callers must say so where they show it ([`GROUNDED_BY`]).
+    pub fn grounded(&self) -> Option<&AsmComponent> {
+        self.components.iter().find(|c| !c.suppressed)
+    }
+
+    /// The distinct documents the components that are not suppressed refer to (sub-assemblies and the parts below them), in
+    /// tree order: `(file name, kind)`. A component whose model names no file gives its model name. The caller reports the
+    /// ones it could not supply by these names.
+    pub fn referenced_files(&self) -> Vec<(String, Option<&'static str>)> {
+        fn go(c: &[AsmComponent], out: &mut Vec<(String, Option<&'static str>)>) {
+            for x in c.iter().filter(|x| !x.suppressed) {
+                let f = x.part.clone().unwrap_or_else(|| x.model.clone());
+                if !out.iter().any(|o| o.0.eq_ignore_ascii_case(&f)) {
+                    out.push((f, x.kind));
+                }
+                go(&x.children, out);
+            }
+        }
+        let mut out = vec![];
+        go(&self.components, &mut out);
+        out
+    }
+
     /// Every component of the tree, depth first, with its parent's index path omitted.
     pub fn walk(&self) -> Vec<&AsmComponent> {
         fn go<'a>(c: &'a [AsmComponent], out: &mut Vec<&'a AsmComponent>) {
@@ -424,6 +453,18 @@ mod tests {
         assert_eq!(r, [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         assert_eq!(tr, [100.0, 200.0, 300.0]);
         assert_eq!(t.walk().len(), 4);
+    }
+
+    #[test]
+    fn grounded_component_and_referenced_files() {
+        let t = parse_tree(&synthetic(), Some("A"), &Limits::default()).unwrap();
+        assert_eq!(t.grounded().map(|c| c.name.as_str()), Some("bolt & nut-1"));
+        // the suppressed second instance is not counted; the sub-assembly and its part are, each file once
+        assert_eq!(t.referenced_files(), vec![("bolt & nut.SLDPRT".to_string(), Some("part")), ("SUB.SLDASM".to_string(), Some("assembly"))]);
+        // a first component that is suppressed is not the grounded one
+        let mut t2 = t.clone();
+        t2.components[0].suppressed = true;
+        assert_eq!(t2.grounded().map(|c| c.name.as_str()), Some("SUB-1"));
     }
 
     #[test]

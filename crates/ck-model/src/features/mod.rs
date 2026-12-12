@@ -73,6 +73,7 @@
 
 pub mod blend_options;
 pub mod blends;
+pub mod box_full_round;
 pub mod bodies;
 pub mod central_validate;
 pub mod combine;
@@ -1034,6 +1035,7 @@ impl Brep {
                     Err(e) => {
                         // GUESS: failed boolean span label keeps the input counts
                         self.spans.push(boolean_span(op, b.num_faces(), tool.num_faces(), b.num_faces()));
+                        let several = self.asm.components.is_empty() && lumps_touch(b);
                         // several lumps and an add that fails against all of them at once (a tool that spans bodies which only
                         // touch each other): unite the tool with the lumps it reaches one after the other
                         if op == BOp::Union {
@@ -1041,6 +1043,20 @@ impl Brep {
                                 self.body = Some(nb);
                                 return Ok(());
                             }
+                        }
+                        // a cut of several bodies whose boxes meet that fails on the whole body (bodies made over one another
+                        // with `newBody` share volume, so the whole-body boolean meets faces lying inside material): a cut acts
+                        // on each body, so cut them one at a time. Only after the whole-body cut failed, so nothing that built
+                        // before changes; each lump's cut is a checked boolean of its own (valid, and inside the volume bounds
+                        // of its operands). Any failure there keeps the body as it was and reports the first error.
+                        if op == BOp::Cut && several {
+                            let (spans, fuzz, pert) = (self.spans.len(), self.fuzz_used, self.perturb_used);
+                            if self.cut_lump_by_lump(tool, warn_no_effect, tol).is_ok() {
+                                return Ok(());
+                            }
+                            self.spans.truncate(spans);
+                            self.fuzz_used = fuzz;
+                            self.perturb_used = pert;
                         }
                         Err(FeatureError::new(&e))
                     }
@@ -2176,10 +2192,13 @@ impl crate::regen::FeatureExec for Brep {
         self.fuzz = if f.type_name == "editCurve" || f.type_name == "wrap" || f.type_name == "cellGrid" { 0.0 } else { crate::expr::eval_field(f.raw.get("tolerance"), &state.vars, 0.0).ok().filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0) };
         self.auto_fuzz = crate::sketch::jtruthy(f.raw.get("autoFuzzy"));
         // a tilted tool against a free-form face (a hole along the local normal) often meets it in a degenerate way a bounded
-        // perturbation (<= 1e-4 mm, reported as `booleanPerturbed`) resolves: on unless the feature says `retryPerturb: false`
+        // perturbation (<= 1e-4 mm, reported as `booleanPerturbed`) resolves: on unless the feature says `retryPerturb: false`.
+        // Only for a `hole`: `is_face_hole` reads the fields alone (a face and no sketch), which a thread and other features have
+        // too; a modeled thread whose groove cannot be cut ran 16 perturbed copies of its boolean at each of its three helix
+        // starts before it fell back to cosmetic (half an hour for an M3 groove of 40 turns)
         self.retry_perturb = match f.raw.get("retryPerturb") {
             Some(v) if !matches!(v, ck_json::Json::Null) => crate::sketch::jtruthy(Some(v)),
-            _ => hole_face::is_face_hole(f) || (f.type_name == "curvepattern" && f.raw.get_str("orientation") == Some("normal")),
+            _ => (f.type_name == "hole" && hole_face::is_face_hole(f)) || (f.type_name == "curvepattern" && f.raw.get_str("orientation") == Some("normal")),
         };
         self.fuzz_used = None;
         self.perturb_used = None;

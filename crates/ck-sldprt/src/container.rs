@@ -539,12 +539,37 @@ impl Container {
         decode_blob(d, h, limits).ok().flatten()
     }
 
+    /// The body streams of the oldest saves (`Contents/Config-<id>-Body`, see [`crate::implode`]) that cannot be read, with
+    /// the reason: for the error of a file that gives no transmit.
+    pub fn body_stream_errors(&self, limits: &Limits) -> Vec<(String, SldprtError)> {
+        self.streams.iter().filter(|s| crate::implode::is_body_stream(&s.name)).filter_map(|s| crate::implode::body_stream(&s.data, limits.max_stream).err().map(|e| (s.name.clone(), e))).collect()
+    }
+
     /// Every GUID-wrapped Parasolid transmit in any stream, inflated. A blob is
     /// `u32 size | GUID | u32 inflated | u32 deflated | zlib` followed by continuation chunks `u32 inflated | u32 deflated | zlib`.
+    ///
+    /// The oldest saves (transmit version 13) have no partition: a configuration's bodies are one imploded transmit in its
+    /// body stream `Contents/Config-<id>-Body`. That transmit is returned as the configuration's [`TransmitKind::Partition`]
+    /// (it plays the live partition's part: the bodies of the configuration); one that does not decompress is left out
+    /// (see [`Container::body_stream_errors`]), a limit is an error.
     pub fn transmits(&self, limits: &Limits) -> R<Vec<Transmit>> {
         let mut out = vec![];
         let mut total = 0usize;
         for s in &self.streams {
+            if crate::implode::is_body_stream(&s.name) {
+                match crate::implode::body_stream(&s.data, limits.max_stream) {
+                    Ok(data) => {
+                        total += data.len();
+                        if total > limits.max_total {
+                            return Err(SldprtError::new("limit.total", "total transmit size exceeds the limit"));
+                        }
+                        out.push(Transmit { stream: s.name.clone(), kind: TransmitKind::Partition, name: String::new(), data });
+                    }
+                    Err(e) if e.code.starts_with("limit.") => return Err(e),
+                    Err(_) => {}
+                }
+                continue;
+            }
             let d = &s.data;
             let mut from = 0usize;
             while let Some(h) = find(d, &BLOB_GUID, from) {

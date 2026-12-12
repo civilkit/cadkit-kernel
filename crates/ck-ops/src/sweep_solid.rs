@@ -559,6 +559,160 @@ fn drum_lateral(feature: &str, body: &Body, faces: &[FaceId], o: Vec3, a: Vec3, 
     Some(ck_topo::make::extrude(feature, &prof, ck_topo::make::ExtrudeOpts { s0: 0.0, s1: z1 - z0, dir: None, draft: 0.0 }))
 }
 
+/// A plain drum (a full cylinder between two flat ends square to its axis) slid at an oblique angle to its axis:
+/// exact 8-face B-rep (two end discs, two half-cylinders, two oblique half-cylinder extrusions along the slide,
+/// and two flat parallelogram side walls). Volume = `pi r^2 h + 2 r h |v_perp| + pi r^2 |v_par|`.
+fn drum_oblique(feature: &str, body: &Body, faces: &[FaceId], o: Vec3, a: Vec3, r: f64, v: Vec3, tol: f64) -> Option<Result<Body, String>> {
+    use ck_geom::curve2::Curve2;
+    use ck_geom::{Frame, Vec2};
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if faces.len() != 3 {
+        return None;
+    }
+    let mut zs = vec![];
+    for &g in faces {
+        match &body.face(g).surface {
+            Surface::Cylinder { .. } => {}
+            Surface::Plane { frame } if frame.z.cross(a).len() < 1e-9 => zs.push((frame.o - o).dot(a)),
+            _ => return None,
+        }
+    }
+    if zs.len() != 2 {
+        return None;
+    }
+    let (mut z0, mut z1) = (zs[0].min(zs[1]), zs[0].max(zs[1]));
+    let h = z1 - z0;
+    let all: Vec<FaceId> = body.face_ids().collect();
+    let vol = ck_topo::mass::signed_volume(body, &all);
+    if (vol - PI * r * r * h).abs() > 1e-6 * vol.abs() {
+        return None;
+    }
+    // Orient `a` so `vz = v · a > 0`.
+    let mut a = a.normalize();
+    let mut vz = v.dot(a);
+    if vz < 0.0 {
+        a = -a;
+        let (nz0, nz1) = (-z1, -z0);
+        z0 = nz0;
+        z1 = nz1;
+        vz = -vz;
+    }
+    let v_perp = v - a * vz;
+    let vx = v_perp.len();
+    if vz <= 1e-9 * v.len() || vx <= 1e-9 * v.len() {
+        return None;
+    }
+    let ex = v_perp * (1.0 / vx);
+    let ey = a.cross(ex);
+    let vd = v.normalize();
+    let vl = v.len();
+    let o0 = o + a * z0;
+    let pt = |x: f64, y: f64, z: f64| o0 + ex * x + ey * y + a * z;
+
+    let mut out = Body::new();
+    let lump = out.add_lump();
+    let sh = out.add_shell(lump);
+
+    let v_b_m = out.add_vertex(pt(0.0, -r, 0.0));
+    let v_b_p = out.add_vertex(pt(0.0, r, 0.0));
+    let v_t_m = out.add_vertex(pt(0.0, -r, h));
+    let v_t_p = out.add_vertex(pt(0.0, r, h));
+    let w_b_m = out.add_vertex(pt(vx, -r, vz));
+    let w_b_p = out.add_vertex(pt(vx, r, vz));
+    let w_t_m = out.add_vertex(pt(vx, -r, h + vz));
+    let w_t_p = out.add_vertex(pt(vx, r, h + vz));
+
+    let circ = |c: Vec3| Curve::Circle { frame: Frame { o: c, x: ex, y: ey, z: a }, r };
+    let e_bot_back = out.add_edge(circ(pt(0.0, 0.0, 0.0)), FRAC_PI_2, 3.0 * FRAC_PI_2, v_b_p, v_b_m);
+    let e_bot_front = out.add_edge(circ(pt(0.0, 0.0, 0.0)), -FRAC_PI_2, FRAC_PI_2, v_b_m, v_b_p);
+    let e_top_back = out.add_edge(circ(pt(0.0, 0.0, h)), FRAC_PI_2, 3.0 * FRAC_PI_2, v_t_p, v_t_m);
+    let e_end_bot_front = out.add_edge(circ(pt(vx, 0.0, vz)), -FRAC_PI_2, FRAC_PI_2, w_b_m, w_b_p);
+    let e_end_top_back = out.add_edge(circ(pt(vx, 0.0, h + vz)), FRAC_PI_2, 3.0 * FRAC_PI_2, w_t_p, w_t_m);
+    let e_end_top_front = out.add_edge(circ(pt(vx, 0.0, h + vz)), -FRAC_PI_2, FRAC_PI_2, w_t_m, w_t_p);
+
+    let e_cyl_m = out.add_edge(Curve::Line { o: pt(0.0, -r, 0.0), d: a }, 0.0, h, v_b_m, v_t_m);
+    let e_cyl_p = out.add_edge(Curve::Line { o: pt(0.0, r, 0.0), d: a }, 0.0, h, v_b_p, v_t_p);
+    let e_end_cyl_m = out.add_edge(Curve::Line { o: pt(vx, -r, vz), d: a }, 0.0, h, w_b_m, w_t_m);
+    let e_end_cyl_p = out.add_edge(Curve::Line { o: pt(vx, r, vz), d: a }, 0.0, h, w_b_p, w_t_p);
+
+    let e_sl_bm = out.add_edge(Curve::Line { o: pt(0.0, -r, 0.0), d: vd }, 0.0, vl, v_b_m, w_b_m);
+    let e_sl_bp = out.add_edge(Curve::Line { o: pt(0.0, r, 0.0), d: vd }, 0.0, vl, v_b_p, w_b_p);
+    let e_sl_tm = out.add_edge(Curve::Line { o: pt(0.0, -r, h), d: vd }, 0.0, vl, v_t_m, w_t_m);
+    let e_sl_tp = out.add_edge(Curve::Line { o: pt(0.0, r, h), d: vd }, 0.0, vl, v_t_p, w_t_p);
+
+    let add_f = |out: &mut Body, surf: Surface, tag: &str, ces: &[(ck_topo::body::EdgeId, bool, Option<Curve2>)]| {
+        let f = out.add_face(sh, surf, true, FaceName::side(feature, tag));
+        let lp = out.add_loop(f);
+        for &(e, rev, ref pc) in ces {
+            out.add_coedge(lp, e, rev, pc.clone());
+        }
+    };
+
+    // F0: bottom disc z = 0 (outward -a)
+    add_f(&mut out, Surface::Plane { frame: Frame { o: pt(0.0, 0.0, 0.0), x: ex, y: -ey, z: -a } }, "bot", &[
+        (e_bot_back, true, None),
+        (e_bot_front, true, None),
+    ]);
+    // F1: top disc z = h + vz (outward +a)
+    add_f(&mut out, Surface::Plane { frame: Frame { o: pt(vx, 0.0, h + vz), x: ex, y: ey, z: a } }, "top", &[
+        (e_end_top_front, false, None),
+        (e_end_top_back, false, None),
+    ]);
+    // F2: back half-cylinder at start
+    add_f(&mut out, Surface::Cylinder { frame: Frame { o: pt(0.0, 0.0, 0.0), x: ex, y: ey, z: a }, r }, "cyl0", &[
+        (e_bot_back, false, None),
+        (e_cyl_m, false, None),
+        (e_top_back, true, None),
+        (e_cyl_p, true, None),
+    ]);
+    // F3: front half-cylinder at end
+    add_f(&mut out, Surface::Cylinder { frame: Frame { o: pt(vx, 0.0, vz), x: ex, y: ey, z: a }, r }, "cyl1", &[
+        (e_end_bot_front, false, None),
+        (e_end_cyl_p, false, None),
+        (e_end_top_front, true, None),
+        (e_end_cyl_m, true, None),
+    ]);
+    // F4: oblique top-back half-cylinder (extrusion of e_top_back along vd)
+    add_f(&mut out, Surface::Extrusion { profile: Box::new(circ(pt(0.0, 0.0, h))), dir: vd }, "ext_top", &[
+        (e_top_back, false, Some(Curve2::Line { o: Vec2::new(0.0, 0.0), d: Vec2::new(1.0, 0.0) })),
+        (e_sl_tm, false, Some(Curve2::Line { o: Vec2::new(3.0 * FRAC_PI_2, 0.0), d: Vec2::new(0.0, 1.0) })),
+        (e_end_top_back, true, Some(Curve2::Line { o: Vec2::new(0.0, vl), d: Vec2::new(1.0, 0.0) })),
+        (e_sl_tp, true, Some(Curve2::Line { o: Vec2::new(FRAC_PI_2, 0.0), d: Vec2::new(0.0, 1.0) })),
+    ]);
+    // F5: oblique bottom-front half-cylinder (extrusion of e_bot_front along vd)
+    add_f(&mut out, Surface::Extrusion { profile: Box::new(circ(pt(0.0, 0.0, 0.0))), dir: vd }, "ext_bot", &[
+        (e_bot_front, false, Some(Curve2::Line { o: Vec2::new(0.0, 0.0), d: Vec2::new(1.0, 0.0) })),
+        (e_sl_bp, false, Some(Curve2::Line { o: Vec2::new(FRAC_PI_2, 0.0), d: Vec2::new(0.0, 1.0) })),
+        (e_end_bot_front, true, Some(Curve2::Line { o: Vec2::new(0.0, vl), d: Vec2::new(1.0, 0.0) })),
+        (e_sl_bm, true, Some(Curve2::Line { o: Vec2::new(-FRAC_PI_2, 0.0), d: Vec2::new(0.0, 1.0) })),
+    ]);
+    // F6: flat side wall y = -r (outward -ey)
+    add_f(&mut out, Surface::Plane { frame: Frame { o: pt(0.0, -r, 0.0), x: ex, y: a, z: -ey } }, "side_m", &[
+        (e_sl_bm, false, None),
+        (e_end_cyl_m, false, None),
+        (e_sl_tm, true, None),
+        (e_cyl_m, true, None),
+    ]);
+    // F7: flat side wall y = +r (outward +ey)
+    add_f(&mut out, Surface::Plane { frame: Frame { o: pt(0.0, r, 0.0), x: a, y: ex, z: ey } }, "side_p", &[
+        (e_cyl_p, false, None),
+        (e_sl_tp, false, None),
+        (e_end_cyl_p, true, None),
+        (e_sl_bp, true, None),
+    ]);
+
+    let issues = ck_topo::check::check(&out, tol);
+    if !issues.is_empty() {
+        return Some(Err(format!("oblique drum sweep failed check ({} issues)", issues.len())));
+    }
+    let want = PI * r * r * h + 2.0 * r * h * vx + PI * r * r * vz;
+    let got = volume(&out);
+    if (got - want).abs() > 1e-6 * want {
+        return Some(Err(format!("oblique drum sweep volume {got:.6} vs {want:.6}")));
+    }
+    Some(Ok(out))
+}
+
 /// `.` and `~` of a face id written `_` and `p`, so the id can stand in a wall tag.
 fn tag_of(id: &str) -> String {
     id.chars().map(|ch| if ch == '.' { '_' } else if ch == '~' { 'p' } else { ch }).collect()
@@ -636,11 +790,16 @@ fn accept(out: &Body, body: &Body, motion: Motion, v0: f64, pieces: &[f64], tol:
     }
     let (bl, bh) = out.bbox();
     let near = 1e-3 * (bh - bl).len();
+    let cont = crate::contain::Containment::new(out, near);
     for s in [0.0, 0.5, 1.0] {
         let m = motion_at(motion, s);
         for v in body.vertex_ids() {
             let p = m.apply_point(body.vertex(v).p);
-            if matches!(ck_topo::region::classify(out, p, near), ck_topo::region::Containment::Outside) {
+            // a corner whose path runs along the result's boundary (the helix a corner of a screwed body traces is an edge of
+            // the swept solid) lies on it: the ray parity cannot tell a ray leaving from an edge of B-spline faces from one
+            // leaving the inside, so a point the rays call outside is outside only when it is farther than `near` from
+            // every face and edge of the result
+            if matches!(cont.classify_point(p, near), crate::contain::Loc::Out) && cont.nearest(p).is_none_or(|(dist, _, _)| dist > near) {
                 return Err(format!("a corner of the body at {:.0}% of the motion, ({:.4}, {:.4}, {:.4}), is outside the result", s * 100.0, p.x, p.y, p.z));
             }
         }
@@ -767,6 +926,9 @@ pub fn sweep_solid(feature: &str, body: &Body, motion: Motion, tol: f64) -> Resu
             }
             if let Some(q) = drum_lateral(feature, body, &faces, frame.o, a, *r, v) {
                 // a drum slid across its axis is the extrusion of a stadium: the whole answer
+                return q.map(whole).map_err(|e| SweepSolidError::Failed(format!("the sweep of face {name} could not be built: {e}")));
+            }
+            if let Some(q) = drum_oblique(feature, body, &faces, frame.o, a, *r, v, tol) {
                 return q.map(whole).map_err(|e| SweepSolidError::Failed(format!("the sweep of face {name} could not be built: {e}")));
             }
             return Err(unsupported(

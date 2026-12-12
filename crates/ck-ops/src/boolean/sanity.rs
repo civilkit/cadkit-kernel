@@ -177,6 +177,16 @@ pub fn check_result(a: &Body, b: &Body, op: Op, result: &Body) -> Option<VolumeM
         log_verdict(op, true, &None);
         return None;
     }
+    // A cut that leaves nothing needs the target inside the tool, so its volume cannot exceed the tool's. The window
+    // below is a thousandth of the operands wide and cannot see a wall a ten-thousandth thick (a welding distance as
+    // large as the wall merged both cylinders and removed everything): decide an empty result by the exact volumes.
+    if op == Op::Cut && result.num_faces() == 0 {
+        let (va, vb) = (precise_volume(a)?, precise_volume(b)?);
+        if va > 0.0 && vb > 0.0 && va > vb + 1e-7 * (va + vb) {
+            return Some(VolumeMismatch { expected_min: va - vb, expected_max: va, got: 0.0, what: "volume" });
+        }
+        return None;
+    }
     let (ba, bb) = (loose_box(a), loose_box(b));
     let box_ov = box_overlap_volume(ba, bb);
     let coarse_pass = coarse_passes(a, b, op, result, box_ov);

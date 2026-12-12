@@ -20,7 +20,7 @@ fn bytes() -> Option<Vec<u8>> {
 /// carries +73.5 mm3 from Draft8 on, Fillet1/2 are close): Fillet3 47130065.075 against the file's 47129591.629 (+473.4;
 /// three brackets built whole, the fourth, at x < 0, by the ordinary builder, see `ck_ops::blend::mixed::towers_apart`; it
 /// was +2373.8 with the brackets' tool faces left), Fillet4 adds 7078.062, as the file does (it did not build before:
-/// `blendResultInvalid`). The read still stops at Fillet3 (prefix 39): its volume differs from the file's by more than the fit.
+/// `blendResultInvalid`). Since 10 Dec the read runs to the end, close (see the assertion).
 #[test]
 fn ctc_02_staged_read_builds_fillet3_and_fillet4() {
     let Some(bytes) = bytes() else { return };
@@ -30,16 +30,20 @@ fn ctc_02_staged_read_builds_fillet3_and_fillet4() {
     let stop = o.steps.get(o.prefix).map(|s| s.name.clone());
     eprintln!("ctc_02: exact {} close {} prefix {} stop {stop:?} fallback {:?} errors {:?}", o.exact(), o.close(), o.prefix, o.fallback, o.errors);
     assert!(o.errors.is_empty(), "{:?}", o.errors);
-    assert!(o.prefix >= 39, "prefix {} stop {stop:?}", o.prefix);
+    // the whole read is close, not exact: it differs from the file's final solid only by the drafted bosses' B-spline fit
+    // (+76.95 mm3, 1.63e-6, within `oracle::STATE_FIT` of the B-spline faces; measured 10 Dec, it stopped at prefix 42 on the
+    // 1e-6 whole-body check before)
+    assert!(o.close() && !o.exact(), "exact {} close {} prefix {} stop {stop:?} fallback {:?}", o.exact(), o.close(), o.prefix, o.fallback);
+    // (a read that runs to the end keeps no per-step checks: the bodies after each step from one regeneration)
+    let (snaps, _) = ck_swedit::prefix::snapshots(&o.features, &o.ranges).expect("snapshots");
     // (our volume after each round and the file's)
     let vols = |name: &str| -> (f64, f64) {
         let i = o.steps.iter().position(|s| s.name == name).unwrap_or_else(|| panic!("{name} step"));
-        let c = o.checks.get(i).unwrap_or_else(|| panic!("{name}: no check"));
-        assert!(c.regen.is_none(), "{name}: {:?}", c.failure());
+        let b = snaps.get(i).and_then(|b| b.as_ref()).unwrap_or_else(|| panic!("{name}: no body"));
         let st = oracle::after(t.body, o.steps[i].sw_id).expect("the file's state after the round");
-        let ours = c.vol.unwrap_or_else(|| panic!("{name}: no volume"));
-        eprintln!("  {name}: ours {ours:.3}, the file's {:.3} ({:+.3}), close {} failure {:?}", st.volume, ours - st.volume, c.close, c.failure());
-        (ours, st.volume)
+        let ours = ck_topo::mass::mass_props(b).volume;
+        eprintln!("  {name}: ours {ours:.3}, the file's {:.3} ({:+.3})", st.volume(), ours - st.volume());
+        (ours, st.volume())
     };
     let (f2, f2_file) = vols("Fillet2");
     let (f3, f3_file) = vols("Fillet3");

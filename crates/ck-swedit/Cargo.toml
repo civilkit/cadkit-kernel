@@ -14,3 +14,7 @@ ck-sldprt = { path = "../ck-sldprt" }
 ck-check = { path = "../ck-check" }
 ck-ops = { path = "../ck-ops" }
 ck-text = { path = "../ck-text" }
+
+[dev-dependencies]
+ck-tess = { path = "../ck-tess" }
+ck-io = { path = "../ck-io" }

@@ -244,3 +244,13 @@ fn a_sketch_with_a_spline_and_a_circle_names_the_entity() {
     assert_eq!(o.err().code, "sweepPathInvalid");
     assert!(o.text("message").contains("circle") && o.text("message").contains("e1"), "{}", o.text("message"));
 }
+
+#[test]
+fn a_closed_loop_opens_at_a_smooth_vertex_on_the_profile_plane() {
+    let path = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"a","x":0,"y":-20},{"id":"b","x":30,"y":-20},{"id":"c","x":30,"y":20},{"id":"d","x":-30,"y":20},{"id":"e","x":-30,"y":-20}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"e"},{"type":"line","id":"e5","p1":"e","p2":"a"}],"constraints":[]}"#;
+    let pl = r#"{"type":"plane","id":"F2","mode":"frame","origin":[0,-20,0],"xDir":[0,-1,0],"yDir":[0,0,1]}"#;
+    let prof = r#"{"type":"sketch","id":"F3","plane":{"kind":"feature","id":"F2"},"points":[{"id":"p0","x":0,"y":2},{"id":"p1","x":3,"y":2},{"id":"p2","x":3,"y":0},{"id":"p3","x":8,"y":0},{"id":"p4","x":8,"y":6},{"id":"p5","x":0,"y":6}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p4"},{"type":"line","id":"e5","p1":"p4","p2":"p5"},{"type":"line","id":"e6","p1":"p5","p2":"p0"}],"constraints":[]}"#;
+    let sw = r#"{"type":"sweep","id":"F4","op":"add","sketch":"F3","path":{"kind":"sketch","id":"F1"}}"#;
+    let o = run(&[path, pl, prof, sw]);
+    o.built(9864.0, 1e-6);
+}

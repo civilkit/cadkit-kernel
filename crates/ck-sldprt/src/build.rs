@@ -277,13 +277,45 @@ thread_local! {
 /// (support, offset, centre, hint, far) of [`B::blend_foot`].
 type FootKey = (u64, u64, [u64; 3], Option<[u64; 2]>, bool);
 
-/// Build the kernel body of one or more IRs (all solid bodies end up as lumps of one body).
-pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
-    let _ = limits;
+thread_local! {
+    /// Depth of [`keeping_memos`] scopes: while above 0, [`build`] keeps the content memos above from one build to the next.
+    static KEEP_MEMOS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn clear_memos() {
     PROJECT_MEMO.with(|m| m.borrow_mut().clear());
     FAR_GRID.with(|m| m.borrow_mut().clear());
     FOOT_MEMO.with(|m| m.borrow_mut().clear());
     PCURVE_MEMO.with(|m| m.borrow_mut().clear());
+}
+
+/// Runs `f` with the content memos of [`build`] (pcurves, ball feet, offset projections, far-foot grids) kept from one build
+/// to the next, and empties them when the outermost scope ends. For a caller that builds many bodies of one file (the
+/// file's intermediate solids, read while its history is rebuilt): most of their faces are the faces of the others, and
+/// each memo entry is a pure function of its key (the content), so the bodies built are the very same.
+pub fn keeping_memos<T>(f: impl FnOnce() -> T) -> T {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if KEEP_MEMOS.with(|k| {
+                k.set(k.get() - 1);
+                k.get() == 0
+            }) {
+                clear_memos();
+            }
+        }
+    }
+    KEEP_MEMOS.with(|k| k.set(k.get() + 1));
+    let _scope = Scope;
+    f()
+}
+
+/// Build the kernel body of one or more IRs (all solid bodies end up as lumps of one body).
+pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
+    let _ = limits;
+    if KEEP_MEMOS.with(|k| k.get()) == 0 {
+        clear_memos();
+    }
     let mut splits: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
     let mut last_err = None;
     let geo: Vec<Rc<std::cell::RefCell<GeoMemo>>> = irs.iter().map(|_| Rc::default()).collect();
@@ -4442,6 +4474,58 @@ mod tests {
         let mp = ck_topo::mass::mass_props(&built.body);
         let expect = 4.0 / 3.0 * PI * 40.0 * 40.0 * 30.0;
         assert!((mp.volume - expect).abs() < 1e-3 * expect, "vol {} vs {expect}", mp.volume);
+    }
+
+    fn memo_sizes() -> [usize; 4] {
+        [PCURVE_MEMO.with(|m| m.borrow().len()), FOOT_MEMO.with(|m| m.borrow().len()), PROJECT_MEMO.with(|m| m.borrow().len()), FAR_GRID.with(|m| m.borrow().len())]
+    }
+
+    /// Bodies of one file built again and again (the history read builds the file's solid at each saved state, most of
+    /// whose faces are those of the others): inside `keeping_memos` a second build of the same faces finds every parameter
+    /// curve in the memo (it adds no entry), the bodies are the one built alone, and the memos are emptied at the end.
+    #[test]
+    fn a_body_built_again_with_the_memos_kept_reuses_them_and_is_the_same() {
+        // a closed cubic spline section swept 10 mm along z between two planes, its bottom ring two edges (the walls'
+        // parameter curves are fitted: no curve of the file gives them)
+        let h = 0.010;
+        let poly = [[10.0, 0.0], [10.0, 8.0], [0.0, 12.0], [-10.0, 8.0], [-10.0, -8.0], [0.0, -12.0], [10.0, -8.0], [10.0, 0.0]];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0, 1.0];
+        let sec_mm = BSplineCurve::new(3, knots.clone(), poly.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect()).unwrap();
+        let section = NurbsCurveIr { degree: 3, dim: 3, ctrl: poly.iter().map(|p| vec![p[0] * 1e-3, p[1] * 1e-3, 0.0]).collect(), weights: None, knots, periodic: false, closed: true };
+        let uv = NurbsCurveIr { degree: 1, dim: 2, ctrl: vec![vec![0.0, h], vec![1.0, h]], weights: None, knots: vec![0.0, 0.0, 1.0, 1.0], periodic: false, closed: false };
+        let surfaces = vec![
+            sn(1, IrSurface::Swept { section: Some(0), dir: [0.0, 0.0, 1.0] }),
+            sn(2, IrSurface::Plane { o: [0.0; 3], n: [0.0, 0.0, -1.0], x: [1.0, 0.0, 0.0] }),
+            sn(3, IrSurface::Plane { o: [0.0, 0.0, h], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }),
+        ];
+        let curves = vec![cn(10, IrCurve::BCurve(section)), cn(11, IrCurve::Sp { surface: Some(0), uv: Some(uv) })];
+        let at = |u: f64| {
+            let p = sec_mm.eval(u);
+            [p.x * 1e-3, p.y * 1e-3, 0.0]
+        };
+        let vertices = vec![vtx(20, at(0.3)), vtx(21, at(0.7))];
+        let edge = |id: i64, curve: usize, ends: Option<(usize, usize)>| IrEdge { id, curve: Some(curve), start: ends.map(|e| e.0), end: ends.map(|e| e.1), fin_curve: None, tol: None };
+        let edges = vec![edge(30, 1, None), edge(31, 0, Some((0, 1))), edge(32, 0, Some((1, 0)))];
+        let lp = |id: i64, fins: Vec<(usize, bool)>| IrLoop { id, fins: fins.into_iter().map(|(edge, forward)| IrFin { edge, forward }).collect(), vertex: None };
+        let face = |id: i64, surface: usize, loops: Vec<IrLoop>| IrFace { id, surface: Some(surface), same_sense: true, loops, back: false, colour: None, sw_id: None, sw_ids: vec![] };
+        let faces = vec![face(40, 0, vec![lp(50, vec![(1, true), (2, true)]), lp(51, vec![(0, false)])]), face(41, 1, vec![lp(52, vec![(2, false), (1, false)])]), face(42, 2, vec![lp(53, vec![(0, true)])])];
+        let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+        let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: false };
+        let faces_of = |b: &Built| b.parts.iter().map(|p| p.faces.clone()).collect::<Vec<_>>();
+        let alone = build(&[&ir], &Limits::default()).unwrap();
+        assert!(ck_check::validate(&alone.body, 1e-6).is_empty());
+        let (first, second, after_first, after_second) = keeping_memos(|| {
+            let a = build(&[&ir], &Limits::default()).unwrap();
+            let n1 = memo_sizes();
+            let b = build(&[&ir], &Limits::default()).unwrap();
+            (a, b, n1, memo_sizes())
+        });
+        assert!(after_first[0] > 0, "the walls' parameter curves are fitted and kept: {after_first:?}");
+        assert_eq!(after_first, after_second, "the second build of the same faces found everything in the memos");
+        for b in [&first, &second] {
+            assert!(b.body == alone.body && faces_of(b) == faces_of(&alone), "the same body as built alone");
+        }
+        assert_eq!(memo_sizes(), [0; 4], "emptied when the scope ends");
     }
 
     #[test]

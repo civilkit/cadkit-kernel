@@ -97,7 +97,7 @@ fn path_err(code: &str, why: &str, hint: &str, joint: Option<usize>, at: Option<
 
 /// Pieces (with a label each: the entity id) -> one chain walked from a free end. Refuses, naming the place: a
 /// closed loop, a branch, pieces that are not connected to the chain.
-fn chain_pieces(pieces: Vec<PathSeg>, labels: &[String], what: &str) -> Result<Vec<PathSeg>, FeatureError> {
+fn chain_pieces(pieces: Vec<PathSeg>, labels: &[String], what: &str, profile_frame: Option<&Frame>) -> Result<Vec<PathSeg>, FeatureError> {
     let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-6;
     let hint_open = format!("make the {what} one open chain: its pieces meet end to end at shared points, with no branch and no loop");
     let mut start = None;
@@ -107,6 +107,42 @@ fn chain_pieces(pieces: Vec<PathSeg>, labels: &[String], what: &str) -> Result<V
             if !shared {
                 start = Some((i, flip));
                 break 'find;
+            }
+        }
+    }
+    // A closed loop may start at a smooth (tangent) vertex lying on the profile plane whose tangent is normal to it.
+    if start.is_none() {
+        if let Some(pf) = profile_frame {
+            'closed: for (i, p) in pieces.iter().enumerate() {
+                for (flip, q) in [(false, p.start()), (true, p.end())] {
+                    if (q - pf.o).dot(pf.z).abs() > 1e-6 {
+                        continue;
+                    }
+                    let first = if flip { p.reversed() } else { p.clone() };
+                    let Some(d_out) = first.start_dir() else { continue };
+                    if (d_out.dot(pf.z).abs() - 1.0).abs() > 5e-5 {
+                        continue;
+                    }
+                    let mates: Vec<(usize, bool)> = pieces
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .flat_map(|(j, o)| [(near(o.end(), q), j, false), (near(o.start(), q), j, true)])
+                        .filter(|(m, _, _)| *m)
+                        .map(|(_, j, f)| (j, f))
+                        .collect();
+                    if mates.len() != 1 {
+                        continue;
+                    }
+                    let (j, j_flip) = mates[0];
+                    let prev = if j_flip { pieces[j].reversed() } else { pieces[j].clone() };
+                    // end tangent of `prev` (into `q`) is `-prev.reversed().start_dir()`
+                    let Some(d_in) = prev.reversed().start_dir().map(|d| -d) else { continue };
+                    if d_in.dot(d_out) > 1.0 - 1e-6 {
+                        start = Some((i, flip));
+                        break 'closed;
+                    }
+                }
             }
         }
     }
@@ -165,7 +201,7 @@ fn chain_pieces(pieces: Vec<PathSeg>, labels: &[String], what: &str) -> Result<V
 /// Open sketch -> connected chain of path pieces (construction entities are
 /// skipped). The chain is walked from one of its two free ends; ck-ops
 /// orients it towards the profile.
-fn sketch_path(sk: &crate::regen::SketchResult) -> Result<Vec<PathSeg>, FeatureError> {
+fn sketch_path(sk: &crate::regen::SketchResult, profile_frame: Option<&Frame>) -> Result<Vec<PathSeg>, FeatureError> {
     let bad = || path_err(PATH_INVALID, "a point of the path sketch is missing", "check the sketch's points", None, None, &[]);
     let fr = sk.frame;
     let mut pieces: Vec<PathSeg> = vec![];
@@ -206,13 +242,17 @@ fn sketch_path(sk: &crate::regen::SketchResult) -> Result<Vec<PathSeg>, FeatureE
     if pieces.is_empty() {
         return Err(path_err(PATH_INVALID, "the path sketch has no lines or arcs", "draw the path as lines and arcs in the sketch", None, None, &[]));
     }
-    chain_pieces(pieces, &labels, "path sketch")
+    chain_pieces(pieces, &labels, "path sketch", profile_frame)
 }
 
 /// A `sketch3d` path: either one `spline` entity (natural cubic spline through its points, the curve the
 /// client draws, swept with the section carried along it by rotation-minimizing frames), or a connected chain of
 /// `line` and `arc` entities (every joint tangent, or a corner between two lines).
 pub(crate) fn sketch3_path(j: &Json) -> Result<Vec<PathSeg>, FeatureError> {
+    sketch3_path_with(j, None)
+}
+
+fn sketch3_path_with(j: &Json, profile_frame: Option<&Frame>) -> Result<Vec<PathSeg>, FeatureError> {
     let bad = || path_err(PATH_INVALID, "the 3D sketch path could not be read: a point it refers to is missing", "check that every entity's points exist in the sketch", None, None, &[]);
     let sk = j.get("sketch").unwrap_or(j);
     let all = sk.get_arr("entities").unwrap_or(&[]);
@@ -292,7 +332,7 @@ pub(crate) fn sketch3_path(j: &Json) -> Result<Vec<PathSeg>, FeatureError> {
         if pieces.is_empty() {
             return Err(unsupported("the 3D sketch holds no spline, line or arc to sweep along".into(), "draw the path in the sketch"));
         }
-        return chain_pieces(pieces, &labels, "3D sketch path");
+        return chain_pieces(pieces, &labels, "3D sketch path", profile_frame);
     }
     let [e] = splines[..] else {
         return Err(unsupported(
@@ -346,10 +386,27 @@ pub(crate) fn sketch3_path(j: &Json) -> Result<Vec<PathSeg>, FeatureError> {
     Ok(vec![PathSeg::Spline { sp: std::sync::Arc::new(sp), rev: false }])
 }
 
+/// The point at fraction `u` in `[0, 1]` of a path piece (by angle on arcs and helices, by arc length on splines).
+pub(crate) fn path_point(g: &PathSeg, u: f64) -> Vec3 {
+    match g {
+        PathSeg::Line { a, b } => *a + (*b - *a) * u,
+        PathSeg::Arc { frame, r, a0, a1 } => {
+            let t = a0 + (a1 - a0) * u;
+            frame.o + (frame.x * t.cos() + frame.y * t.sin()) * *r
+        }
+        PathSeg::Helix { h, rev } => h.eval(h.angle * if *rev { 1.0 - u } else { u }),
+        PathSeg::Spline { sp, rev } => sp.eval(sp.length() * if *rev { 1.0 - u } else { u }),
+    }
+}
+
 /// The pieces of a sweep / path-pattern `path`: `{kind:"curve", id}` (a helix, or any other curve feature as a
 /// spline through its points) or `{kind:"sketch", id}` (an open chain of a sketch, or a `sketch3d` spline).
 /// No path, or one that does not resolve, is `missingPath`.
 pub(crate) fn path_segs(br: &Brep, state: &RegenState, path: Option<&GeomRef>) -> Result<Vec<PathSeg>, FeatureError> {
+    path_segs_with(br, state, path, None)
+}
+
+fn path_segs_with(br: &Brep, state: &RegenState, path: Option<&GeomRef>, profile_frame: Option<&Frame>) -> Result<Vec<PathSeg>, FeatureError> {
     let missing = || FeatureError::new(MISSING_PATH);
     Ok(match path.ok_or_else(missing)? {
         GeomRef::Curve(id) => {
@@ -364,8 +421,8 @@ pub(crate) fn path_segs(br: &Brep, state: &RegenState, path: Option<&GeomRef>) -
         GeomRef::Other(j) if j.get("kind").and_then(|k| k.as_str()) == Some("sketch") => {
             let id = j.get("id").and_then(|v| v.as_str()).ok_or_else(missing)?;
             match state.sketch(id) {
-                Some(sk) => sketch_path(sk)?,
-                None => sketch3_path(state.result.sketches3.iter().find(|s| s.0 == id).map(|s| &s.1).ok_or_else(missing)?)?,
+                Some(sk) => sketch_path(sk, profile_frame)?,
+                None => sketch3_path_with(state.result.sketches3.iter().find(|s| s.0 == id).map(|s| &s.1).ok_or_else(missing)?, profile_frame)?,
             }
         }
         _ => return Err(missing()),
@@ -390,8 +447,8 @@ pub fn exec_sweep(br: &Brep, state: &mut RegenState, f: &Feature) -> Result<Tool
         .and_then(|s| s.as_str())
         .and_then(|s| state.sketch(s))
         .ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
-    let segs = path_segs(br, state, path.as_ref())?;
     let profile = sketch_profile(sk)?;
+    let segs = path_segs_with(br, state, path.as_ref(), Some(&profile.frame))?;
     let combine = Combine::of(*op);
     if combine.needs_body() && br.body.is_none() {
         return Err(crate::messages::no_body());

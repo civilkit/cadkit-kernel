@@ -29,8 +29,9 @@
 //!   `Sub-1/<instance>`. A component that was already written earlier in the stream is stored as an object back-reference, not
 //!   as a string: that operand is left unresolved (about one operand in six in the samples).
 //! * Not decoded: the alignment (aligned / anti-aligned) and lock flags, the distance and angle values (the dimension objects
-//!   follow the operands, but no field was confirmed against a mate whose geometry could be recomputed), mate limits, the mate
-//!   entity geometry (a face reference carries local geometry and the component's transform, but its layout varies by face kind).
+//!   follow the operands, but no field was confirmed against a mate whose geometry could be recomputed), mate limits. The side
+//!   records (each side's stored component placement and geometry) are read by [`crate::mate_sides`] into [`Mate::sides`], per
+//!   the layout the Mitcad reader documents, and used only through the checks of [`crate::joints`].
 //!
 //! [`check_mates`] recomputes the conditions it can from the tree's transforms: coincident, parallel and perpendicular between
 //! two principal planes (`Front Plane`, `Top Plane`, `Right Plane`) of placed components. Every other mate is `unchecked` with a
@@ -74,6 +75,8 @@ pub struct Mate {
     /// Suppressed in this configuration.
     pub suppressed: bool,
     pub operands: Vec<MateOperand>,
+    /// The side records found in the mate's span ([`crate::mate_sides`]), whatever mate number they carry.
+    pub sides: Vec<crate::mate_sides::Side>,
 }
 
 /// The mates of one configuration.
@@ -167,7 +170,9 @@ fn records(d: &[u8]) -> Vec<Rec> {
         if d[i] == 0xff && d[i + 1] == 0xfe && d[i + 2] == 0xff && d[i - 1] >= 0x80 {
             if let Some((name, end)) = cstring(d, i) {
                 if let Some(h) = d.get(end..end + 19) {
-                    let ok = h[0] == 0 && h[1] <= 1 && h[2..7].iter().all(|&b| b == 0) && (h[7] == 0x40 || h[7] == 0xc0) && h[10..16].iter().all(|&b| b == 0) && h[16..19] == [0xff, 0xfe, 0xff];
+                    // the first eight bytes are flags: byte 0 is 0 or 2, byte 1 and byte 4 are 0 or 1, byte 7 is 0x40 or 0xc0, the
+                    // rest 0 (bytes 0 and 4 as the Mitcad reader documents them; our samples had both 0)
+                    let ok = matches!(h[0], 0 | 2) && h[1] <= 1 && h[2] == 0 && h[3] == 0 && h[4] <= 1 && h[5] == 0 && h[6] == 0 && (h[7] == 0x40 || h[7] == 0xc0) && h[10..16].iter().all(|&b| b == 0) && h[16..19] == [0xff, 0xfe, 0xff];
                     if ok {
                         let p = i - 2;
                         let class = declared_class(d, p);
@@ -261,8 +266,9 @@ pub fn parse_list(d: &[u8], config_id: u32) -> MateList {
         }
         let span_end = recs.get(k + 1).map_or(d.len(), |n| n.at.saturating_sub(4)).max(r.end);
         let operands = operands_of(d, r.end + 19, span_end);
+        let sides = crate::mate_sides::sides_in(d, r.end + 19, span_end);
         let _ = r.flags_b;
-        mates.push(Mate { name: r.name.clone(), kind, class: r.class.clone(), id: r.id, suppressed: r.suppressed, operands });
+        mates.push(Mate { name: r.name.clone(), kind, class: r.class.clone(), id: r.id, suppressed: r.suppressed, operands, sides });
     }
     if dropped > 0 {
         notes.push(format!("the list has more than {MAX_MATES} mates: {dropped} were not read"));

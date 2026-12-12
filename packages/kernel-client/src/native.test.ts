@@ -91,20 +91,50 @@ describe('NativeKernel transport', () => {
   });
 
   it('cancel aborts the request in flight and drops the queued ones; the session stays usable', async () => {
-    const svc = await startMockService({ onRpc: (body) => (JSON.parse(body).msg.type === 'slow' ? { hang: true } : undefined) });
+    let received!: () => void;
+    const slowReceived = new Promise<void>((r) => { received = r; });
+    const svc = await startMockService({ onRpc: (body) => (JSON.parse(body).msg.type === 'slow' ? (received(), { hang: true }) : undefined) });
     const failures: NativeFailure[] = [];
     const k = await NativeKernel.connect({ url: svc.url, token: svc.token, onFailure: (f) => failures.push(f), ...quiet });
     try {
       const slow = k.request({ type: 'slow' });
       const queued = k.request({ type: 'queued' });
-      await new Promise((r) => setTimeout(r, 50));
+      await slowReceived;   // the service holds the slow request: it is in flight, not just queued
       k.cancel();
       assert.deepEqual(await slow, { ok: false, error: 'cancelled' });
       assert.deepEqual(await queued, { ok: false, error: 'cancelled' });
-      await new Promise((r) => setTimeout(r, 30));
+      await svc.whenAborted(1);
       assert.equal(svc.aborted, 1, 'the server saw the connection dropped');
       assert.equal(svc.requests.filter((r) => r.body.includes('queued')).length, 0);
       assert.deepEqual(await k.request({ type: 'after' }), { ok: true, result: { echo: 'after' } });
+      assert.equal(failures.length, 0, 'a cancel is not a failure');
+    } finally { await k.close(); await svc.stop(); }
+  });
+
+  it('cancel while the session is still opening: the request is never sent (it would wait for a reply that never comes)', async () => {
+    // The order the full tier hit on a busy box: cancel() lands after the first request has started but before its rpc is dispatched,
+    // i.e. while POST /session is outstanding. Nothing is in flight to abort, so the request itself must see the cancel.
+    let sessionArrived!: () => void, releaseSession!: () => void;
+    const arrived = new Promise<void>((r) => { sessionArrived = r; });
+    const release = new Promise<void>((r) => { releaseSession = r; });
+    const svc = await startMockService({
+      onSession: () => { sessionArrived(); return release; },
+      onRpc: (body) => (JSON.parse(body).msg.type === 'slow' ? { hang: true } : undefined),
+    });
+    const failures: NativeFailure[] = [];
+    // a short client timeout only so that a regression fails in seconds instead of hanging for 5 minutes
+    const k = await NativeKernel.connect({ url: svc.url, token: svc.token, timeoutMs: 5000, onFailure: (f) => failures.push(f), ...quiet });
+    try {
+      const slow = k.request({ type: 'slow' });
+      const queued = k.request({ type: 'queued' });
+      await arrived;          // the slow request has started: it is waiting for its session
+      k.cancel();
+      releaseSession();       // the session opens after the cancel
+      assert.deepEqual(await slow, { ok: false, error: 'cancelled' });
+      assert.deepEqual(await queued, { ok: false, error: 'cancelled' });
+      assert.equal(svc.requests.filter((r) => r.path.endsWith('/rpc')).length, 0, 'no rpc went out after the cancel');
+      assert.deepEqual(await k.request({ type: 'after' }), { ok: true, result: { echo: 'after' } });
+      assert.equal(svc.requests.filter((r) => r.path === '/session').length, 1, 'the session opened during the cancel is kept');
       assert.equal(failures.length, 0, 'a cancel is not a failure');
     } finally { await k.close(); await svc.stop(); }
   });

@@ -632,10 +632,11 @@ fn cut_across_a_bend() {
     let v = valid_one_lump(&o);
     rel(flat_area(&o), 6000.0 - 16.0 * PI, 3e-3, "round flat area");
     assert!(v < vu - 16.0 * PI * 2.0 * 0.9 && v > vu - 16.0 * PI * 2.0 * 1.1, "{v} vs {vu}");
-    // unfolded: area x thickness
+    // unfolded: area x thickness. The flat pattern's hole is the cut's 32 samples; the flat solid cuts the true circle
     let un = part(&[fo, circle_sketch("S2", 40.0, 30.0, 4.0), cut("S2"), r#"{"type":"unfold","id":"U1"}"#.to_string()]);
     ok(&un);
-    rel(valid_one_lump(&un), flat_area(&un) * 2.0, 1e-6, "unfolded");
+    let chords = 0.5 * 32.0 * 16.0 * (2.0 * PI / 32.0).sin();
+    rel(valid_one_lump(&un), (flat_area(&un) + chords - 16.0 * PI) * 2.0, 1e-6, "unfolded");
 }
 
 #[test]

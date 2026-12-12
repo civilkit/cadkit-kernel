@@ -321,6 +321,66 @@ pub fn round_all_edges(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     Some(build_rounded(b, &faces, &picked, &poly, &pedges, r, feature, tol))
 }
 
+/// Exact Minkowski sum `b + Ball(r)` of a convex polyhedron `b` with a ball of radius `r > 0`:
+/// each face shifted outward by `r`, a cylinder of radius `r` along every edge, and a spherical polygon
+/// at every vertex (of any valence). Checked against Steiner's volume and area formulas.
+pub fn grow_polytope(b: &Body, r: f64, feature: &str, tol: f64) -> Option<Result<Body, BlendError>> {
+    if !(r > 0.0) || !r.is_finite() {
+        return None;
+    }
+    let faces = read_convex(b)?;
+    let mut all: Vec<EdgeId> = b.edge_ids().collect();
+    all.sort_by_key(|&e| {
+        let mut ns: Vec<String> = b.edge_faces(e).into_iter().map(|f| b.face_id_str(f)).collect();
+        ns.sort();
+        ns
+    });
+    let scale = b.bbox_size();
+    let halves: Vec<(Vec3, f64)> = faces.iter().map(|(_, h)| (h.n, h.d)).collect();
+    let poly = polytope(&halves, scale)?;
+    if poly.faces.iter().any(|f| f.len() < 3) {
+        return None;
+    }
+    let mut pedges: Vec<(usize, usize, usize, usize)> = vec![];
+    for (i, f) in poly.faces.iter().enumerate() {
+        for k in 0..f.len() {
+            let (a, c) = (f[k], f[(k + 1) % f.len()]);
+            let (lo, hi) = (a.min(c), a.max(c));
+            match pedges.iter_mut().find(|e| e.0 == lo && e.1 == hi) {
+                Some(e) => e.3 = i,
+                None => pedges.push((lo, hi, i, usize::MAX)),
+            }
+        }
+    }
+    if pedges.iter().any(|e| e.3 == usize::MAX) {
+        return None;
+    }
+    let out = match build_rounded(b, &faces, &all, &poly, &pedges, r, feature, tol) {
+        Ok(o) => o,
+        Err(e) => return Some(Err(e)),
+    };
+    let m0 = ck_topo::mass::mass_props(b);
+    let m_edge: f64 = pedges
+        .iter()
+        .map(|&(a, c, fi, fj)| {
+            let len = poly.verts[a].dist(poly.verts[c]);
+            let th = faces[fi].1.n.dot(faces[fj].1.n).clamp(-1.0, 1.0).acos();
+            len * th
+        })
+        .sum();
+    let pi = std::f64::consts::PI;
+    let want_v = m0.volume + m0.area * r + 0.5 * m_edge * r * r + (4.0 / 3.0) * pi * r * r * r;
+    let want_a = m0.area + m_edge * r + 4.0 * pi * r * r;
+    let m1 = ck_topo::mass::mass_props(&out);
+    if (m1.volume - want_v).abs() > 1e-6 * want_v || (m1.area - want_a).abs() > 1e-6 * want_a {
+        return Some(Err(BlendError::detail(
+            "blendVolumeMismatch",
+            &format!("grown polytope vol {:.6} vs {:.6}, area {:.6} vs {:.6}", m1.volume, want_v, m1.area, want_a),
+        )));
+    }
+    Some(Ok(out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_rounded(b: &Body, faces: &[(FaceId, Half)], picked: &[EdgeId], poly: &Poly, pedges: &[(usize, usize, usize, usize)], r: f64, feature: &str, tol: f64) -> Result<Body, BlendError> {
     let nfaces = faces.len();

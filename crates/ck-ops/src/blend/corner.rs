@@ -122,9 +122,50 @@ pub fn sphere_corner_tool(b: &Body, corner: &Corner, r: f64, feature: &str, name
     // concave: the block is pushed into the material instead (normal -n), only by half the radius: the material
     // behind a face may be thinner than r + 1 (a pocket ceiling 3.4 under the top, r = 3.048), and a block that
     // reaches through it adds a lump on the far side
-    let m = if corner.concave { 0.5 * r } else { r + 1.0 };
+    let m = if corner.concave { concave_margin(b, vp, [n[0], n[1], n[2]], u, r, 0.5 * r, tol)? } else { r + 1.0 };
     let outer: [(Vec3, Vec3); 3] = std::array::from_fn(|i| (n[i] * -sg, vp - n[i] * (sg * m))); // (outward normal, point)
     sphere_block_minus_ball(c, u, outer, r, feature, name)
+}
+
+/// How far the block of a concave corner tool may be pushed into the material behind its three faces: `m0` (half the
+/// radius), or less where the material is thinner. The block is added to the body, so any part of it that pokes out
+/// through the far side of a thin wall or floor adds a lump outside the solid (a shelled tray's inner corners with a
+/// radius over twice the wall put a block corner through each outer bottom corner). The block covers, on the plane of
+/// the face opposite to edge `i`, the region spanned by the other two edges from `-m` to `reach` past the vertex; points
+/// of that region at depths up to `m` behind the face are sampled and must lie inside the solid. The margin is halved
+/// until they do; a margin under a hundredth of `m0` is refused (`blendUnsupported`).
+pub(super) fn concave_margin(b: &Body, vp: Vec3, n: [Vec3; 3], u: [Vec3; 3], reach: f64, m0: f64, tol: f64) -> Result<f64, BlendError> {
+    use crate::boolean::classify::{Class, Solid};
+    let solid = Solid::new(b, tol);
+    let fits = |m: f64| -> bool {
+        const K: usize = 6;
+        for i in 0..3 {
+            let (a, c) = (u[(i + 1) % 3], u[(i + 2) % 3]);
+            for ia in 0..=K {
+                for ic in 0..=K {
+                    let s = |k: usize| -m + (reach + m) * k as f64 / K as f64;
+                    let p = vp + a * s(ia) + c * s(ic);
+                    for depth in [0.5 * m, m] {
+                        if solid.classify(p - n[i] * depth, n[i]) != Class::In {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    };
+    let mut m = m0;
+    while m >= 0.01 * m0 {
+        if fits(m) {
+            return Ok(m);
+        }
+        m *= 0.5;
+    }
+    Err(BlendError::detail(
+        "blendUnsupported",
+        &format!("the material behind the faces at the concave corner ({:.3}, {:.3}, {:.3}) is too thin for the corner patch", vp.x, vp.y, vp.z),
+    ))
 }
 
 /// The ball centre and the directions of the three edges away from the vertex of a convex (or, in a retry, concave) corner
@@ -611,7 +652,7 @@ pub fn setback_corner_tool(
             if super::diag::on() {
                 eprintln!("g1 corner at {vp:?}: boundary {:.2e}, normals {:.2e} rad", p.boundary_dev, p.g1_angle);
             }
-            let m = if corner.concave { 0.5 * r_min } else { r_max + 1.0 };
+            let m = if corner.concave { concave_margin(b, vp, [n[0], n[1], n[2]], u, s.max(r_max), 0.5 * r_min, tol)? } else { r_max + 1.0 };
             return g1_tool(&p, vp, [n[0], n[1], n[2]], u, s, corner.concave, m, c_pt, radii, a_ij, a_ik, feature, name, tol);
         }
         Err(e) => super::diag::dbg(&format!("g1 corner at {vp:?}: {e}")),
@@ -636,7 +677,7 @@ pub fn setback_corner_tool(
         leg_pl[j] = (ln, mid);
     }
 
-    let m = if corner.concave { 0.5 * r_min } else { r_max + 1.0 };
+    let m = if corner.concave { concave_margin(b, vp, [n[0], n[1], n[2]], u, s.max(r_max), 0.5 * r_min, tol)? } else { r_max + 1.0 };
     let outer: [(Vec3, Vec3); 3] = std::array::from_fn(|j| (n[j] * -sg, vp - n[j] * (sg * m)));
     let intersect3 = |p0: (Vec3, Vec3), p1: (Vec3, Vec3), p2: (Vec3, Vec3)| -> Result<Vec3, BlendError> {
         crate::intersect::solve3(

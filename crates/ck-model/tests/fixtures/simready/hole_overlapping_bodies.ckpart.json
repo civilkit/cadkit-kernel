@@ -1,0 +1,294 @@
+{
+ "format": "ck-part",
+ "version": 1,
+ "name": "hole through two overlapping bodies",
+ "upAxis": "z",
+ "material": "steel",
+ "rollback": null,
+ "counters": {},
+ "variables": [],
+ "features": [
+  {
+   "type": "plane",
+   "id": "F4083",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "top"
+   },
+   "offset": "=0",
+   "visible": false,
+   "flip": true
+  },
+  {
+   "type": "sketch",
+   "id": "F4084",
+   "plane": {
+    "kind": "feature",
+    "id": "F4083"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 0,
+     "y": 0
+    },
+    {
+     "id": "p2",
+     "x": -30,
+     "y": 0
+    },
+    {
+     "id": "p3",
+     "x": -30,
+     "y": -24
+    }
+   ],
+   "entities": [
+    {
+     "type": "line",
+     "id": "e1",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p2",
+     "p2": "p3"
+    },
+    {
+     "type": "line",
+     "id": "e3",
+     "p1": "p3",
+     "p2": "p1"
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F4085",
+   "name": "side_fin",
+   "op": "newBody",
+   "sketch": "F4084",
+   "end": "blind",
+   "depth": "=3"
+  },
+  {
+   "type": "sketch",
+   "id": "F4125",
+   "plane": {
+    "kind": "std",
+    "id": "front"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": -19,
+     "y": -24
+    },
+    {
+     "id": "p2",
+     "x": -16,
+     "y": -27
+    },
+    {
+     "id": "p3",
+     "x": -16,
+     "y": -24
+    },
+    {
+     "id": "p4",
+     "x": 16,
+     "y": -27
+    },
+    {
+     "id": "p5",
+     "x": 19,
+     "y": -24
+    },
+    {
+     "id": "p6",
+     "x": 16,
+     "y": -24
+    },
+    {
+     "id": "p7",
+     "x": 19,
+     "y": 24
+    },
+    {
+     "id": "p8",
+     "x": 16,
+     "y": 27
+    },
+    {
+     "id": "p9",
+     "x": 16,
+     "y": 24
+    },
+    {
+     "id": "p10",
+     "x": -16,
+     "y": 27
+    },
+    {
+     "id": "p11",
+     "x": -19,
+     "y": 24
+    },
+    {
+     "id": "p12",
+     "x": -16,
+     "y": 24
+    }
+   ],
+   "entities": [
+    {
+     "type": "arc",
+     "id": "e1",
+     "c": "p3",
+     "p1": "p1",
+     "p2": "p2"
+    },
+    {
+     "type": "line",
+     "id": "e2",
+     "p1": "p2",
+     "p2": "p4"
+    },
+    {
+     "type": "arc",
+     "id": "e3",
+     "c": "p6",
+     "p1": "p4",
+     "p2": "p5"
+    },
+    {
+     "type": "line",
+     "id": "e4",
+     "p1": "p5",
+     "p2": "p7"
+    },
+    {
+     "type": "arc",
+     "id": "e5",
+     "c": "p9",
+     "p1": "p7",
+     "p2": "p8"
+    },
+    {
+     "type": "line",
+     "id": "e6",
+     "p1": "p8",
+     "p2": "p10"
+    },
+    {
+     "type": "arc",
+     "id": "e7",
+     "c": "p12",
+     "p1": "p10",
+     "p2": "p11"
+    },
+    {
+     "type": "line",
+     "id": "e8",
+     "p1": "p11",
+     "p2": "p1"
+    }
+   ],
+   "constraints": []
+  },
+  {
+   "type": "extrude",
+   "id": "F4126",
+   "name": "ear",
+   "op": "newBody",
+   "sketch": "F4125",
+   "end": "blind",
+   "depth": "=5"
+  },
+  {
+   "type": "plane",
+   "id": "F4127",
+   "mode": "offset",
+   "base": {
+    "kind": "std",
+    "id": "front"
+   },
+   "offset": "=5",
+   "visible": false
+  },
+  {
+   "type": "sketch",
+   "id": "F4128",
+   "plane": {
+    "kind": "feature",
+    "id": "F4127"
+   },
+   "points": [
+    {
+     "id": "O",
+     "x": 0,
+     "y": 0,
+     "fixed": true
+    },
+    {
+     "id": "p1",
+     "x": 0,
+     "y": 0
+    }
+   ],
+   "entities": [
+    {
+     "type": "point",
+     "id": "e1",
+     "p": "p1"
+    }
+   ],
+   "constraints": [
+    {
+     "id": "k1",
+     "type": "hdist",
+     "refs": [
+      "O",
+      "p1"
+     ],
+     "value": 0,
+     "expr": "=abs(0)"
+    },
+    {
+     "id": "k2",
+     "type": "vdist",
+     "refs": [
+      "O",
+      "p1"
+     ],
+     "value": 0,
+     "expr": "=abs(0)"
+    }
+   ]
+  },
+  {
+   "type": "hole",
+   "id": "F4129",
+   "name": "Holes",
+   "sketch": "F4128",
+   "diameter": "=12",
+   "end": "through"
+  }
+ ]
+}

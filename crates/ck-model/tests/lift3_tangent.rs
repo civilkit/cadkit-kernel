@@ -1,4 +1,4 @@
-//! benchmark corpus tangent / boolean gap cases (lift round 3): the case programs of `tools/cases/lift3` against their closed forms.
+//! benchmark corpus tangent / boolean gap cases (lift round 3): the case programs of `tools/cases/boolean_edge_cases` against their closed forms.
 //! Run with `CK_BOOL_DBG=1` to print the boolean's stages.
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts};
@@ -50,7 +50,7 @@ fn near(what: &str, got: f64, want: f64, rel: f64) {
 #[test]
 #[ignore = "the body is exact (rim radius matches sqrt(R^2-d^2) to 1e-16) but mass_props of the 1e-4 cap is 1.8e-6 off: the sphere face quadrature, not the boolean; the grader measures the STEP"]
 fn pole_cap_a_ten_thousandth_high() {
-    let (e, v, a, i) = build_at(include_str!("../../../tools/cases/lift3/pole_cap_a_ten_thousandth_high.ckpart"), ck_core::linalg::Vec3::new(0.0, 0.0, 4.9999));
+    let (e, v, a, i) = build_at(include_str!("../../../tools/cases/boolean_edge_cases/pole_cap_a_ten_thousandth_high.ckpart"), ck_core::linalg::Vec3::new(0.0, 0.0, 4.9999));
     assert!(e.is_empty() && i.is_empty(), "{e:?} {i:?}");
     let (r, h) = (5.0f64, 1e-4f64);
     near("volume", v, std::f64::consts::PI * h * h * (3.0 * r - h) / 3.0, 1e-6);
@@ -60,7 +60,7 @@ fn pole_cap_a_ten_thousandth_high() {
 /// tangent/paraboloid-tip-a-ten-thousandth-high: x^2 + y^2 <= 8 z, z <= 1e-4: volume 4 pi h^2.
 #[test]
 fn paraboloid_tip_a_ten_thousandth_high() {
-    let (e, v, a, i) = build_at(include_str!("../../../tools/cases/lift3/paraboloid_tip_a_ten_thousandth_high.ckpart"), ck_core::linalg::Vec3::new(0.0, 0.0, 1e-4));
+    let (e, v, a, i) = build_at(include_str!("../../../tools/cases/boolean_edge_cases/paraboloid_tip_a_ten_thousandth_high.ckpart"), ck_core::linalg::Vec3::new(0.0, 0.0, 1e-4));
     assert!(e.is_empty() && i.is_empty(), "{e:?} {i:?}");
     let h = 1e-4f64;
     let pi = std::f64::consts::PI;
@@ -75,12 +75,12 @@ fn probe(name: &str, src: &str) {
 
 #[test]
 fn probe_all() {
-    probe("boxes_hair", include_str!("../../../tools/cases/lift3/boxes_a_hair_apart_united.ckpart"));
-    probe("bored_1e-4", include_str!("../../../tools/cases/lift3/cylinder_bored_to_a_ten_thousandth_wall.ckpart"));
-    probe("bored_3e-5", include_str!("../../../tools/cases/lift3/cylinder_bored_to_a_thirty_thousandth_wall.ckpart"));
-    probe("hairline", include_str!("../../../tools/cases/lift3/hairline_slot.ckpart"));
-    probe("paraboloid", include_str!("../../../tools/cases/lift3/paraboloid_tip_a_ten_thousandth_high.ckpart"));
-    probe("polecap", include_str!("../../../tools/cases/lift3/pole_cap_a_ten_thousandth_high.ckpart"));
-    probe("lens", include_str!("../../../tools/cases/lift3/thin_lens.ckpart"));
-    probe("wedge", include_str!("../../../tools/cases/lift3/wedge_a_millionth_steep.ckpart"));
+    probe("boxes_hair", include_str!("../../../tools/cases/boolean_edge_cases/boxes_a_hair_apart_united.ckpart"));
+    probe("bored_1e-4", include_str!("../../../tools/cases/boolean_edge_cases/cylinder_bored_to_a_ten_thousandth_wall.ckpart"));
+    probe("bored_3e-5", include_str!("../../../tools/cases/boolean_edge_cases/cylinder_bored_to_a_thirty_thousandth_wall.ckpart"));
+    probe("hairline", include_str!("../../../tools/cases/boolean_edge_cases/hairline_slot.ckpart"));
+    probe("paraboloid", include_str!("../../../tools/cases/boolean_edge_cases/paraboloid_tip_a_ten_thousandth_high.ckpart"));
+    probe("polecap", include_str!("../../../tools/cases/boolean_edge_cases/pole_cap_a_ten_thousandth_high.ckpart"));
+    probe("lens", include_str!("../../../tools/cases/boolean_edge_cases/thin_lens.ckpart"));
+    probe("wedge", include_str!("../../../tools/cases/boolean_edge_cases/wedge_a_millionth_steep.ckpart"));
 }

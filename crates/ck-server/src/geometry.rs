@@ -115,11 +115,15 @@ pub fn sldprt_history(cx: &mut Cx) -> Result<Json, String> {
     h(cx)
 }
 
-/// `{"type":"sldasmTree","data":"<base64 of a .SLDASM file>","configuration":name?,"asPart":bool?,"mates":bool?}` -> `{ok, name, configuration,
-/// configurations:[{name, active, id}], count, components:[{name, model, part, kind, configuration, transform, suppressed, hidden,
-/// virtual, excludeFromBom, flexible, bbox, children}], notes, mates, matesStream, mateSummary, mateNotes, part?, mateMapping?}`: the assembly's component tree (nested sub-assemblies,
-/// per-component placement in millimetres relative to the parent, referenced file names). With `asPart` also `part`, a
-/// part document of `insertPart` features; `mates` (default on) lists the decoded mates with a geometric check (see book/src/io/sldprt.md). A file that is not a readable assembly answers
+/// `{"type":"sldasmTree","data":"<base64 of a .SLDASM file>","configuration":name?,"asPart":bool?,"mates":bool?,"parts":{file: doc}?,
+/// "subassemblies":"flatten"|"nested"?,"joints":bool?}` -> `{ok, name, configuration, configurations:[{name, active, id}], count,
+/// components:[{name, model, part, kind, configuration, transform, suppressed, hidden, virtual, excludeFromBom, flexible, bbox,
+/// children}], grounded, notes, mates, matesStream, mateSummary, mateNotes, part?, unresolved?, referenced?, partNotes?,
+/// mateMapping?}`: the assembly's component tree (nested sub-assemblies, per-component placement in millimetres relative to the
+/// parent, referenced file names). With `asPart` also `part`, a part document of `insertPart` features (rigid sub-assemblies
+/// nested with `subassemblies: "nested"`); `mates` (default on) lists the decoded mates with a geometric check; `joints` (with
+/// `asPart`) writes the mates that give an exact connector joint as connectors and connector mates, each mate's `outcome`
+/// saying converted or skipped and why (see book/src/io/sldprt.md). A file that is not a readable assembly answers
 /// `{ok:false, code, reason}` (stable `asm.*` / `container.*` / `limit.*` codes). Read only: no tag, no state.
 pub fn sldasm_tree(cx: &mut Cx) -> Result<Json, String> {
     if cx.msg.get_str("data").is_none() {

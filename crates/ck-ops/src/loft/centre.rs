@@ -41,6 +41,18 @@
 //! plain loft has for a profile square to the spine (the oracle's bent
 //! `startNormal` volume is the bow volume times the plain `startNormal` ratio).
 //!
+//! # Space centre lines
+//!
+//! A non-planar spine (a curve feature: [`Spine::new_space`]) has no constant `B`. Its frame is rotation-minimising
+//! (double reflection along the samples, `B` interpolated between them and kept normal to `T`), turned about `T` by a
+//! piecewise-linear angle chosen at each profile so that the profile's outline about its centroid lines up (least
+//! squares over the matched sample points) with the previous profile's in the turned frame ([`twist_angles`]): the
+//! path's own turning (the holonomy of a space curve) then does not blend two equal sections through a shrunken middle.
+//! The feature-level centre lines (sketch and curve feature) take the same turn on planar spines too
+//! ([`Spine::aligned`]); a bare [`Spine::new`] does not.
+//! Tightness uses the full curvature vector `k`: refused where `k . (q_N N + q_B B) >= 1`; folding is "matched points
+//! of neighbouring stations advance along `T`" ([`sections_fold`]) instead of the `B`-level slices.
+//!
 //! # Where the spine meets a profile
 //!
 //! `s_i` is the first crossing of the profile's plane at or after the previous
@@ -112,6 +124,11 @@ pub struct Spine {
     pub kinks: Vec<f64>,
     /// Every sample lies on the chord line: the loft is unchanged.
     pub straight: bool,
+    /// A space (non-planar) centre line: the rotation-minimising `B` at every sample (`None`: planar, `B` = `b`).
+    bs: Option<Vec<Vec3>>,
+    /// Turn the frame at each profile to line the sections up ([`twist_angles`]): every curve-feature spine
+    /// ([`Spine::new_space`]) and, through [`Spine::aligned`], every sketch spine of a loft feature.
+    align: bool,
 }
 
 /// The frame of the spine at one arc position.
@@ -192,7 +209,7 @@ impl Spine {
                 }
             }
         }
-        Some(Spine { s, p, t, b, kinks, straight })
+        Some(Spine { s, p, t, b, kinks, straight, bs: None, align: false })
     }
 
     /// Total arc length.
@@ -209,6 +226,8 @@ impl Spine {
             b: self.b,
             kinks: self.kinks.clone(),
             straight: self.straight,
+            bs: self.bs.as_ref().map(|v| v.iter().rev().copied().collect()),
+            align: self.align,
         }
     }
 
@@ -237,8 +256,82 @@ impl Spine {
     /// The frame at arc position `s`.
     pub fn frame(&self, s: f64) -> Frame3 {
         let (p, t) = self.at(s);
-        let n = self.b.cross(t).try_normalize().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
-        Frame3 { p, t, n, b: self.b }
+        let Some(bs) = &self.bs else {
+            let n = self.b.cross(t).try_normalize().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+            return Frame3 { p, t, n, b: self.b };
+        };
+        // space centre line: the rotation-minimising B, interpolated between the samples and kept normal to T
+        let s = s.clamp(0.0, self.length());
+        let i = self.seg(s);
+        let h = self.s[i + 1] - self.s[i];
+        let u = if h < 1e-300 { 0.0 } else { ((s - self.s[i]) / h).clamp(0.0, 1.0) };
+        let b0 = bs[i] * (1.0 - u) + bs[i + 1] * u;
+        let b = (b0 - t * b0.dot(t)).try_normalize().unwrap_or(bs[i]);
+        let n = b.cross(t).try_normalize().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+        Frame3 { p, t, n, b }
+    }
+
+    /// A centre line from a curve feature: planar samples (within 1e-7 of the length) give the planar spine of
+    /// [`Spine::new`] with the fitted plane's normal (same frame, tightness and crossing tests); otherwise the frame is rotation-minimising (double reflection, Wang et al. 2008) and
+    /// [`Spine::is_space`] holds. Both line the sections up at every profile ([`twist_angles`]): without it two
+    /// circles whose seams the frame carries a quarter turn apart blend through a section of 1/sqrt 2 the radius.
+    /// `None` when the samples have no usable length.
+    pub fn new_space(pts: Vec<Vec3>, joints: Vec<usize>) -> Option<Spine> {
+        let normal = plane_normal(&pts);
+        if let Some(n) = normal {
+            let mut sp = Spine::new(&CentreIn { pts, joints, normal: n })?;
+            sp.align = true;
+            return Some(sp);
+        }
+        // any vector normal to the first tangent: the frame below carries it along
+        let d0 = pts.windows(2).find_map(|w| (w[1] - w[0]).try_normalize())?;
+        let e = if d0.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+        let mut sp = Spine::new(&CentreIn { pts, joints, normal: d0.cross(e) })?;
+        let n = sp.p.len();
+        let mut bs = Vec::with_capacity(n);
+        let mut r = (sp.b - sp.t[0] * sp.b.dot(sp.t[0])).try_normalize()?;
+        bs.push(r);
+        for i in 0..n - 1 {
+            let v1 = sp.p[i + 1] - sp.p[i];
+            let c1 = v1.dot(v1);
+            if c1 < 1e-300 {
+                bs.push(r);
+                continue;
+            }
+            let rl = r - v1 * (2.0 / c1 * v1.dot(r));
+            let tl = sp.t[i] - v1 * (2.0 / c1 * v1.dot(sp.t[i]));
+            let v2 = sp.t[i + 1] - tl;
+            let c2 = v2.dot(v2);
+            let rn = if c2 < 1e-300 { rl } else { rl - v2 * (2.0 / c2 * v2.dot(rl)) };
+            r = (rn - sp.t[i + 1] * rn.dot(sp.t[i + 1])).try_normalize().unwrap_or(r);
+            bs.push(r);
+        }
+        sp.b = bs[0];
+        sp.bs = Some(bs);
+        sp.align = true;
+        Some(sp)
+    }
+
+    /// Turn the frame at each profile so the matched sections line up ([`twist_angles`]): `true` for every
+    /// feature-level centre line (sketch or curve feature). `Spine::new` alone leaves it off.
+    pub fn aligned(mut self, on: bool) -> Spine {
+        self.align = on;
+        self
+    }
+
+    /// A space (non-planar) centre line with a rotation-minimising frame (see [`Spine::new_space`]).
+    pub fn is_space(&self) -> bool {
+        self.bs.is_some()
+    }
+
+    /// The curvature vector `dT/ds` at arc position `s` (space centre lines).
+    pub fn curvature(&self, s: f64) -> Vec3 {
+        let i = self.seg(s.clamp(0.0, self.length()));
+        let h = self.s[i + 1] - self.s[i];
+        if h < 1e-300 {
+            return Vec3::new(0.0, 0.0, 0.0);
+        }
+        (self.t[i + 1] - self.t[i]) / h
     }
 
     /// Signed turning rate `omega = B . (T x T')` (radians per mm, positive
@@ -321,6 +414,24 @@ impl Spine {
         }
         Ok(out)
     }
+}
+
+/// The normal of the plane the samples lie in (within 1e-7 of their extent), `None` when they do not lie in one. A
+/// straight run gets any normal to its direction.
+fn plane_normal(pts: &[Vec3]) -> Option<Vec3> {
+    let p0 = *pts.first()?;
+    let a = *pts.iter().max_by(|x, y| x.dist2(p0).total_cmp(&y.dist2(p0)))?;
+    let d = (a - p0).try_normalize()?;
+    let off = |q: &Vec3| (*q - p0).cross(d).len();
+    let c = *pts.iter().max_by(|x, y| off(x).total_cmp(&off(y)))?;
+    let size = p0.dist(a);
+    let tol = 1e-7 * (1.0 + size);
+    if off(&c) < tol {
+        let e = if d.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+        return d.cross(e).try_normalize();
+    }
+    let n = d.cross(c - p0).try_normalize()?;
+    pts.iter().all(|q| (*q - p0).dot(n).abs() < tol).then_some(n)
 }
 
 /// Cubic spline through `(xs, ys)`: natural ends (linear for two points), or a given first derivative at either
@@ -411,7 +522,20 @@ fn samples(c: &Chain) -> Vec<Vec3> {
 pub(super) fn expand(st: &Stations, sp: &Spine, s: &[f64], d0: Option<Vec3>, d1: Option<Vec3>) -> Result<(Stations, f64), LoftError> {
     let k = st.chains.len();
     let n = st.chains[0].pieces.len();
-    let frames: Vec<Frame3> = s.iter().map(|&x| sp.frame(x)).collect();
+    // a space centre line: the rotation-minimising frame turned about T by the angle that keeps the matched
+    // sections aligned (see [`twist_angles`]); a planar one uses its frame as it is
+    let space = sp.is_space();
+    let alphas: Vec<f64> = if sp.align { twist_angles(st, sp, s) } else { vec![] };
+    let frame_at = |x: f64| -> Frame3 {
+        let f = sp.frame(x);
+        if !sp.align {
+            return f;
+        }
+        let a = interp(s, &alphas, x);
+        let (c, si) = (a.cos(), a.sin());
+        Frame3 { n: f.n * c + f.b * si, b: f.b * c - f.n * si, ..f }
+    };
+    let frames: Vec<Frame3> = s.iter().map(|&x| frame_at(x)).collect();
     // (1) tightness: along the spine, |omega| * (extent of the sections toward the centre of curvature) < 1
     let pts_by_station: Vec<Vec<Vec3>> = st.chains.iter().map(samples).collect();
     let np = pts_by_station[0].len();
@@ -422,7 +546,23 @@ pub(super) fn expand(st: &Stations, sp: &Spine, s: &[f64], d0: Option<Vec3>, d1:
     // the sections would need (the `detail` of `loftCentreLineTight`)
     let radial = local.iter().flat_map(|l| l.iter()).map(|q| (q[1] * q[1] + q[2] * q[2]).sqrt()).fold(0.0, f64::max);
     let probes = 400;
-    for r in 0..=probes {
+    if space {
+        // the full curvature vector k: a section point at local (q_N, q_B) folds where k . (q_N N + q_B B) >= 1
+        for r in 0..=probes {
+            let x = s0 + (s1 - s0) * (r as f64 / probes as f64);
+            let kv = sp.curvature(x);
+            if kv.len() < 1e-12 {
+                continue;
+            }
+            let fr = frame_at(x);
+            let (kn, kb) = (kv.dot(fr.n), kv.dot(fr.b));
+            let ext = nat.iter().map(|q| kn * q[1].eval(x) + kb * q[2].eval(x)).fold(f64::NEG_INFINITY, f64::max);
+            if ext >= 1.0 {
+                return Err(tight_error(radial));
+            }
+        }
+    }
+    for r in (0..=probes).filter(|_| !space) {
         let x = s0 + (s1 - s0) * (r as f64 / probes as f64);
         let w = sp.omega(x);
         if w.abs() < 1e-12 {
@@ -468,9 +608,11 @@ pub(super) fn expand(st: &Stations, sp: &Spine, s: &[f64], d0: Option<Vec3>, d1:
         .collect();
     let mut chains: Vec<Chain> = vec![];
     let mut dense: Vec<bool> = vec![];
+    let mut at: Vec<f64> = vec![];
     for i in 0..k {
         chains.push(st.chains[i].clone());
         dense.push(false);
+        at.push(s[i]);
         if i + 1 == k {
             break;
         }
@@ -478,7 +620,7 @@ pub(super) fn expand(st: &Stations, sp: &Spine, s: &[f64], d0: Option<Vec3>, d1:
         let m = ((turn / 0.05).ceil() as usize).clamp(8, 64);
         for a in 1..m {
             let x = s[i] + (s[i + 1] - s[i]) * (a as f64 / m as f64);
-            let fr = sp.frame(x);
+            let fr = frame_at(x);
             let mut pieces = vec![];
             for j in 0..n {
                 let proto = &pieces_nurbs[j][0];
@@ -495,9 +637,14 @@ pub(super) fn expand(st: &Stations, sp: &Spine, s: &[f64], d0: Option<Vec3>, d1:
             }
             chains.push(Chain { closed: st.chains[i].closed, pieces });
             dense.push(true);
+            at.push(x);
         }
     }
-    if sections_cross(&chains, sp.b) {
+    if space {
+        if sections_fold(&chains, &at, sp) {
+            return Err(tight_error(radial));
+        }
+    } else if sections_cross(&chains, sp.b) {
         return Err(tight_error(radial));
     }
     let cen: Vec<Vec3> = chains.iter().map(|c| c.centroid()).collect();
@@ -507,6 +654,77 @@ pub(super) fn expand(st: &Stations, sp: &Spine, s: &[f64], d0: Option<Vec3>, d1:
         ts.push(last + w[0].dist(w[1]));
     }
     Ok((Stations { closed: st.closed, tags: st.tags.clone(), chains, ts, dense }, radial))
+}
+
+/// Piecewise-linear interpolation of `ys` over the increasing `xs` (clamped at the ends).
+fn interp(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    let n = xs.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 || x <= xs[0] {
+        return ys[0];
+    }
+    if x >= xs[n - 1] {
+        return ys[n - 1];
+    }
+    let i = xs.partition_point(|&v| v <= x).clamp(1, n - 1) - 1;
+    let h = xs[i + 1] - xs[i];
+    if h < 1e-300 {
+        return ys[i];
+    }
+    ys[i] + (ys[i + 1] - ys[i]) * ((x - xs[i]) / h)
+}
+
+/// Space centre line: the extra turn of the rotation-minimising frame about T at every profile, so that each
+/// profile's local outline (about its centroid, in the plane of N and B) lines up with the previous one's (the
+/// least-squares rotation of the matched sample points). Without it a profile pair whose frames the path itself has
+/// turned (the holonomy of a space curve) would blend through a shrunken middle section. The first profile's angle
+/// is 0; each next one is taken within half a turn of the previous one.
+fn twist_angles(st: &Stations, sp: &Spine, s: &[f64]) -> Vec<f64> {
+    let k = s.len();
+    let local2 = |c: &Chain, fr: &Frame3, a: f64| -> Vec<(f64, f64)> {
+        let (cs, sn) = (a.cos(), a.sin());
+        let q: Vec<(f64, f64)> = samples(c).iter().map(|p| {
+            let l = fr.local(*p);
+            (l[1] * cs + l[2] * sn, -l[1] * sn + l[2] * cs)
+        }).collect();
+        let m = q.len().max(1) as f64;
+        let (mx, my) = q.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+        q.iter().map(|p| (p.0 - mx / m, p.1 - my / m)).collect()
+    };
+    let mut out = vec![0.0];
+    for i in 0..k - 1 {
+        let u = local2(&st.chains[i], &sp.frame(s[i]), out[i]);
+        let v = local2(&st.chains[i + 1], &sp.frame(s[i + 1]), 0.0);
+        let (mut cr, mut dt) = (0.0, 0.0);
+        for (a, b) in v.iter().zip(u.iter()) {
+            cr += a.0 * b.1 - a.1 * b.0;
+            dt += a.0 * b.0 + a.1 * b.1;
+        }
+        let mut a = if cr.abs() + dt.abs() < 1e-300 { out[i] } else { -cr.atan2(dt) };
+        while a - out[i] > std::f64::consts::PI {
+            a -= std::f64::consts::TAU;
+        }
+        while a - out[i] < -std::f64::consts::PI {
+            a += std::f64::consts::TAU;
+        }
+        out.push(a);
+    }
+    out
+}
+
+/// Space centre line: do neighbouring sections fold over each other? Matched sample points of consecutive
+/// stations (`at` their arc positions) must advance along the spine's tangent.
+fn sections_fold(chains: &[Chain], at: &[f64], sp: &Spine) -> bool {
+    let pts: Vec<Vec<Vec3>> = chains.iter().map(samples).collect();
+    for w in 0..chains.len().saturating_sub(1) {
+        let t = sp.at(0.5 * (at[w] + at[w + 1])).1;
+        if pts[w].iter().zip(pts[w + 1].iter()).any(|(a, b)| (*b - *a).dot(t) <= 0.0) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Do two neighbouring sections cross each other? (The map from the profile to the sections folds: the oracle
@@ -629,6 +847,30 @@ mod tests {
         let mut near = Spine::new(&arc_in(2.0, 0.0, 25.0, 64)).unwrap();
         let s = near.locate(&planes).unwrap();
         assert!((s[1] - near.length()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn space_spine_frame_is_orthonormal_and_planar_input_stays_planar() {
+        // a planar arc through new_space is the planar spine (same frame as Spine::new)
+        let a = arc_in(5.0, 0.0, 30.0, 256);
+        let sp = Spine::new_space(a.pts.clone(), vec![]).unwrap();
+        assert!(!sp.is_space() && sp.b.cross(Vec3::new(0.0, 0.0, 1.0)).len() < 1e-12);
+        // a helix (radius 10, pitch 20, one turn): rotation-minimising frame, orthonormal, B normal to T
+        let pts: Vec<Vec3> = (0..=512).map(|i| { let t = std::f64::consts::TAU * i as f64 / 512.0; Vec3::new(10.0 * t.cos(), 10.0 * t.sin(), 20.0 * t / std::f64::consts::TAU) }).collect();
+        let sp = Spine::new_space(pts, vec![]).unwrap();
+        assert!(sp.is_space() && !sp.straight && sp.kinks.is_empty());
+        let want = (std::f64::consts::TAU * 10.0f64).hypot(20.0);
+        assert!((sp.length() - want).abs() < 1e-2, "{}", sp.length());
+        for k in 0..=40 {
+            let f = sp.frame(sp.length() * k as f64 / 40.0);
+            assert!(f.t.dot(f.n).abs() < 1e-9 && f.t.dot(f.b).abs() < 1e-9 && f.n.dot(f.b).abs() < 1e-9);
+            assert!((f.n.len() - 1.0).abs() < 1e-9 && (f.b.len() - 1.0).abs() < 1e-9);
+            // rotation-minimising: dB/ds has no component along N (no turn about T)
+            let g = sp.frame((sp.length() * k as f64 / 40.0 + 0.01).min(sp.length()));
+            assert!((g.b - f.b).dot(f.n).abs() < 1e-3 * 0.01 + 1e-6);
+        }
+        // the reversed spine keeps the frame field
+        assert!(sp.reversed().is_space());
     }
 
     #[test]

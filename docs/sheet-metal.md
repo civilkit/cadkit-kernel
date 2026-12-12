@@ -620,6 +620,15 @@ Checks the whole fold from flat to the target angles; the `sheetMetal` entry is
 | `hingeObliqueEnd` | hint | the outline meets the hinge at an angle: the web's end is built square (volume exact) |
 | `hingeNearCutout` | warning | a hole reaches into a V-groove |
 
+**Reading them in an app (`@ck/session`)**: read `foldIssues` on `Session.regenReport()` or on a successful `preview()`
+result: every issue of every `foldCheck` as `{feature, code, severity, detail, hint, panels?, fraction?}` (`feature` the
+foldCheck's id), in document order, `[]` when there are none. Do not filter the `sheetMetal` list for `flatPattern` to find
+them: the foldCheck entry has none. The errors of the hinges themselves (`hingeTooWide`, `hingeMeetsCutout`,
+`hingeCheckFailed`, a `foldCollision` at the built fraction) stay in `errors`. The fold fraction of a session is
+`Session.setFold({foldFraction, foldUnion})` (every regen of the session) or `preview(ops, {foldFraction})` (one preview);
+out-of-range values are refused before the kernel is asked. Details: docs/spec-agent-interface.md, "Printed hinges in a
+session".
+
 ## Errors
 
 `foldCollision`, `hingeTooWide` (the V-groove is deeper than the panel, or meets another groove or the outline coming back),

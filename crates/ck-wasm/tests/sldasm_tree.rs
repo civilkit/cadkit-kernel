@@ -191,3 +191,182 @@ fn mates_are_listed_and_checked() {
     let r2 = request(vec![("type".into(), "sldasmTree".into()), ("data".into(), ck_text::base64_encode(&file).into()), ("mates".into(), Json::Bool(false))]);
     assert!(r2.get("result").unwrap().get("mates").is_none());
 }
+
+/// A 10 x 10 x 10 mm box part document (sketch on Top, extruded).
+fn box_part() -> Json {
+    ck_json::parse(
+        r#"{"format":"ck-part","version":1,"features":[
+{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"p1","x":0,"y":0},{"id":"p2","x":10,"y":0},{"id":"p3","x":10,"y":10},{"id":"p4","x":0,"y":10}],
+"entities":[{"type":"line","id":"e1","p1":"p1","p2":"p2"},{"type":"line","id":"e2","p1":"p2","p2":"p3"},{"type":"line","id":"e3","p1":"p3","p2":"p4"},{"type":"line","id":"e4","p1":"p4","p2":"p1"}],"constraints":[]},
+{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}]}"#,
+    )
+    .unwrap()
+}
+
+fn get<'a>(j: &'a Json, k: &str) -> &'a Json {
+    j.get(k).unwrap_or_else(|| panic!("no `{k}` in {}", ck_json::to_string(j)))
+}
+
+/// `subassemblies: "nested"`: a rigid sub-assembly is one `insertPart` of a nested assembly document (its part placed relative
+/// to it), the first component is grounded (`fixed`), a hidden flag is carried, and every referenced file is listed with
+/// whether it was supplied. The document regenerates to two components at the stored placements.
+#[test]
+fn nested_subassemblies_grounded_and_referenced_files() {
+    let hidden_tree = tree().replace(r#"swComponentName="SUB" swReferenceNumber="1" swConfigurationName="Default" swSuppressed="NO" swHidden="NO""#, r#"swComponentName="SUB" swReferenceNumber="1" swConfigurationName="Default" swSuppressed="NO" swHidden="YES""#);
+    assert_ne!(hidden_tree, tree());
+    let file = container_with("swXmlContents/COMPINSTANCETREE", hidden_tree.as_bytes());
+    let parts = Json::Obj(vec![("plate.sldprt".into(), box_part())]);
+    let ask = |sub: &str| {
+        let r = request(vec![
+            ("type".into(), "sldasmTree".into()),
+            ("data".into(), ck_text::base64_encode(&file).into()),
+            ("asPart".into(), Json::Bool(true)),
+            ("subassemblies".into(), sub.into()),
+            ("parts".into(), parts.clone()),
+        ]);
+        get(&r, "result").clone()
+    };
+    let r = ask("nested");
+    assert_eq!(get(&r, "ok").as_bool(), Some(true), "{}", ck_json::to_string(&r));
+    assert_eq!(get(get(&r, "grounded"), "name").as_str(), Some("Plate-1"));
+    assert_eq!(get(get(&r, "grounded"), "by").as_str(), Some("first-component"));
+    let feats = get(get(&r, "part"), "features").as_arr().unwrap().to_vec();
+    assert_eq!(feats.len(), 2);
+    assert_eq!(get(&feats[0], "fixed").as_bool(), Some(true));
+    assert_eq!(get(&feats[1], "fixed").as_bool(), Some(false));
+    assert_eq!(get(&feats[1], "subassembly").as_bool(), Some(true));
+    assert_eq!(get(&feats[1], "hidden").as_bool(), Some(true));
+    assert_eq!(get(&feats[1], "source").as_str(), Some("SUB.SLDASM"));
+    let inner = get(get(&feats[1], "part"), "features").as_arr().unwrap();
+    assert_eq!(inner.len(), 1);
+    assert_eq!(get(&inner[0], "name").as_str(), Some("SUB-1/Plate-1"));
+    // the sub-assembly's part is placed relative to the sub-assembly (identity), the sub-assembly at 100 mm along x
+    assert!(num(get(get(&inner[0], "place"), "o"), 0).abs() < 1e-9);
+    assert!((num(get(get(&feats[1], "place"), "o"), 0) - 100.0).abs() < 1e-9);
+    let refs = get(&r, "referenced").as_arr().unwrap();
+    assert_eq!(refs.len(), 2);
+    assert_eq!((get(&refs[0], "file").as_str(), get(&refs[0], "supplied").as_bool()), (Some("Plate.SLDPRT"), Some(true)));
+    assert_eq!(get(&refs[1], "kind").as_str(), Some("assembly"));
+    assert!(get(&r, "unresolved").as_arr().unwrap().is_empty());
+    let rg = request(vec![("type".into(), "regen".into()), ("tag".into(), "nested".into()), ("part".into(), get(&r, "part").clone())]);
+    let res = get(&rg, "result");
+    assert!(get(res, "errors").as_arr().unwrap().is_empty(), "{}", ck_json::to_string(&rg));
+    let comps = get(res, "components").as_arr().unwrap();
+    assert_eq!(comps.len(), 2, "{}", ck_json::to_string(res));
+    // flattened (the default): the sub-assembly's part is its own insertPart, hidden through its parent, with a note
+    let r = ask("flatten");
+    let feats = get(get(&r, "part"), "features").as_arr().unwrap().to_vec();
+    assert_eq!(feats.len(), 2);
+    assert_eq!(get(&feats[1], "name").as_str(), Some("SUB-1/Plate-1"));
+    assert_eq!(get(&feats[1], "hidden").as_bool(), Some(true));
+    assert!(get(&r, "partNotes").as_arr().unwrap().iter().any(|n| n.as_str().unwrap().contains("flattened")));
+    // a missing part file is named
+    let r = request(vec![("type".into(), "sldasmTree".into()), ("data".into(), ck_text::base64_encode(&file).into()), ("asPart".into(), Json::Bool(true))]);
+    let r = get(&r, "result");
+    assert_eq!(get(r, "unresolved").as_arr().unwrap()[0].as_str(), Some("Plate.SLDPRT"));
+    assert_eq!(get(&get(r, "referenced").as_arr().unwrap()[0], "supplied").as_bool(), Some(false));
+    // an unknown option value is refused
+    let r = ask("deep");
+    assert_eq!(get(&r, "code").as_str(), Some("request.option"));
+}
+
+/// One mate record whose sides follow (the documented side layout, `ck_sldprt::mate_sides::write_side`), each side after its
+/// component's name (newer files): Plate-1 as `Plate-1@TOP`, the sub-assembly's plate as `SUB-1@TOP/Plate-1@SUB`.
+fn mate_with_sides(out: &mut Vec<u8>, class: &str, name: &str, id: u32, sides: &[([f64; 16], ck_sldprt::mate_sides::SideGeomM)]) {
+    mate_rec(out, class, name, id, false, &[]);
+    out.truncate(out.len() - 6);
+    for (k, (pl, g)) in sides.iter().enumerate() {
+        out.extend(mstr(if k == 0 { "Plate-1@TOP" } else { "SUB-1@TOP/Plate-1@SUB" }));
+        ck_sldprt::mate_sides::write_side(out, pl, id, k as u32, 7000, g);
+    }
+    out.extend_from_slice(&[0; 6]);
+}
+
+fn place_of<'a>(comps: &'a [Json], id: &str) -> &'a Json {
+    let c = comps.iter().find(|c| c.get("id").and_then(|v| v.as_str()) == Some(id)).unwrap_or_else(|| panic!("no component {id}"));
+    c
+}
+
+/// `joints: true`: Plate-1 (grounded, at the origin) and the sub-assembly's plate (a quarter turn about z, 100 mm along x)
+/// carry a concentric mate along the vertical axis through (100, 0) and a coincident mate of two horizontal faces: one revolute
+/// joint. The document regenerates with no component moved and the plate left one free motion; in `nested` mode the joint is
+/// on the sub-assembly's component. With a tangent mate and a coincident mate that does not hold on the same two parts as
+/// well, those are skipped with their reasons and the revolute is not made (it would leave the pair freer than the file).
+#[test]
+fn joints_from_mates_hold_the_stored_placements() {
+    use ck_sldprt::mate_sides::SideGeomM as G;
+    let ida = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let idb = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, 0.0, 0.0, 1.0];
+    let z = [0.0, 0.0, 1.0];
+    let mut m = vec![0x58, 1, 0, 0, 2, 0];
+    mate_with_sides(&mut m, "moMateConcentric", "Concentric1", 0x20, &[(ida, G::Axis([0.1, 0.0, 0.0], z, 0.003)), (idb, G::Axis([0.1, 0.0, 0.01], [0.0, 0.0, -1.0], 0.003))]);
+    mate_with_sides(&mut m, "moMateCoincident", "Coincident1", 0x21, &[(ida, G::Plane([0.105, 0.0, 0.01], z)), (idb, G::Plane([0.1, 0.005, 0.01], [0.0, 0.0, -1.0]))]);
+    let mut m4 = m.clone();
+    m4[4] = 4;
+    mate_with_sides(&mut m4, "moMateTangent", "Tangent1", 0x22, &[(ida, G::Plane([0.0, 0.0, 0.01], z)), (idb, G::Axis([0.1, 0.0, 0.013], [1.0, 0.0, 0.0], 0.003))]);
+    mate_with_sides(&mut m4, "moMateCoincident", "Coincident2", 0x23, &[(ida, G::Plane([0.0, 0.0, 0.0], z)), (idb, G::Plane([0.1, 0.0, 0.002], z))]);
+    let file = container_multi(&[("swXmlContents/COMPINSTANCETREE", tree().as_bytes()), ("Contents/Config-0-MatesList", &m)]);
+    let file4 = container_multi(&[("swXmlContents/COMPINSTANCETREE", tree().as_bytes()), ("Contents/Config-0-MatesList", &m4)]);
+    let parts = Json::Obj(vec![("Plate.SLDPRT".into(), box_part())]);
+    let ask_file = |file: &[u8], sub: &str| {
+        let r = request(vec![
+            ("type".into(), "sldasmTree".into()),
+            ("data".into(), ck_text::base64_encode(file).into()),
+            ("asPart".into(), Json::Bool(true)),
+            ("joints".into(), Json::Bool(true)),
+            ("subassemblies".into(), sub.into()),
+            ("parts".into(), parts.clone()),
+        ]);
+        get(&r, "result").clone()
+    };
+    let ask = |sub: &str| ask_file(&file, sub);
+    for (mode, a_id, b_id) in [("flatten", "F1", "F2"), ("nested", "F1", "F2")] {
+        let r = ask(mode);
+        assert_eq!(get(&r, "ok").as_bool(), Some(true), "{}", ck_json::to_string(&r));
+        let mm = get(&r, "mateMapping");
+        assert_eq!(get(mm, "mapped").as_f64(), Some(2.0), "{mode}: {}", ck_json::to_string(&r));
+        assert_eq!(get(mm, "skipped").as_f64(), Some(0.0));
+        let js = get(mm, "joints").as_arr().unwrap();
+        assert_eq!(js.len(), 1);
+        assert_eq!(get(&js[0], "kind").as_str(), Some("revolute"));
+        assert_eq!(get(get(&js[0], "a"), "component").as_str(), Some(a_id));
+        assert_eq!(get(get(&js[0], "b"), "component").as_str(), Some(b_id));
+        let ms = get(&r, "mates").as_arr().unwrap();
+        let oc = |i: usize| get(&ms[i], "outcome").clone();
+        assert_eq!(get(&oc(0), "status").as_str(), Some("converted"));
+        assert_eq!(get(&oc(1), "joint").as_str(), Some("J1"));
+        assert_eq!(get(get(&r, "mateSummary"), "converted").as_f64(), Some(2.0));
+        // the document: two inserts with a connector each, one revolute mate
+        let feats = get(get(&r, "part"), "features").as_arr().unwrap().to_vec();
+        assert_eq!(feats.len(), 3);
+        assert_eq!(get(&feats[2], "type").as_str(), Some("mate"));
+        assert_eq!(get(&feats[2], "kind").as_str(), Some("revolute"));
+        let rg = request(vec![("type".into(), "regen".into()), ("tag".into(), format!("j{mode}").into()), ("part".into(), get(&r, "part").clone())]);
+        let res = get(&rg, "result");
+        assert!(get(res, "errors").as_arr().unwrap().is_empty(), "{mode}: {}", ck_json::to_string(&rg));
+        let comps = get(res, "components").as_arr().unwrap();
+        assert_eq!(comps.len(), 2, "{}", ck_json::to_string(res));
+        // nothing moved: the plate is where the file puts it, and keeps one free motion (the turn)
+        let pb = get(place_of(comps, b_id), "place");
+        for (k, want) in [100.0, 0.0, 0.0].iter().enumerate() {
+            assert!((num(get(pb, "o"), k) - want).abs() < 1e-9, "{mode}: {}", ck_json::to_string(pb));
+        }
+        assert!((num(get(pb, "x"), 1) - 1.0).abs() < 1e-9, "{mode}: {}", ck_json::to_string(pb));
+        assert_eq!(get(place_of(comps, b_id), "dof").as_f64(), Some(1.0), "{mode}: {}", ck_json::to_string(res));
+        assert_eq!(get(place_of(comps, a_id), "dof").as_f64(), Some(0.0));
+    }
+    // a tangent mate and a stale coincident mate on the same pair: skipped with reasons, and they keep the revolute out
+    let r = ask_file(&file4, "flatten");
+    let mm = get(&r, "mateMapping");
+    assert_eq!(get(mm, "mapped").as_f64(), Some(0.0), "{}", ck_json::to_string(&r));
+    assert!(get(mm, "joints").as_arr().unwrap().is_empty());
+    let ms = get(&r, "mates").as_arr().unwrap();
+    let why = |i: usize| get(get(&ms[i], "outcome"), "reason").as_str().unwrap().to_string();
+    assert!(why(0).contains("freer than the assembly"), "{}", why(0));
+    assert!(why(2).contains("tangent"), "{}", why(2));
+    assert!(why(3).contains("does not hold"), "{}", why(3));
+    assert_eq!(get(get(&r, "part"), "features").as_arr().unwrap().len(), 2);
+    // without the mates' sides (the list of `mates_are_listed_and_checked`): nothing converted, every mate says why
+    let r = request(vec![("type".into(), "sldasmTree".into()), ("data".into(), ck_text::base64_encode(&file).into()), ("joints".into(), Json::Bool(true))]);
+    assert_eq!(get(get(&r, "result"), "code").as_str(), Some("request.option"));
+}

@@ -178,6 +178,8 @@ struct Section {
     pieces: Vec<Piece>,
     /// outward unit normal (in the plane) at each piece's middle
     out: Vec<Vec2>,
+    /// faces of the body whose meridian or disc contributed to each piece
+    faces: Vec<Vec<FaceId>>,
     scale: f64,
 }
 
@@ -358,14 +360,14 @@ fn section(b: &Body) -> Result<Section, String> {
                 let q = rz(ed.curve.eval(ed.t0));
                 let round = (1..=16).all(|k| {
                     let t = ed.t0 + (ed.t1 - ed.t0) * k as f64 / 16.0;
-                    (rz(ed.curve.eval(t)) - q).len() <= 1e-7 * scale
+                    (rz(ed.curve.eval(t)) - q).len() <= 1e-5 * scale
                 });
                 round.then(|| ed.curve.eval(ed.t0))
             }).collect();
             // (a circle split in arcs by a seam counts once)
             let mut ends_u: Vec<Vec3> = vec![];
             for p in ends {
-                if !ends_u.iter().any(|q| (rz(*q) - rz(p)).len() <= 1e-7 * scale) {
+                if !ends_u.iter().any(|q| (rz(*q) - rz(p)).len() <= 1e-5 * scale) {
                     ends_u.push(p);
                 }
             }
@@ -375,10 +377,24 @@ fn section(b: &Body) -> Result<Section, String> {
             if ends_u.len() > 2 {
                 ends_u = vec![ends_u[0], ends_u[ends_u.len() - 1]];
             }
+            // A sphere cap whose polar axis is tilted (no seam along the turned axis) is bounded by
+            // a single latitude circle about `a`; its other end is whichever pole `frame.o ± a * r`
+            // lies inside the face.
+            if let ([p0], Surface::Sphere { frame, r }) = (&ends_u[..], &b.face(f).surface) {
+                let p_hi = frame.o + a * *r;
+                let p_lo = frame.o - a * *r;
+                let in_hi = crate::boolean::classify::point_in_face(b, f, p_hi, 1e-5 * scale) != crate::boolean::classify::Where::Out;
+                let in_lo = crate::boolean::classify::point_in_face(b, f, p_lo, 1e-5 * scale) != crate::boolean::classify::Where::Out;
+                if in_hi != in_lo {
+                    let pole = if in_hi { p_hi } else { p_lo };
+                    ends_u = if rz(pole).y < rz(*p0).y { vec![pole, *p0] } else { vec![*p0, pole] };
+                }
+            }
             if let [p0, p1] = ends_u[..] {
                 let (q0, q1) = (rz(p0), rz(p1));
-                // the meridian plane through p0, and the point halfway along the surface between the circles
-                let radial = ((p0 - o) - a * (p0 - o).dot(a)).try_normalize();
+                // the meridian plane through a non-axis endpoint, and the point halfway along the surface between the circles
+                let p_rad = if ((p0 - o) - a * (p0 - o).dot(a)).len() >= ((p1 - o) - a * (p1 - o).dot(a)).len() { p0 } else { p1 };
+                let radial = ((p_rad - o) - a * (p_rad - o).dot(a)).try_normalize();
                 found = match (&b.face(f).surface, radial) {
                     (Surface::Cylinder { .. } | Surface::Cone { .. }, Some(rd)) => {
                         let m = (q0 + q1) * 0.5;
@@ -420,7 +436,7 @@ fn section(b: &Body) -> Result<Section, String> {
     for e in b.edge_ids() {
         let ed = b.edge(e);
         if let Some((c, n, _)) = ed.curve.circle_info() {
-            if n.cross(a).len() < 1e-9 && (c - o).cross(a).len() <= 1e-7 * scale {
+            if n.cross(a).len() < 1e-5 && (c - o).cross(a).len() <= 1e-5 * scale {
                 continue;
             }
         }
@@ -429,7 +445,7 @@ fn section(b: &Body) -> Result<Section, String> {
             continue;
         }
         let q = rz(ed.curve.eval(ed.t0));
-        if (1..=16).all(|k| (rz(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 16.0)) - q).len() <= 1e-7 * scale) {
+        if (1..=16).all(|k| (rz(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 16.0)) - q).len() <= 1e-5 * scale) {
             continue;
         }
         let pm = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
@@ -442,9 +458,11 @@ fn section(b: &Body) -> Result<Section, String> {
     // the same meridian piece from two halves of one surface counts once
     let mut out_pieces: Vec<Piece> = vec![];
     let mut outs: Vec<Vec2> = vec![];
+    let mut out_faces: Vec<Vec<FaceId>> = vec![];
     for (p, f, mid3) in pieces {
         let m = p.eval(0.5);
-        if out_pieces.iter().any(|q| q.dist(m) < 1e-7 * scale && q.dist(p.start()) < 1e-7 * scale && q.dist(p.end()) < 1e-7 * scale) {
+        if let Some(idx) = out_pieces.iter().position(|q| q.dist(m) < 1e-7 * scale && q.dist(p.start()) < 1e-7 * scale && q.dist(p.end()) < 1e-7 * scale) {
+            out_faces[idx].push(f);
             continue;
         }
         let (u, v) = b.face(f).surface.closest_param(mid3);
@@ -455,8 +473,9 @@ fn section(b: &Body) -> Result<Section, String> {
         let n2 = if n2.len() > 0.0 { n2.normalize() } else { return Err("degenerate normal".into()) };
         out_pieces.push(p);
         outs.push(n2);
+        out_faces.push(vec![f]);
     }
-    Ok(Section { o, a, pieces: out_pieces, out: outs, scale })
+    Ok(Section { o, a, pieces: out_pieces, out: outs, faces: out_faces, scale })
 }
 
 /// The offset of the turned body `b` by `d` (positive grows), corners rounded; `feature` names the faces. `Err` when the body
@@ -592,7 +611,11 @@ pub fn turned_offset(b: &Body, d: f64, feature: &str) -> Result<Body, String> {
     if kept.is_empty() {
         return Err("the offset is empty".into());
     }
-    // chain: each piece's end is the next one's start; a run that ends on the axis goes down the axis to the next start
+    revolve_kept(&sec, &kept, ptol, feature)
+}
+
+/// Chain oriented half-section boundary pieces into closed loops (closing along the axis where they reach it) and revolve.
+fn revolve_kept(sec: &Section, kept: &[Rev], ptol: f64, feature: &str) -> Result<Body, String> {
     let mut used = vec![false; kept.len()];
     let mut loops: Vec<Vec<ProfileSeg>> = vec![];
     let on_axis = |p: Vec2| p.x.abs() <= ptol;
@@ -661,6 +684,206 @@ pub fn turned_offset(b: &Body, d: f64, feature: &str) -> Result<Body, String> {
     let regions = outers.into_iter().map(|(outer, holes)| ProfileRegion { outer, holes }).collect();
     let prof = Profile::new(frame, regions);
     ck_topo::make::revolve::revolve(feature, &prof, sec.o, sec.a, 0.0, TAU)
+}
+
+/// Result of [`turned_open_shell`]: either the complete open shell revolved directly from the 2D half-section (when the cavity
+/// breaks through an opened face), or a strictly interior closed cavity to subtract from the body (when the wall seals every
+/// opened face, e.g. `shell/sphere-opening-sealed`).
+pub enum TurnedShell {
+    Direct(Body),
+    Cavity(Body),
+}
+
+/// Inward open shell of a convex turned body `b` with wall thickness `t` and opened faces `open`.
+pub fn turned_open_shell(b: &Body, open: &[FaceId], t: f64, feature: &str) -> Result<TurnedShell, String> {
+    if !(t > 0.0) || open.is_empty() {
+        return Err("invalid turned_open_shell args".into());
+    }
+    let sec = section(b)?;
+    let scale = sec.scale;
+    let tol = 1e-9 * scale;
+    let ptol = 1e-7 * scale;
+    let big = 10.0 * (scale + t);
+
+    let mut is_open = vec![false; sec.pieces.len()];
+    for (i, fs) in sec.faces.iter().enumerate() {
+        let n_op = fs.iter().filter(|f| open.contains(f)).count();
+        if n_op > 0 && n_op < fs.len() {
+            return Err("only part of a revolved surface is opened".into());
+        }
+        is_open[i] = n_op > 0;
+    }
+    if !is_open.iter().any(|&x| x) || !is_open.iter().any(|&x| !x) {
+        return Err("no mix of open and closed pieces".into());
+    }
+    let open_pieces: Vec<Piece> = sec.pieces.iter().enumerate().filter(|&(i, _)| is_open[i]).map(|(_, &p)| p).collect();
+    let on_open = |q: Vec2| open_pieces.iter().any(|op| op.dist(q) <= ptol);
+
+    // Extend closed pieces where they meet an opened face so the inner wall meets the opened face cleanly without rounding
+    // around the opening rim. Record `away` (whether an arc's outward normal points away from its centre) before extending.
+    let mut closed_ext: Vec<(Piece, Vec2, bool)> = vec![];
+    for (i, (&p, &n)) in sec.pieces.iter().zip(&sec.out).enumerate() {
+        if is_open[i] {
+            continue;
+        }
+        let (ext, away) = match p {
+            Piece::Line { a, b } => {
+                let d = (b - a).normalize();
+                let a2 = if on_open(a) { a - d * big } else { a };
+                let b2 = if on_open(b) { b + d * big } else { b };
+                (Piece::Line { a: a2, b: b2 }, false)
+            }
+            Piece::Arc { c, r, t0, t1 } => {
+                let tm = 0.5 * (t0 + t1);
+                let away = Vec2::new(tm.cos(), tm.sin()).dot(n) > 0.0;
+                if on_open(p.start()) || on_open(p.end()) {
+                    (Piece::Arc { c, r, t0: 0.0, t1: TAU }, away)
+                } else {
+                    (Piece::Arc { c, r, t0, t1 }, away)
+                }
+            }
+        };
+        closed_ext.push((ext, n, away));
+    }
+
+    // Offset candidates of closed pieces at -t.
+    let mut off_cands: Vec<Piece> = vec![];
+    for &(p, n, away) in &closed_ext {
+        match p {
+            Piece::Line { a, b } => {
+                let dir = (b - a).normalize();
+                let side = if dir.perp().dot(n) >= 0.0 { dir.perp() } else { -dir.perp() };
+                off_cands.push(Piece::Line { a: a - side * t, b: b - side * t });
+            }
+            Piece::Arc { c, r, t0, t1 } => {
+                let r2 = if away { r - t } else { r + t };
+                if r2 > 1e-9 * scale {
+                    off_cands.push(Piece::Arc { c, r: r2, t0, t1 });
+                }
+            }
+        }
+    }
+    // Corner arcs only at interior corners between closed pieces (not at open-face rims).
+    let mut corners: Vec<Vec2> = vec![];
+    for (i, &p) in sec.pieces.iter().enumerate() {
+        if is_open[i] {
+            continue;
+        }
+        for q in [p.start(), p.end()] {
+            if on_open(q) || (p.start().dist(p.end()) < tol && matches!(p, Piece::Arc { .. })) {
+                continue;
+            }
+            if !corners.iter().any(|c| c.dist(q) < ptol) {
+                corners.push(q);
+            }
+        }
+    }
+    for c in &corners {
+        off_cands.push(Piece::Arc { c: *c, r: t, t0: 0.0, t1: TAU });
+    }
+
+    let axis = Piece::Line { a: Vec2::new(0.0, -big), b: Vec2::new(0.0, big) };
+    let cont = Containment::new(b, tol);
+    let x_ax = sec.a.any_perp().normalize();
+    let to3 = |p: Vec2| sec.o + x_ax * p.x + sec.a * p.y;
+    let dist_closed = |p: Vec2| closed_ext.iter().map(|(q, _, _)| q.dist(p)).fold(f64::INFINITY, f64::min);
+    let inside = |p: Vec2| -> Option<bool> {
+        match cont.classify_point(to3(p), tol) {
+            Loc::In => Some(true),
+            Loc::Out => Some(false),
+            Loc::On => None,
+        }
+    };
+
+    // Helper: split `cands` against each other + `axis`, keep sub-pieces on the boundary of `in_region`.
+    let extract = |cands: &[Piece], in_region: &dyn Fn(Vec2) -> Option<bool>| -> Result<Vec<Rev>, String> {
+        let mut kept: Vec<Rev> = vec![];
+        let eps = 1e-5 * scale.max(t);
+        for (i, c) in cands.iter().enumerate() {
+            let mut ss: Vec<f64> = vec![0.0, 1.0];
+            let others = cands.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, q)| *q).chain(std::iter::once(axis));
+            for q in others {
+                let mut pts = carrier_meets(c, &q, tol);
+                pts.push(q.start());
+                pts.push(q.end());
+                for x in pts {
+                    if c.dist(x) > ptol || q.dist(x) > ptol {
+                        continue;
+                    }
+                    let s = c.param(x);
+                    if s > 1e-12 && s < 1.0 - 1e-12 {
+                        ss.push(s);
+                    }
+                }
+            }
+            ss.sort_by(f64::total_cmp);
+            ss.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+            for w in ss.windows(2) {
+                let sub = c.sub(w[0], w[1]);
+                if sub.start().dist(sub.end()) < ptol && w[1] - w[0] < 0.5 {
+                    continue;
+                }
+                let m = sub.eval(0.5);
+                if m.x <= ptol {
+                    continue;
+                }
+                let perp = sub.tangent(0.5).perp();
+                let (l, r) = (in_region(m + perp * eps), in_region(m - perp * eps));
+                let rev = match (l, r) {
+                    (Some(true), Some(false)) => false,
+                    (Some(false), Some(true)) => true,
+                    _ => continue,
+                };
+                if kept.iter().any(|k| k.p.eval(0.5).dist(m) < ptol && k.start().dist(if rev { sub.end() } else { sub.start() }) < ptol) {
+                    continue;
+                }
+                kept.push(Rev { p: sub, rev });
+            }
+        }
+        Ok(kept)
+    };
+
+    // First build the cavity C = { p in M : dist_closed(p) > t } to see whether it breaks through any opened face.
+    let in_cav = |p: Vec2| -> Option<bool> {
+        if p.x < 0.0 {
+            return Some(false);
+        }
+        let ins = inside(p)?;
+        if !ins {
+            return Some(false);
+        }
+        Some(dist_closed(p) > t)
+    };
+    let mut cav_cands = off_cands.clone();
+    cav_cands.extend_from_slice(&open_pieces);
+    let cav_kept = extract(&cav_cands, &in_cav)?;
+    if cav_kept.is_empty() {
+        return Err("the turned open shell cavity is empty".into());
+    }
+    let touches_open = cav_kept.iter().any(|k| on_open(k.p.eval(0.5)));
+    if !touches_open {
+        // The wall seals every opened face: return the closed interior cavity for boolean Cut.
+        return Ok(TurnedShell::Cavity(revolve_kept(&sec, &cav_kept, ptol, feature)?));
+    }
+
+    // The cavity breaks through at least one opened face: revolve the shell S = M \ C directly!
+    let in_shell = |p: Vec2| -> Option<bool> {
+        if p.x < 0.0 {
+            return Some(false);
+        }
+        let ins = inside(p)?;
+        if !ins {
+            return Some(false);
+        }
+        Some(dist_closed(p) < t)
+    };
+    let mut sh_cands = sec.pieces.clone();
+    sh_cands.extend(off_cands);
+    let sh_kept = extract(&sh_cands, &in_shell)?;
+    if sh_kept.is_empty() {
+        return Err("the turned open shell is empty".into());
+    }
+    Ok(TurnedShell::Direct(revolve_kept(&sec, &sh_kept, ptol, feature)?))
 }
 
 /// The profile segment of a kept piece, in its direction of travel.

@@ -161,7 +161,8 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `booleanVolumeMismatch` | The boolean produced a valid body whose volume or box is impossible for the operands (material dropped or added); the body is left as before. `params`: `what` (`volume` or `box`), `expected_min`, `expected_max`, `got` and `hint`. |
 | `cutNoEffect` | A cut that removes nothing (a tool that misses the body). The body is unchanged. It is reported in `errors`. |
 | `intersectNoOverlap` | A feature with `op: "intersect"` whose tool shares no volume with the body (or with any body its `target` names): the result would be empty, so the feature is refused and the body is unchanged. `detail`, `hint`. |
-| `combineEmpty` | `combine` `intersect` of lumps that do not overlap. |
+| `combineEmpty` | `combine` `intersect` of lumps that do not overlap, `exclude` of equal bodies, or `divide` with no piece of the kinds in `pieces`. |
+| `combineCheckFailed` | `combine` `exclude` or `divide` whose pieces fail the volume check made apart from the booleans, or a piece that is not a closed solid; the body is left as before. `params`: `detail`, `expected`, `got`. |
 | `bodyNameConflict` | A `body` name that a live body already has. `params`: `name`, `features` (the feature that made that body and the one that asked for the name). |
 | `ambiguousBody` | `combine.target` names several bodies. `params`: `name`, `candidates` (`{ lump, face }`). |
 
@@ -378,6 +379,7 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `wrapApproximated` | A curved edge of a `wrap` stopped at 400 points above a quarter of its `tolerance`. `params`: `maxDeviation`, `tolerance`. |
 | `wrapCutThrough` | A `wrap` cut is deeper than the wall there: it pierces (the result is valid). `params`: `profile`, `wall`. |
 | `booleanFuzzy` | The result depends on a fuzzy tolerance. `params.tolerance` is the value that decided it. |
+| `combineNoOverlap` | A `combine` `exclude` tool that overlaps no other body (it misses, or only touches): it is in the result unchanged, as a piece of its own. `params`: `op`, `tools`. |
 | `endConditionFallback` | An unreachable end reference ran as a blind extrude. `params`: `end`, `reason`, `fallback`, `depth`, and the params of the reason. |
 | `extrudeZeroDepth` | A `blind` or `mid` extrude has a depth of zero or less, or none (also when an expression evaluates to 0). It was built as a sliver of 1e-6 mm, as the reference does, which is not a usable solid and can make a later union fail with `booleanFailed` / `openEdge`. `params`: `depth`, `built`, `hint`. |
 | `sheetCutFallback` | A plain extrude cut of a folded sheet was tried as a sheet cut, which refused, so it ran as an ordinary cut of the solid; the part is no longer an unfoldable sheet (no flat pattern, no bend table). `params`: `detail`, `hint`, `reason` (the code of the sheet-cut refusal), `reasonDetail` (its detail, when it has one). |

@@ -243,9 +243,11 @@ fn a_radius_beyond_the_rim_is_refused_fast_with_the_limit() {
         eprintln!("r {r}: {secs:.2} s, {errs:?}");
         assert!(body.is_none() || !errs.is_empty(), "r {r} built");
         assert!(errs.iter().any(|e| e.2.contains("radius exceeds what the rim allows")), "r {r}: {errs:?}");
-        // wall clock on a shared, loaded machine: 6 to 9 s were seen there for what takes 1 to 3.5 s idle; the bound only has to
-        // catch a return of the unbounded size search (minutes), the message above proves the limit path was taken
-        assert!(secs < 60.0, "r {r}: refused after {secs:.1} s");
+        // wall clock on a shared, loaded machine: the bound only has to catch a return of the unbounded size search (minutes),
+        // the message above proves the limit path was taken. On the build machine alone the two refusals take 10 and 17 s (Dec 2026;
+        // 1 to 3.5 s when this was written), and beside the full tier both together took up to 87 s: about 55 s for the
+        // second against the 60 s this bound was, so 120 s
+        assert!(secs < 120.0, "r {r}: refused after {secs:.1} s");
     }
 }
 

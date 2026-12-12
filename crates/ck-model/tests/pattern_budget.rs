@@ -86,22 +86,58 @@ fn a_large_pattern_stops_at_its_feature_budget_inside_the_boolean() {
     assert!(ms < 60_000.0, "{ms} ms");
 }
 
-/// The per-copy cut of a `curvepattern` that retries each copy on its own (`retryPerturb`) is bounded by the feature budget: a
-/// long row ends in a budget error, it is not cut copy by copy to the end. (The boolean checks the budget on entry, so the loop
-/// stops at the first copy after the limit.)
-#[test]
-fn a_retrying_curvepattern_stops_at_its_feature_budget() {
-    let fs = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"c","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c","r":20}],"constraints":[]},{"type":"extrude","op":"add","sketch":"F1","end":"blind","depth":30,"id":"F2"},{"type":"plane","id":"PT","mode":"offset","base":{"kind":"std","id":"front"},"offset":15},{"type":"sketch","id":"S8","plane":{"kind":"feature","id":"PT"},"points":[{"id":"c","x":0,"y":0},{"id":"a","x":20,"y":0},{"id":"b","x":-20,"y":0}],"entities":[{"type":"arc","id":"e1","c":"c","p1":"a","p2":"b"}],"constraints":[]},{"type":"hole","id":"H5","face":"F2.S.e1","at":[20,0,15],"diameter":3,"end":"blind","depth":5},{"type":"curvepattern","id":"C6","seeds":["H5"],"path":{"kind":"sketch","id":"S8"},"face":"F2.S.e1","orientation":"normal","count":400,"equal":true,"retryPerturb":true}]"#;
-    let src = format!(r#"{{"format":"ck-part","version":1,"features":{fs}}}"#);
+const RETRYING_ROW: &str = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"c","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c","r":20}],"constraints":[]},{"type":"extrude","op":"add","sketch":"F1","end":"blind","depth":30,"id":"F2"},{"type":"plane","id":"PT","mode":"offset","base":{"kind":"std","id":"front"},"offset":15},{"type":"sketch","id":"S8","plane":{"kind":"feature","id":"PT"},"points":[{"id":"c","x":0,"y":0},{"id":"a","x":20,"y":0},{"id":"b","x":-20,"y":0}],"entities":[{"type":"arc","id":"e1","c":"c","p1":"a","p2":"b"}],"constraints":[]},{"type":"hole","id":"H5","face":"F2.S.e1","at":[20,0,15],"diameter":3,"end":"blind","depth":5},{"type":"curvepattern","id":"C6","seeds":["H5"],"path":{"kind":"sketch","id":"S8"},"face":"F2.S.e1","orientation":"normal","count":400,"equal":true,"retryPerturb":true}]"#;
+
+/// The retrying row with a 50 ms feature budget on the row alone: (feature, code) of every error, and the row's wall clock (ms).
+/// The base (the cylinder, the path and the seed hole) is built first with the default budget and the row resumed from it:
+/// a 50 ms budget over the whole regen also bounded the seed hole's own cut, which on a busy machine runs past 50 ms
+/// (`H5 booleanBudgetExceeded` beside the full tier, 64 of 96 runs with every core busy), so the test failed on the hole
+/// before the row it is about.
+fn retrying_row_under_budget() -> (Vec<(String, String)>, f64) {
+    let src = format!(r#"{{"format":"ck-part","version":1,"features":{RETRYING_ROW}}}"#);
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now);
     ck_core::budget::set_clock(|| T0.get().unwrap().elapsed().as_secs_f64() * 1e3);
+    let row = part.features.iter().position(|f| f.id == "C6").unwrap();
+    let base = regen::regen(&part, &RegenOpts { up_to: Some(row as u32), ..RegenOpts::default() }, &mut ex);
+    let base_errors: Vec<(String, String)> = base.errors.iter().map(|e| (e.feature.clone(), e.error.code.clone())).collect();
+    assert!(base_errors.is_empty(), "the base before the row: {base_errors:?}");
     let t = std::time::Instant::now();
-    let r = regen::regen(&part, &{ let mut o = RegenOpts::default(); o.feature_time_ms = Some(50.0); o }, &mut ex);
+    let resume = regen::Resume { next: row, result: base, axes: vec![] };
+    let r = regen::regen_from(&part, &RegenOpts { feature_time_ms: Some(50.0), ..RegenOpts::default() }, &mut ex, Some(resume), None);
     let ms = t.elapsed().as_secs_f64() * 1e3;
-    let codes: Vec<String> = r.errors.iter().map(|e| e.error.code.clone()).collect();
-    assert!(codes.len() == 1 && codes[0].ends_with("BudgetExceeded"), "{codes:?}");
+    (r.errors.iter().map(|e| (e.feature.clone(), e.error.code.clone())).collect(), ms)
+}
+
+fn only_the_row_ran_out(errors: &[(String, String)]) -> bool {
+    errors.len() == 1 && errors[0].0 == "C6" && errors[0].1.ends_with("BudgetExceeded")
+}
+
+/// The per-copy cut of a `curvepattern` that retries each copy on its own (`retryPerturb`) is bounded by the feature budget: a
+/// long row ends in a budget error, it is not cut copy by copy to the end. (The boolean checks the budget on entry, so the loop
+/// stops at the first copy after the limit.)
+#[test]
+fn a_retrying_curvepattern_stops_at_its_feature_budget() {
+    let (errors, ms) = retrying_row_under_budget();
+    assert!(only_the_row_ran_out(&errors), "{errors:?}");
     assert!(ms < 30_000.0, "{ms} ms");
+}
+
+/// The same with every core busy (as beside the full tier, where the test above failed in 0.3 s on the seed hole): still only
+/// the row runs out of its budget.
+#[test]
+fn a_retrying_curvepattern_stops_at_its_feature_budget_under_load() {
+    let n = 2 * std::thread::available_parallelism().map_or(8, |n| n.get());
+    let runs: Vec<_> = (0..n).map(|_| std::thread::spawn(|| (0..3).map(|_| retrying_row_under_budget().0).collect::<Vec<_>>())).collect();
+    let mut bad = vec![];
+    for h in runs {
+        for errors in h.join().unwrap() {
+            if !only_the_row_ran_out(&errors) {
+                bad.push(errors);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {} runs: {:?}", bad.len(), 3 * n, &bad[..bad.len().min(8)]);
 }

@@ -99,6 +99,10 @@ const BASES = {
   overhang: [rect('F1', TOP, -25, -25, 25, 25), ext('F2', 'F1', 27), poly('F5', FACE('F2.C1'), [[8.961, -47.245], [43.471, -47.245], [43.471, -9.193], [8.961, -9.193]]), ext('F6', 'F5', 9.9)],
   overhang_mz: [rect('F1', TOP, -25, -25, 25, 25), ext('F2', 'F1', 27), poly('F5', FACE('F2.C1'), [[8.961, 47.245], [43.471, 47.245], [43.471, 9.193], [8.961, 9.193]]), ext('F6', 'F5', 9.9)],
   overhang_under: [rect('F1', TOP, -25, -25, 25, 25), ext('F2', 'F1', 27), poly('F5', FACE('F2.C0'), [[8.961, 9.193], [43.471, 9.193], [43.471, 47.245], [8.961, 47.245]]), ext('F6', 'F5', 9.9)],
+  // 100 x 60 x 15 tray shelled to a 2 mm wall, open at the top (y = 15): x 0..100, z -60..0
+  tray: [rect('F1', TOP, 0, 0, 100, 60), ext('F2', 'F1', 15), { type: 'shell', id: 'F3', faces: ['F2.C1'], thickness: 2 }],
+  // 20 x 10 x 30 block: x 0..20, z -10..0, y 0..30
+  box20: [rect('F1', TOP, 0, 0, 20, 10), ext('F2', 'F1', 30)],
   overhang_skew: [rect('F1', TOP, -25, -25, 25, 25), ext('F2', 'F1', 27), poly('F5', FACE('F2.C1'), [[14.473241019502687, -51.0626273942198], [47.80734128473843, -42.13078214773182], [37.95875898049731, -5.375372605780193], [4.624658715261568, -14.307217852268181]]), ext('F6', 'F5', 9.9)],
 };
 
@@ -357,6 +361,21 @@ add('cross_multi_quad_r2_6', 'quad5', { k: 'fillet', r: 2.6 }, quad8);
 add('cross_multi_quad_r3', 'quad5', { k: 'fillet', r: 3 }, quad8);
 add('cross_multi_quad_two_walls_r3', 'quad5', { k: 'fillet', r: 3 }, [quad8[0], quad8[2], quad8[4], quad8[6]]);
 add('cross_multi_quad_r5_5_refused', 'quad5', { k: 'fillet', r: 5.5 }, quad8, { expect: 'blendOverflow' });
+
+// a shelled tray's inner edges rounded at radii over twice the wall: the corner patch adds material inside the cavity only
+// (analytic: the outer box minus the rounded cavity); its outer edges over what the 2 mm wall can take are refused
+const roundedCavity = (l, w, h, r) => { const a = l - 2 * r, b = w - 2 * r; return (h - r) * (a * b + 2 * r * (a + b) + Math.PI * r * r) + r * a * b + (a + b) * Math.PI * r * r / 2 + 2 * Math.PI * r ** 3 / 3; };
+const TRAY_IN = [[2, 8.5, -2], [98, 8.5, -2], [98, 8.5, -58], [2, 8.5, -58], [50, 2, -2], [98, 2, -30], [50, 2, -58], [2, 2, -30]];
+const TRAY_OUT = [[0, 7.5, 0], [100, 7.5, 0], [100, 7.5, -60], [0, 7.5, -60], [50, 0, 0], [100, 0, -30], [50, 0, -60], [0, 0, -30]];
+add('tray_inner8_r5', 'tray', { k: 'fillet', r: 5 }, TRAY_IN, { vol: 90000 - roundedCavity(96, 56, 13, 5) });
+add('tray_inner8_r4_5', 'tray', { k: 'fillet', r: 4.5 }, TRAY_IN, { vol: 90000 - roundedCavity(96, 56, 13, 4.5) });
+const trayOuter = (r) => 90000 - 96 * 56 * 13 - (4 * (15 - r) + 2 * (100 - 2 * r) + 2 * (60 - 2 * r)) * r * r * (1 - Math.PI / 4) - 4 * r ** 3 * (1 - Math.PI / 6);
+add('tray_outer8_r4_5', 'tray', { k: 'fillet', r: 4.5 }, TRAY_OUT, { vol: trayOuter(4.5) });
+add('tray_outer8_r5_through_wall', 'tray', { k: 'fillet', r: 5 }, TRAY_OUT, { expect: 'blendThroughWall' });
+// the eight edges of a 20 x 10 block rounded at half its width: the full round with spherical ends
+const B20 = [[0, 15, 0], [20, 15, 0], [20, 15, -10], [0, 15, -10], [10, 30, 0], [10, 30, -10], [0, 30, -5], [20, 30, -5]];
+add('box20_full_round_r5', 'box20', { k: 'fillet', r: 5 }, B20, { vol: 25 * (100 + 25 * Math.PI) + 125 * Math.PI + 250 * Math.PI / 3 });
+add('box20_full_round_r5_5_refused', 'box20', { k: 'fillet', r: 5.5 }, B20, { expect: 'blendOverflow' });
 
 // ---------------------------------------------------------------- engine
 function req(k, id, msg) {

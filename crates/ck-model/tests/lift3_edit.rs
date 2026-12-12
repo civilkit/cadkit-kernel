@@ -45,7 +45,7 @@ macro_rules! case {
         #[test]
         $(#[$m])*
         fn $name() {
-            check(include_str!(concat!("lift3_edit/", $file, ".ckpart")), $v, $a);
+            check(include_str!(concat!("fixtures/face_delete/", $file, ".ckpart")), $v, $a);
         }
     };
 }
@@ -67,7 +67,7 @@ case!(box_top_drafted_away, "box_top_drafted_away", 2000.0 / 3f64.sqrt(), 900.0)
 
 #[test]
 fn draft_without_closing_still_refuses() {
-    let src = include_str!("lift3_edit/box_top_drafted_away.ckpart").replace(", \"closing\": true", "");
+    let src = include_str!("fixtures/face_delete/box_top_drafted_away.ckpart").replace(", \"closing\": true", "");
     let (_, errs) = run(&src);
     assert!(errs.iter().any(|(c, _)| c == "draftTooLarge"), "{errs:?}");
 }

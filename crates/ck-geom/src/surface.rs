@@ -533,6 +533,47 @@ impl Surface {
         }
     }
 
+    /// The point and first partials `(p, du, dv)` of [`derivs2`](Self::derivs2), bit for bit, without its second
+    /// partials. Only an offset surface differs in cost: its second partials need the base's third partials (a
+    /// full basis evaluation per point on a large spline base), its point and first partials only the base's
+    /// second ones. The offset branch below is the first half of `derivs2`'s, the very same operations in the
+    /// same order (`point_and_partials_matches_derivs2` pins it).
+    pub fn point_and_partials(&self, u: f64, v: f64) -> (Vec3, Vec3, Vec3) {
+        self.point_and_partials_cached(u, v, &mut Default::default())
+    }
+
+    /// [`point_and_partials`](Self::point_and_partials) for a run of evaluations that repeats one parameter (the
+    /// Gauss points of an integral along an iso-v line): an offset of a cubic B-spline keeps the span and basis rows of
+    /// the last u and v in `cache` ([`BSplineSurface::derivs2_cached`], the same numbers bit for bit). The cache
+    /// belongs to this surface only.
+    pub fn point_and_partials_cached(&self, u: f64, v: f64, cache: &mut crate::nurbs::bsurf::Basis2Cache) -> (Vec3, Vec3, Vec3) {
+        let Surface::Offset { base, dist } = self else {
+            let d = self.derivs2(u, v);
+            return (d.p, d.du, d.dv);
+        };
+        let (b0, d0) = offset_collapse(base);
+        let d = *dist + d0;
+        // (`Surface::derivs2` of a B-spline is the spline's own `derivs2`)
+        let b = match b0 {
+            Surface::BSpline(s) => s.derivs2_cached(u, v, cache),
+            _ => b0.derivs2(u, v),
+        };
+        let w2 = b.du.cross(b.dv).len2();
+        if w2 <= 1e-300 {
+            let s = offset_fd(b0, u, v, d);
+            return (s.p, s.du, s.dv);
+        }
+        let w0 = b.du.cross(b.dv);
+        let w = w2.sqrt();
+        let n = w0 / w;
+        let wu = b.duu.cross(b.dv) + b.du.cross(b.duv);
+        let wv = b.duv.cross(b.dv) + b.du.cross(b.dvv);
+        let (su, sv) = (w0.dot(wu) / w, w0.dot(wv) / w);
+        let nu = (wu - n * su) / w;
+        let nv = (wv - n * sv) / w;
+        (b.p + n * d, b.du + nu * d, b.dv + nv * d)
+    }
+
     /// ∂³ partials. Exact for the analytic surfaces and B-splines; offsets
     /// return finite differences of their analytic second partials (only
     /// reached by direct calls — the offset evaluation itself collapses
@@ -712,17 +753,19 @@ impl Surface {
                 }
                 let dom = self.domain();
                 let foot = newton_surface(|u, v| self.derivs2(u, v), q, (best.1, best.2), dom);
-                // a closed spline profile: its closing point is both ends of the range, and the scan takes it at the
+                // a closed profile (spline, circle or ellipse): its closing point is both ends of the range, and the scan takes it at the
                 // start. The foot of a point just before the closing point (nearer to it than to the last sample
                 // before it) is then reached from the end of the range only: from the start the iteration would have
                 // to step back past the start of the domain and is held there, at the closing point. So when the scan
                 // ends on the closing point the iteration is run from the other end as well, and the nearer foot taken.
-                if let Some(p) = &pts {
-                    if (best.1 == a || best.1 == b) && p[0].dist(p[n]) <= 1e-9 * (1.0 + p[0].len()) {
-                        let other = newton_surface(|u, v| self.derivs2(u, v), q, (if best.1 == a { b } else { a }, best.2), dom);
-                        if self.eval(other.0, other.1).dist(q) < self.eval(foot.0, foot.1).dist(q) {
-                            return other;
-                        }
+                let (p0, pn) = match &pts {
+                    Some(p) => (p[0], p[n]),
+                    None => (profile.eval(a), profile.eval(b)),
+                };
+                if (best.1 == a || best.1 == b) && p0.dist(pn) <= 1e-9 * (1.0 + p0.len()) {
+                    let other = newton_surface(|u, v| self.derivs2(u, v), q, (if best.1 == a { b } else { a }, best.2), dom);
+                    if self.eval(other.0, other.1).dist(q) < self.eval(foot.0, foot.1).dist(q) {
+                        return other;
                     }
                 }
                 foot
@@ -1727,6 +1770,39 @@ mod tests {
                 // analytic normal matches the implied one
                 let nu_fd = (s.normal(u + h, v) - s.normal(u - h, v)) / (2.0 * h);
                 assert!(vclose((d.du - base_du(s, u, v)) / offset_dist(s), nu_fd, 1e-6), "{} nu", s.kind());
+            }
+        }
+    }
+
+    /// `point_and_partials` is `derivs2`'s point and first partials to the bit, on offsets of every kind of base (a nested
+    /// offset, a sphere's pole where the offset falls back to finite differences) and on the other surfaces.
+    #[test]
+    fn point_and_partials_matches_derivs2() {
+        let prof = Curve::circle_x(Vec3::new(5., 0., 0.), Vec3::Y, Vec3::X, 1.5);
+        let ex = Surface::Extrusion { profile: Box::new(Curve::ellipse(Vec3::ZERO, Vec3::Z, Vec3::X, 3.0, 1.0)), dir: Vec3::new(0.2, 0.0, 2.0) };
+        let sp = Surface::BSpline(Box::new(spline_patch()));
+        let sphere = Surface::Sphere { frame: Frame::identity(), r: 2.0 };
+        let cases = [
+            Surface::Offset { base: Box::new(Surface::Revolution { profile: Box::new(prof), axis_o: Vec3::ZERO, axis: Vec3::Z }), dist: 0.4 },
+            Surface::Offset { base: Box::new(ex.clone()), dist: 0.3 },
+            Surface::Offset { base: Box::new(sp.clone()), dist: -0.2 },
+            Surface::Offset { base: Box::new(Surface::Offset { base: Box::new(ex.clone()), dist: 0.3 }), dist: 0.15 },
+            Surface::Offset { base: Box::new(sphere.clone()), dist: 0.5 },
+            ex,
+            sp,
+            sphere,
+        ];
+        let same = |a: Vec3, b: Vec3| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits();
+        for s in &cases {
+            // (one cache through all the points: runs at one v, a repeated u, and jumps)
+            let mut cache = crate::nurbs::bsurf::Basis2Cache::default();
+            let pts = [(0.3, 0.4), (0.7, 0.4), (0.7, 0.25), (0.5, 0.8), (0.1, 0.8), (0.0, 0.0), (1.0, 1.0), (2.0, -0.4), (0.1, std::f64::consts::FRAC_PI_2)];
+            for &(u, v) in &pts {
+                let d = s.derivs2(u, v);
+                let (p, du, dv) = s.point_and_partials(u, v);
+                assert!(same(p, d.p) && same(du, d.du) && same(dv, d.dv), "{} at ({u}, {v})", s.kind());
+                let (p, du, dv) = s.point_and_partials_cached(u, v, &mut cache);
+                assert!(same(p, d.p) && same(du, d.du) && same(dv, d.dv), "{} cached at ({u}, {v})", s.kind());
             }
         }
     }

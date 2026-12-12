@@ -463,3 +463,56 @@ fn deleting_four_hole_walls_on_a_part_with_a_spike_closes_them() {
         assert_eq!(format!("{:?}", b.face(f).surface), format!("{:?}", src.face(g).surface), "{n} changed");
     }
 }
+
+#[test]
+fn open_slot_deleted_restores_block() {
+    let f = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"p0","x":0,"y":0},{"id":"p1","x":20,"y":0},{"id":"p2","x":20,"y":10},{"id":"p3","x":0,"y":10}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10},{"type":"plane","id":"F3","mode":"frame","origin":[0,0,-1],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F4","plane":{"kind":"feature","id":"F3"},"points":[{"id":"a","x":8,"y":-1},{"id":"b","x":12,"y":-1},{"id":"c","x":12,"y":5},{"id":"o","x":10,"y":5},{"id":"d","x":8,"y":5}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"arc","id":"e3","c":"o","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}],"constraints":[]},{"type":"extrude","id":"F5","op":"cut","sketch":"F4","end":"blind","depth":12,"flip":true},{"type":"deleteFace","id":"F6","faces":["F5.S.e2","F5.S.e3","F5.S.e4"],"mode":"heal"}"#;
+    let (b, errs) = run(f);
+    assert!(errs.is_empty(), "{errs:?}");
+    let b = b.unwrap();
+    assert!((vol(&b) - 2000.0).abs() < 1e-6, "vol {}", vol(&b));
+}
+
+#[test]
+fn shaft_flat_deleted_restores_cylinder() {
+    let f = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"c0","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c0","r":5}],"constraints":[]},{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":20},{"type":"plane","id":"F3","mode":"frame","origin":[0,0,-1],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F4","plane":{"kind":"feature","id":"F3"},"points":[{"id":"p0","x":-10,"y":-10},{"id":"p1","x":10,"y":-10},{"id":"p2","x":10,"y":-4},{"id":"p3","x":-10,"y":-4}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F5","op":"cut","sketch":"F4","end":"blind","depth":22,"flip":true},{"type":"deleteFace","id":"F6","faces":["F5.S.e3"],"mode":"heal"}"#;
+    let (b, errs) = run(f);
+    assert!(errs.is_empty(), "{errs:?}");
+    let b = b.unwrap();
+    let want = std::f64::consts::PI * 25.0 * 20.0;
+    assert!((vol(&b) - want).abs() < 1e-6 * want, "vol {} vs {want}", vol(&b));
+}
+
+#[test]
+fn coaxial_sphere_and_multi_patch_round_deleted_restores_sharp_rim() {
+    let cases: &[(&str, &str, f64)] = &[
+        (
+            "domed_post",
+            r#"{"type":"plane","id":"F1","mode":"frame","origin":[0,0,0],"xDir":[1,0,0],"yDir":[0,0,1]},{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"o","x":0,"y":0},{"id":"b","x":4,"y":0},{"id":"r","x":4,"y":6},{"id":"c","x":0,"y":3},{"id":"t","x":0,"y":8},{"id":"a0","x":0,"y":0},{"id":"a1","x":0,"y":1}],"entities":[{"type":"line","id":"e1","p1":"o","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"r"},{"type":"arc","id":"e3","c":"c","p1":"r","p2":"t"},{"type":"line","id":"e4","p1":"t","p2":"o"},{"type":"line","id":"ax","p1":"a0","p2":"a1","construction":true}],"constraints":[]},{"type":"revolve","id":"F3","op":"add","sketch":"F2","axis":"ax","angle":360},{"type":"fillet","id":"F4","radius":1,"edges":[{"faces":["F3.S.e2","F3.S.e3"],"at":[4,0,6]}]},{"type":"deleteFace","id":"F5","faces":["F4.B0"],"mode":"heal"}"#,
+            356.04716740684324,
+        ),
+        (
+            "hemisphere_rim",
+            r#"{"type":"sphere","id":"F1","op":"add","center":[0,0,0],"radius":5},{"type":"plane","id":"F2","mode":"frame","origin":[0,0,-10],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F3","plane":{"kind":"feature","id":"F2"},"points":[{"id":"p0","x":-10,"y":-10},{"id":"p1","x":10,"y":-10},{"id":"p2","x":10,"y":10},{"id":"p3","x":-10,"y":10}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"blind","depth":10,"flip":true},{"type":"fillet","id":"F5","radius":1,"edges":[{"faces":["F4.C1","F1.S.e1"],"at":[5,0,0]}]},{"type":"deleteFace","id":"F6","faces":["F5.B0"],"mode":"heal"}"#,
+            261.79938779914943,
+        ),
+        (
+            "half_torus_outer_rim",
+            r#"{"type":"plane","id":"F1","mode":"frame","origin":[0,0,0],"xDir":[1,0,0],"yDir":[0,0,1]},{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"c0","x":6,"y":0},{"id":"a0","x":0,"y":-1},{"id":"a1","x":0,"y":1}],"entities":[{"type":"circle","id":"e1","c":"c0","r":2},{"type":"line","id":"ax","p1":"a0","p2":"a1","construction":true}],"constraints":[]},{"type":"revolve","id":"F3","op":"add","sketch":"F2","axis":"ax","angle":360},{"type":"plane","id":"F4","mode":"frame","origin":[0,0,-5],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F5","plane":{"kind":"feature","id":"F4"},"points":[{"id":"p0","x":-10,"y":-10},{"id":"p1","x":10,"y":-10},{"id":"p2","x":10,"y":10},{"id":"p3","x":-10,"y":10}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F6","op":"cut","sketch":"F5","end":"blind","depth":5,"flip":true},{"type":"fillet","id":"F7","radius":0.5,"edges":[{"faces":["F6.C1","F3.S.e1"],"at":[8,0,0]}]},{"type":"deleteFace","id":"F8","faces":["F7.B0"],"mode":"heal"}"#,
+            236.8705056261446,
+        ),
+        (
+            "ball_on_plate_root_round",
+            r#"{"type":"plane","id":"F1","mode":"frame","origin":[0,0,-2],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"c0","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c0","r":8}],"constraints":[]},{"type":"extrude","id":"F3","op":"add","sketch":"F2","end":"blind","depth":2},{"type":"sphere","id":"F4","op":"add","center":[0,0,1],"radius":3},{"type":"fillet","id":"F5","radius":1,"edges":[{"faces":["F3.C1","F4.S.e1"],"at":[2.8284271247461903,0,0]}]},{"type":"deleteFace","id":"F6","faces":["F5.B0"],"mode":"heal"}"#,
+            std::f64::consts::PI * 464.0 / 3.0,
+        ),
+    ];
+    for &(label, feats, want) in cases {
+        let (b, errs) = run(feats);
+        assert!(errs.is_empty(), "{label}: {errs:?}");
+        let b = b.unwrap();
+        clean(&b);
+        let got = vol(&b);
+        assert!((got - want).abs() < 1e-6 * want, "{label}: vol {got} vs {want}");
+    }
+}

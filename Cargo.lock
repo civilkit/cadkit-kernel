@@ -237,11 +237,13 @@ dependencies = [
  "ck-check",
  "ck-core",
  "ck-geom",
+ "ck-io",
  "ck-json",
  "ck-model",
  "ck-ops",
  "ck-recog",
  "ck-sldprt",
+ "ck-tess",
  "ck-text",
  "ck-topo",
 ]

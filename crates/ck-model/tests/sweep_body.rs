@@ -246,9 +246,14 @@ fn a_drum_slid_across_its_axis_is_a_stadium_prism() {
 }
 
 #[test]
-fn a_drum_slid_aslant_is_refused_not_guessed() {
-    let r = swept(ROD, r#""translate":[3,4,5]"#);
-    assert_eq!(r.first_error().map(|e| e.code.clone()).as_deref(), Some("sweepBodyUnsupported"), "{:?}", r.errors());
+fn a_drum_slid_aslant_has_exact_volume() {
+    // radius 5, length 30 along y, slid by (3, 4, 5): v_par = 4, v_perp = sqrt(34)
+    let want = PI * 25.0 * 30.0 + 2.0 * 5.0 * 30.0 * 34f64.sqrt() + PI * 25.0 * 4.0;
+    for tr in [r#""translate":[3,4,5]"#, r#""translate":[3,-4,5]"#] {
+        let r = swept(ROD, tr);
+        expect_ok(&r);
+        assert!(close(r.volume, want, 1e-6), "{tr}: {} vs {want}", r.volume);
+    }
 }
 
 #[test]
@@ -483,4 +488,37 @@ fn screwed_box_volume(theta: f64, rise: f64) -> f64 {
     let mut bz = vec![0.0, rise, 3.0, 3.0 + rise];
     bz.sort_by(f64::total_cmp);
     bz.windows(2).filter(|w| w[1] > w[0]).map(|w| gauss(w[0], w[1], 64, &slice)).sum()
+}
+
+#[test]
+fn a_rounded_box_slid_aslant_matches_steiner_formula() {
+    let bx = r#"{"type":"box","id":"F1","op":"newBody","size":[10,6,4],"center":[5,3,2]}"#;
+    let fl = r#"{"type":"fillet","id":"F2","radius":1,"edges":[
+        {"faces":["F1.C0","F1.S.e1"],"at":[5,0,0]},{"faces":["F1.C0","F1.S.e2"],"at":[10,3,0]},
+        {"faces":["F1.C0","F1.S.e3"],"at":[5,6,0]},{"faces":["F1.C0","F1.S.e4"],"at":[0,3,0]},
+        {"faces":["F1.C1","F1.S.e1"],"at":[5,0,4]},{"faces":["F1.C1","F1.S.e2"],"at":[10,3,4]},
+        {"faces":["F1.C1","F1.S.e3"],"at":[5,6,4]},{"faces":["F1.C1","F1.S.e4"],"at":[0,3,4]},
+        {"faces":["F1.S.e1","F1.S.e4"],"at":[0,0,2]},{"faces":["F1.S.e1","F1.S.e2"],"at":[10,0,2]},
+        {"faces":["F1.S.e2","F1.S.e3"],"at":[10,6,2]},{"faces":["F1.S.e3","F1.S.e4"],"at":[0,6,2]}
+    ]}"#;
+    let sw = r#"{"type":"sweepBody","id":"F3","translate":[8,5,3]}"#;
+    let r = run(&format!("{bx},{fl},{sw}"));
+    expect_ok(&r);
+    let want_v = 694.65445273044353;
+    let want_a = 474.11451085738198;
+    let got_a = ck_topo::mass::mass_props(r.body.as_ref().unwrap()).area;
+    assert!(close(r.volume, want_v, 1e-6), "vol {} vs {want_v}", r.volume);
+    assert!(close(got_a, want_a, 1e-6), "area {got_a} vs {want_a}");
+}
+
+#[test]
+fn short_bar_screwed_through_rod_cuts_cleanly() {
+    // A bar straddling the foot of the z axis is split along its grazing line (vel . pf.z == 0);
+    // the inner cylinder swept from that line must take its outward normal from t x vel, not t x pf.z.
+    let feats = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"p0","x":0,"y":0}],"entities":[{"type":"circle","id":"c1","c":"p0","r":5}],"constraints":[]},{"type":"extrude","id":"F2","op":"newBody","sketch":"F1","end":"blind","depth":20,"body":"Plate"},{"type":"sketch","id":"F3","plane":{"kind":"std","id":"front"},"points":[{"id":"p0","x":4,"y":-1.5},{"id":"p1","x":12,"y":-1.5},{"id":"p2","x":12,"y":1.5},{"id":"p3","x":4,"y":1.5}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F4","op":"newBody","sketch":"F3","end":"mid","depth":2,"body":"Tool"},{"type":"moveBody","id":"F5","bodies":[{"body":"Tool"}],"rotate":{"axis":"z","origin":[0,0,0],"angle":-90},"translate":[0,0,-1.5]},{"type":"sweepBody","id":"F6","bodies":[{"body":"Tool"}],"rotate":{"axis":"z","origin":[0,0,0],"angle":1440,"rise":24.0}},{"type":"combine","id":"F7","op":"cut","target":{"body":"Plate"},"tools":[{"body":"Tool"}]}"#;
+    let r = run(feats);
+    expect_ok(&r);
+    let m = ck_topo::mass::mass_props(r.body.as_ref().unwrap());
+    assert!(close(m.volume, 1326.863560359268, 1e-6), "vol {}", m.volume);
+    assert!(close(m.area, 882.290972524117, 1e-6), "area {}", m.area);
 }

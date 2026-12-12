@@ -82,6 +82,8 @@ pub fn uv_near_fp(s: &Surface, fp: Option<u64>, p: Vec3, prev: Option<Vec2>) -> 
         let (pu, pv) = s.periods();
         if let Some(per) = pu {
             u = unwrap_near(u, q.x, per);
+        } else if let Some((a, b)) = closed_u_span(s) {
+            u = unwrap_near(u, q.x, b - a);
         }
         if let Some(per) = pv {
             v = unwrap_near(v, q.y, per);
@@ -270,7 +272,13 @@ pub(crate) fn seam_spike_u(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bo
     if s.periods().1.is_some() {
         return forced;
     }
-    let Some(per) = s.periods().0 else { return forced };
+    let (u0, per) = match s.periods().0 {
+        Some(per) => (0.0, per),
+        None => match closed_u_span(s) {
+            Some((a, b)) => (a, b - a),
+            None => return forced,
+        },
+    };
     // v delta of the traversal when the whole piece is on the seam line
     let seam_dv = |c: &Curve, ta: f64, tb: f64| -> Option<f64> {
         let mut checked = false;
@@ -281,7 +289,7 @@ pub(crate) fn seam_spike_u(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bo
                 continue;
             }
             checked = true;
-            let m = u.rem_euclid(per);
+            let m = (u - u0).rem_euclid(per);
             if m.min(per - m) > 1e-6 * per {
                 return None;
             }
@@ -309,10 +317,29 @@ pub(crate) fn seam_spike_u(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bo
         if twin {
             // up the seam with the region on its left puts the region at -u, so
             // the piece belongs on the far copy; a CW loop (sense false) swaps
-            forced[i] = Some(if (dv < 0.0) == sense { per } else { 0.0 });
+            forced[i] = Some(if (dv < 0.0) == sense { u0 + per } else { u0 });
         }
     }
     forced
+}
+
+/// An extrusion of a closed B-spline profile without a declared period (such as an offset elliptic wall): its seam is the
+/// iso-u line at either end of the profile domain, and the two sides of a seam edge sit one `u` span apart.
+pub(crate) fn closed_u_span(s: &Surface) -> Option<(f64, f64)> {
+    if s.periods().0.is_some() {
+        return None;
+    }
+    match s {
+        Surface::Extrusion { profile, .. } => match profile.as_ref() {
+            Curve::BSpline(c) => {
+                let (u0, u1) = c.domain();
+                // single-lap closed spline only (a two-lap extruded sketch spline repeats at the midpoint and needs no wrap)
+                (u1 > u0 && c.eval(u0).dist(c.eval(u1)) <= 1e-6 && c.eval(0.5 * (u0 + u1)).dist(c.eval(u0)) > 1e-6).then_some((u0, u1))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// A B-spline surface that closes on itself in v without a declared period (the converted sweep of a closed profile): its
@@ -666,7 +693,10 @@ fn crossings(p: Vec2, poly: &[Vec2]) -> bool {
 
 /// Point-in-polygon with periodic shifts (true if inside for some shift).
 pub fn in_polygon(s: &Surface, uv: Vec2, poly: &[Vec2]) -> bool {
-    let (pu, mut pv) = s.periods();
+    let (mut pu, mut pv) = s.periods();
+    if pu.is_none() {
+        pu = closed_u_span(s).map(|(a, b)| b - a);
+    }
     if pv.is_none() {
         pv = closed_v_span(s).map(|(a, b)| b - a);
     }
@@ -753,7 +783,7 @@ pub(crate) fn face_loops_uv_fine(b: &Body, f: FaceId) -> Vec<Vec<Vec2>> {
 /// second back; each carried on to the domain's end in u, as a closed loop's last sample stops one step short of it).
 /// Any other set of polygons is returned as it was.
 pub(crate) fn merge_strip_loops(s: &Surface, polys: Vec<Vec<Vec2>>) -> Vec<Vec<Vec2>> {
-    if polys.len() != 2 || !matches!(s, Surface::BSpline(_)) {
+    if polys.len() != 2 || !(matches!(s, Surface::BSpline(_)) || closed_u_span(s).is_some()) {
         return polys;
     }
     let ((u0, u1), _) = s.domain();

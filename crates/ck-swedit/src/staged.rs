@@ -235,7 +235,7 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
                     }
                     None => Err("a body the mirror copies is not in the rebuilt document".to_string()),
                 }
-            } else if let Some(mv) = moved.as_ref().filter(|mv| !mv.still(1.0 + sb.volume.abs().cbrt())) {
+            } else if let Some(mv) = moved.as_ref().filter(|mv| !mv.still(1.0 + sb.volume().abs().cbrt())) {
                 let id = cx.tree.ids.next();
                 let mut o = Obj::new().put("type", "moveBody").put("id", id.as_str());
                 if mv.angle.abs() > 1e-12 {
@@ -314,12 +314,12 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
             tree = tr;
             sess = ss;
             let emitted = tree.feats.len() > first;
-            if emitted && !(own_state && sb.sound) {
+            if emitted && !(own_state && sb.sound()) {
                 unchecked = true;
             }
             let mut fit = false;
             let good = r.is_ok()
-                && (!own_state || !emitted || !sb.sound || {
+                && (!own_state || !emitted || !sb.sound() || {
                     let (vol, same) = match sess.borrow_mut().rebuild(&tree.feats) {
                         Ok((Some(b), errs)) if errs.is_empty() => {
                             let mp = ck_topo::mass::mass_props(&b);
@@ -335,7 +335,7 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
                         }
                     };
                     if std::env::var("SW_STAGED_DEBUG").is_ok() && (!same || std::env::var("SW_STAGED_DUMP").is_ok_and(|d| f.name.contains(&d))) {
-                        eprintln!("STAGED step {} variant {variant}: rebuilt {vol:?}, the file's solid {:.3} com {:?}", f.name, sb.volume, sb.com);
+                        eprintln!("STAGED step {} variant {variant}: rebuilt {vol:?}, the file's solid {:.3} com {:?}", f.name, sb.volume(), sb.com());
                         for j in &tree.feats[first..] {
                             eprintln!("    {}", j.to_string().chars().take(1500).collect::<String>());
                         }
@@ -427,6 +427,28 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
         return None;
     }
     full_regen_in(&t2, &mut out, &sess);
+    // the whole likewise: where a step was close only within the file's fit, the final solid keeps those fitted faces, and
+    // the whole may differ from it by as much (`oracle::whole_fit_verdict`; the usual check failed on the volume alone)
+    let mut whole_fit = None;
+    if !fit_only.is_empty() && out.errors.is_empty() && out.fallback.as_deref().is_some_and(|w| w.starts_with("rebuilt body differs")) {
+        if let (Some(v), Some(b)) = (out.verify.as_mut(), out.body.as_ref()) {
+            let (mo, mn) = (ck_topo::mass::mass_props(t.body), ck_topo::mass::mass_props(b));
+            let ff = oracle::bspline_area(t.body);
+            let verdict = oracle::whole_fit_verdict(mn.volume - mo.volume, mo.volume, ff, mn.com.dist(mo.com), v.area_rel);
+            if std::env::var("SW_STAGED_DEBUG").is_ok() {
+                eprintln!("STAGED whole: volume {:.3} vs the file's {:.3} ({:+.3}), B-spline faces {:.3} mm2 (allows {:.3} mm3 on top of {:.3}), com {:.2e} apart, area {:.2e}: {verdict:?}", mn.volume, mo.volume, mn.volume - mo.volume, ff, oracle::STATE_FIT * ff, 1e-6 * mo.volume.abs(), mn.com.dist(mo.com), v.area_rel);
+            }
+            if verdict == oracle::MassMatch::Close {
+                v.exact = false;
+                v.close = true;
+                out.fallback = None;
+                whole_fit = Some((mn.volume - mo.volume, ff));
+            }
+        }
+    }
+    if let Some((dv, ff)) = whole_fit {
+        out.notes.push(format!("close, not exact: the whole rebuild differs from the file's solid by {dv:.3} mm3 in volume, within the file's fit of its {ff:.1} mm2 of B-spline faces ({} mm times their area on top of 1e-6 of the volume)", oracle::STATE_FIT));
+    }
     // a step that gives the file's solid after it only within the file's fit of its free-form faces makes the whole close
     if !fit_only.is_empty() {
         if let Some(v) = out.verify.as_mut().filter(|v| v.exact) {
@@ -729,7 +751,7 @@ fn motion(a: &oracle::StateBody, b: &oracle::StateBody) -> Option<Motion> {
     if fa.len() != fb.len() {
         return None;
     }
-    let size = 1.0 + a.volume.abs().cbrt();
+    let size = 1.0 + a.volume().abs().cbrt();
     let same_area = |x: f64, y: f64| (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1e-9);
     let by_area = |v: &[Fact], k: Option<Vec3>| -> Option<usize> { (0..v.len()).filter(|&i| v[i].n.is_some_and(|n| k.is_none_or(|k| n.dot(k).abs() < 0.9))).max_by(|&i, &j| v[i].area.total_cmp(&v[j].area)) };
     let i1 = by_area(&fa, None)?;
@@ -747,7 +769,7 @@ fn motion(a: &oracle::StateBody, b: &oracle::StateBody) -> Option<Motion> {
                 continue;
             }
             let mut mv = Motion { axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0, t: Vec3::new(0.0, 0.0, 0.0), from: frame(n1, n2), to: frame(m1, m2), faces: vec![] };
-            mv.t = b.com - mv.turn(a.com);
+            mv.t = b.com() - mv.turn(a.com());
             let mut free: Vec<&Fact> = fb.iter().collect();
             let mut pairs = vec![];
             for x in &fa {
@@ -876,5 +898,5 @@ pub fn one_step(t: &Tagged, name: &str) -> Result<OneStep, String> {
             }
         }
     }
-    Ok(OneStep { note, feats: feats[1..].to_vec(), before: (b0.volume, b0.com), file: (b1.volume, b1.com), ours, errors, same })
+    Ok(OneStep { note, feats: feats[1..].to_vec(), before: (b0.volume(), b0.com()), file: (b1.volume(), b1.com()), ours, errors, same })
 }

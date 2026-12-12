@@ -31,6 +31,8 @@ export interface MockOptions {
   keepAliveMs?: number;
   /** decide the answer to an rpc by hand (return undefined to let the kernel / fake answer) */
   onRpc?(body: string, session: string, n: number): RpcOverride | undefined | Promise<RpcOverride | undefined>;
+  /** called when POST /session arrives; the session is answered once it resolves (a test holds it to stop a request before dispatch) */
+  onSession?(): void | Promise<void>;
 }
 
 export interface MockService {
@@ -41,6 +43,8 @@ export interface MockService {
   deleted: string[];
   /** the connections that were cut off by the client while a request was open */
   aborted: number;
+  /** resolves once `aborted` reaches n (default 1) */
+  whenAborted(n?: number): Promise<void>;
   /** drop every open connection and stop listening (the service went away) */
   stop(): Promise<void>;
   /** forget a session (the service restarted or timed it out): its next rpc answers 404 */
@@ -53,6 +57,7 @@ export async function startMockService(o: MockOptions = {}): Promise<MockService
   const hosts = new Map<string, WasmHost | null>();
   const sockets = new Set<import('node:net').Socket>();
   const self = { requests: [] as MockRequest[], sessions: new Set<string>(), deleted: [] as string[], aborted: 0 };
+  let abortWaiters: { n: number; resolve: () => void }[] = [];
   let nextSession = 1;
   const rpcCount = new Map<string, number>();
   const ver: ServiceVersion = { kernel: '0.0.0-mock', protocol: KERNEL_PROTOCOL, git: 'mockgit', build: 'mockbuild', cores: 4, ...o.version };
@@ -61,7 +66,11 @@ export async function startMockService(o: MockOptions = {}): Promise<MockService
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     let done = false;
-    res.on('close', () => { if (!done) self.aborted++; });
+    res.on('close', () => {
+      if (done) return;
+      self.aborted++;
+      abortWaiters = abortWaiters.filter((w) => (w.n <= self.aborted ? (w.resolve(), false) : true));
+    });
     req.on('end', async () => {
       const body = Buffer.concat(chunks).toString('utf8');
       const path = (req.url ?? '').split('?')[0];
@@ -81,6 +90,7 @@ export async function startMockService(o: MockOptions = {}): Promise<MockService
       if (auth !== `Bearer ${token}`) return send(401, 'unauthorized', 'text/plain');
       if (req.method === 'GET' && path === '/version') return send(200, JSON.stringify(ver), 'application/json');
       if (req.method === 'POST' && path === '/session') {
+        await o.onSession?.();
         const id = `s${nextSession++}`;
         self.sessions.add(id);
         hosts.set(id, mod ? new WasmHost(mod) : null);
@@ -118,6 +128,7 @@ export async function startMockService(o: MockOptions = {}): Promise<MockService
   return {
     url: `http://127.0.0.1:${port}`, token, requests: self.requests, sessions: self.sessions, deleted: self.deleted,
     get aborted() { return self.aborted; },
+    whenAborted: (n = 1) => (self.aborted >= n ? Promise.resolve() : new Promise<void>((resolve) => { abortWaiters.push({ n, resolve }); })),
     stop: () => new Promise<void>((r) => { for (const s of sockets) s.destroy(); server.close(() => r()); }),
     expire: (id) => { self.sessions.delete(id); },
   };

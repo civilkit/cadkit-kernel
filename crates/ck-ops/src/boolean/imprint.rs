@@ -911,14 +911,6 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
     }
 }
 
-/// Clip a free-form SSI curve to the trimmed face boundary: the face's edge
-/// meets the other face's surface at the point the curve should reach. If the
-/// march stopped short of it, the point is appended; if it overshot (the blade
-/// rail is nearly tangent to the cylinder, so the SSI marches a fraction of a
-/// step past the rail), the overshooting samples are dropped and the endpoint
-/// is replaced. Either way the curve is refitted so it really ends on the
-/// shared rail. Unlike clustering endpoints in the vertex pool, this changes
-/// the curve geometry, so the fragment walk sees the edge on the face boundary.
 /// `cs::intersect` of a face's boundary edge with the other face's surface, memoised by the exact inputs. Every open marched
 /// curve of a face pair asks it for each edge near one of its ends, again for each curve of the pair and again in each
 /// attempt of a boolean's ladder; with a free-form surface (a line against a B-spline net) one query is a scan of the net.
@@ -947,6 +939,20 @@ fn edge_surface_hits(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> cs::CsR
     res
 }
 
+/// Whether a boundary hit `p` beyond the end sample `end` (whose neighbour is `next`) is so near that it should replace
+/// the end sample rather than be added before it: within a quarter of the end chord.
+fn short_gap(p: Vec3, end: Vec3, next: Vec3) -> bool {
+    p.dist(end) < 0.25 * end.dist(next)
+}
+
+/// Clip a free-form SSI curve to the trimmed face boundary: the face's edge
+/// meets the other face's surface at the point the curve should reach. If the
+/// march stopped short of it, the point is appended; if it overshot (the blade
+/// rail is nearly tangent to the cylinder, so the SSI marches a fraction of a
+/// step past the rail), the overshooting samples are dropped and the endpoint
+/// is replaced. Either way the curve is refitted so it really ends on the
+/// shared rail. Unlike clustering endpoints in the vertex pool, this changes
+/// the curve geometry, so the fragment walk sees the edge on the face boundary.
 fn extend_to_face_boundary(c: &mut ss::SsCurve, faces: &[(&Body, FaceId)], tol: f64, max_gap: f64) {
     let (pts, curve, closed) = match c {
         ss::SsCurve::Exact(_) => return,
@@ -1015,7 +1021,14 @@ fn extend_to_face_boundary(c: &mut ss::SsCurve, faces: &[(&Body, FaceId)], tol: 
     if let Some((_, p)) = start {
         let t0 = curve.tangent(r.0);
         if t0.len() > 1e-12 && (p0 - p).dot(t0) > 0.0 {
-            pts.insert(0, p);
+            // a hit much nearer than the next sample moves the end sample onto it instead: a chord a fraction of its
+            // neighbour's long rings in the interpolating cubic (a 1.6e-5 gap before a 0.4 chord put the fitted curve
+            // 9e-4 off the surfaces over the first millimetre, so the piece there was trimmed away as Out)
+            if pts.len() >= 2 && short_gap(p, pts[0], pts[1]) {
+                pts[0] = p;
+            } else {
+                pts.insert(0, p);
+            }
             ext = true;
         } else if trim_ok && !p0_on {
             let i = nearest(pts, p);
@@ -1031,7 +1044,12 @@ fn extend_to_face_boundary(c: &mut ss::SsCurve, faces: &[(&Body, FaceId)], tol: 
     if let Some((_, p)) = end {
         let t1 = curve.tangent(r.1);
         if t1.len() > 1e-12 && (p - p1).dot(t1) > 0.0 {
-            pts.push(p);
+            let n = pts.len();
+            if n >= 2 && short_gap(p, pts[n - 1], pts[n - 2]) {
+                pts[n - 1] = p;
+            } else {
+                pts.push(p);
+            }
             ext = true;
         } else if trim_ok && !p1_on {
             let i = nearest(pts, p);

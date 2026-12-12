@@ -343,10 +343,10 @@ pub fn check_steps(inp: &Input) -> Vec<Check> {
     let dirs: Vec<Dir> = inp.features.iter().map(|f| dir_of(f, own.get(&f.id).map_or(&[][..], |v| v), &m)).collect();
     // faces a later draft tilts: not settled before the draft step
     let tilted_by: HashMap<FaceId, usize> = crate::later_draft::find(&m, inp.tags, inp.features, 0).into_iter().map(|l| (l.face, l.pos)).collect();
-    // (the file's volume is only compared with the steps' bodies: a part whose first step is unsupported has none to
-    // compare, and the integral over a whole free-form body is seconds)
-    let vol_f = if inp.steps.first().is_some_and(|s| s.status != Status::Unsupported) { body_volume(inp.body) } else { 0.0 };
-    let eps = 1e-6 * vol_f.abs().max(1e-9);
+    // (the file's volume is only compared with the steps' bodies: it is measured when the first step comes to that
+    // comparison, as the integral over a whole free-form body is seconds to minutes, and a part none of whose steps
+    // gets there, its first unsupported or every step skipped, has nothing to compare)
+    let mut file_vol: Option<(f64, f64)> = None;
     let mut out = vec![];
     let mut prev_vol = 0.0;
     for (j, st) in inp.steps.iter().enumerate() {
@@ -452,6 +452,10 @@ pub fn check_steps(inp: &Input) -> Vec<Check> {
             }
             let v = body_volume(p);
             c.vol = Some(v);
+            let (vol_f, eps) = *file_vol.get_or_insert_with(|| {
+                let vol_f = body_volume(inp.body);
+                (vol_f, 1e-6 * vol_f.abs().max(1e-9))
+            });
             let d = dirs.get(pj).copied().unwrap_or(Dir::Unknown);
             if d == Dir::Removes && v > prev_vol + eps {
                 c.volume = Some(format!("a step that removes material grew the body from {prev_vol:.6} to {v:.6}"));

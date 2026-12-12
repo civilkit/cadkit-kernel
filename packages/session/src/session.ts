@@ -6,15 +6,19 @@
 import { emptyPart, FEATURE_TYPES, type PartDoc } from '../../part-model/src/index.js';
 import { hintFor, verify, type CheckResultItem, type KernelTransport, type RegenError, type VerifyReport } from '../../driver/src/verify.js';
 import type { F3dFeaturesResult } from '../../kernel-client/src/f3d-decoder.js';
+import type { FoldCheckEntry, FoldCheckIssue } from '../../kernel-client/src/index.js';
+export type { FoldCheckEntry, FoldCheckIssue };
 import {
-  angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importStep, massProps, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
+  angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importStep, massProps, sldasmTree, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
   type BlendOptionsReport, type BrepImportReport, type CheckReport, type DescribeItem, type ExportMeshOpts, type ExportMeshReport, type HealReport, type ImportReport, type MeshDecimateOpts, type MeshDecimateResult, type MeshInput, type MeshToSolidOpts, type SkpUp, type MassReport, type ProbeReport,
   type AnglesReport, type ClearanceReport, type ClosestPointReport, type DistanceReport, type HausdorffReport, type MaxDistanceReport, type MeasureEntity,
   type SolvePosesReport, type SweepReport,
+  type SldasmTreeOpts, type SldasmTreeResult,
   type ExtremaReport, type SymmetryReport, type ThicknessAtReport, type ThicknessReport,
   type ResolveMatch, type SectionReport, type SectionsReport, type ValidateIssue,
 } from './queries.js';
-export type { ExportMeshOpts, ExportMeshReport, MeshDecimateOpts, MeshDecimateResult, MeshInput, MeshToSolidOpts };
+export type { ExportMeshOpts, ExportMeshReport, MeshDecimateOpts, MeshDecimateResult, MeshInput, MeshToSolidOpts, SldasmTreeOpts, SldasmTreeResult };
+export type { SldasmComponent, SldasmJoint, SldasmMate, SldasmMateOutcome, SldasmTreeFailed, SldasmTreeOk } from './queries.js';
 export type EditOp =
   | { op: 'add'; feature: Record<string, unknown>; index?: number }
   | { op: 'set'; id: string; path: string; value: unknown }
@@ -62,6 +66,32 @@ function bodyIdentity(body: Record<string, unknown> | null | undefined): Pick<Vi
   return out;
 }
 
+/** The view of a regen reply, the one shape `bodyForView` and `preview` both hand out: the solid's mesh, edges and box, and
+ *  the sketches, curves, planes and markers of the same regen. A reply with no solid but with sketches, curves or planes gets
+ *  an empty mesh (no positions, no faces), no edges and a zero box; a reply with none of these is null. */
+async function viewOf(res: RegenRes): Promise<ViewBody | null> {
+  const { body, sketches, curves, planes, markers } = res;
+  // No solid yet is not an empty document: a part that is only sketches, curves or planes still has
+  // something to show, so hand the viewer an empty mesh with those layers instead of nothing.
+  if (!body && !sketches.length && !curves.length && !planes.length) return null;
+  const { meshFromBody } = await import('../../render/src/mesh.js');
+  return {
+    mesh: meshFromBody((body ?? {}) as Parameters<typeof meshFromBody>[0]),
+    edges: (body?.edges as Array<{ key?: string; pts: number[][] }> | undefined) ?? [],
+    box: (body?.box as { min: number[]; max: number[] } | undefined) ?? { min: [0, 0, 0], max: [0, 0, 0] },
+    sketches: sketches.map(([id, e]) => ({
+      id,
+      frame: e.frame as ViewFrame,
+      sketch: e.sketch as import('../../part-model/src/index.js').SketchFeature,
+      ...(e.status ? { status: e.status as import('../../part-model/src/index.js').SketchSolverStatus } : {}),
+    })),
+    curves: curves.map(([id, e]) => ({ id, pts: e.pts })),
+    planes: planes.map(([id, frame]) => ({ id, frame: frame as ViewFrame })),
+    markers,
+    ...bodyIdentity(body as Record<string, unknown> | null | undefined),
+  };
+}
+
 export interface PreviewResult {
   ok: boolean;
   errors: RegenError[];
@@ -70,11 +100,22 @@ export interface PreviewResult {
   /** The solved sketches of the regen, present on every successful preview. A prefix that has no solid yet
    *  (a first sketch, `upTo` cutting off the extrude) has `body: null` but still has its sketches. */
   sketches?: ViewBody['sketches'];
+  /** The curves (helix, 3D sketch, projected curve, ...), datum planes and markers of the same regen, present on every
+   *  successful preview, with or without a solid (the same entries as `ViewBody.curves` / `planes` / `markers`). */
+  curves?: ViewBody['curves'];
+  planes?: ViewBody['planes'];
+  markers?: unknown[];
+  /** On a successful preview with no solid (`body: null`) that still has sketches, curves or planes: the view of them, the
+   *  same `ViewBody` `bodyForView` returns for such a document once it is committed (an empty mesh, no edges, a zero box).
+   *  Absent when there is a solid (then `body` is the view) or nothing to show. */
+  layers?: ViewBody;
   schemaError?: string;
   /** Surface bodies, cosmetic thread markers and warnings of the same regen (so a viewer needs no second request). */
   surfaces?: unknown;
   threads?: unknown[];
   warnings?: unknown[];
+  /** The findings of every `foldCheck` feature of the same regen (see `FoldIssue`); `[]` when there are none. */
+  foldIssues?: FoldIssue[];
   /** true when a newer preview superseded this one before it finished: the result is dropped. */
   stale?: boolean;
 }
@@ -417,11 +458,45 @@ interface RegenRes {
   surfaces: unknown;
   threads: unknown[];
   warnings: unknown[];
+  foldIssues: FoldIssue[];
 }
 
 /** Options a regen / preview call forwards to the kernel (`msg.opts`). `featureTimeMs` bounds one feature and
- *  `regenTimeMs` the whole regen, both on the host clock (a feature over its budget fails with `featureBudgetExceeded`). */
-export interface RegenCallOpts { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean; featureTimeMs?: number; regenTimeMs?: number }
+ *  `regenTimeMs` the whole regen, both on the host clock (a feature over its budget fails with `featureBudgetExceeded`).
+ *  `foldFraction` (0 the printed plate .. 1 the target angles, the kernel's default) folds every printed-hinge sheet part
+ *  way; `foldUnion: true` joins its panels at every fraction (docs/sheet-metal.md, "Fold fraction"). Given on a call they
+ *  override the session's own (`Session.setFold`) for that call. */
+export interface RegenCallOpts { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean; featureTimeMs?: number; regenTimeMs?: number; foldFraction?: number; foldUnion?: boolean }
+
+/** The fold options of a session or a call. */
+export interface FoldOpts { foldFraction?: number; foldUnion?: boolean }
+
+/** Why `foldFraction` / `foldUnion` would be refused (the kernel's rule: 0 or 0.001 .. 1, docs/sheet-metal.md), or null. */
+export function checkFoldOpts(o: FoldOpts | undefined): string | null {
+  if (!o) return null;
+  const f = o.foldFraction;
+  if (f !== undefined && (typeof f !== 'number' || !Number.isFinite(f) || f < 0 || f > 1 || (f > 0 && f < 0.001))) {
+    return `foldFraction must be a number from 0 to 1 (0, or at least 0.001), got ${JSON.stringify(f) ?? String(f)}`;
+  }
+  if (o.foldUnion !== undefined && typeof o.foldUnion !== 'boolean') return `foldUnion must be true or false, got ${JSON.stringify(o.foldUnion)}`;
+  return null;
+}
+
+/** One finding of a `foldCheck` feature, read from its `sheetMetal` entry of the regen reply: the kernel's issue
+ *  (docs/sheet-metal.md, "foldCheck") plus `feature`, the id of the foldCheck feature. */
+export interface FoldIssue extends FoldCheckIssue {
+  feature: string;
+}
+
+/** The issues of every `foldCheck` entry of a regen reply's `sheetMetal` list, in the order of `featureOrder` (feature ids,
+ *  the document's order; the kernel lists entries by id string) and, within one check, as the kernel gave them. */
+export function foldIssuesOf(sheetMetal: unknown, featureOrder: string[] = []): FoldIssue[] {
+  if (!Array.isArray(sheetMetal)) return [];
+  const rank = new Map(featureOrder.map((id, i) => [id, i]));
+  const checks = (sheetMetal as Array<Partial<FoldCheckEntry> | null>).filter((e): e is FoldCheckEntry => !!e && e.type === 'foldCheck' && Array.isArray(e.foldCheck?.issues));
+  checks.sort((a, b) => (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+  return checks.flatMap((e) => e.foldCheck.issues.map((i) => ({ feature: e.id, ...i })));
+}
 
 export class Session {
   private kernel: import('../../driver/src/verify.js').KernelTransport;
@@ -501,10 +576,39 @@ export class Session {
     return this.stack.map((e) => e.record);
   }
 
-  private async regen(doc: PartDoc, tag = this.tag, opts?: RegenCallOpts): Promise<RegenRes> {
+  /** The session's fold options, sent with every regen of the document and of previews (see `setFold`). */
+  private fold: FoldOpts = {};
+
+  /** Fold printed-hinge sheets part way in everything this session builds from now on: the committed document's regen (view,
+   *  report, facts, verify), previews and the commit of a preview. `foldFraction` 0 .. 1 (`undefined`: the kernel's default,
+   *  1), `foldUnion` joins the panels at every fraction. The document itself is unchanged (a part is always saved folded).
+   *  Throws on a value the kernel would refuse (`checkFoldOpts`). Kept replies of another fraction are not reused. */
+  setFold(opts: FoldOpts): void {
+    const problem = checkFoldOpts(opts);
+    if (problem) throw new Error(problem);
+    this.fold = {
+      ...(opts.foldFraction !== undefined ? { foldFraction: opts.foldFraction } : {}),
+      ...(opts.foldUnion !== undefined ? { foldUnion: opts.foldUnion } : {}),
+    };
+  }
+
+  /** The session's fold options (`setFold`); `{}` when none are set. */
+  get foldOpts(): FoldOpts {
+    return { ...this.fold };
+  }
+
+  /** The memo key of a document regen: the document and the session's fold options (the kernel's state depends on both). */
+  private docKey(doc: PartDoc): string {
+    return Object.keys(this.fold).length ? JSON.stringify([doc, this.fold]) : JSON.stringify(doc);
+  }
+
+  private async regen(doc: PartDoc, tag = this.tag, callOpts?: RegenCallOpts): Promise<RegenRes> {
     this.lastActive = Date.now();
-    const mainPlain = tag === this.tag && !opts;
-    const key = mainPlain ? JSON.stringify(doc) : '';
+    const problem = checkFoldOpts(callOpts);
+    if (problem) throw new Error(problem);
+    const opts: RegenCallOpts | undefined = callOpts || Object.keys(this.fold).length ? { ...this.fold, ...callOpts } : undefined;
+    const mainPlain = tag === this.tag && !callOpts;
+    const key = mainPlain ? this.docKey(doc) : '';
     if (mainPlain && this.memoMain?.key === key) return this.memoMain.res;
     if (tag === this.tag) { this.memoMain = null; this.massMemo = null; this.verifyMemo = null; }   // the kernel's state of the tag is about to change
     const r = await this.kernel.request({ type: 'regen', tag, part: doc, ...(opts ? { opts } : {}) });
@@ -519,6 +623,7 @@ export class Session {
       surfaces?: unknown;
       threads?: unknown[];
       warnings?: unknown[];
+      sheetMetal?: unknown[];
     };
     const out: RegenRes = {
       errors: res.errors ?? [],
@@ -530,9 +635,10 @@ export class Session {
       surfaces: res.surfaces ?? [],
       threads: res.threads ?? [],
       warnings: res.warnings ?? [],
+      foldIssues: foldIssuesOf(res.sheetMetal, doc.features.map((f) => f.id)),
     };
     if (mainPlain) this.memoMain = { key, res: out };
-    if (tag === `${this.tag}-preview`) this.memoPreview = opts ? null : { key: JSON.stringify(doc), res: out };
+    if (tag === `${this.tag}-preview`) this.memoPreview = callOpts ? null : { key: this.docKey(doc), res: out };
     return out;
   }
 
@@ -545,11 +651,12 @@ export class Session {
     this.memoPreview = null;
   }
 
-  /** Errors with their repair hints, cosmetic thread markers, warnings and surface bodies of the current document: the
-   *  regen of the document itself (answered from the last one when the kernel already holds it). No validate / check. */
-  async regenReport(): Promise<{ errors: RegenError[]; hints: ReturnType<typeof hintFor>[]; threads: unknown[]; warnings: unknown[]; surfaces: unknown }> {
+  /** Errors with their repair hints, cosmetic thread markers, warnings, surface bodies and the `foldCheck` findings
+   *  (`foldIssues`) of the current document: the regen of the document itself at the session's fold (answered from the last
+   *  one when the kernel already holds it). No validate / check. */
+  async regenReport(): Promise<{ errors: RegenError[]; hints: ReturnType<typeof hintFor>[]; threads: unknown[]; warnings: unknown[]; surfaces: unknown; foldIssues: FoldIssue[] }> {
     const r = await this.regen(this.doc);
-    return { errors: r.errors, hints: r.errors.map(([fid, err]) => hintFor(fid, err.code, err.params ?? {})), threads: r.threads, warnings: r.warnings, surfaces: r.surfaces };
+    return { errors: r.errors, hints: r.errors.map(([fid, err]) => hintFor(fid, err.code, err.params ?? {})), threads: r.threads, warnings: r.warnings, surfaces: r.surfaces, foldIssues: r.foldIssues };
   }
 
   private async mass(): Promise<{ volume: number | null; solids: number }> {
@@ -593,26 +700,7 @@ export class Session {
   /** Display body for a viewer: mesh, edge polylines, the box, plus the sketches,
    *  curves, planes and markers of the current document (regen reply passthrough). */
   async bodyForView(): Promise<ViewBody | null> {
-    const { body, sketches, curves, planes, markers } = await this.regen(this.doc);
-    // No solid yet is not an empty document: a part that is only sketches, curves or planes still has
-    // something to show, so hand the viewer an empty mesh with those layers instead of nothing.
-    if (!body && !sketches.length && !curves.length && !planes.length) return null;
-    const { meshFromBody } = await import('../../render/src/mesh.js');
-    return {
-      mesh: meshFromBody((body ?? {}) as Parameters<typeof meshFromBody>[0]),
-      edges: (body?.edges as Array<{ key?: string; pts: number[][] }> | undefined) ?? [],
-      box: (body?.box as { min: number[]; max: number[] } | undefined) ?? { min: [0, 0, 0], max: [0, 0, 0] },
-      sketches: sketches.map(([id, e]) => ({
-        id,
-        frame: e.frame as ViewFrame,
-        sketch: e.sketch as import('../../part-model/src/index.js').SketchFeature,
-        ...(e.status ? { status: e.status as import('../../part-model/src/index.js').SketchSolverStatus } : {}),
-      })),
-      curves: curves.map(([id, e]) => ({ id, pts: e.pts })),
-      planes: planes.map(([id, frame]) => ({ id, frame: frame as ViewFrame })),
-      markers,
-      ...bodyIdentity(body as Record<string, unknown> | null | undefined),
-    };
+    return viewOf(await this.regen(this.doc));
   }
 
   private previewSeq = 0;
@@ -622,11 +710,14 @@ export class Session {
    *  preview supersedes an older one — the stale call resolves with `stale:true`
    *  and no body, so it can never overwrite a newer result. `opts.upTo` regens
    *  only the first N features (the kernel's sketch-mode partial regen);
-   *  `opts.featureTimeMs` / `opts.regenTimeMs` bound one feature / the whole regen (see `RegenCallOpts`). */
+   *  `opts.featureTimeMs` / `opts.regenTimeMs` bound one feature / the whole regen; `opts.foldFraction` / `opts.foldUnion`
+   *  override the session's fold for this preview, a value out of range is a `schemaError` (see `RegenCallOpts`).
+   *  A candidate with no solid (a sketch and a helix, a datum plane) still answers in full: `body: null`, and `layers` is the
+   *  view `bodyForView` would give once it is committed (its sketches, curves and planes over an empty mesh). */
   async preview(ops: EditOp[], opts?: RegenCallOpts):Promise<PreviewResult> {
     this.lastActive = Date.now();
     const seq = ++this.previewSeq;
-    const problem = checkBatch(this.doc, ops);
+    const problem = checkBatch(this.doc, ops) ?? checkFoldOpts(opts);
     if (problem) return { ok: false, errors: [], hints: [], body: null, schemaError: problem };
     const candidate = clone(this.doc);
     try {
@@ -649,38 +740,13 @@ export class Session {
         body: null,
       };
     }
-    const { body, sketches, curves, planes, markers } = regenRes;
-    const viewSketches: ViewBody['sketches'] = sketches.map(([id, e]) => ({
-      id,
-      frame: e.frame as ViewFrame,
-      sketch: e.sketch as import('../../part-model/src/index.js').SketchFeature,
-      ...(e.status ? { status: e.status as import('../../part-model/src/index.js').SketchSolverStatus } : {}),
-    }));
-    const extras = { surfaces: regenRes.surfaces, threads: regenRes.threads, warnings: regenRes.warnings };
-    if (!body) return { ok: true, errors: [], hints: [], body: null, sketches: viewSketches, ...extras };
-    const { meshFromBody } = await import('../../render/src/mesh.js');
-    return {
-      ok: true,
-      errors: [],
-      hints: [],
-      ...extras,
-      body: {
-        mesh: meshFromBody(body as Parameters<typeof meshFromBody>[0]),
-        edges: (body.edges as Array<{ key?: string; pts: number[][] }> | undefined) ?? [],
-        box: body.box as { min: number[]; max: number[] },
-        sketches: sketches.map(([id, e]) => ({
-          id,
-          frame: e.frame as ViewFrame,
-          sketch: e.sketch as import('../../part-model/src/index.js').SketchFeature,
-          ...(e.status ? { status: e.status as import('../../part-model/src/index.js').SketchSolverStatus } : {}),
-        })),
-        curves: curves.map(([id, e]) => ({ id, pts: e.pts })),
-        planes: planes.map(([id, frame]) => ({ id, frame: frame as ViewFrame })),
-        markers,
-        ...bodyIdentity(body as Record<string, unknown>),
-      },
-      sketches: viewSketches,
+    const view = await viewOf(regenRes);
+    const extras = {
+      surfaces: regenRes.surfaces, threads: regenRes.threads, warnings: regenRes.warnings, foldIssues: regenRes.foldIssues,
+      sketches: view?.sketches ?? [], curves: view?.curves ?? [], planes: view?.planes ?? [], markers: view?.markers ?? [],
     };
+    if (!regenRes.body) return { ok: true, errors: [], hints: [], body: null, ...extras, ...(view ? { layers: view } : {}) };
+    return { ok: true, errors: [], hints: [], ...extras, body: view };
   }
 
   /** Apply a batch atomically. `lean` is for an interactive viewer: no before / after body facts (`diff`), and the
@@ -717,12 +783,13 @@ export class Session {
     const pre = lean ? null : await this.facts();
     let regenRes: { errors: RegenError[]; body: Record<string, unknown> | null };
     try {
-      const key = JSON.stringify(candidate);
+      const key = this.docKey(candidate);
       const pv = this.memoPreview;
       if (pv && pv.key === key && pv.res.errors.length === 0) {
-        // the user is committing what the last preview showed: the kernel only has to adopt the document on its tag
+        // the user is committing what the last preview showed: the kernel only has to adopt the document on its tag (at the
+        // session's fold, so the tag holds the state the kept reply describes)
         this.memoMain = null; this.massMemo = null; this.verifyMemo = null;
-        const r = await this.kernel.request({ type: 'regen', tag: this.tag, part: candidate, opts: { noView: true } });
+        const r = await this.kernel.request({ type: 'regen', tag: this.tag, part: candidate, opts: { noView: true, ...this.fold } });
         if (r.trap || !r.ok || !r.result) throw new Error(r.trap ?? (typeof r.error === 'string' ? r.error : 'regen failed'));
         const errors = ((r.result as { errors?: RegenError[] }).errors ?? []) as RegenError[];
         regenRes = { ...pv.res, errors };
@@ -1103,6 +1170,11 @@ export class Session {
   /** A SolidWorks .SLDPRT part: `data` is the file bytes as base64. */
   importSldprt(data: string, name?: string): Promise<ImportReport> {
     return importSldprt(this.kernel, data, { name });
+  }
+
+  /** A SolidWorks .SLDASM assembly: its tree, mates and (with `asPart`) a part document; read only (see `sldasmTree`). */
+  sldasmTree(data: string, opts: SldasmTreeOpts = {}): Promise<SldasmTreeResult> {
+    return sldasmTree(this.kernel, data, opts);
   }
 
   /** A SketchUp .skp file: `data` is the file bytes as base64; hidden geometry is skipped unless `hidden`. */

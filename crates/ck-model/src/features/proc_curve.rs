@@ -15,8 +15,9 @@
 //! Input (all three): `curves` (ordered curve references: `{kind:"sketchCurve", sketch, entity}`, `{kind:"edge",
 //! faces, at}`, `{kind:"curve", id}`), else `curve` (an earlier curve feature), else `sketch` (its non-construction
 //! curves, walked into one chain). Pieces are turned to run end to end; ends further apart than `gapTolerance`
-//! (1e-5 mm) are refused. A curve feature that is not procedural (helix, editCurve, a plain projectCurve) enters as
-//! its exact helix or as a cubic B-spline through its points.
+//! (1e-5 mm) are refused, unless a `compositeCurve` with `curves` asks for `bridge: true`: each gap is then filled by
+//! a blend curve (a cubic Bezier tangent to both neighbours, see [`orient_bridged`]). A curve feature that is not procedural (helix, editCurve, a plain projectCurve) enters as
+//! its exact helix or as a cubic B-spline through its points; a `sketch3d` chain enters by its exact lines and arcs.
 
 use super::curve_ref::curve_pts;
 use super::project_curve::plane_normal;
@@ -207,6 +208,38 @@ fn feature_curve(br: &Brep, state: &RegenState, id: &str) -> Option<Vec<Piece>> 
         let (t0, t1) = c.range();
         return Some(vec![Piece { c, t0, t1 }]);
     }
+    // a sketch3d chain: its lines and arcs exactly, a spline piece as a cubic B-spline
+    if let Some(j) = state.result.sketches3.iter().find(|s| s.0 == id).map(|s| &s.1) {
+        let segs = super::sweep::sketch3_path(j).ok()?;
+        let mut out = vec![];
+        for g in segs {
+            out.push(match g {
+                PathSeg::Line { a, b } => {
+                    let l = a.dist(b);
+                    if l <= 1e-12 {
+                        continue;
+                    }
+                    Piece { c: Curve::line(a, b - a), t0: 0.0, t1: l }
+                }
+                PathSeg::Arc { frame, r, a0, a1 } => {
+                    let p = Piece { c: Curve::Circle { frame, r }, t0: a0.min(a1), t1: a0.max(a1) };
+                    if a1 < a0 { p.reversed() } else { p }
+                }
+                other => {
+                    let (a, b) = (other.start(), other.end());
+                    let n = 256;
+                    let pts: Vec<Vec3> = (0..=n).map(|k| super::sweep::path_point(&other, k as f64 / n as f64)).collect();
+                    let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>().max(a.dist(b));
+                    let sp = ck_ops::spline_path::SplinePath::new(&pts, None, None)?;
+                    let sl = sp.length();
+                    let c = fit_fn(&|s| sp.eval(s), (0.0, sl), len)?;
+                    let (t0, t1) = c.range();
+                    Piece { c, t0, t1 }
+                }
+            });
+        }
+        return (!out.is_empty()).then_some(out);
+    }
     let pts = curve_pts(state, id)?;
     let step = pts.len().div_ceil(200).max(1);
     let mut p: Vec<Vec3> = pts.iter().step_by(step).copied().collect();
@@ -274,6 +307,41 @@ fn orient_ordered(mut ps: Vec<Piece>, gap: f64, prefix: &str) -> Result<Vec<Piec
         }
     }
     Ok(ps)
+}
+
+/// `bridge: true` (compositeCurve with ordered `curves`): pieces in the order given, each turned to start nearer
+/// the previous one's end, and every joint further apart than `gap` filled by a blend curve: the cubic Bezier that
+/// leaves the previous piece along its end tangent and arrives along the next piece's start tangent (G1 at both
+/// ends), its handles a third of the gap long. Coincident pieces stay as they are (no bridge).
+fn orient_bridged(mut ps: Vec<Piece>, gap: f64) -> Vec<Piece> {
+    if ps.len() >= 2 {
+        let (s0, e0) = (ps[0].start(), ps[0].end());
+        let near = |q: Vec3| ps[1].start().dist(q).min(ps[1].end().dist(q));
+        if near(s0) < near(e0) {
+            ps[0] = ps[0].reversed();
+        }
+    }
+    let mut out: Vec<Piece> = vec![];
+    for (i, mut p) in ps.into_iter().enumerate() {
+        if i > 0 {
+            let prev = out.last().unwrap();
+            let tail = prev.end();
+            if p.end().dist(tail) < p.start().dist(tail) {
+                p = p.reversed();
+            }
+            let (a, b) = (tail, p.start());
+            let d = a.dist(b);
+            if d > gap {
+                let (ta, tb) = (prev.c.tangent(prev.t1), p.c.tangent(p.t0));
+                let h = d / 3.0;
+                if let Ok(bz) = ck_geom::nurbs::bspline::BSplineCurve::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![a, a + ta * h, b - tb * h, b]) {
+                    out.push(Piece { c: Curve::BSpline(bz), t0: 0.0, t1: 1.0 });
+                }
+            }
+        }
+        out.push(p);
+    }
+    out
 }
 
 /// Unordered pieces (a sketch) walked into one chain from a free end; pieces left over are `<prefix>NotChain`.
@@ -344,6 +412,9 @@ fn source(br: &Brep, state: &RegenState, f: &Feature, prefix: &str) -> Result<So
                     ));
                 }
             }
+        }
+        if prefix == "compositeCurve" && crate::sketch::jtruthy(f.raw.get("bridge")) {
+            return Ok(Source { pieces: orient_bridged(ps, gap), sketch_normal: None });
         }
         return Ok(Source { pieces: orient_ordered(ps, gap, prefix)?, sketch_normal: None });
     }

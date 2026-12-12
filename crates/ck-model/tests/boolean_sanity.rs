@@ -43,3 +43,21 @@ fn j_hook_union_is_correct_or_reported() {
         assert!((v - rod).abs() < 1e-3 * rod, "body after rejection {v} vs rod {rod}");
     }
 }
+
+#[test]
+fn cylinder_bored_to_thin_walls_preserves_annular_caps() {
+    for r_in in [4.9999_f64, 4.99997_f64] {
+        let src = format!(
+            r#"{{"format":"ck-part","version":1,"features":[{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"c0","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"c0","r":5}}],"constraints":[]}},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}},{{"type":"sketch","id":"F3","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"c0","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"c0","r":{r_in}}}],"constraints":[]}},{{"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"blind","depth":10,"flip":true}}]}}"#
+        );
+        let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
+        let mut ex = Exec(Brep::new());
+        let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
+        assert!(res.errors.is_empty(), "r_in={r_in}: {:?}", res.errors);
+        let body = ex.0.body.as_ref().unwrap();
+        assert!(ck_check::validate(body, 1e-6).is_empty(), "r_in={r_in} invalid");
+        let want = std::f64::consts::PI * (25.0 - r_in * r_in) * 10.0;
+        let got = ck_topo::mass::mass_props(body).volume;
+        assert!((got - want).abs() < 1e-6 * want, "r_in={r_in}: got {got} want {want}");
+    }
+}

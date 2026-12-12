@@ -202,8 +202,23 @@ bx_watchdog $$ "$LIMIT"   # wall-clock limit of this kind, counted from here (th
 if [ -z "$JOBS" ]; then JOBS=$(( ($(nproc) + SLOTS - 1) / SLOTS )); [ "$JOBS" -ge 1 ] || JOBS=1; fi   # cores per slot, rounded up (16 cores, 3 slots: 6)
 export CARGO_BUILD_JOBS="$JOBS"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$JOBS}"   # test threads per slot, not per machine
-echo "build slot $SLOT of $SLOTS taken ($KIND job, limit ${LIMIT}s), cargo jobs $JOBS"
-[ "$NOWASM" = 1 ] || step build-wasm env CK_BUILD_REV="$REV" nice -n 5 cargo build --locked -q -p ck-wasm ${WASMF:+--features "$WASMF"} --target wasm32-unknown-unknown --release
+if [ "${CK_SCCACHE:-0}" = 1 ] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER=sccache
+  export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/ci/cache/sccache}"
+  export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
+  export CARGO_INCREMENTAL=0   # required for sccache hits across worktrees
+  mkdir -p "$SCCACHE_DIR"
+fi
+if [ "${CK_NO_MOLD:-0}" != 1 ] && command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+  MOLD_BIN=$(command -v mold)
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=$MOLD_BIN"
+fi
+echo "build slot $SLOT of $SLOTS taken ($KIND job, limit ${LIMIT}s), cargo jobs $JOBS${RUSTC_WRAPPER:+ wrapper=$RUSTC_WRAPPER}${MOLD_BIN:+ linker=mold}"
+if [ "$NOWASM" != 1 ]; then
+  # the wasm is always the release (fat LTO) build: the gate and anything fetched from the run must come from the build that ships
+  step build-wasm env CK_BUILD_REV="$REV" nice -n 5 cargo build --locked -q -p ck-wasm ${WASMF:+--features "$WASMF"} --target wasm32-unknown-unknown --release
+fi
 [ -s "$W" ] && echo "wasm bytes $(wc -c < "$W")"
 # --musl-libm: the cargo test binaries run with the host libm's transcendental functions replaced by the `libm` crate's
 # (the musl port the wasm32 build uses), through an LD_PRELOAD shim set as the cargo runner, so native float results
@@ -298,10 +313,65 @@ if [ -n "$CTEST" ]; then
     echo "quick impact: changed [$IMPCR] -> tests of: ${AFF:-none}"
     for a in $AFF; do a=${a#ck-}; case " $CRATES " in *" $a "*) ;; *) CRATES="$CRATES $a" ;; esac; done
   fi
-  for c in $CRATES; do
-    [ -d "crates/ck-$c" ] || { echo "no crate ck-$c"; rec "cargo-test-$c" 1 0; continue; }
-    step "cargo-test-$c" timed_cargo_test "ck-$c" env ${TENV[@]+"${TENV[@]}"} nice -n 5 cargo test --locked --no-fail-fast $(cargo_test_args "ck-$c")
-  done
+  timed_nextest() { # timed_nextest nextest-args...
+    ( set -o pipefail; "$@" 2>&1 | CK_RAW="$TTRAW" perl -e '
+        $|=1; open(R,">>",$ENV{CK_RAW}); select((select(R),$|=1)[0]); my %sum;
+        while(<STDIN>){ print;
+          if(/^\s*(?:PASS|FAIL|TIMEOUT|LEAK|FLAKY)\s+\[\s*([0-9.]+)s\]\s+(?:\([^)]+\)\s+)?(ck-[A-Za-z0-9_-]+)(?:::(\S+))?\s+\S/){
+            my ($s,$cr,$bin)=($1,$2,$3//"lib");
+            $bin=~s{^bin/}{};
+            $sum{"$cr $bin"} += $s;
+          }
+        }
+        for my $k (keys %sum){ printf R "%.2f %s\n", $sum{$k}, $k; }' )
+  }
+  if [ -z "$TESTNAME" ] && [ "${CK_NO_NEXTEST:-0}" != 1 ] && command -v cargo-nextest >/dev/null 2>&1; then
+    PKGS=(); EXPRS=(); TFLAGS=(); VALID_CRATES=()
+    declare -A SEEN_T=()
+    for c in $CRATES; do
+      [ -d "crates/ck-$c" ] || { echo "no crate ck-$c"; rec "cargo-test-$c" 1 0; continue; }
+      VALID_CRATES+=("$c")
+      PKGS+=("-p" "ck-$c")
+      if [ "$QUICK" = 1 ]; then
+        qn=$(bx_quick_pairs | awk -v c="ck-$c" '$1==c {print $2}' | sort -u)
+        if [ -n "$qn" ]; then
+          bins="kind(lib) | kind(bin)"
+          for t in $qn; do
+            if [ -f "crates/ck-$c/tests/$t.rs" ]; then
+              bins="$bins | binary($t)"
+              if [ -z "${SEEN_T[$t]:-}" ]; then SEEN_T[$t]=1; TFLAGS+=("--test" "$t"); fi
+            fi
+          done
+          EXPRS+=("(package(ck-$c) & ($bins))")
+          continue
+        fi
+      fi
+      for t in $(ls "crates/ck-$c/tests/"*.rs 2>/dev/null | sed -E 's|.*/([^/]+)\.rs$|\1|'); do
+        [ "$t" = ffi_diff ] && continue
+        if [ -z "${SEEN_T[$t]:-}" ]; then SEEN_T[$t]=1; TFLAGS+=("--test" "$t"); fi
+      done
+      EXPRS+=("(package(ck-$c) & !binary(ffi_diff))")
+    done
+    if [ "${#PKGS[@]}" -gt 0 ]; then
+      EXPR="${EXPRS[0]}"; for ((i=1; i<${#EXPRS[@]}; i++)); do EXPR="$EXPR | ${EXPRS[$i]}"; done
+      nt_t=$SECONDS
+      echo "== cargo-nextest"
+      timed_nextest env ${TENV[@]+"${TENV[@]}"} nice -n 5 cargo nextest run --locked --no-fail-fast --no-tests=warn --cargo-profile fast --build-jobs "$JOBS" --test-threads "$JOBS" --status-level pass "${PKGS[@]}" --lib --bins "${TFLAGS[@]}" -E "$EXPR"
+      nt_rc=$?; nt_secs=$((SECONDS - nt_t))
+      rec "cargo-nextest" "$nt_rc" "$nt_secs"
+      # Record per-crate status lines so full_gate_on_main.sh (`ok cargo-test-<crate>`) sees every crate.
+      for c in "${VALID_CRATES[@]}"; do
+        c_secs=$(awk -v cr="ck-$c" '$2==cr {s+=$1} END {printf "%d", s+0.5}' "$TTRAW" 2>/dev/null || echo 0)
+        if [ "$nt_rc" = 0 ]; then echo "ok cargo-test-$c $c_secs" >> "$R"; else echo "FAIL cargo-test-$c $c_secs rc=$nt_rc" >> "$R"; fi
+      done
+    fi
+  else
+    for c in $CRATES; do
+      [ -d "crates/ck-$c" ] || { echo "no crate ck-$c"; rec "cargo-test-$c" 1 0; continue; }
+      step "cargo-test-$c" timed_cargo_test "ck-$c" env ${TENV[@]+"${TENV[@]}"} nice -n 5 cargo test --locked --no-fail-fast $(cargo_test_args "ck-$c")
+    done
+  fi
+  if [ "${RUSTC_WRAPPER:-}" = sccache ]; then sccache --show-stats 2>/dev/null | grep -E 'Compile requests|Cache hits|Cache misses' || true; fi
   if [ "$QUICK" = 1 ]; then   # every listed test binary must have run (a result line in test_times.raw), not just exist
     while read -r qc qt; do
       grep -qE "^[0-9.]+ $qc $qt\$" "$TTRAW" || { echo "FAIL: quick_tests.txt names $qc $qt but that test binary did not run"; echo "FAIL quick-ran-$qt 0 rc=1" >> "$R"; FAILS=$((FAILS+1)); }

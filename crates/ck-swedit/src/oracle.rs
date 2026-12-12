@@ -27,16 +27,48 @@ pub struct StateBody {
     pub tags: Vec<Vec<(i64, i64)>>,
     pub keys: Vec<Option<(i64, i64)>>,
     pub faces: usize,
-    pub volume: f64,
-    /// Centre of mass.
-    pub com: Vec3,
-    /// No face of the solid is built with next to no area (a face that is, an extruded ellipse of some files, leaves the
-    /// volume of the state wrong: such a state says nothing about a rebuilt body's mass).
-    pub sound: bool,
     /// Rule breaks met while rolling back to the mark (0 for a sound state).
     pub faults: usize,
+    /// The mass figures below, measured on first use: most states are asked only for their faces (a draft's planes before
+    /// and after it), and an integral over the free-form faces of a large state is the larger part of its cost.
+    mass: std::cell::OnceCell<StateMass>,
+}
+
+struct StateMass {
+    volume: f64,
+    com: Vec3,
+    sound: bool,
+    freeform_area: f64,
+}
+
+impl StateBody {
+    fn mass(&self) -> &StateMass {
+        self.mass.get_or_init(|| {
+            let mp = ck_topo::mass::mass_props(&self.body);
+            let (sound, freeform_area) = {
+                let m = Model::new(&self.body);
+                let ff = bspline_area(&self.body);
+                (!m.faces.iter().any(|&f| m.area(f).abs() < 1e-8 * mp.area.abs()), ff)
+            };
+            StateMass { volume: mp.volume, com: mp.com, sound, freeform_area }
+        })
+    }
+    pub fn volume(&self) -> f64 {
+        self.mass().volume
+    }
+    /// Centre of mass.
+    pub fn com(&self) -> Vec3 {
+        self.mass().com
+    }
+    /// No face of the solid is built with next to no area (a face that is, an extruded ellipse of some files, leaves the
+    /// volume of the state wrong: such a state says nothing about a rebuilt body's mass).
+    pub fn sound(&self) -> bool {
+        self.mass().sound
+    }
     /// The area of the solid's B-spline faces (the file's own fits: see [`mass_match`]).
-    pub freeform_area: f64,
+    pub fn freeform_area(&self) -> f64 {
+        self.mass().freeform_area
+    }
 }
 
 struct Oracle {
@@ -123,13 +155,7 @@ fn built(o: &mut Oracle, st: &States, back: usize) -> Option<Rc<StateBody>> {
                 }
             }
         }
-        let mp = ck_topo::mass::mass_props(&b.body);
-        let (sound, freeform_area) = {
-            let m = Model::new(&b.body);
-            let ff: f64 = m.faces.iter().filter(|&&f| matches!(b.body.face(f).surface, ck_geom::surface::Surface::BSpline(_))).map(|&f| m.area(f).abs()).sum();
-            (!m.faces.iter().any(|&f| m.area(f).abs() < 1e-8 * mp.area.abs()), ff)
-        };
-        Rc::new(StateBody { faces: b.body.num_faces(), body: b.body, kinds, tags, keys, volume: mp.volume, com: mp.com, sound, faults: faults.total(), freeform_area })
+        Rc::new(StateBody { faces: b.body.num_faces(), body: b.body, kinds, tags, keys, faults: faults.total(), mass: Default::default() })
     });
     o.built.insert(back, b.clone());
     b
@@ -197,7 +223,7 @@ pub fn steps(body: &Body, out: &Outcome) -> Vec<StepState> {
     let mut v = vec![];
     for (i, s) in out.steps.iter().enumerate() {
         if let Some(st) = after(body, s.sw_id) {
-            v.push(StepState { step: i, file: (st.faces, st.volume), rebuilt: out.checks.get(i).and_then(|c| c.vol) });
+            v.push(StepState { step: i, file: (st.faces, st.volume()), rebuilt: out.checks.get(i).and_then(|c| c.vol) });
         }
     }
     v
@@ -272,11 +298,33 @@ pub fn mass_verdict(dv: f64, volume: f64, freeform_area: f64, com_dist: f64) -> 
     }
 }
 
+/// The area of the B-spline faces of `b` (the file's fits, see [`STATE_FIT`]).
+pub fn bspline_area(b: &Body) -> f64 {
+    let m = Model::new(b);
+    m.faces.iter().filter(|&&f| matches!(b.face(f).surface, ck_geom::surface::Surface::BSpline(_))).map(|&f| m.area(f).abs()).sum()
+}
+
+/// The whole-body check's allowance for the file's fits, from the numbers: a rebuild that is not the file's final solid
+/// by the usual check, but whose steps include one that gave the file's solid after it only within [`STATE_FIT`], is
+/// close when [`mass_verdict`] (the volume difference `dv`, the file's volume, the area of the file's B-spline faces, the
+/// distance between the centres of mass) allows it and the surface areas agree to 1e-6 relative (`area_rel`; a fit a few
+/// micrometres off barely moves the area). Never exact: an exact mass verdict here (volume within 1e-6) with a check that
+/// failed is not shown to be the same solid by the mass alone, so it stays `Differs`.
+pub fn whole_fit_verdict(dv: f64, volume: f64, freeform_area: f64, com_dist: f64, area_rel: f64) -> MassMatch {
+    if !(area_rel < 1e-6) {
+        return MassMatch::Differs;
+    }
+    match mass_verdict(dv, volume, freeform_area, com_dist) {
+        MassMatch::Close => MassMatch::Close,
+        _ => MassMatch::Differs,
+    }
+}
+
 /// A rebuilt body against the file's solid `s` as far as its mass tells: the volume and the centre of mass (a feature put on
 /// the wrong side of a symmetric part keeps the volume). See [`mass_verdict`].
 pub fn mass_match(b: &Body, s: &StateBody) -> MassMatch {
     let mp = ck_topo::mass::mass_props(b);
-    mass_verdict(mp.volume - s.volume, s.volume, s.freeform_area, mp.com.dist(s.com))
+    mass_verdict(mp.volume - s.volume(), s.volume(), s.freeform_area(), mp.com.dist(s.com()))
 }
 
 /// The rebuilt body is the file's solid `s`, exactly or within the state's fit ([`mass_match`] not `Differs`).

@@ -409,19 +409,14 @@ pub fn interpolate_surface(grid: &[Vec<Vec3>], pu: usize, pv: usize) -> Result<B
     let vl = avg(grid.to_vec());
     let ku = averaged_knots(&uk, pu);
     let kv = averaged_knots(&vl, pv);
-    // interpolate in u for each column, then in v for each row of results
-    let mut r = vec![vec![Vec3::ZERO; nv]; nu];
-    for j in 0..nv {
-        let col: Vec<Vec3> = (0..nu).map(|i| grid[i][j]).collect();
-        let c = interpolate_with(&col, pu, &uk, ku.clone())?;
-        for i in 0..nu {
-            r[i][j] = c.ctrl[i];
-        }
-    }
+    // interpolate in u for all columns at once, then in v for all rows at once (bit-identical to per-line solve)
+    let cols: Vec<Vec<Vec3>> = (0..nv).map(|j| (0..nu).map(|i| grid[i][j]).collect()).collect();
+    let solved_u = interpolate_with_many(&cols, pu, &uk, &ku)?;
+    let rows: Vec<Vec<Vec3>> = (0..nu).map(|i| (0..nv).map(|j| solved_u[j][i]).collect()).collect();
+    let solved_v = interpolate_with_many(&rows, pv, &vl, &kv)?;
     let mut ctrl = Vec::with_capacity(nu * nv);
-    for i in 0..nu {
-        let c = interpolate_with(&r[i], pv, &vl, kv.clone())?;
-        ctrl.extend(c.ctrl);
+    for row in solved_v {
+        ctrl.extend(row);
     }
     BSplineSurface::new(pu, pv, ku, kv, nu, nv, ctrl, None)
 }
@@ -439,18 +434,13 @@ pub fn grid_surface(grid: &[Vec<Vec3>], u: &[f64], v: &[f64], pu: usize, pv: usi
     let (pu, pv) = (pu.min(nu - 1), pv.min(nv - 1));
     let ku = scaled_knots(u, pu);
     let kv = scaled_knots(v, pv);
-    let mut r = vec![vec![Vec3::ZERO; nv]; nu];
-    for j in 0..nv {
-        let col: Vec<Vec3> = (0..nu).map(|i| grid[i][j]).collect();
-        let c = interpolate_with(&col, pu, u, ku.clone())?;
-        for i in 0..nu {
-            r[i][j] = c.ctrl[i];
-        }
-    }
+    let cols: Vec<Vec<Vec3>> = (0..nv).map(|j| (0..nu).map(|i| grid[i][j]).collect()).collect();
+    let solved_u = interpolate_with_many(&cols, pu, u, &ku)?;
+    let rows: Vec<Vec<Vec3>> = (0..nu).map(|i| (0..nv).map(|j| solved_u[j][i]).collect()).collect();
+    let solved_v = interpolate_with_many(&rows, pv, v, &kv)?;
     let mut ctrl = Vec::with_capacity(nu * nv);
-    for row in r.iter() {
-        let c = interpolate_with(row, pv, v, kv.clone())?;
-        ctrl.extend(c.ctrl);
+    for row in solved_v {
+        ctrl.extend(row);
     }
     BSplineSurface::new(pu, pv, ku, kv, nu, nv, ctrl, None)
 }

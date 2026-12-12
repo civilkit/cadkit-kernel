@@ -82,6 +82,10 @@
       {"when":"share no edge","cause":"The two faces don't share an edge.","action":"Pick faces that touch, or set the two end points."},
       {"cause":"There is no span to blend along.","action":"Pick two different end points."}
     ]},
+    "blendThroughWall": {"severity": "error", "rows": [
+      {"needs":"max","cause":"The fillet or chamfer cuts through the wall behind the edges.","action":"Use a size of {max} or less, or make the wall thicker.","fields":["radius","distance"]},
+      {"cause":"The fillet or chamfer cuts through the wall behind the edges.","action":"Use a smaller size, or make the wall thicker."}
+    ]},
     "blendTolerantEdge": {"severity": "error", "rows": [
       {"cause":"This edge comes from an imported file and is not exact enough to fillet.","action":"Run Repair Part on the import first."}
     ]},
@@ -163,11 +167,17 @@
     "checksSkipped": {"severity": "warning", "rows": [
       {"cause":"Some checks were skipped to save time.","action":null}
     ]},
+    "combineCheckFailed": {"severity": "error", "rows": [
+      {"cause":"The pieces don't add up to the bodies they came from, so the result was not kept.","action":"Move one body by about 0.01 mm and try again."}
+    ]},
     "combineEmpty": {"severity": "error", "rows": [
       {"cause":"The combine leaves nothing.","action":"Pick bodies that overlap, or change the combine type."}
     ]},
     "combineLumpDropped": {"severity": "warning", "rows": [
       {"cause":"Nothing is left of some pieces of the body, so their volume is gone.","action":"Check that the tools overlap every piece, or combine the pieces you want to keep separately."}
+    ]},
+    "combineNoOverlap": {"severity": "warning", "rows": [
+      {"cause":"A tool overlaps no other body, so it stays in the result unchanged.","action":"Move it onto the body if it should change it."}
     ]},
     "cornerNotTangent": {"severity": "warning", "rows": [
       {"cause":"The faces at this corner don't meet smoothly.","action":"Check the corner."}

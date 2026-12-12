@@ -1,0 +1,62 @@
+# cargo-nextest configuration. The CI full tier (tools/ci/suite-kernel.sh, its retry included) and tools/remote_build.sh run
+# `cargo nextest run` without --profile, so everything here is in the default profile. Check after an edit with
+# `cargo nextest show-config test-groups` and `cargo nextest list` (both read this file and refuse a bad one).
+#
+# Overrides are matched in order and the first match sets each setting: keep the specific entries above the general ones.
+
+# A test that asserts its own wall-clock time must not share the cores with other tests, or its bound measures the load,
+# not the code. `threads-required = "num-test-threads"` runs it with nothing beside it. nextest keeps the queue waiting
+# until that many slots are free, so these also get the highest priority: they start first, one after another, while nothing
+# else runs, and wait for no one. Every entry costs the full tier its alone time in wall clock (the cores idle meanwhile), so
+# only the tests whose bound is within ~3x of their alone time are here. Figures are from the build machine (16 cores), alone in a
+# fresh process / beside the full tier (16 test threads plus the gate) [bound]:
+#   bottle_fillet the_single_local_loft_refuses_a_2_mm_shell_at_once  39 s / 140-154 s [120 s]
+#   sweep_tube_fillet both_rims_of_a_sweep_surface_tube_round  first radius's round 7.8 s / 21-22.5 s [20 s per radius]
+#     (whole test 29 s alone; the first radius pays for warming the process-local caches: 7.8, 4.7, 2.9, 2.5 s)
+#   blend_loft_dome the_cut_dome_whole_bottom_rim_r1_5_refuses_or_is_valid_in_seconds  28.4 s / 29-41 s [60 s]
+#   blend_loft_dome the_cut_dome_bottom_rim_r1_5_refuses_or_is_valid  whole test 5.1 s / 33.9 s, its round 31.4 s [30 s on
+#     the round] (beside the full tier it slows about 7x, more than the others: it is here although its alone time is well
+#     inside the bound)
+#   sweep_rope_ring_time rope_ring_lashing_thirty_tubes_in_time  28.6 s / 47-94 s [120 s]
+#   ck-mesh decimate blob_120k_deterministic_fast  decimation 11.6 s (test 23 s) / test 22-25 s [30 s on the decimation]
+[[profile.default.overrides]]
+filter = 'package(ck-model) & binary(=bottle_fillet) & test(=the_single_local_loft_refuses_a_2_mm_shell_at_once)'
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.default.overrides]]
+filter = '''
+(package(ck-model) & (
+    (binary(=sweep_tube_fillet) & test(=both_rims_of_a_sweep_surface_tube_round))
+  | (binary(=blend_loft_dome) & test(=the_cut_dome_whole_bottom_rim_r1_5_refuses_or_is_valid_in_seconds))
+  | (binary(=blend_loft_dome) & test(=the_cut_dome_bottom_rim_r1_5_refuses_or_is_valid))
+  | (binary(=sweep_rope_ring_time) & test(=rope_ring_lashing_thirty_tubes_in_time))))
+| (package(ck-mesh) & binary(=decimate) & test(=blob_120k_deterministic_fast))
+'''
+threads-required = "num-test-threads"
+priority = 100
+
+# The long poles: start them right after the tests above, not wherever they fall in the list (the full tier's wall clock is
+# about the start of the slowest test plus its own time; blend_table took 834 s beside the others and started about 117 s in).
+# Beside the full tier: blend_table 700-880 s, loft_square_circle_thicken 270-490 s, thin_pipe_top_rims 280-370 s,
+# blend_closed_spline_families 285-325 s, stepped_disc_blend rolling-ball corners 205-270 s, bottle chain 185-250 s,
+# thread_feature fallback 229 s (it took 32 minutes while the thread feature ran the hole's perturbation retry),
+# blend_spline_corner_families 175-265 s, plane_cone_fillet 120-215 s, hole_many_points 50 x 50 130-195 s.
+[[profile.default.overrides]]
+filter = 'package(ck-model) & binary(=blend_table) & test(=blend_regression_table)'
+priority = 90
+
+[[profile.default.overrides]]
+filter = '''
+package(ck-model) & (
+    binary(=loft_square_circle_thicken)
+  | (binary(=blend_thin_angled_pipe) & test(=thin_pipe_top_rims))
+  | binary(=blend_closed_spline_families)
+  | (binary(=stepped_disc_blend) & test(=fillets_of_the_three_edges_at_the_curved_corner_are_rolling_ball_corners))
+  | (binary(=bottle_fillet) & test(=the_bottle_chain_of_rounds_and_a_2_mm_shell_builds))
+  | (binary(=thread_feature) & test(=modeled_falls_back_with_a_warning))
+  | binary(=blend_spline_corner_families)
+  | (binary(=plane_cone_fillet) & test(=fan_shroud_notch_edges_fillet_into_the_cones))
+  | (binary(=hole_many_points) & test(/^fifty_by_fifty_/)))
+'''
+priority = 80

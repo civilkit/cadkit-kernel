@@ -2230,7 +2230,13 @@ fn extend_beyond_from(ctx: &Ctx, nd: &Node, t_out: Vec3, r: f64, sg: f64, kk: f6
         let mut prev_c = nd.st.c;
         let mut prev_d = 0.0;
         let mut ok = true;
-        for frac in [0.5, 1.0] {
+        // (a run-on to a cut plane, an exact joint with another round's section, that has grown past a tenth of the radius:
+        // the tool's surface is fitted through these stations and cut there, and two stations over a run-on of a few
+        // tenths of the radius put the cut section ~3e-2 off the rolling ball where the path curves (NIST CTC 02 Fillet3,
+        // the arcs of a bracket's inner corners); stations at most a twentieth of the radius apart keep it to the build
+        // tolerance. A shorter run-on keeps its two)
+        let steps = if mult0 < 0.1 { ((mult / 0.05).ceil() as usize).max(2) } else { 2 };
+        for frac in (1..=steps).map(|i| i as f64 / steps as f64) {
             let d = mult * r * frac;
             let shifted = nd.st.p + t_out * d;
             let guess = prev_c + t_out * (d - prev_d);
@@ -3136,10 +3142,25 @@ fn split_blend_at_links(out: &mut Body, name: &FaceName, surfs: &[BSplineSurface
                     if d <= tol && t > ed.t0.min(ed.t1) + 1e-9 && t < ed.t0.max(ed.t1) - 1e-9 {
                         let (v, ne) = ck_topo::edit::split_edge(out, e, t);
                         out.vertex_mut(v).p = pt;
-                        // the copied pcurves no longer fit the halves
+                        // (a copied pcurve that lies on its curve is kept: split_edge keeps the curve and its parameter, so it
+                        // fits the half, and the vertex moved at most `tol`. Dropped, the boundary of a ring round's B-spline
+                        // face, closed round the ring, was derived by projection across its closure: NIST CTC 02, Fillet3,
+                        // 3.3e5 mm3 off. One the imprint's weld left off its curve, a lofted bottle base's rim 2.5e-3 off,
+                        // is dropped as before)
                         for x in [e, ne] {
                             for c in out.edge(x).coedges.clone() {
-                                out.coedge_mut(c).pcurve = None;
+                                let ed = out.edge(x);
+                                let surf = &out.face(out.lp(out.coedge(c).lp).face).surface;
+                                let off = out.coedge(c).pcurve.as_ref().is_some_and(|pc| {
+                                    (0..=8).any(|k| {
+                                        let t = ed.t0 + (ed.t1 - ed.t0) * k as f64 / 8.0;
+                                        let uv = pc.eval(t);
+                                        surf.eval(uv.x, uv.y).dist(ed.curve.eval(t)) > 1e-5
+                                    })
+                                });
+                                if off {
+                                    out.coedge_mut(c).pcurve = None;
+                                }
                             }
                         }
                         found = Some(v);

@@ -19,7 +19,7 @@ use super::sheet::*;
 use super::sheet_contour::Contour;
 use super::sheet_fold::{self, zone_of, Fold, FoldPos};
 use super::sheet_roles::{self, cyl_role, plane_role, Geo, RoleGeo};
-use super::sheet_tree::{self, Flat3, FlangeReq, FoldReq, Tree};
+use super::sheet_tree::{self, Flat3, FlangeReq, FlatArc, FoldReq, Tree};
 use super::sheet_hinge;
 use super::sheet_tree3d;
 use super::Brep;
@@ -100,9 +100,37 @@ fn tree_of(m: &Model) -> Result<Tree, FeatureError> {
     }
     match &m.contour {
         Some(c) => Tree::from_contour(c, &m.sheet.rule, m.flat3()),
-        None => Tree::from_sheet(&m.sheet, m.flat3()),
+        None => Tree::from_sheet(&m.sheet, m.flat3()).map(|mut t| {
+            t.arcs = profile_arcs(&m.profile);
+            t
+        }),
     }
     .map_err(|d| unsupported(d, "this sheet cannot be turned into a panel tree"))
+}
+
+/// The exact arcs of a sketched base (its circles and arcs), sampled as `sample` samples them: the flat solid and pattern turn
+/// the runs of those samples back into true arcs (`sheet_tree3d::exact_loop`).
+fn profile_arcs(p: &Profile) -> Vec<FlatArc> {
+    p.regions.iter().flat_map(|reg| std::iter::once(&reg.outer).chain(reg.holes.iter())).flat_map(loop_arcs).collect()
+}
+
+fn loop_arcs(l: &ProfileLoop) -> Vec<FlatArc> {
+    let mut out = vec![];
+    for s in &l.segs {
+        if let Curve2::Circle { c, r, .. } = &s.curve {
+            let n = 32;
+            let (ta, tb) = (s.t_start(), s.t_end());
+            let closed = l.segs.len() == 1;
+            let pts: Vec<P> = (0..n + usize::from(!closed))
+                .map(|k| {
+                    let q = s.curve.eval(ta + (tb - ta) * k as f64 / n as f64);
+                    [q.x, q.y]
+                })
+                .collect();
+            out.push(FlatArc { c: [c.x, c.y], r: *r, pts, closed });
+        }
+    }
+    out
 }
 
 pub(super) fn invalid(field: &str, detail: impl Into<String>, hint: &str) -> FeatureError {
@@ -1477,15 +1505,8 @@ fn slab(m: &Model) -> Result<Body, FeatureError> {
         let o = if frame.z.dot(along) > 0.0 { ExtrudeOpts::blind(c.distance) } else { ExtrudeOpts::flipped(c.distance) };
         return ck_topo::make::extrude(&format!("{}.flat", m.sheet.base), &prof, o).map_err(|e| FeatureError::new(&e));
     }
-    let loops: Vec<ProfileLoop> = fp
-        .outline
-        .iter()
-        .enumerate()
-        .map(|(k, l)| {
-            let n = l.len();
-            ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("u{k}_{i}"), v2(l[i]), v2(l[(i + 1) % n]))).collect())
-        })
-        .collect();
+    let arcs = profile_arcs(&m.profile);
+    let loops: Vec<ProfileLoop> = fp.outline.iter().enumerate().map(|(k, l)| sheet_tree3d::exact_loop(l, &arcs, &format!("u{k}_"))).collect();
     let mut it = loops.into_iter();
     let outer = it.next().ok_or_else(|| unsupported("empty flat pattern", "check the sheet"))?;
     let reg = ProfileRegion { outer, holes: it.collect() };
@@ -2288,6 +2309,14 @@ pub fn exec_sheet_cut(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Res
             })
             .collect();
         tree.cut(&flat).map_err(tree_error)?;
+        // its arcs, when the sketch lies parallel to the flat layout (a circle seen square on stays one)
+        for a in loop_arcs(&reg.outer) {
+            let to = |p: P| tree.flat.flat_of(sk.frame.o + sk.frame.x * p[0] + sk.frame.y * p[1]).0;
+            let (c, pts): (P, Vec<P>) = (to(a.c), a.pts.iter().map(|p| to(*p)).collect());
+            if pts.iter().all(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - a.r).abs() <= 1e-6 * a.r.max(1.0)) {
+                tree.arcs.push(FlatArc { c, pts, ..a });
+            }
+        }
     }
     model.tree = Some(tree);
     rebuild(br, &mut model)?;

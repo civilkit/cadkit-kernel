@@ -113,3 +113,17 @@ fn a_filleted_pad_wall_pushed_past_the_slab_edge_is_refused_not_returned_open() 
         }
     }
 }
+
+#[test]
+fn barrel_shrunk_restores_dense_sphere_pcurves() {
+    let feats = r#"{"type":"sphere","id":"F1","op":"add","center":[0,0,0],"radius":5},{"type":"plane","id":"F2","mode":"frame","origin":[0,0,3],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F3","plane":{"kind":"feature","id":"F2"},"points":[{"id":"p0","x":-10,"y":-10},{"id":"p1","x":10,"y":-10},{"id":"p2","x":10,"y":10},{"id":"p3","x":-10,"y":10}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"blind","depth":7,"flip":true},{"type":"plane","id":"F5","mode":"frame","origin":[0,0,-10],"xDir":[1,0,0],"yDir":[0,1,0]},{"type":"sketch","id":"F6","plane":{"kind":"feature","id":"F5"},"points":[{"id":"p0","x":-10,"y":-10},{"id":"p1","x":10,"y":-10},{"id":"p2","x":10,"y":10},{"id":"p3","x":-10,"y":10}],"entities":[{"type":"line","id":"e1","p1":"p0","p2":"p1"},{"type":"line","id":"e2","p1":"p1","p2":"p2"},{"type":"line","id":"e3","p1":"p2","p2":"p3"},{"type":"line","id":"e4","p1":"p3","p2":"p0"}],"constraints":[]},{"type":"extrude","id":"F7","op":"cut","sketch":"F6","end":"blind","depth":7,"flip":true},{"type":"moveFace","id":"F8","faces":["F1.S.e1","F4.C0","F7.C1"],"mode":"offset","distance":-1}"#;
+    let (b, errs) = run(feats);
+    assert!(errs.is_empty(), "{errs:?}");
+    let b = b.unwrap();
+    clean(&b);
+    let m = ck_topo::mass::mass_props(&b);
+    let want_v = std::f64::consts::PI * 176.0 / 3.0;
+    let want_a = std::f64::consts::PI * 56.0;
+    assert!((m.volume - want_v).abs() < 1e-6 * want_v, "vol {} vs {want_v}", m.volume);
+    assert!((m.area - want_a).abs() < 1e-6 * want_a, "area {} vs {want_a}", m.area);
+}

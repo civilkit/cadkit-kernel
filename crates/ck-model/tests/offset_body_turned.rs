@@ -214,9 +214,17 @@ fn rounded_frustum_hollowed_past_its_rounds() {
 }
 
 #[test]
-fn ball_tipped_cone_hollowed_past_its_tip_is_refused_while_its_cavity_meshes_open() {
-    // the cavity (the cone shrunk 1.5: a sharp apex) is built and cut exactly (volume 356.14396672658427), but the display
-    // mesh of the cut leaves a sliver at the cavity's apex open, so the shell refuses as before rather than return it
-    let r = shell(CONE_BALL_SHELL, 1.5);
-    assert!(r.result.errors.iter().any(|e| e.feature == "F9"), "built: volume {}", r.volume());
+fn ball_tipped_cone_hollowed_past_its_tip() {
+    exact("ball-tipped cone hollowed 1.5", &shell(CONE_BALL_SHELL, 1.5), 356.14396672658424, Some(493.62807104273763));
+}
+
+#[test]
+fn filleted_ball_on_plate_grown_past_its_fillet() {
+    let base = |r: f64| {
+        format!(
+            r#"{{"type":"plane","id":"F1","mode":"frame","origin":[0,0,-2],"xDir":[1,0,0],"yDir":[0,1,0]}},{{"type":"sketch","id":"F2","plane":{{"kind":"feature","id":"F1"}},"points":[{{"id":"c0","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"c0","r":8}}],"constraints":[]}},{{"type":"extrude","id":"F3","op":"add","sketch":"F2","end":"blind","depth":2}},{{"type":"sphere","id":"F4","op":"add","center":[0,0,1],"radius":3}},{{"type":"fillet","id":"F5","radius":{r},"edges":[{{"faces":["F3.C1","F4.S.e1"],"at":[2.8284271247461903,0,0]}}]}}"#
+        )
+    };
+    exact("ball on plate grown 2", &offset(&base(1.0), 2.0, "round"), 1966.210681520697, Some(944.1458715528181));
+    exact("ball on plate grown 3", &offset(&base(1.5), 3.0, "round"), 3024.9181050229154, Some(1177.4577656564027));
 }

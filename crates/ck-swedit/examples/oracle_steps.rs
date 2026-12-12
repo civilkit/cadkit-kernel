@@ -27,7 +27,7 @@ fn main() {
                 Some(false) => " DIFFERS",
                 None => "",
             };
-            let before = oracle::before(&imp.body, s.sw_id).map_or(String::new(), |b| format!(" (before: faces {} volume {:.3})", b.faces, b.volume));
+            let before = oracle::before(&imp.body, s.sw_id).map_or(String::new(), |b| format!(" (before: faces {} volume {:.3})", b.faces, b.volume()));
             // (how the step's sketch was taken: the file's own, placed by the frame of the stream or by matching)
             let sk = match (s.note.contains("the file's sketch"), s.note.contains("frame matched")) {
                 (true, true) => " [file sketch, matched]",

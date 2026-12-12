@@ -1010,7 +1010,20 @@ fn offset_extrusion(profile: &Curve, dir: Vec3, d: f64, ubox: (f64, f64), reach:
         if pts.windows(2).any(|w| w[0].dist(w[1]) < 1e-12) {
             return Err(OffsetError::new("offsetUnsupported", "degenerate offset sample"));
         }
-        let fit = ck_geom::fit::interpolate(&pts, 3, ck_geom::fit::Param::ChordLength).map_err(|e| OffsetError::new("offsetUnsupported", format!("fit: {e}")))?;
+        let fit = if pts[0].dist(*pts.last().unwrap()) < 1e-9 * (1.0 + pts[0].len()) {
+            let t0 = profile.derivs(u0, 1)[1].try_normalize();
+            let t1 = profile.derivs(u1, 1)[1].try_normalize();
+            match (t0, t1) {
+                (Some(a), Some(b)) if a.dot(b) > 1.0 - 1e-6 => {
+                    let total_len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+                    ck_geom::fit::interpolate_cubic_tangents(&pts, a * total_len, b * total_len, ck_geom::fit::Param::ChordLength)
+                }
+                _ => ck_geom::fit::interpolate(&pts, 3, ck_geom::fit::Param::ChordLength),
+            }
+        } else {
+            ck_geom::fit::interpolate(&pts, 3, ck_geom::fit::Param::ChordLength)
+        }
+        .map_err(|e| OffsetError::new("offsetUnsupported", format!("fit: {e}")))?;
         let mut bad = vec![];
         let mut dev = 0.0f64;
         for i in 0..us.len() - 1 {
@@ -1020,7 +1033,7 @@ fn offset_extrusion(profile: &Curve, dir: Vec3, d: f64, ubox: (f64, f64), reach:
             let e = sample(0.5 * (us[i] + us[i + 1]))?.0;
             let w = fit.closest_point(e).1.dist(e);
             dev = dev.max(w);
-            if w > FIT_TOL {
+            if w > 1e-6 {
                 bad.push(i);
             }
         }
@@ -1168,9 +1181,10 @@ fn spline_fp(s: &Surface) -> Option<u64> {
 pub(crate) fn offset_spline_edge(src: &Body, e: EdgeId, moved: &[Option<Surface>], dnat: &dyn Fn(FaceId, Vec3) -> f64, p0: Vec3, p1: Vec3, end_gap: f64) -> Result<(Curve, f64, f64), OffsetError> {
     let ed = src.edge(e);
     let fs = src.edge_faces(e);
-    if fs.len() != 2 || ed.v0 == ed.v1 {
+    if fs.len() != 2 {
         return Err(OffsetError::new("offsetUnsupported", "edge curve type"));
     }
+    let closed = ed.v0 == ed.v1;
     let (m1, m2) = (moved[fs[0].idx()].as_ref().unwrap(), moved[fs[1].idx()].as_ref().unwrap());
     let (fp1, fp2) = (spline_fp(m1), spline_fp(m2));
     let src_fp = [spline_fp(&src.face(fs[0]).surface), spline_fp(&src.face(fs[1]).surface)];
@@ -1264,7 +1278,7 @@ pub(crate) fn offset_spline_edge(src: &Body, e: EdgeId, moved: &[Option<Surface>
         }
         Err(OffsetError::new("offsetDegenerate", "the offset faces do not meet at an edge"))
     };
-    let mut n = 24usize;
+    let mut n = if closed { 48usize } else { 24usize };
     loop {
         let mut pts = Vec::with_capacity(n + 1);
         for k in 0..=n {
@@ -1373,7 +1387,7 @@ fn edge_error(src: &Body, fs: &[FaceId], e: OffsetError) -> OffsetError {
 
 /// The edge between an extruded wall and a plane normal to the extrusion is the wall's profile
 /// itself placed in the plane: exact, no sampling. `None` when the edge is anything else.
-fn exact_cap_edge(fs: &[FaceId], moved: &[Option<Surface>], p0: Vec3, p1: Vec3) -> Option<(Curve, f64, f64)> {
+fn exact_cap_edge(fs: &[FaceId], moved: &[Option<Surface>], ed: &ck_topo::body::Edge, p0: Vec3, p1: Vec3) -> Option<(Curve, f64, f64)> {
     if fs.len() != 2 {
         return None;
     }
@@ -1392,8 +1406,20 @@ fn exact_cap_edge(fs: &[FaceId], moved: &[Option<Surface>], p0: Vec3, p1: Vec3) 
     let shift = *dir * v;
     let placed = bs.map(|p| p + shift);
     let (a, b) = placed.domain();
-    let (ta, tb) = (placed.closest_param(p0), placed.closest_param(p1));
     let tol = 1e-6 * (1.0 + p0.len());
+    if ed.v0 == ed.v1 {
+        if placed.eval(a).dist(p0) > tol || placed.eval(b).dist(p0) > tol {
+            return None;
+        }
+        return if ed.curve.tangent(ed.t0).dot(placed.derivs(a, 1)[1]) >= 0.0 {
+            Some((Curve::BSpline(placed), a, b))
+        } else {
+            let rev = placed.reversed();
+            let (ra, rb) = rev.domain();
+            Some((Curve::BSpline(rev), ra, rb))
+        };
+    }
+    let (ta, tb) = (placed.closest_param(p0), placed.closest_param(p1));
     if placed.eval(ta).dist(p0) > tol || placed.eval(tb).dist(p1) > tol {
         return None;
     }
@@ -1778,17 +1804,29 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
         let ed = src.edge(e);
         let Curve::Line { d, .. } = ed.curve else { continue };
         let Some(&f) = src.edge_faces(e).first() else { continue };
-        let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &src.face(f).surface else { continue };
         if shift_of(f).is_some() {
             continue;
         }
         let p = src.vertex(ed.v0).p;
-        let foot = frame.o + frame.z.scale((p - frame.o).dot(frame.z));
-        let Some(n) = (p - foot).cross(frame.z).try_normalize() else { continue };
-        if n.dot(d).abs() > 1e-9 {
-            continue;
-        }
-        let pl = Surface::plane(foot, n);
+        let pl = match &src.face(f).surface {
+            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
+                let foot = frame.o + frame.z.scale((p - frame.o).dot(frame.z));
+                let Some(n) = (p - foot).cross(frame.z).try_normalize() else { continue };
+                if n.dot(d).abs() > 1e-9 {
+                    continue;
+                }
+                Surface::plane(foot, n)
+            }
+            Surface::Extrusion { profile, .. } => {
+                let (u, _) = src.face(f).surface.closest_param(p);
+                let Some(n) = profile.tangent(u).try_normalize() else { continue };
+                if n.dot(d).abs() > 1e-9 {
+                    continue;
+                }
+                Surface::plane(p, n)
+            }
+            _ => continue,
+        };
         for v in [ed.v0, ed.v1] {
             meridian[v.idx()].push(pl.clone());
         }
@@ -1937,7 +1975,7 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
                         vfaces[v.idx()].iter().map(|&f| moved[f.idx()].as_ref().map_or(0.0, |m| m.closest_point(q).2.dist(q))).fold(0.0f64, f64::max)
                     })
                     .fold(0.0f64, f64::max);
-                match exact_cap_edge(&fs, &moved, p0, p1).or_else(|| seam_profile_edge(&fs, &moved, p0, p1)) {
+                match exact_cap_edge(&fs, &moved, ed, p0, p1).or_else(|| seam_profile_edge(&fs, &moved, p0, p1)) {
                     Some(r) => r,
                     None => offset_spline_edge(src, e, &moved, &dn, p0, p1, gap).map_err(|e| edge_error(src, &fs, e))?,
                 }
@@ -1949,7 +1987,7 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
                 if fs.iter().any(|&f| shift_of(f).is_some()) {
                     return Err(OffsetError::new("offsetUnsupported", "conic edge of a translated face"));
                 }
-                match exact_ellipse_edge(&fs, &moved, frame.z, closed, p0, p1) {
+                match exact_ellipse_edge(&fs, &moved, frame.z, closed, p0, p1).or_else(|| exact_cap_edge(&fs, &moved, ed, p0, p1)) {
                     Some(r) => r,
                     None => {
                         let dn = |f: FaceId, _p: Vec3| {

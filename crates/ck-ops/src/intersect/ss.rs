@@ -239,7 +239,7 @@ fn analytic(s1: &Surface, s2: &Surface, tol: f64) -> Option<SsResult> {
         (Plane { frame: p }, Sphere { frame, r }) => Some(plane_sphere(p, frame, *r, tol)),
         (Plane { frame: p }, Cone { frame, r, semi_angle }) => plane_cone(p, frame, *r, *semi_angle, tol),
         (Plane { frame: p }, Torus { frame, major, minor }) => plane_torus(p, frame, *major, *minor, tol),
-        (Plane { frame: p }, Extrusion { profile, dir }) => plane_extrusion_perp(p, profile, *dir, tol),
+        (Plane { frame: p }, Extrusion { profile, dir }) => plane_extrusion_perp(p, profile, *dir, tol).or_else(|| plane_extrusion_parallel(p, profile, *dir, tol)),
         (Cylinder { frame, r }, Extrusion { profile, dir }) => cylinder_extrusion_parallel(frame, *r, profile, *dir, tol),
         (Cylinder { frame: a, r: ra }, Cylinder { frame: b, r: rb }) => cyl_cyl(a, *ra, b, *rb, tol).or_else(|| {
             // tangent tubes (a node where two branches cross): the closed form, which ends both on the node
@@ -316,6 +316,119 @@ fn plane_extrusion_perp(p: &Frame, profile: &Curve, dir: Vec3, tol: f64) -> Opti
     }
     let shift = d * (-h0);
     Some(curves(vec![profile.transform(|q| q + shift, |v| v)]))
+}
+
+/// A plane along the rulings of an extruded ellipse (an elliptic boss or slot cut by a side wall of a box): the section is
+/// the rulings through the points where the ellipse crosses the plane, in closed form. With `n` the plane's normal, the
+/// signed distance of the ellipse point `t` is `k + A cos t + B sin t = k + R cos(t - phi)`, so the crossings are
+/// `t = phi +- acos(-k / R)`; one ruling where the plane touches the surface (`R - |k|` within `tol`), none when it stays
+/// clear. Marched, these lines were missed on a long extrusion: the step follows the size of the overlap box (a 6.8 m
+/// profile bar), not the 27 mm ellipse. A crossing a few tolerances from a touch is left to the march, as for the
+/// cylinder. Other profiles: `None` (marched as before).
+fn plane_extrusion_parallel(p: &Frame, profile: &Curve, dir: Vec3, tol: f64) -> Option<SsResult> {
+    let d = dir.normalize();
+    let n = p.z.normalize();
+    if d.dot(n).abs() > 1e-12 {
+        return None;
+    }
+    let Curve::Ellipse { frame: ef, a, b } = profile else { return plane_spline_extrusion_parallel(p, profile, d, tol) };
+    let k = (ef.o - p.o).dot(n);
+    let (ca, cb) = (a * ef.x.dot(n), b * ef.y.dot(n));
+    let r = ca.hypot(cb);
+    let gap = r - k.abs();
+    if gap < -tol {
+        return Some(SsResult::Disjoint);
+    }
+    let phi = cb.atan2(ca);
+    let at = |t: f64| ef.o + ef.x * (a * t.cos()) + ef.y * (b * t.sin());
+    if gap <= tol {
+        // touches along one ruling: where the distance is extreme (k + R cos(t - phi) = 0 at cos = -sign(k))
+        let t = if k < 0.0 { phi } else { phi + std::f64::consts::PI };
+        return Some(curves(vec![Curve::Line { o: at(t), d }]));
+    }
+    if gap <= 4.0 * tol {
+        return None;
+    }
+    let w = (-k / r).clamp(-1.0, 1.0).acos();
+    Some(curves(vec![Curve::Line { o: at(phi + w), d }, Curve::Line { o: at(phi - w), d }]))
+}
+
+/// A plane along the rulings of an extruded spline (a sketch-extruded spline wall, 6 m long, under a beam's top face):
+/// the rulings through the points where the profile crosses the plane. The signed distance to the plane is sampled as
+/// for [`cylinder_extrusion_parallel`] (8 samples per knot span, 512 at least) and each sign change refined by bisection.
+/// Only clean crossings are taken: a touch, an extremum within a few tolerances of the plane, or a piece of the profile
+/// lying on it is left to the march (`None`), as is any profile other than a B-spline. Marched, the lines of a long
+/// extrusion were lost: the step follows the size of the overlap box, not the profile.
+fn plane_spline_extrusion_parallel(p: &Frame, profile: &Curve, d: Vec3, tol: f64) -> Option<SsResult> {
+    let Curve::BSpline(bs) = profile else { return None };
+    let n = p.z.normalize();
+    let (t0, t1) = profile.range();
+    if !(t0.is_finite() && t1.is_finite()) || t1 <= t0 {
+        return None;
+    }
+    let g = |t: f64| (profile.eval(t) - p.o).dot(n);
+    // the control points bound the distance: all on one side, clear of the plane, is no crossing
+    let (lo, hi) = bs.ctrl.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &q| {
+        let v = (q - p.o).dot(n);
+        (lo.min(v), hi.max(v))
+    });
+    if lo > tol || hi < -tol {
+        return Some(SsResult::Disjoint);
+    }
+    let dg = |t: f64| profile.derivs1_arr(t)[1].dot(n);
+    let mut ks: Vec<f64> = ck_geom::nurbs::basis::distinct_knots(&bs.knots).into_iter().filter(|&k| k > t0 && k < t1).collect();
+    ks.insert(0, t0);
+    ks.push(t1);
+    let per = (512 / (ks.len() - 1)).max(8);
+    let mut ts: Vec<f64> = ks.windows(2).flat_map(|w| (0..per).map(move |j| w[0] + (w[1] - w[0]) * j as f64 / per as f64)).collect();
+    ts.push(t1);
+    let bisect = |f: &dyn Fn(f64) -> f64, mut a: f64, mut c: f64| {
+        let fa = f(a);
+        for _ in 0..80 {
+            let m = 0.5 * (a + c);
+            if (f(m) > 0.0) == (fa > 0.0) {
+                a = m;
+            } else {
+                c = m;
+            }
+        }
+        0.5 * (a + c)
+    };
+    let gs: Vec<f64> = ts.iter().map(|&t| g(t)).collect();
+    let ds: Vec<f64> = ts.iter().map(|&t| dg(t)).collect();
+    let band = 4.0 * tol;
+    let mut roots: Vec<f64> = vec![];
+    for k in 0..ts.len() - 1 {
+        // a sample on the plane, or close to it: a touch, a profile end on the plane or a piece lying in it (march)
+        if gs[k].abs() <= band || gs[k + 1].abs() <= band {
+            return None;
+        }
+        let mut ends = vec![(ts[k], gs[k])];
+        if ds[k] * ds[k + 1] < 0.0 {
+            let te = bisect(&dg, ts[k], ts[k + 1]);
+            let ge = g(te);
+            if ge.abs() <= band {
+                return None;
+            }
+            ends.push((te, ge));
+        }
+        ends.push((ts[k + 1], gs[k + 1]));
+        for w in ends.windows(2) {
+            let ((a, ga), (c, gc)) = (w[0], w[1]);
+            if ga * gc < 0.0 {
+                roots.push(bisect(&g, a, c));
+            }
+        }
+    }
+    let near = |a: Vec3, b: Vec3| (a - b).cross(d).len() <= 10.0 * tol.max(1e-9);
+    let mut lines: Vec<Vec3> = vec![];
+    for t in roots {
+        let q = profile.eval(t);
+        if !lines.iter().any(|&o| near(o, q)) {
+            lines.push(q);
+        }
+    }
+    Some(curves(lines.into_iter().map(|o| Curve::Line { o, d }).collect()))
 }
 
 /// A cylinder whose axis runs along the rulings of an extrusion with a planar profile square to them (a round boss or

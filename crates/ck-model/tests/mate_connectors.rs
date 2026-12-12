@@ -447,3 +447,27 @@ fn a_connector_revolute_and_slider_are_drivers() {
     assert!(matches!(&s.stop, motion::StopReason::Limit(h) if h.mate == "M1" && h.bound == "max"), "{:?}", s.stop);
     assert!((s.reached - 25.0).abs() < 0.01, "{}", s.reached);
 }
+
+/// `connector_joint_residual`: the solver's own records of a connector joint, evaluated at two given world frames (what an
+/// importer uses to check a joint it writes at the placements it writes).
+#[test]
+fn connector_joint_residual_reads_the_solver_records() {
+    use ck_model::features::mate_kinds::connector_joint_residual;
+    use ck_model::features::MateKind as K;
+    let f = Frame { o: Vec3::new(1.0, 2.0, 3.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+    for k in [K::Fastened, K::Revolute, K::Slider, K::Cylindrical, K::Planar] {
+        let (p, a) = connector_joint_residual(k, f, f).unwrap();
+        assert!(p < 1e-12 && a < 1e-12, "{k:?}");
+    }
+    // moved 2 mm along z: a slider, cylindrical and planar... the planar joint is violated, the slider and cylindrical not
+    let up = Frame { o: Vec3::new(1.0, 2.0, 5.0), ..f };
+    assert!((connector_joint_residual(K::Planar, up, f).unwrap().0 - 2.0).abs() < 1e-9);
+    assert!(connector_joint_residual(K::Slider, up, f).unwrap().0 < 1e-12);
+    assert!(connector_joint_residual(K::Cylindrical, up, f).unwrap().0 < 1e-12);
+    assert!((connector_joint_residual(K::Revolute, up, f).unwrap().0 - 2.0).abs() < 1e-9);
+    // turned about z: revolute holds, fastened and slider do not
+    let turned = Frame { x: Vec3::Y, y: -Vec3::X, ..f };
+    assert!(connector_joint_residual(K::Revolute, turned, f).unwrap().1 < 1e-12);
+    assert!(connector_joint_residual(K::Fastened, turned, f).unwrap().1 > 0.5);
+    assert!(connector_joint_residual(K::Coincident, f, f).is_none());
+}

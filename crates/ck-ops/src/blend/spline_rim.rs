@@ -421,6 +421,32 @@ pub(super) fn find_ring(b: &Body, e0: EdgeId) -> R<Ring> {
     nm("no planar cap face with a ring around the pick")
 }
 
+/// Read a wall coedge's pcurve as `o + d * t`, accepting both `Curve2::Line` and a straight-line `Curve2::BSpline`
+/// (which a boolean imprint produces on a split extruded ellipse/spline rim).
+fn wall_line_pcurve(pc: &Option<Curve2>, t0: f64, t1: f64) -> Option<(Vec2, Vec2)> {
+    match pc.as_ref()? {
+        Curve2::Line { o, d } => Some((*o, *d)),
+        Curve2::BSpline(bs) => {
+            let dt = t1 - t0;
+            if dt.abs() <= 1e-12 {
+                return None;
+            }
+            let p0 = bs.eval(t0);
+            let p1 = bs.eval(t1);
+            let d = (p1 - p0) * (1.0 / dt);
+            let o = p0 - d * t0;
+            for i in 1..10 {
+                let t = t0 + dt * (i as f64) / 10.0;
+                if bs.eval(t).dist(o + d * t) > 1e-6 {
+                    return None;
+                }
+            }
+            Some((o, d))
+        }
+        _ => None,
+    }
+}
+
 fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
     let ncap = b.outward_normal(cap, 0.0, 0.0);
     // the cap's loop that holds the edge
@@ -440,7 +466,8 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
         if b.edge_coedges(e).iter().filter(|&&c| b.coedge_face(c) == wall_f).count() != 1 {
             return nm("wall face meets the cap edge more than once");
         }
-        let Some(pc @ Curve2::Line { o, d }) = &b.coedge(c_wall).pcurve else { return nm("wall pcurve is not a Curve2::Line") };
+        let Some((o, d)) = wall_line_pcurve(&b.coedge(c_wall).pcurve, ed.t0, ed.t1) else { return nm("wall pcurve is not a Curve2::Line") };
+        let pc = Curve2::Line { o, d };
         let (wall, ax) = match (&ed.curve, &b.face(wall_f).surface) {
             (Curve::BSpline(_) | Curve::Ellipse { .. }, Surface::Extrusion { dir: wd, profile }) => {
                 // (an ellipse rim on an extruded ellipse is a smooth profile like a spline: the same strips, its wall contact exact)
@@ -453,7 +480,8 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
                 }
                 // (an ellipse whose frame runs against the profile's, the wall of a hole: the wall pcurve runs against the edge, u = c - t)
                 let ellipse = matches!(ed.curve, Curve::Ellipse { .. });
-                if (ellipse && ((d.x.abs() - 1.0).abs() > 1e-9 || d.y.abs() > 1e-9)) || (!ellipse && ((d.x - 1.0).abs() > 1e-9 || d.y.abs() > 1e-9 || o.x.abs() > 1e-9)) {
+                let ptol = if matches!(b.coedge(c_wall).pcurve, Some(Curve2::BSpline(_))) { 1e-5 } else { 1e-9 };
+                if (ellipse && ((d.x.abs() - 1.0).abs() > ptol || d.y.abs() > ptol)) || (!ellipse && ((d.x - 1.0).abs() > ptol || d.y.abs() > ptol || o.x.abs() > ptol)) {
                     return nm("wall pcurve is not exactly Line o.x=0 d=(1,0)");
                 }
                 (Wall::Ext, [Vec3::ZERO, wdir])
@@ -518,9 +546,34 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
             }
             let s = others[0];
             let sd = b.edge(s);
-            let Curve::Line { d, .. } = &sd.curve else { return nm("seam edge is not a line") };
-            if (d.len() - 1.0).abs() > 1e-9 || d.dot(dir).abs() < 1.0 - 1e-9 || sd.v0 == sd.v1 {
+            if sd.v0 == sd.v1 {
                 return nm("seam edge is not a unit line along the extrusion, or is closed");
+            }
+            match &sd.curve {
+                Curve::Line { d, .. } => {
+                    if (d.len() - 1.0).abs() > 1e-9 || d.dot(dir).abs() < 1.0 - 1e-9 {
+                        return nm("seam edge is not a unit line along the extrusion, or is closed");
+                    }
+                }
+                Curve::BSpline(_) => {
+                    let p0 = sd.curve.eval(sd.t0);
+                    let p1 = sd.curve.eval(sd.t1);
+                    let seg = p1 - p0;
+                    let sl = seg.len();
+                    if sl < 1e-9 || (seg * (1.0 / sl)).dot(dir).abs() < 1.0 - 1e-6 {
+                        return nm("seam edge is not a line");
+                    }
+                    let u_seg = seg * (1.0 / sl);
+                    for i in 1..10 {
+                        let t = sd.t0 + (sd.t1 - sd.t0) * (i as f64) / 10.0;
+                        let q = sd.curve.eval(t) - p0;
+                        let perp = q - u_seg * q.dot(u_seg);
+                        if perp.len() > 1e-5 * (1.0 + sl) {
+                            return nm("seam edge is not a line");
+                        }
+                    }
+                }
+                _ => return nm("seam edge is not a line"),
             }
             // into the wall: from this vertex to the seam's other end; a convex rim has the wall below the cap
             let other = if sd.v0 == v { sd.v1 } else { sd.v0 };
@@ -947,12 +1000,21 @@ fn rows(c: &Curve, t0: f64, t1: f64, r: f64, h_wall: f64, dir: Vec3, sig: f64, u
                         continue;
                     }
                     let (s0, s1) = ((x0 - a) / (bb - a), (x1 - a) / (bb - a));
-                    let cp = if x0 == a && x1 == bb { pc } else { [blossom(&pc, s0, s0, s0), blossom(&pc, s0, s0, s1), blossom(&pc, s0, s1, s1), blossom(&pc, s1, s1, s1)] };
+                    let analytic = matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. });
+                    let h = x1 - x0;
+                    let cp = if analytic {
+                        let [p0, g0, _] = c.derivs2_arr(x0);
+                        let [p1, g1, _] = c.derivs2_arr(x1);
+                        [p0, p0 + g0 * (h / 3.0), p1 - g1 * (h / 3.0), p1]
+                    } else if x0 == a && x1 == bb {
+                        pc
+                    } else {
+                        [blossom(&pc, s0, s0, s0), blossom(&pc, s0, s0, s1), blossom(&pc, s0, s1, s1), blossom(&pc, s1, s1, s1)]
+                    };
                     if breaks.is_empty() {
                         breaks.push(x0);
                     }
                     breaks.push(x1);
-                    let h = x1 - x0;
                     let fan = fans.iter().find(|f| 0.5 * (x0 + x1) > f.ta && 0.5 * (x0 + x1) < f.tb);
                     if let Some(f) = fan {
                         // the cap contact stands still at the meeting point; the section is an elliptic quarter arc to it
@@ -960,20 +1022,28 @@ fn rows(c: &Curve, t0: f64, t1: f64, r: f64, h_wall: f64, dir: Vec3, sig: f64, u
                         pt.push([f.p; 4]);
                         continue;
                     }
-                    // one-sided derivatives from this piece's own control polygon
-                    let d0 = (cp[1] - cp[0]) * (3.0 / h);
-                    let d1 = (cp[3] - cp[2]) * (3.0 / h);
-                    let dd0 = (cp[2] - cp[1] * 2.0 + cp[0]) * (6.0 / (h * h));
-                    let dd1 = (cp[3] - cp[2] * 2.0 + cp[1]) * (6.0 / (h * h));
-                    let end = |p: Vec3, g: Vec3, g2: Vec3| {
-                        let gx = g.cross(dir);
-                        let m = gx.len();
-                        let n = gx * (sig / m);
-                        let dn = (g2.cross(dir) * (1.0 / m) - gx * (g.dot(g2) / (m * m * m))) * sig;
-                        (p - n * r, g - dn * r)
+                    // one-sided derivatives from this piece's own control polygon (or exact on analytic curves, where a
+                    // fixed cubic's 2nd derivative cannot shrink under subdivision)
+                    let (d0, d1, ta, tda, tb, tdb) = if analytic {
+                        let (pa, na, dna, ga, _) = offset_terms(c, x0, dir, sig);
+                        let (pb, nb, dnb, gb, _) = offset_terms(c, x1, dir, sig);
+                        (ga, gb, pa - na * r, ga - dna * r, pb - nb * r, gb - dnb * r)
+                    } else {
+                        let d0 = (cp[1] - cp[0]) * (3.0 / h);
+                        let d1 = (cp[3] - cp[2]) * (3.0 / h);
+                        let dd0 = (cp[2] - cp[1] * 2.0 + cp[0]) * (6.0 / (h * h));
+                        let dd1 = (cp[3] - cp[2] * 2.0 + cp[1]) * (6.0 / (h * h));
+                        let end = |p: Vec3, g: Vec3, g2: Vec3| {
+                            let gx = g.cross(dir);
+                            let m = gx.len();
+                            let n = gx * (sig / m);
+                            let dn = (g2.cross(dir) * (1.0 / m) - gx * (g.dot(g2) / (m * m * m))) * sig;
+                            (p - n * r, g - dn * r)
+                        };
+                        let (ta, tda) = end(cp[0], d0, dd0);
+                        let (tb, tdb) = end(cp[3], d1, dd1);
+                        (d0, d1, ta, tda, tb, tdb)
                     };
-                    let (ta, tda) = end(cp[0], d0, dd0);
-                    let (tb, tdb) = end(cp[3], d1, dd1);
                     for (g, td) in [(d0, tda), (d1, tdb)] {
                         fmin = fmin.min(td.dot(g) / g.dot(g));
                     }
@@ -1530,10 +1600,17 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, hw: f64, cha
         _ => return nm("cap is not a plane"),
     };
     // the wall must be taller than the round (the seam edge keeps a part of its length)
-    let wall_min = ring.seam.values().map(|&s| b.edge(s).t1 - b.edge(s).t0).fold(f64::INFINITY, f64::min);
-    for (&v, &s) in &ring.seam {
+    let seam_len = |s: EdgeId| -> f64 {
         let sd = b.edge(s);
-        let len = sd.t1 - sd.t0;
+        if matches!(sd.curve, Curve::Line { .. }) {
+            sd.t1 - sd.t0
+        } else {
+            b.vertex(sd.v0).p.dist(b.vertex(sd.v1).p)
+        }
+    };
+    let wall_min = ring.seam.values().map(|&s| seam_len(s)).fold(f64::INFINITY, f64::min);
+    for (&v, &s) in &ring.seam {
+        let len = seam_len(s);
         if len <= hw * (1.0 + 1e-6) {
             return refuse_big_at(
                 &format!("the {what} {r} is larger than this rim allows: the wall under this rim is only {len:.3} high (at ({:.3}, {:.3}, {:.3}))", b.vertex(v).p.x, b.vertex(v).p.y, b.vertex(v).p.z),
@@ -2032,10 +2109,20 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, hw: f64, cha
         }
         // the seam edge loses the first r of its length at this end
         if let Some(&s) = ring.seam.get(v) {
-            if b.edge(s).v1 == *v {
-                b.edges[s.idx()].t1 -= hw;
+            let is_line = matches!(b.edge(s).curve, Curve::Line { .. });
+            if is_line {
+                if b.edge(s).v1 == *v {
+                    b.edges[s.idx()].t1 -= hw;
+                } else {
+                    b.edges[s.idx()].t0 += hw;
+                }
             } else {
-                b.edges[s.idx()].t0 += hw;
+                let (t_new, _) = crate::boolean::imprint::dist_in_range(&b.edge(s).curve, (b.edge(s).t0, b.edge(s).t1), wp);
+                if b.edge(s).v1 == *v {
+                    b.edges[s.idx()].t1 = t_new;
+                } else {
+                    b.edges[s.idx()].t0 = t_new;
+                }
             }
         }
         // a round that ends on the wall of an unrounded link: that link's rim now starts at the cap vertex, and the end edge
@@ -2056,12 +2143,13 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, hw: f64, cha
             let lpw = b.coedge(c_rim).lp;
             let pos = b.lp(lpw).coedges.iter().position(|&c| c == c_rim).ok_or_else(|| miss("edge or coedge lookup failed"))?;
             // on the wall: the rim's pcurve, moved down the wall by the depth of each point
-            let pc = match &b.coedge(c_rim).pcurve {
-                Some(pc @ Curve2::Line { .. }) => {
+            let pc = match wall_line_pcurve(&b.coedge(c_rim).pcurve, b.edge(lb.e).t0, b.edge(lb.e).t1) {
+                Some((o, d)) => {
+                    let pc = Curve2::Line { o, d };
                     let pts: Vec<Vec2> = m.sh.iter().map(|&(sb, h)| pc.eval(sb) + Vec2::new(lb.ax[0].dot(u_in) * h, lb.ax[1].dot(u_in) * h)).collect();
                     interpolate(&pts, 3, Param::Uniform).ok().map(Curve2::BSpline)
                 }
-                _ => None,
+                None => None,
             };
             let starts_here = b.coedge_start(c_rim) == tv;
             let c = b.add_coedge(lpw, ae, !starts_here, pc);
@@ -2154,9 +2242,9 @@ fn apply_ring(b: &mut Body, ring: &Ring, numbering: &[u32], r: f64, hw: f64, cha
             }
         }
         // the wall coedge: the line at the new v
-        if let Some(Curve2::Line { o, d }) = &b.coedge(l.c_wall).pcurve.clone() {
+        if let Some((o, d)) = wall_line_pcurve(&b.coedge(l.c_wall).pcurve, ed.t0, ed.t1) {
             let sh2 = Vec2::new(l.ax[0].dot(u_in) * hw, l.ax[1].dot(u_in) * hw);
-            b.coedges[l.c_wall.idx()].pcurve = Some(Curve2::Line { o: *o + sh2, d: *d });
+            b.coedges[l.c_wall.idx()].pcurve = Some(Curve2::Line { o: o + sh2, d });
         }
         // the cap contact edge
         let (v0, v1) = (ed.v0, ed.v1);

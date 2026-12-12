@@ -477,8 +477,9 @@ pub fn rebuild_history(t: &Tagged) -> Outcome {
     }
     let _restore = Search(ck_model::features::max_size::blend_search_enabled());
     ck_model::features::max_size::set_blend_search(false);
-    // (the reads below share their regenerations: `session::pooled`)
-    session::pooled(|| rebuild_history_in(t))
+    // (the reads below share their regenerations: `session::pooled`; the file's intermediate solids they build share the
+    // reader's content memos: `ck_sldprt::build::keeping_memos`)
+    session::pooled(|| ck_sldprt::build::keeping_memos(|| rebuild_history_in(t)))
 }
 
 fn rebuild_history_in(t: &Tagged) -> Outcome {
@@ -1330,12 +1331,12 @@ pub(crate) fn keep_prefix_by(t: &Tagged, out: &mut Outcome, sess: &std::cell::Re
                 let body = snaps.get(i).and_then(|b| b.as_ref());
                 let vol = body.map(|b| ck_topo::mass::mass_props(b).volume);
                 let regen = errs.get(i).filter(|e| !e.is_empty()).map(|e| e.join(", "));
-                let file = backs.get(i).copied().flatten().and_then(|back| oracle::state(t.body, back)).filter(|s| s.sound);
+                let file = backs.get(i).copied().flatten().and_then(|back| oracle::state(t.body, back)).filter(|s| s.sound());
                 // SW_STEP_DIFF=1: where a step's body misses the file's solid after it, surface by surface
                 if let (Some(b), Some(s), true) = (body, file.as_ref(), std::env::var("SW_STEP_DIFF").is_ok()) {
                     if !oracle::same_mass(b, s) {
                         let mp = ck_topo::mass::mass_props(b);
-                        eprintln!("SW_STEP_DIFF step {i} {}: volume {:.6} / {:.6}, centre {:?} / {:?}", out.steps[i].kind, s.volume, mp.volume, s.com, mp.com);
+                        eprintln!("SW_STEP_DIFF step {i} {}: volume {:.6} / {:.6}, centre {:?} / {:?}", out.steps[i].kind, s.volume(), mp.volume, s.com(), mp.com);
                         for l in fastverify::surface_diff(&s.body, b) {
                             eprintln!("SW_STEP_DIFF   {l}");
                         }
@@ -1346,8 +1347,8 @@ pub(crate) fn keep_prefix_by(t: &Tagged, out: &mut Outcome, sess: &std::cell::Re
                     _ => None,
                 };
                 let volume = match (body, file) {
-                    (Some(_), Some(s)) if verdict == Some(oracle::MassMatch::Differs) => Some(format!("volume {:.3}, the file's solid after the feature has {:.3} (or the centre of mass differs)", vol.unwrap_or(0.0), s.volume)),
-                    (None, Some(s)) if out.ranges[i].1 > out.ranges[i].0 => Some(format!("no body, the file's solid after the feature has {:.3}", s.volume)),
+                    (Some(_), Some(s)) if verdict == Some(oracle::MassMatch::Differs) => Some(format!("volume {:.3}, the file's solid after the feature has {:.3} (or the centre of mass differs)", vol.unwrap_or(0.0), s.volume())),
+                    (None, Some(s)) if out.ranges[i].1 > out.ranges[i].0 => Some(format!("no body, the file's solid after the feature has {:.3}", s.volume())),
                     _ => None,
                 };
                 // (close: the volume agrees only within the file's fit of the state's free-form faces)
@@ -1363,7 +1364,7 @@ pub(crate) fn keep_prefix_by(t: &Tagged, out: &mut Outcome, sess: &std::cell::Re
     if k >= out.steps.len() {
         if let Some(backs) = state_backs {
             let area_miss = (0..k.min(snaps.len())).find_map(|i| {
-                let (Some(b), Some(s)) = (snaps.get(i).and_then(|b| b.as_ref()), backs.get(i).copied().flatten().and_then(|back| oracle::state(t.body, back)).filter(|s| s.sound)) else { return None };
+                let (Some(b), Some(s)) = (snaps.get(i).and_then(|b| b.as_ref()), backs.get(i).copied().flatten().and_then(|back| oracle::state(t.body, back)).filter(|s| s.sound())) else { return None };
                 let (a0, a1) = (ck_topo::mass::mass_props(&s.body).area, ck_topo::mass::mass_props(b).area);
                 ((a0 - a1).abs() > 1e-6 * a0.abs().max(1e-9)).then(|| (i, format!("area {a1:.3}, the file's solid after the feature has {a0:.3}")))
             });

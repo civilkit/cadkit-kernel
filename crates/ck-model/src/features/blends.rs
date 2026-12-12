@@ -41,8 +41,17 @@ fn size_refusal(
         .find(|(k, _)| k == ck_ops::blend::spline_rim::RIM_BOUND || (e.code == "blendG2TooLargeMax" && k == "max"))
         .and_then(|(_, v)| v.parse::<f64>().ok());
     let rim_refusal = e.params.iter().any(|(k, _)| k == ck_ops::blend::spline_rim::RIM_REFUSAL);
+    // a refusal that names the exact geometric limit of the size (the full round of a box at half its width): that size,
+    // when it builds, is the largest one, with no search
+    let exact = e.params.iter().find(|(k, _)| k == super::box_full_round::EXACT_BOUND).and_then(|(_, v)| v.parse::<f64>().ok()).filter(|b| *b > 0.0 && b.is_finite() && *b < asked);
     let mut e = e;
-    e.params.retain(|(k, _)| k != ck_ops::blend::spline_rim::RIM_BOUND && k != ck_ops::blend::spline_rim::RIM_REFUSAL);
+    e.params.retain(|(k, _)| k != ck_ops::blend::spline_rim::RIM_BOUND && k != ck_ops::blend::spline_rim::RIM_REFUSAL && k != super::box_full_round::EXACT_BOUND);
+    if let Some(b) = exact {
+        let clock = super::max_size::SearchClock::new();
+        if builds_clean(&mut build, b, before, &clock) {
+            return super::max_size::with_max_size(blend_error(e), param, b, "mm");
+        }
+    }
     let near = bound.filter(|b| *b > 0.0 && b.is_finite() && *b < asked).map(|b| super::max_size::floor_nice(0.998 * b)).filter(|c| *c > 0.0);
     let big = faces > super::max_size::big_body_faces();
     // a refusal that took seconds to reach is not searched at other sizes: every probe would take as long (a rim round that
@@ -56,7 +65,7 @@ fn size_refusal(
     let clock = super::max_size::SearchClock::new();
     let near_ok = near.is_some_and(|c| search_on && (!big || budget.allow()) && builds_clean(&mut build, c, before, &clock));
     // (a refusal that names a corner the builder does not take is not about the size: no size is offered)
-    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge" | "blendG2TooLargeMax") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
+    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge" | "blendG2TooLargeMax" | "blendThroughWall") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
     // a round the kernel's tolerance cannot tell from the sharp edge: its result holds no blend face. The size is too SMALL,
     // so "the largest radius that builds" would send the user the wrong way: name a size that builds above the asked one.
     // Only for a size under 1 % of the body (`scale` = its bounding box diagonal): the same symptom of a normal-sized round
@@ -138,7 +147,7 @@ pub fn blend_error(e: ck_ops::blend::BlendError) -> FeatureError {
     }
     for (k, v) in e.params {
         // (the spline rim's markers for the size search are not part of the wire error)
-        if k == ck_ops::blend::spline_rim::RIM_BOUND || k == ck_ops::blend::spline_rim::RIM_REFUSAL {
+        if k == ck_ops::blend::spline_rim::RIM_BOUND || k == ck_ops::blend::spline_rim::RIM_REFUSAL || k == super::box_full_round::EXACT_BOUND {
             continue;
         }
         fe = fe.with(&k, Json::Str(v));
@@ -1177,12 +1186,23 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
             return Ok(());
         }
     }
+    // (the eight edges of a box rounded at half its width: the full round with spherical ends, built on its own when the
+    // ordinary builders refuse it as overlapping rounds; see box_full_round.rs)
+    let circular = profile == ck_ops::blend::build::FilletProfile::Circular && opts.start_offset.is_none_or(|v| v <= 0.0) && opts.end_offset.is_none_or(|v| v <= 0.0) && opts.setback.is_none();
     let build = |radius: f64| {
         let spec = ck_ops::blend::build::Spec::Fillet(radius, profile);
-        if propagates(f) {
+        let plain = if propagates(f) {
             ck_ops::blend::build::blend_edges_tangent_chain(body, &sel, spec, &f.id, super::TOL)
         } else {
             ck_ops::blend::build::blend_edges(body, &sel, spec, &f.id, super::TOL)
+        };
+        match plain {
+            Err(e) if circular && e.code == "blendOverflow" => match super::box_full_round::try_build(body, &sel, radius, &f.id, super::TOL) {
+                Some(super::box_full_round::Outcome::Built(out)) => Ok(out),
+                Some(super::box_full_round::Outcome::Refused(e2)) => Err(e2),
+                None => Err(e),
+            },
+            x => x,
         }
     };
     ck_ops::blend::build::take_rounds_cross();

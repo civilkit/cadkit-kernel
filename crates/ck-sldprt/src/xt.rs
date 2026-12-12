@@ -142,6 +142,9 @@ pub struct XtFile {
     pub root_index: i64,
     pub trailing_bytes: usize,
     pub schema_log: Vec<String>,
+    /// The file embeds its schema (`SCH_<modeller>_<schema>_13006`, version 14 and later). `false` for a transmit of
+    /// version 13 or before (`SCH_<modeller>_13006`), whose nodes follow the base schema with no schema info at all.
+    pub embedded: bool,
 }
 
 impl XtFile {
@@ -506,6 +509,10 @@ fn read_header(buf: &[u8]) -> R<(Rd<'_>, XtFile)> {
         if base != 13006 {
             return Err(SldprtError::new("xt.schema", format!("unsupported base schema {base} (only SCH_13006 embedding is supported)")));
         }
+        xt.embedded = true;
+    } else if parts.len() == 3 && parts[0] == "SCH" && parts[2] == "13006" {
+        // version 13 and before: the base schema itself, nothing embedded and no node type count
+        xt.embedded = false;
     } else {
         return Err(SldprtError::new("xt.schema", format!("XT stream without embedded schema ({}) is not supported", xt.schema_id)));
     }
@@ -515,9 +522,9 @@ fn read_header(buf: &[u8]) -> R<(Rd<'_>, XtFile)> {
     Ok((r, xt))
 }
 
-fn read_node(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, status: bool) -> R<Node> {
+fn read_node(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, status: bool, embedded: bool) -> R<Node> {
     let at = r.pos;
-    read_node_inner(r, ty, layouts, log, status).map_err(|mut e| {
+    read_node_inner(r, ty, layouts, log, status, embedded).map_err(|mut e| {
         if !e.message.contains("kind ") {
             e.message = format!("{} (kind {ty} node at offset {at})", e.message);
         }
@@ -525,11 +532,19 @@ fn read_node(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, log: &
     })
 }
 
-fn read_node_inner(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, status: bool) -> R<Node> {
+fn read_node_inner(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, status: bool, embedded: bool) -> R<Node> {
     let layout = match layouts.get(&ty) {
         Some(l) => l.clone(),
         None => {
-            let l = Rc::new(read_schema_info(r, ty, log)?);
+            // (a file that embeds no schema writes no schema info: every node follows the base schema, whose BODY is
+            // the version-13 one, without the index map and schema embedding map fields later versions append)
+            let l = if embedded {
+                Rc::new(read_schema_info(r, ty, log)?)
+            } else {
+                let b = base_layout(ty).ok_or_else(|| SldprtError::new("xt.schema", format!("node type {ty} is not in the base schema, and the file embeds no schema")))?;
+                log.push(format!("{}: base (no embedded schema)", node_name(ty).map(String::from).unwrap_or_else(|| format!("TYPE_{ty}"))));
+                Rc::new(b)
+            };
             layouts.insert(ty, l.clone());
             l
         }
@@ -601,7 +616,7 @@ impl Deltas {
     }
 }
 
-fn read_nodes_to_terminator(r: &mut Rd, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, sec: &mut DeltaSection, limits: &Limits, total: &mut usize) -> R<()> {
+fn read_nodes_to_terminator(r: &mut Rd, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, sec: &mut DeltaSection, limits: &Limits, total: &mut usize, embedded: bool) -> R<()> {
     loop {
         let ty = r.u16()?;
         if ty == 1 {
@@ -617,7 +632,7 @@ fn read_nodes_to_terminator(r: &mut Rd, layouts: &mut HashMap<u16, Rc<Layout>>, 
         if *total > limits.max_nodes {
             return Err(SldprtError::new("limit.nodes", "too many XT nodes"));
         }
-        sec.nodes.push(read_node(r, ty, layouts, log, true)?);
+        sec.nodes.push(read_node(r, ty, layouts, log, true, embedded)?);
     }
 }
 
@@ -693,12 +708,12 @@ pub fn read_deltas(buf: &[u8], limits: &Limits) -> R<Deltas> {
     if r.u16()? != 3 {
         return Err(xerr("deltas stream does not start with a PARTITION node"));
     }
-    d.partition = Some(read_node(&mut r, 3, &mut layouts, &mut log, true)?);
+    d.partition = Some(read_node(&mut r, 3, &mut layouts, &mut log, true, xt.embedded)?);
     if r.u16()? != 4 {
         return Err(xerr("deltas PARTITION is not followed by the current PMARK"));
     }
-    d.current_pmark = Some(read_node(&mut r, 4, &mut layouts, &mut log, true)?);
-    read_nodes_to_terminator(&mut r, &mut layouts, &mut log, &mut d.leading, limits, &mut total)?;
+    d.current_pmark = Some(read_node(&mut r, 4, &mut layouts, &mut log, true, xt.embedded)?);
+    read_nodes_to_terminator(&mut r, &mut layouts, &mut log, &mut d.leading, limits, &mut total, xt.embedded)?;
     loop {
         // map section (required)
         let mut m = DeltaSection::default();
@@ -717,7 +732,7 @@ pub fn read_deltas(buf: &[u8], limits: &Limits) -> R<Deltas> {
             }
             m.map.push((x, k));
         }
-        read_nodes_to_terminator(&mut r, &mut layouts, &mut log, &mut m, limits, &mut total)?;
+        read_nodes_to_terminator(&mut r, &mut layouts, &mut log, &mut m, limits, &mut total, xt.embedded)?;
         d.maps.push(m);
         if r.pos >= buf.len() {
             return Err(xerr("deltas stream ends after a closed map section"));
@@ -734,7 +749,7 @@ pub fn read_deltas(buf: &[u8], limits: &Limits) -> R<Deltas> {
             return Err(xerr(format!("expected a PMARK section or final terminator at offset {}, found kind {ty}", r.pos - 2)));
         }
         let mut p = DeltaSection::default();
-        p.pmarks.push(read_node(&mut r, 4, &mut layouts, &mut log, true)?);
+        p.pmarks.push(read_node(&mut r, 4, &mut layouts, &mut log, true, xt.embedded)?);
         // further primary PMARKs, then ordinary nodes
         loop {
             let ty = r.u16()?;
@@ -745,7 +760,7 @@ pub fn read_deltas(buf: &[u8], limits: &Limits) -> R<Deltas> {
                 break;
             }
             if ty == 4 && p.nodes.is_empty() {
-                p.pmarks.push(read_node(&mut r, 4, &mut layouts, &mut log, true)?);
+                p.pmarks.push(read_node(&mut r, 4, &mut layouts, &mut log, true, xt.embedded)?);
                 continue;
             }
             if ty == 3 || ty == 4 {
@@ -755,7 +770,7 @@ pub fn read_deltas(buf: &[u8], limits: &Limits) -> R<Deltas> {
             if total > limits.max_nodes {
                 return Err(SldprtError::new("limit.nodes", "too many XT nodes"));
             }
-            p.nodes.push(read_node(&mut r, ty, &mut layouts, &mut log, true)?);
+            p.nodes.push(read_node(&mut r, ty, &mut layouts, &mut log, true, xt.embedded)?);
         }
         d.pmark_sections.push(p);
         if r.pos >= buf.len() {
@@ -779,7 +794,7 @@ pub fn read_xt(buf: &[u8], limits: &Limits) -> R<XtFile> {
             }
             break;
         }
-        let node = read_node(&mut r, ty, &mut layouts, &mut xt.schema_log, false)?;
+        let node = read_node(&mut r, ty, &mut layouts, &mut xt.schema_log, false, xt.embedded)?;
         let idx = node.index;
         if xt.nodes.len() >= limits.max_nodes {
             return Err(SldprtError::new("limit.nodes", "too many XT nodes"));
@@ -794,4 +809,230 @@ pub fn read_xt(buf: &[u8], limits: &Limits) -> R<XtFile> {
     }
     xt.trailing_bytes = buf.len() - r.pos;
     Ok(xt)
+}
+
+/// A writer of version-13 transmits (base schema, nothing embedded), for tests only.
+#[cfg(test)]
+pub(crate) mod write13 {
+    use super::*;
+
+    pub fn index(o: &mut Vec<u8>, v: i64) {
+        if v + 1 <= 32767 {
+            o.extend_from_slice(&((v + 1) as i16).to_be_bytes());
+        } else {
+            o.extend_from_slice(&(-((v % 32767 + 1) as i16)).to_be_bytes());
+            o.extend_from_slice(&((v / 32767) as i16).to_be_bytes());
+        }
+    }
+
+    pub fn header(o: &mut Vec<u8>, modeller: &str, schema: &str) {
+        o.extend_from_slice(b"PS\0\0");
+        o.extend_from_slice(&(modeller.len() as i16).to_be_bytes());
+        o.extend_from_slice(modeller.as_bytes());
+        o.extend_from_slice(&(schema.len() as i32).to_be_bytes());
+        o.extend_from_slice(schema.as_bytes());
+        o.extend_from_slice(&0i32.to_be_bytes()); // user field size
+    }
+
+    pub fn terminator(o: &mut Vec<u8>) {
+        o.extend_from_slice(&1u16.to_be_bytes());
+        index(o, 0);
+    }
+
+    fn ints(v: Option<&Val>) -> Vec<i64> {
+        match v {
+            Some(Val::I(x)) => vec![*x],
+            Some(Val::C(c)) => vec![*c as i64],
+            Some(Val::B(b)) => vec![*b as i64],
+            Some(Val::AI(a)) => a.clone(),
+            Some(Val::AS(a)) => a.iter().map(|&c| c as i64).collect(),
+            Some(Val::AB(a)) => a.iter().map(|&b| b as i64).collect(),
+            _ => vec![],
+        }
+    }
+    fn reals(v: Option<&Val>) -> Vec<f64> {
+        match v {
+            Some(Val::F(x)) => vec![*x],
+            Some(Val::V3(x)) => x.to_vec(),
+            Some(Val::V2(x)) => x.to_vec(),
+            Some(Val::V6(x)) => x.to_vec(),
+            Some(Val::AF(a)) => a.clone(),
+            Some(Val::AV(a)) => a.iter().flatten().copied().collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Doubles per element of a field kind (0: an integer kind).
+    fn width(k: u8) -> usize {
+        match k {
+            b'f' => 1,
+            b'i' => 2,
+            b'v' | b'h' => 3,
+            b'b' => 6,
+            _ => 0,
+        }
+    }
+
+    /// `n` written in the version-13 base layout of its type (`None` for a type the base schema lacks). A field the
+    /// node does not have is written as zero / the null pointer.
+    pub fn node(o: &mut Vec<u8>, n: &Node) -> Option<()> {
+        let layout = base_layout(n.ty)?;
+        let count = |f: &Field| -> usize {
+            let v = n.val(&f.name);
+            match width(f.kind) {
+                0 => ints(v).len(),
+                w => reals(v).len() / w,
+            }
+        };
+        o.extend_from_slice(&n.ty.to_be_bytes());
+        let var = if is_variable(&layout) { count(layout.last().unwrap()) } else { 0 };
+        if is_variable(&layout) {
+            o.extend_from_slice(&(var as i32).to_be_bytes());
+        }
+        index(o, n.index);
+        for f in &layout {
+            let k = if f.n == VAR { var } else { f.n as usize };
+            let v = n.val(&f.name);
+            match width(f.kind) {
+                0 => {
+                    let mut a = ints(v);
+                    a.resize(k, 0);
+                    for x in a {
+                        match f.kind {
+                            b'p' => index(o, x),
+                            b'd' | b't' => o.extend_from_slice(&(x as i32).to_be_bytes()),
+                            b'n' => o.extend_from_slice(&(x as i16).to_be_bytes()),
+                            b'w' => o.extend_from_slice(&(x as u16).to_be_bytes()),
+                            _ => o.push(x as u8),
+                        }
+                    }
+                }
+                w => {
+                    let mut a = reals(v);
+                    a.resize(k * w, 0.0);
+                    for x in a {
+                        o.extend_from_slice(&x.to_be_bytes());
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// `x` (any transmit we read) written again as a version-13 transmit: nodes of types the base schema lacks are left
+    /// out, fields later versions added are dropped. Returns the bytes and the number of nodes written.
+    pub fn transmit(x: &XtFile) -> (Vec<u8>, usize) {
+        let mut o = vec![];
+        header(&mut o, ": TRANSMIT FILE created by modeller version 1300135", "SCH_1300135_13006");
+        let mut idx: Vec<i64> = x.nodes.keys().copied().collect();
+        idx.sort_by_key(|&i| (i != x.root_index, i));
+        let mut n = 0;
+        for i in idx {
+            if node(&mut o, &x.nodes[&i]).is_some() {
+                n += 1;
+            }
+        }
+        terminator(&mut o);
+        (o, n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write13::*;
+    use super::*;
+
+    fn point(o: &mut Vec<u8>, index_: i64, p: [f64; 3]) {
+        o.extend_from_slice(&29u16.to_be_bytes());
+        index(o, index_);
+        o.extend_from_slice(&0i32.to_be_bytes()); // node_id
+        for _ in 0..4 {
+            index(o, 0); // attributes, owner, next, previous
+        }
+        for c in p {
+            o.extend_from_slice(&c.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn a_version_13_transmit_reads_with_the_base_schema() {
+        let lim = Limits::default();
+        let mut o = vec![];
+        header(&mut o, ": TRANSMIT FILE created by modeller version 1300135", "SCH_1300135_13006");
+        point(&mut o, 7, [1.0, 2.0, 3.0]);
+        point(&mut o, 40000, [4.0, 5.0, 6.0]); // a two-short index
+        // a BODY of version 13: 23 fields, the last the vertex pointer, nothing after it
+        o.extend_from_slice(&12u16.to_be_bytes());
+        index(&mut o, 2);
+        o.extend_from_slice(&99i32.to_be_bytes()); // highest_node_id
+        for _ in 0..6 {
+            index(&mut o, 0);
+        }
+        o.extend_from_slice(&1e-8f64.to_be_bytes());
+        o.extend_from_slice(&1e-11f64.to_be_bytes());
+        for _ in 0..3 {
+            index(&mut o, 0);
+        }
+        o.extend_from_slice(&[1]); // state
+        index(&mut o, 0); // owner
+        o.extend_from_slice(&[1, 0]); // body_type, nom_geom_state
+        for k in 0..7 {
+            index(&mut o, if k == 6 { 7 } else { 0 });
+        }
+        terminator(&mut o);
+        let x = read_xt(&o, &lim).unwrap();
+        assert!(!x.embedded);
+        assert_eq!((x.nodes.len(), x.trailing_bytes, x.root_index), (3, 0, 7));
+        assert_eq!(x.get(40000).unwrap().v3("pvec"), [4.0, 5.0, 6.0]);
+        let b = x.get(2).unwrap();
+        assert_eq!((b.i("highest_node_id"), b.i("vertex"), b.f("res_size")), (99, 7, 1e-8));
+        assert!(b.val("index_map_offset").is_none());
+        // a node of a type the base schema does not have: no layout to read it with
+        let mut bad = o[..o.len() - 4].to_vec();
+        bad.extend_from_slice(&229u16.to_be_bytes());
+        index(&mut bad, 9);
+        terminator(&mut bad);
+        assert_eq!(read_xt(&bad, &lim).unwrap_err().code, "xt.schema");
+        // cut short anywhere: an error, never a panic
+        for cut in 0..o.len() {
+            assert!(read_xt(&o[..cut], &lim).is_err(), "cut {cut}");
+        }
+        // a schema name of neither form
+        let mut odd = vec![];
+        header(&mut odd, "x", "SCH_1300135_12000");
+        terminator(&mut odd);
+        assert_eq!(read_xt(&odd, &lim).unwrap_err().code, "xt.schema");
+    }
+
+    #[test]
+    fn an_ellipse_has_its_sense_before_its_centre() {
+        // the files write a curve's sense right after its geometric owner, the ellipse's too (the format reference lists
+        // the ellipse's centre first; read so, centres come out absurd)
+        for t in [30u16, 31, 32, 133, 134] {
+            let l = base_layout(t).unwrap();
+            let at = |n: &str| l.iter().position(|f| f.name == n);
+            assert_eq!(at("sense"), Some(6), "type {t}");
+            assert_eq!(at("geometric_owner"), Some(5), "type {t}");
+        }
+        let l = base_layout(32).unwrap();
+        let names: Vec<&str> = l.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(&names[6..], ["sense", "centre", "normal", "x_axis", "major_radius", "minor_radius"]);
+        // and read so from a stream
+        let mut o = vec![];
+        header(&mut o, "m", "SCH_1300135_13006");
+        o.extend_from_slice(&32u16.to_be_bytes());
+        index(&mut o, 5);
+        o.extend_from_slice(&0i32.to_be_bytes());
+        for _ in 0..5 {
+            index(&mut o, 0);
+        }
+        o.push(b'-');
+        for v in [10.0, 20.0, 30.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 5.0, 2.0f64] {
+            o.extend_from_slice(&v.to_be_bytes());
+        }
+        terminator(&mut o);
+        let x = read_xt(&o, &Limits::default()).unwrap();
+        let e = x.get(5).unwrap();
+        assert_eq!((e.c("sense"), e.v3("centre"), e.v3("normal"), e.f("major_radius"), e.f("minor_radius")), (b'-', [10.0, 20.0, 30.0], [0.0, 0.0, 1.0], 5.0, 2.0));
+    }
 }

@@ -667,18 +667,13 @@ fn grid_surface(grid: &[Vec<Vec3>], u: &[f64], ku: Option<&[f64]>, v: &[f64], pu
         _ => scaled_knots(u, pu),
     };
     let kv = scaled_knots(v, pv);
-    let mut r = vec![vec![Vec3::ZERO; nv]; nu];
-    for j in 0..nv {
-        let col: Vec<Vec3> = (0..nu).map(|i| grid[i][j]).collect();
-        let c = interpolate_with(&col, pu, u, ku.clone())?;
-        for i in 0..nu {
-            r[i][j] = c.ctrl[i];
-        }
-    }
+    let cols: Vec<Vec<Vec3>> = (0..nv).map(|j| (0..nu).map(|i| grid[i][j]).collect()).collect();
+    let solved_u = ck_geom::fit::interpolate_with_many(&cols, pu, u, &ku)?;
+    let rows: Vec<Vec<Vec3>> = (0..nu).map(|i| (0..nv).map(|j| solved_u[j][i]).collect()).collect();
+    let solved_v = ck_geom::fit::interpolate_with_many(&rows, pv, v, &kv)?;
     let mut ctrl = Vec::with_capacity(nu * nv);
-    for row in r.iter() {
-        let c = interpolate_with(row, pv, v, kv.clone())?;
-        ctrl.extend(c.ctrl);
+    for row in solved_v {
+        ctrl.extend(row);
     }
     BSplineSurface::new(pu, pv, ku, kv, nu, nv, ctrl, None)
 }
@@ -786,7 +781,10 @@ fn screw_with(feature: &str, profile: &Profile, o: Vec3, a: Vec3, angle: f64, ri
                 let side = side_geom(&sc, &phis, &base, s.t0, s.t1, &verts[vs], &verts[ve]).transpose()?.map(|mut g| {
                     let tm = 0.5 * (s.t0 + s.t1);
                     let t2 = s.travel_tangent(tm);
-                    let outward = (pf.x * t2.x + pf.y * t2.y).cross(pf.z);
+                    let t3 = pf.x * t2.x + pf.y * t2.y;
+                    let vel = sc.vel(base.eval(tm));
+                    let n_vel = if sigma > 0.0 { t3.cross(vel) } else { vel.cross(t3) };
+                    let outward = if n_vel.len() > 1e-12 { n_vel } else { t3.cross(pf.z) };
                     g.sense = sense_of(&g.surface, g.pc_bottom.eval(tm), outward);
                     g
                 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Session, checkOp, referencers, refCheckNeeded, hasNameRefs, isCosmeticOp } from './session.js';
+import { Session, checkOp, checkFoldOpts, foldIssuesOf, referencers, refCheckNeeded, hasNameRefs, isCosmeticOp } from './session.js';
 import { defaultWasmPath as wasmPath } from '../../kernel-client/src/worker.js';
 import type { KernelReply } from '../../kernel-client/src/protocol.js';
 import { emptyPart } from '../../part-model/src/index.js';
@@ -167,6 +167,75 @@ describe('session ops (pure)', () => {
     assert.equal(r.sketches?.[0].id, 'F1');
   });
 
+  it('a preview with no solid returns the curves, planes and sketches as bodyForView does once committed (layers)', async () => {
+    const frame = { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+    const reply = {
+      errors: [], body: null,
+      sketches: [['F1', { frame, sketch: { type: 'sketch', id: 'F1' } }]],
+      curves: [['F2', { pts: [[4, 0, 0], [0, 4, 1], [-4, 0, 2]] }]],
+      planes: [['F3', { o: [0, 0, 10], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }]],
+      markers: [{ kind: 'm' }],
+    };
+    const kernel: KernelTransport = {
+      async request(msg: Record<string, unknown>) {
+        if (msg.type === 'regen') return { ok: true, result: reply };
+        throw new Error('unexpected ' + String(msg.type));
+      },
+    };
+    const s = new Session(plateDoc(), kernel, 't');
+    const r = await s.preview([{ op: 'set', id: 'F2', path: 'depth', value: 3 }]);
+    assert.equal(r.ok, true);
+    assert.equal(r.body, null, 'no solid: body stays null');
+    assert.deepEqual(r.curves, [{ id: 'F2', pts: [[4, 0, 0], [0, 4, 1], [-4, 0, 2]] }]);
+    assert.deepEqual(r.planes, [{ id: 'F3', frame: { o: [0, 0, 10], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] } }]);
+    assert.deepEqual(r.markers, [{ kind: 'm' }]);
+    assert.equal(r.sketches?.[0].id, 'F1');
+    assert.ok(r.layers, 'layers carries the view');
+    assert.equal(r.layers.mesh.positions.length, 0);
+    assert.deepEqual(r.layers.mesh.faceIds, []);
+    assert.deepEqual(r.layers.edges, []);
+    assert.deepEqual(r.layers.box, { min: [0, 0, 0], max: [0, 0, 0] });
+    assert.deepEqual(r.layers.curves, r.curves);
+    assert.deepEqual(r.layers.planes, r.planes);
+    assert.deepEqual(r.layers.sketches, r.sketches);
+    // the same shape bodyForView gives for the committed document
+    const v = await s.bodyForView();
+    assert.ok(v);
+    assert.deepEqual({ ...r.layers, mesh: null }, { ...v, mesh: null });
+    assert.deepEqual(Object.keys(r.layers).sort(), Object.keys(v).sort());
+  });
+
+  it('a preview with a solid has no layers, and lists the curves and planes beside the body', async () => {
+    const reply = { errors: [], body: cleanBody, curves: [['F5', { pts: [[0, 0, 0], [1, 1, 1]] }]], planes: [] };
+    const kernel: KernelTransport = {
+      async request(msg: Record<string, unknown>) {
+        if (msg.type === 'regen') return { ok: true, result: reply };
+        throw new Error('unexpected ' + String(msg.type));
+      },
+    };
+    const r = await new Session(plateDoc(), kernel, 't').preview([]);
+    assert.ok(r.body);
+    assert.equal(r.layers, undefined);
+    assert.deepEqual(r.body.curves, [{ id: 'F5', pts: [[0, 0, 0], [1, 1, 1]] }]);
+    assert.deepEqual(r.curves, r.body.curves);
+    assert.deepEqual(r.planes, []);
+    assert.deepEqual(r.markers, []);
+  });
+
+  it('a preview with nothing to show has empty lists and no layers', async () => {
+    const kernel: KernelTransport = {
+      async request(msg: Record<string, unknown>) {
+        if (msg.type === 'regen') return { ok: true, result: { errors: [], body: null } };
+        throw new Error('unexpected ' + String(msg.type));
+      },
+    };
+    const r = await new Session(plateDoc(), kernel, 't').preview([]);
+    assert.equal(r.ok, true);
+    assert.equal(r.body, null);
+    assert.equal(r.layers, undefined);
+    assert.deepEqual([r.sketches, r.curves, r.planes, r.markers], [[], [], [], []]);
+  });
+
   it('preview forwards opts.featureTimeMs and opts.regenTimeMs', async () => {
     const seen: Array<Record<string, unknown>> = [];
     const kernel: KernelTransport = {
@@ -211,6 +280,107 @@ describe('session ops (pure)', () => {
     const s = new Session(plateDoc(), kernel, 't');
     await s.preview([], { upTo: 2, solveSketches: true });
     assert.deepEqual(seen.find((m) => m.type === 'regen')?.opts, { upTo: 2, solveSketches: true });
+  });
+});
+
+describe('fold fraction and fold issues', () => {
+  const collision = { code: 'foldCollision', severity: 'error', detail: 'panels P1 and P2 overlap from 41.0 percent of the fold on (by 0.500 mm when folded)', hint: 'shorten or move the panel', panels: ['P1', 'P2'], fraction: 0.41 };
+  const thin = { code: 'hingeWebThin', severity: 'warning', detail: 'the hinge web is 0.2 mm, under the minimum of 0.4 mm', hint: 'raise hingeThickness' };
+  const sheetMetal = [
+    { id: 'C10', type: 'foldCheck', foldCheck: { ok: true, strict: false, steps: 12, issues: [thin] } },
+    { id: 'C9', type: 'foldCheck', foldCheck: { ok: false, strict: false, steps: 40, issues: [collision] } },
+    { id: 'R1', type: 'sheetRules', rule: {}, flatPattern: { outline: [] } },
+  ];
+  function recording() {
+    const seen: Array<Record<string, unknown>> = [];
+    const kernel: KernelTransport = {
+      async request(msg: Record<string, unknown>) {
+        seen.push(msg);
+        if (msg.type === 'regen') return { ok: true, result: { errors: [], body: cleanBody, sketches: [], sheetMetal } };
+        if (msg.type === 'massProps') return { ok: true, result: { volume: 100, bodies: [{ volume: 100 }] } };
+        if (msg.type === 'refDiff') return { ok: true, result: { warnings: [] } };
+        throw new Error('unexpected ' + String(msg.type));
+      },
+    };
+    const regens = () => seen.filter((m) => m.type === 'regen');
+    return { kernel, seen, regens };
+  }
+  // the checks C9 and C10 after the plate, in document order C9 then C10 (the kernel lists C10 first: id string order)
+  function doc() {
+    const d = plateDoc();
+    d.features.push({ type: 'foldCheck', id: 'C9' } as never, { type: 'foldCheck', id: 'C10' } as never);
+    return d;
+  }
+
+  it('checkFoldOpts accepts 0, 0.001 .. 1 and booleans, and names the field otherwise', () => {
+    for (const f of [0, 0.001, 0.5, 1]) assert.equal(checkFoldOpts({ foldFraction: f }), null);
+    assert.equal(checkFoldOpts({ foldUnion: true }), null);
+    assert.equal(checkFoldOpts(undefined), null);
+    for (const f of [-0.1, 1.01, 0.0005, NaN, Infinity, '0.5' as unknown as number]) assert.match(checkFoldOpts({ foldFraction: f }) ?? '', /foldFraction must be a number from 0 to 1/);
+    assert.match(checkFoldOpts({ foldUnion: 1 as unknown as boolean }) ?? '', /foldUnion must be true or false/);
+  });
+
+  it('preview forwards foldFraction / foldUnion and refuses a value out of range without asking the kernel', async () => {
+    const { kernel, regens } = recording();
+    const s = new Session(plateDoc(), kernel, 't');
+    await s.preview([], { foldFraction: 0.25, foldUnion: true });
+    assert.deepEqual(regens()[0]?.opts, { foldFraction: 0.25, foldUnion: true });
+    const bad = await s.preview([], { foldFraction: 1.5 });
+    assert.equal(bad.ok, false);
+    assert.match(bad.schemaError ?? '', /foldFraction/);
+    assert.equal(regens().length, 1);
+  });
+
+  it('setFold reaches every regen: the document, its view and report, previews, edits and the commit of a preview', async () => {
+    const { kernel, seen, regens } = recording();
+    const s = new Session(plateDoc(), kernel, 't', 'tag');
+    assert.throws(() => s.setFold({ foldFraction: 2 }), /foldFraction must be a number from 0 to 1/);
+    assert.deepEqual(s.foldOpts, {});
+    s.setFold({ foldFraction: 0.5 });
+    assert.deepEqual(s.foldOpts, { foldFraction: 0.5 });
+    await s.regenReport();
+    await s.bodyForView();                                       // the kept reply of the same fold: no second regen
+    assert.equal(regens().length, 1);
+    assert.deepEqual(regens()[0].opts, { foldFraction: 0.5 });
+    // a preview takes the session's fold; its own option wins
+    await s.preview([{ op: 'set', id: 'F2', path: 'depth', value: 4 }]);
+    assert.deepEqual(regens().at(-1)!.opts, { foldFraction: 0.5 });
+    await s.preview([], { foldFraction: 0, upTo: 1 });
+    assert.deepEqual(regens().at(-1)!.opts, { foldFraction: 0, upTo: 1 });
+    // committing what the plain preview showed: the adopt request carries the fold too
+    await s.preview([{ op: 'set', id: 'F2', path: 'depth', value: 4 }]);
+    seen.length = 0;
+    const e = await s.edit([{ op: 'set', id: 'F2', path: 'depth', value: 4 }], 'thinner', { lean: true });
+    assert.equal(e.ok, true);
+    assert.deepEqual(regens().map((m) => m.opts), [{ noView: true, foldFraction: 0.5 }]);
+    // a new fold is a new state: the kept reply is not reused
+    s.setFold({ foldFraction: 1, foldUnion: true });
+    seen.length = 0;
+    await s.regenReport();
+    assert.deepEqual(regens().map((m) => m.opts), [{ foldFraction: 1, foldUnion: true }]);
+    // an ordinary edit and the verify after it
+    seen.length = 0;
+    await s.edit([{ op: 'set', id: 'F2', path: 'depth', value: 3 }]);
+    assert.ok(regens().length >= 1 && regens().every((m) => (m.opts as { foldFraction?: number }).foldFraction === 1), JSON.stringify(regens().map((m) => m.opts)));
+    // back to the default: no opts at all
+    s.setFold({});
+    seen.length = 0;
+    await s.regenReport();
+    assert.equal('opts' in regens()[0], false);
+  });
+
+  it('foldIssues: every foldCheck issue with its feature, in document order, on regenReport and preview', async () => {
+    const { kernel } = recording();
+    const s = new Session(doc(), kernel, 't');
+    const want = [{ feature: 'C9', ...collision }, { feature: 'C10', ...thin }];
+    assert.deepEqual((await s.regenReport()).foldIssues, want);
+    assert.deepEqual((await s.preview([])).foldIssues, want);
+    assert.deepEqual(foldIssuesOf(sheetMetal), [{ feature: 'C10', ...thin }, { feature: 'C9', ...collision }]);
+    assert.deepEqual(foldIssuesOf(undefined), []);
+    assert.deepEqual(foldIssuesOf([null, { id: 'X', type: 'foldCheck' }]), []);
+    // no sheet metal: an empty list
+    const s2 = new Session(plateDoc(), fake(), 't');
+    assert.deepEqual((await s2.regenReport()).foldIssues, []);
   });
 });
 
@@ -323,6 +493,59 @@ describe('session live', { skip: !existsSync(wasmPath()) && 'no wasm built' }, (
       close((await s.facts()).volume, 60000);
       const v = await s.verify();
       assert.equal(v.ok, true);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe('session printed hinges (wasm)', { skip: !existsSync(wasmPath()) && 'no wasm built' }, () => {
+  // a box 60 x 40 with walls 20 high from a cross net whose walls are only 0.5 narrower at their ends: they collide when
+  // folded (crates/ck-model/tests/sheet_hinge.rs, colliding_flaps_are_found)
+  function crossBox(check: boolean) {
+    const [lx, ly, g, h] = [60, 40, 0.5, 20];
+    const pts = [[0, 0], [g, 0], [g, -h], [lx - g, -h], [lx - g, 0], [lx, 0], [lx, g], [lx + h, g], [lx + h, ly - g], [lx, ly - g], [lx, ly], [lx - g, ly], [lx - g, ly + h], [g, ly + h], [g, ly], [0, ly], [0, ly - g], [-h, ly - g], [-h, g], [0, g]];
+    const hinge = (id: string, a: number[], b: number[]) => ({ type: 'hingeLine', id, line: [a, b], angle: 90, fixed: [30, 20] });
+    return {
+      ...emptyPart('Hinged'),
+      features: [
+        { type: 'sheetRules', id: 'R1', name: 'P', kind: 'printedHinge', thickness: 2, layerHeight: 0.2, hingeThickness: 0.4 },
+        { type: 'sketch', id: 'S1', plane: { kind: 'std', id: 'front' }, points: pts.map(([x, y], i) => ({ id: `p${i + 1}`, x, y })), entities: pts.map((_, i) => ({ type: 'line', id: `e${i + 1}`, p1: `p${i + 1}`, p2: `p${((i + 1) % pts.length) + 1}` })), constraints: [] },
+        { type: 'baseFlange', id: 'B1', sketch: 'S1' },
+        hinge('H1', [0, 0], [lx, 0]), hinge('H2', [lx, 0], [lx, ly]), hinge('H3', [lx, ly], [0, ly]), hinge('H4', [0, ly], [0, 0]),
+        ...(check ? [{ type: 'foldCheck', id: 'C1' }] : []),
+      ],
+    } as unknown as ReturnType<typeof emptyPart>;
+  }
+
+  it('the session fold reaches the kernel: flat the plate builds, folded it collides; foldIssues carry the collision', async () => {
+    const s = await Session.open(crossBox(true));
+    try {
+      s.setFold({ foldFraction: 0 });
+      const flat = await s.regenReport();
+      assert.deepEqual(flat.errors, []);
+      const col = flat.foldIssues.filter((i) => i.code === 'foldCollision');
+      assert.ok(col.length > 0, JSON.stringify(flat.foldIssues));
+      assert.equal(col[0].feature, 'C1');
+      assert.equal(col[0].severity, 'error');
+      assert.equal(col[0].panels?.length, 2);
+      assert.ok(col[0].fraction! > 0 && col[0].fraction! < 1, String(col[0].fraction));
+      const flatBox = (await s.facts()).box!;
+      assert.ok(flatBox.max[2] - flatBox.min[2] < 2.01, JSON.stringify(flatBox));
+      // a little folded: still no error, and the box grows in z
+      s.setFold({ foldFraction: col[0].fraction! * 0.5 });
+      const part = await s.regenReport();
+      assert.deepEqual(part.errors, []);
+      const partBox = (await s.facts()).box!;
+      assert.ok(partBox.max[2] - partBox.min[2] > 2.01, JSON.stringify(partBox));
+      // the default (folded all the way): the hinges refuse
+      s.setFold({});
+      const full = await s.regenReport();
+      assert.ok(full.errors.some(([, e]) => e.code === 'foldCollision'), JSON.stringify(full.errors));
+      // a preview's own fraction wins over the session's
+      const pv = await s.preview([], { foldFraction: 0 });
+      assert.equal(pv.ok, true);
+      assert.ok(pv.foldIssues?.some((i) => i.code === 'foldCollision'));
     } finally {
       await s.close();
     }
@@ -487,6 +710,42 @@ describe('session preview', { skip: !existsSync(wasmPath()) && 'no wasm built' }
       assert.ok(v);
       assert.deepEqual(Array.from(v.mesh.positions), Array.from(pr.body.mesh.positions));
       assert.deepEqual(v.edges, pr.body.edges);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('a sketch and a helix with no solid: the preview returns the helix curve and the sketch, as bodyForView after the edit', async () => {
+    const { Part } = await import('../../builder/src/index.js');
+    const p = new Part('Coil');
+    const prof = p.sketch('C', 'front', (sk) => { sk.circle(0, 0, 4); });
+    p.helix({ sketch: prof, pitch: 2, revolutions: 2, height: 4 });
+    const s = await Session.open(p.toJSON());
+    try {
+      const helixId = s.document.features.find((f) => f.type === 'helix')!.id;
+      const ops = [{ op: 'set', id: helixId, path: 'revolutions', value: 3 } as const];
+      const r = await s.preview([...ops]);
+      assert.equal(r.ok, true, JSON.stringify(r.errors));
+      assert.equal(r.body, null, 'no solid');
+      assert.ok(r.curves && r.curves.length >= 1, 'expected the helix curve');
+      assert.equal(r.curves[0].id, helixId);
+      assert.ok(r.curves[0].pts.length > 2);
+      assert.equal(r.curves[0].pts[0].length, 3);
+      assert.equal(r.sketches?.length, 1);
+      assert.deepEqual(r.planes, []);
+      assert.ok(r.layers, 'expected the view of the layers');
+      assert.equal(r.layers.mesh.positions.length, 0);
+      assert.deepEqual(r.layers.curves, r.curves);
+      assert.deepEqual(r.layers.sketches, r.sketches);
+      // the preview shows the candidate (3 turns), not the committed helix (2 turns)
+      const before = await s.bodyForView();
+      assert.ok(before);
+      assert.notDeepEqual(r.curves[0].pts, before.curves[0].pts);
+      const er = await s.edit([...ops]);
+      assert.equal(er.ok, true);
+      const v = await s.bodyForView();
+      assert.ok(v);
+      assert.deepEqual({ ...v, mesh: null }, { ...r.layers, mesh: null }, 'the committed view is what the preview showed');
     } finally {
       await s.close();
     }

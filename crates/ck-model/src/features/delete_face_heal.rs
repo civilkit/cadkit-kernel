@@ -538,6 +538,15 @@ fn solve(cand: &Body, src: &Body, plans: &[Group], _del: &[FaceId]) -> Result<Bo
             }
         }
     }
+    // runs glued between two edges on the same plane or cylinder (a shaft flat or open slot deleted):
+    // project the collapsed ends onto the adjacent rim curves and run the seam along the shared surface
+    if plans.iter().all(|g| matches!(g.plan[0], Plan::DropLoops | Plan::Runs(_))) {
+        if let Some(out) = close_same_surface_runs(cand) {
+            if let Ok(out) = check_healed(out, src, &gap) {
+                return Ok(out);
+            }
+        }
+    }
     let unrolled = ck_ops::offset::single_lap_body(cand);
     let mut out = ck_ops::offset::offset_body(&unrolled, &|_| 0.0).map_err(|e| {
         gap(format!(
@@ -569,6 +578,7 @@ fn meridian(s: &Surface, o: ck_geom::Vec3, z: ck_geom::Vec3, eps: f64) -> Option
             Some(Meridian::Line { p: (*r, h(frame.o)), d: (semi_angle.tan(), frame.z.dot(z).signum()) })
         }
         Surface::Torus { frame, major, minor } if on_axis(frame.o, frame.z) => Some(Meridian::Circle { c: (*major, h(frame.o)), r: *minor }),
+        Surface::Sphere { frame, r } if (frame.o - o).cross(z).len() < eps => Some(Meridian::Circle { c: (0.0, h(frame.o)), r: *r }),
         _ => None,
     }
 }
@@ -627,9 +637,8 @@ fn close_coaxial_bands(cand: &Body, src: &Body, plans: &[Group]) -> Option<Body>
             continue;
         }
         let (fa, fb) = (g.loops[0].faces[0], g.loops[1].faces[0]);
-        // (a ball keeps its own poles: a ring moved off them leaves a loop its parameters do not close, so a ball's ring is
-        // left to the offset machinery)
-        if fa == fb || [fa, fb].iter().any(|&f| matches!(cand.face(f).surface, Surface::Sphere { .. })) {
+        // a sphere whose polar axis is not the ring's axis is rejected by `meridian` below and left to the offset machinery
+        if fa == fb {
             return None;
         }
         // the old rings, for the crossing nearest to them
@@ -644,14 +653,19 @@ fn close_coaxial_bands(cand: &Body, src: &Body, plans: &[Group]) -> Option<Body>
         }).collect();
         let Curve::Circle { frame: f0, .. } = &cand.edge(*glued.first()?).curve else { return None };
         let (o, z) = (f0.o, f0.z);
-        let eps = 1e-7 * (1.0 + cand.edge(glued[0]).curve.eval(0.0).dist(o));
+        let r0 = cand.edge(glued[0]).curve.eval(0.0).dist(o);
+        let eps = 1e-7 * (1.0 + r0);
+        // Fillet trim circles on curved surfaces can carry ~1e-5 chord/axis noise across
+        // split arcs; allow up to 1e-4 when matching the old ring, then project every
+        // replaced arc onto the exact new circle and snap shared vertex parameters.
+        let ring_tol = 1e-4 * (1.0 + r0);
         if glued.iter().any(|&e| match &cand.edge(e).curve {
-            Curve::Circle { frame, .. } => frame.z.cross(z).len() > 1e-9 || (frame.o - o).cross(z).len() > eps,
+            Curve::Circle { frame, .. } => frame.z.cross(z).len() > 1e-5 || (frame.o - o).cross(z).len() > ring_tol,
             _ => true,
         }) {
             return None;
         }
-        let (ma, mb) = (meridian(&cand.face(fa).surface, o, z, eps)?, meridian(&cand.face(fb).surface, o, z, eps)?);
+        let (ma, mb) = (meridian(&cand.face(fa).surface, o, z, ring_tol)?, meridian(&cand.face(fb).surface, o, z, ring_tol)?);
         let half = |p: ck_geom::Vec3| ((p - o).cross(z).len(), (p - o).dot(z));
         let (pa, pb) = (half(ring_of(&g.loops[0])?), half(ring_of(&g.loops[1])?));
         let mid = (0.5 * (pa.0 + pb.0), 0.5 * (pa.1 + pb.1));
@@ -666,18 +680,34 @@ fn close_coaxial_bands(cand: &Body, src: &Body, plans: &[Group]) -> Option<Body>
         for &e in &glued {
             let ed = out.edges[e.idx()].clone();
             let Curve::Circle { frame, .. } = ed.curve else { unreachable!() };
-            let mut nf = frame;
-            nf.o = o + z * best.1;
+            let nz = if frame.z.dot(z) >= 0.0 { z } else { -z };
+            let nx = (frame.x - nz * frame.x.dot(nz)).try_normalize()?;
+            let nf = ck_geom::Frame { o: o + z * best.1, x: nx, y: nz.cross(nx), z: nz };
             let curve = Curve::Circle { frame: nf, r: best.0 };
-            for (v, t) in [(ed.v0, ed.t0), (ed.v1, ed.t1)] {
+            let mut nt = (ed.t0, ed.t1);
+            let snap_t = |q: ck_geom::Vec3, near: f64| -> f64 {
+                let d = q - nf.o;
+                let a = d.dot(nf.y).atan2(d.dot(nf.x));
+                let tau = std::f64::consts::TAU;
+                a + ((near - a) / tau).round() * tau
+            };
+            for (end_i, (v, t)) in [(ed.v0, ed.t0), (ed.v1, ed.t1)].into_iter().enumerate() {
                 let p = curve.eval(t);
                 match moved.iter().find(|(w, _)| *w == v) {
-                    Some((_, q)) if q.dist(p) > eps => return None,
-                    Some(_) => {}
+                    Some((_, q)) if q.dist(p) > ring_tol => return None,
+                    Some((_, q)) => {
+                        let qt = snap_t(*q, t);
+                        if end_i == 0 { nt.0 = qt; } else { nt.1 = qt; }
+                    }
                     None => moved.push((v, p)),
                 }
             }
+            if !(nt.1 > nt.0) {
+                return None;
+            }
             out.edges[e.idx()].curve = curve;
+            out.edges[e.idx()].t0 = nt.0;
+            out.edges[e.idx()].t1 = nt.1;
             rings.push(e);
         }
     }
@@ -738,6 +768,275 @@ fn close_coaxial_bands(cand: &Body, src: &Body, plans: &[Group]) -> Option<Body>
         }
     }
     move_face::restore_pcurves(&mut out, cand);
+    // A sphere face whose polar axis is not the ring's axis and that had no seam edge
+    // before healing can extend past its own poles when the ring moves (e.g. a ball on
+    // a plate whose root fillet trimmed it at or above its poles). In `(u, v)` the moved
+    // ring then bounds the complement cap (negative signed uv area), so it becomes a hole
+    // inside a newly added full-domain meridian seam loop.
+    for g in plans {
+        if !matches!(g.plan[0], Plan::Band) {
+            continue;
+        }
+        for f in [g.loops[0].faces[0], g.loops[1].faces[0]] {
+            let Surface::Sphere { frame, r } = out.face(f).surface.clone() else { continue };
+            if out.face_edges(f).iter().any(|&e| out.is_seam(e)) {
+                continue;
+            }
+            let sense = out.face(f).sense;
+            let ring_lp = match out.face(f).loops.first().copied() {
+                Some(lp) if out.face(f).loops.len() == 1 => lp,
+                _ => continue,
+            };
+            // Re-fit ring pcurves directly on [0, 2pi) without inheriting stale pre-heal laps
+            // across the poles, so all arcs of the moved ring sit on one continuous sheet.
+            let ring_cs = out.lp(ring_lp).coedges.clone();
+            for &cid in &ring_cs {
+                let ed = out.edge(out.coedge(cid).edge).clone();
+                if let Some(pc) = ck_geom::pcurve::exact_pcurve(&out.face(f).surface, &ed.curve, super::TOL * 10.0)
+                    .or_else(|| ck_geom::pcurve::pcurve_of_dense(&out.face(f).surface, &ed.curve, ed.t0, ed.t1, super::TOL, super::TOL).ok())
+                {
+                    out.coedges[cid.idx()].pcurve = Some(pc);
+                }
+            }
+            let area = ck_topo::orient::loop_uv_area(&out, ring_lp);
+            let sg = if sense { 1.0 } else { -1.0 };
+            if area * sg < -1e-6 {
+                let p_lo = frame.o - frame.z * r;
+                let p_hi = frame.o + frame.z * r;
+                let v_lo = out.add_vertex(p_lo);
+                let v_hi = out.add_vertex(p_hi);
+                let seam_frame = ck_geom::Frame { o: frame.o, x: frame.x, y: frame.z, z: frame.x.cross(frame.z) };
+                let seam_curve = Curve::Circle { frame: seam_frame, r };
+                let seam_edge = out.add_edge(seam_curve, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2, v_lo, v_hi);
+                let seam_lp = out.add_loop(f);
+                // Move seam_lp to index 0 (outer loop) before the hole ring_lp.
+                out.faces[f.idx()].loops.pop();
+                out.faces[f.idx()].loops.insert(0, seam_lp);
+                let pc0 = ck_geom::curve2::Curve2::Line { o: ck_geom::Vec2::new(0.0, 0.0), d: ck_geom::Vec2::new(0.0, 1.0) };
+                let pc2 = ck_geom::curve2::Curve2::Line { o: ck_geom::Vec2::new(std::f64::consts::TAU, 0.0), d: ck_geom::Vec2::new(0.0, 1.0) };
+                if sense {
+                    out.add_coedge(seam_lp, seam_edge, false, Some(pc2));
+                    out.add_coedge(seam_lp, seam_edge, true, Some(pc0));
+                } else {
+                    out.add_coedge(seam_lp, seam_edge, false, Some(pc0));
+                    out.add_coedge(seam_lp, seam_edge, true, Some(pc2));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn same_surface(a: &Surface, b: &Surface) -> bool {
+    match (a, b) {
+        (Surface::Plane { frame: fa }, Surface::Plane { frame: fb }) => {
+            fa.z.cross(fb.z).len() < 1e-9 && (fb.o - fa.o).dot(fa.z).abs() < 1e-7
+        }
+        (Surface::Cylinder { frame: fa, r: ra }, Surface::Cylinder { frame: fb, r: rb }) => {
+            (ra - rb).abs() < 1e-7 && fa.z.cross(fb.z).len() < 1e-9 && (fb.o - fa.o).cross(fa.z).len() < 1e-7
+        }
+        _ => false,
+    }
+}
+
+/// Close glued runs whose two sides lie on the same plane or cylinder (e.g. a deleted shaft flat or open slot):
+/// the collapsed end vertices only have two distinct incident surfaces, so `offset_body` cannot intersect 3 surfaces
+/// to place them. Project each collapsed end onto its incident rim curve (line or circle), re-seat the seam line
+/// along the shared surface, and trim the incident rim edges to meet there.
+fn close_same_surface_runs(cand: &Body) -> Option<Body> {
+    let mut out = cand.clone();
+    // Find glued seam edges: edges whose two coedges lie on the same plane/cylinder AND at least one endpoint is off
+    // an incident rim curve (so untouched seams elsewhere on the body are left alone).
+    let mut seams: Vec<EdgeId> = vec![];
+    for e in cand.edge_ids() {
+        let cs = cand.edge_coedges(e);
+        if cs.len() != 2 {
+            continue;
+        }
+        let (fa, fb) = (cand.coedge_face(cs[0]), cand.coedge_face(cs[1]));
+        if !same_surface(&cand.face(fa).surface, &cand.face(fb).surface) {
+            continue;
+        }
+        let ed = cand.edge(e);
+        let off = [ed.v0, ed.v1].iter().any(|&v| {
+            let vp = cand.vertex(v).p;
+            cand.edge_ids().any(|o| {
+                if o == e {
+                    return false;
+                }
+                let oe = cand.edge(o);
+                (oe.v0 == v && oe.curve.eval(oe.t0).dist(vp) > 1e-6) || (oe.v1 == v && oe.curve.eval(oe.t1).dist(vp) > 1e-6)
+            })
+        });
+        if off {
+            seams.push(e);
+        }
+    }
+    if seams.is_empty() {
+        return None;
+    }
+    let project_on_curve = |c: &Curve, p: ck_geom::Vec3| -> Option<ck_geom::Vec3> {
+        match c {
+            Curve::Line { o, d } => {
+                let l2 = d.len2();
+                if l2 < 1e-18 {
+                    return None;
+                }
+                Some(*o + *d * ((p - *o).dot(*d) / l2))
+            }
+            Curve::Circle { frame, r } => {
+                let q = p - frame.o;
+                let qp = q - frame.z * q.dot(frame.z);
+                let l = qp.len();
+                if l < 1e-12 {
+                    return None;
+                }
+                Some(frame.o + qp * (*r / l))
+            }
+            _ => None,
+        }
+    };
+    let mut moved: Vec<(VertexId, ck_geom::Vec3)> = vec![];
+    for &se in &seams {
+        let cs = cand.edge_coedges(se);
+        let surf = &cand.face(cand.coedge_face(cs[0])).surface;
+        let ed = cand.edge(se);
+        for v in [ed.v0, ed.v1] {
+            if moved.iter().any(|(w, _)| *w == v) {
+                continue;
+            }
+            let vp = cand.vertex(v).p;
+            // Find an incident rim edge (not a seam) and project `vp` onto its curve.
+            let rim = cand.edge_ids().find(|&o| !seams.contains(&o) && (cand.edge(o).v0 == v || cand.edge(o).v1 == v))?;
+            let p = project_on_curve(&cand.edge(rim).curve, vp)?;
+            if surf.closest_point(p).2.dist(p) > 1e-6 {
+                return None;
+            }
+            moved.push((v, p));
+        }
+    }
+    for &(v, p) in &moved {
+        out.vertices[v.idx()].p = p;
+    }
+    // Re-seat each seam edge as a straight line between its two moved endpoints, checking the midpoint lies on the surface.
+    for &se in &seams {
+        let cs = cand.edge_coedges(se);
+        let surf = cand.face(cand.coedge_face(cs[0])).surface.clone();
+        let (v0, v1) = (out.edge(se).v0, out.edge(se).v1);
+        let (p0, p1) = (out.vertex(v0).p, out.vertex(v1).p);
+        let len = p0.dist(p1);
+        if len < 1e-7 {
+            return None;
+        }
+        let mid = (p0 + p1).scale(0.5);
+        if surf.closest_point(mid).2.dist(mid) > 1e-6 {
+            return None;
+        }
+        let ed = &mut out.edges[se.idx()];
+        ed.curve = Curve::Line { o: p0, d: (p1 - p0) * (1.0 / len) };
+        ed.t0 = 0.0;
+        ed.t1 = len;
+    }
+    // Trim/extend every non-seam edge incident to a moved vertex along its own curve.
+    for e in out.edge_ids().collect::<Vec<_>>() {
+        if seams.contains(&e) {
+            continue;
+        }
+        let ed = out.edge(e).clone();
+        let at0 = moved.iter().find(|(v, _)| *v == ed.v0).map(|x| x.1);
+        let at1 = moved.iter().find(|(v, _)| *v == ed.v1).map(|x| x.1);
+        if at0.is_none() && at1.is_none() {
+            continue;
+        }
+        let param = |p: ck_geom::Vec3, near: f64| -> Option<f64> {
+            match &ed.curve {
+                Curve::Line { o, d } => Some((p - *o).dot(*d) / d.len2()),
+                Curve::Circle { frame, r } => {
+                    let q = p - frame.o;
+                    if q.dot(frame.z).abs() > 1e-6 * (1.0 + r) || (q.len() - r).abs() > 1e-6 * (1.0 + r) {
+                        return None;
+                    }
+                    let a = q.dot(frame.y).atan2(q.dot(frame.x));
+                    let tau = std::f64::consts::TAU;
+                    Some(a + ((near - a) / tau).round() * tau)
+                }
+                _ => None,
+            }
+        };
+        let mut nt = (ed.t0, ed.t1);
+        if let Some(p) = at0 {
+            nt.0 = param(p, ed.t0)?;
+        }
+        if let Some(p) = at1 {
+            nt.1 = param(p, ed.t1)?;
+        }
+        if ed.v0 == ed.v1 && matches!(ed.curve, Curve::Circle { .. }) {
+            nt.1 = nt.0 + std::f64::consts::TAU;
+        }
+        if !(nt.1 > nt.0) {
+            return None;
+        }
+        let ed2 = &mut out.edges[e.idx()];
+        ed2.t0 = nt.0;
+        ed2.t1 = nt.1;
+        if ed2.curve.eval(nt.0).dist(out.vertices[ed.v0.idx()].p) > 1e-6 || out.edges[e.idx()].curve.eval(nt.1).dist(out.vertices[ed.v1.idx()].p) > 1e-6 {
+            return None;
+        }
+    }
+    for c in 0..out.coedges.len() {
+        let e = out.coedges[c].edge;
+        let ed = out.edge(e);
+        if seams.contains(&e) || moved.iter().any(|(v, _)| *v == ed.v0 || *v == ed.v1) {
+            out.coedges[c].pcurve = None;
+        }
+    }
+    move_face::restore_pcurves(&mut out, cand);
+    // When a seam edge joins a cylinder face to itself (`fa == fb`), set exact unwrapped `(u, v)` pcurves
+    // on the seam and its full-circle rims so the two seam coedges sit `2*pi` apart in `u`.
+    for &se in &seams {
+        let cs = out.edge_coedges(se);
+        if cs.len() != 2 || out.coedge_face(cs[0]) != out.coedge_face(cs[1]) {
+            continue;
+        }
+        let f = out.coedge_face(cs[0]);
+        let Surface::Cylinder { frame, .. } = out.face(f).surface.clone() else { continue };
+        let sense = out.face(f).sense;
+        let ed = out.edge(se).clone();
+        let (p0, p1) = (out.vertex(ed.v0).p, out.vertex(ed.v1).p);
+        let q0 = p0 - frame.o;
+        let u_seam = q0.dot(frame.y).atan2(q0.dot(frame.x));
+        let z0 = q0.dot(frame.z);
+        let dz = (p1 - p0).dot(frame.z) / p0.dist(p1);
+        let tau = std::f64::consts::TAU;
+        for &c in &cs {
+            let goes_up = (dz > 0.0) ^ out.coedge(c).rev;
+            let u = if goes_up == sense { u_seam + tau } else { u_seam };
+            out.coedges[c.idx()].pcurve = Some(ck_geom::curve2::Curve2::Line {
+                o: ck_geom::Vec2::new(u, z0),
+                d: ck_geom::Vec2::new(0.0, dz),
+            });
+        }
+        for &lp in &out.face(f).loops.clone() {
+            for &c in &out.lp(lp).coedges.clone() {
+                let e = out.coedge(c).edge;
+                if e == se {
+                    continue;
+                }
+                let re = out.edge(e).clone();
+                if let Curve::Circle { frame: cf, .. } = &re.curve {
+                    if re.v0 == re.v1 && (re.v0 == ed.v0 || re.v0 == ed.v1) {
+                        let du = if cf.z.dot(frame.z) > 0.0 { 1.0 } else { -1.0 };
+                        let u_start = if du > 0.0 { u_seam } else { u_seam + tau };
+                        let zr = (cf.o - frame.o).dot(frame.z);
+                        out.coedges[c.idx()].pcurve = Some(ck_geom::curve2::Curve2::Line {
+                            o: ck_geom::Vec2::new(u_start - du * re.t0, zr),
+                            d: ck_geom::Vec2::new(du, 0.0),
+                        });
+                    }
+                }
+            }
+        }
+    }
     Some(out)
 }
 

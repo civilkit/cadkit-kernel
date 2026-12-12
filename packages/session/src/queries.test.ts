@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { angles, blendOptions, check, clearance, closestPoint, describe as describeNames, distance, exportMesh, extrema, heal, importBrep, importSat, importStep, massProps, maxDistance, meshDecimate, meshToSolid, probe, resolveDescriptions, section, sections, symmetry, thickness, thicknessAt, validate } from './queries.js';
+import { angles, blendOptions, check, clearance, closestPoint, describe as describeNames, distance, exportMesh, extrema, heal, importBrep, importSat, importStep, massProps, maxDistance, meshDecimate, meshToSolid, probe, resolveDescriptions, section, sections, sldasmTree, symmetry, thickness, thicknessAt, validate } from './queries.js';
 import { defaultWasmPath as wasmPath } from '../../kernel-client/src/worker.js';
 import type { KernelReply } from '../../kernel-client/src/protocol.js';
 import type { KernelTransport } from '../../driver/src/verify.js';
@@ -236,5 +236,28 @@ describe('meshDecimate', () => {
     const seen: Record<string, unknown>[] = [];
     await meshToSolid(fake({ errors: [] }, seen), { positions: [0, 0, 0] }, { decimate: { tol: 0.1, targetTriangles: 500 } });
     assert.deepEqual((seen[0].opts as Record<string, unknown>).decimate, { tol: 0.1, targetTriangles: 500 });
+  });
+});
+
+describe('sldasmTree', () => {
+  it('sends only the options given and returns the typed reply, refusals included', async () => {
+    const seen: Record<string, unknown>[] = [];
+    const reply = {
+      ok: true, name: 'TOP', configuration: 'Default', configurations: [], count: 2, components: [], grounded: { name: 'A-1', by: 'first-component' }, notes: [],
+      mates: [{ type: 'coincident', name: 'Coincident1', id: 32, class: null, a: null, b: null, more: [], suppressed: false, sides: 2, check: { status: 'unchecked', reason: 'face-operand', residual: null }, outcome: { status: 'converted', joint: 'J1' } }],
+      mateMapping: { mapped: 1, skipped: 0, joints: [], reason: '' },
+    };
+    const r = await sldasmTree(fake(reply, seen), 'QUJD', { asPart: true, joints: true, subassemblies: 'nested', parts: { 'a.sldprt': {} } });
+    assert.deepEqual(seen[0], { type: 'sldasmTree', data: 'QUJD', asPart: true, parts: { 'a.sldprt': {} }, subassemblies: 'nested', joints: true });
+    assert.equal(r.ok, true);
+    if (r.ok) {
+      assert.equal(r.grounded?.by, 'first-component');
+      const o = r.mates?.[0].outcome;
+      assert.equal(o?.status === 'converted' ? o.joint : undefined, 'J1');
+    }
+    const bad = await sldasmTree(fake({ ok: false, code: 'asm.no_tree', reason: 'no tree' }), 'AA==');
+    assert.equal(bad.ok, false);
+    if (!bad.ok) assert.equal(bad.code, 'asm.no_tree');
+    await assert.rejects(sldasmTree(failing('trap'), 'AA=='), /trap/);
   });
 });

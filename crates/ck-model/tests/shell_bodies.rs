@@ -171,3 +171,18 @@ fn shell_opened_at_a_tangent_hemispherical_dome() {
     let cavity = pi * 169.0 * (y13 - 2.0) + cap(13.0, 25.0 - y13);
     passes(fixture!("dome_hemisphere_opened"), body - cavity);
 }
+
+#[test]
+fn open_turned_shells_past_tip_or_closing_below_top() {
+    let ball_cone = r#"{"format":"ck-part","version":1,"features":[{"type":"plane","id":"F1","mode":"frame","origin":[0,0,0],"xDir":[1,0,0],"yDir":[0,0,1]},{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"o","x":0,"y":0},{"id":"b","x":6,"y":0},{"id":"k","x":0.8944271909999159,"y":10.211145618000169},{"id":"c","x":0,"y":9.76393202250021},{"id":"t","x":0,"y":10.76393202250021},{"id":"a0","x":0,"y":0},{"id":"a1","x":0,"y":1}],"entities":[{"type":"line","id":"e1","p1":"o","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"k"},{"type":"arc","id":"e3","c":"c","p1":"k","p2":"t"},{"type":"line","id":"e4","p1":"t","p2":"o"},{"type":"line","id":"ax","p1":"a0","p2":"a1","construction":true}],"constraints":[]},{"type":"revolve","id":"F3","op":"add","sketch":"F2","axis":"ax","angle":360},{"type":"shell","id":"F4","faces":["F3.S.e1"],"thickness":1.5}]}"#;
+    let (errs, v, valid) = shell_body(ball_cone);
+    assert!(errs.is_empty(), "ball_cone: {errs:?}");
+    assert!(valid, "ball_cone invalid");
+    assert!((v - 282.4743583430466).abs() < 1e-6, "ball_cone vol {v}");
+
+    let frustum = r#"{"format":"ck-part","version":1,"features":[{"type":"plane","id":"F1","mode":"frame","origin":[0,0,0],"xDir":[1,0,0],"yDir":[0,0,1]},{"type":"sketch","id":"F2","plane":{"kind":"feature","id":"F1"},"points":[{"id":"o","x":0,"y":0},{"id":"b","x":6,"y":0},{"id":"s","x":3,"y":4},{"id":"t","x":0,"y":4},{"id":"a0","x":0,"y":0},{"id":"a1","x":0,"y":1}],"entities":[{"type":"line","id":"e1","p1":"o","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"s"},{"type":"line","id":"e3","p1":"s","p2":"t"},{"type":"line","id":"e4","p1":"t","p2":"o"},{"type":"line","id":"ax","p1":"a0","p2":"a1","construction":true}],"constraints":[]},{"type":"revolve","id":"F3","op":"add","sketch":"F2","axis":"ax","angle":360},{"type":"shell","id":"F4","faces":["F3.S.e1","F3.S.e3"],"thickness":2.7}]}"#;
+    let (errs, v, valid) = shell_body(frustum);
+    assert!(errs.is_empty(), "frustum: {errs:?}");
+    assert!(valid, "frustum invalid");
+    assert!((v - 238.6383232097934).abs() < 1e-6, "frustum vol {v}");
+}

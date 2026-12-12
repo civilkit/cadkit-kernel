@@ -903,6 +903,123 @@ export async function importSldprt(
   return { ...res, errors: res.errors ?? [], warnings: res.warnings ?? [] };
 }
 
+/** One component of a SolidWorks assembly tree (`sldasmTree`, book/src/io/sldprt.md). Lengths in mm. */
+export interface SldasmComponent {
+  name: string;
+  model: string;
+  part: string | null;
+  kind: 'part' | 'assembly' | null;
+  configuration: string;
+  /** 4x4 row-major, column vectors, mm, relative to the parent assembly. */
+  transform: number[];
+  suppressed: boolean;
+  hidden: boolean;
+  virtual: boolean;
+  excludeFromBom: boolean;
+  flexible: boolean;
+  bbox: number[] | null;
+  children: SldasmComponent[];
+}
+
+export interface SldasmMateOperand {
+  component: string | null;
+  ref: string | null;
+  kind: 'plane' | 'face' | 'named' | 'component';
+}
+
+/** What became of a mate with `joints: true`: converted into a joint, or skipped with the reason. */
+export type SldasmMateOutcome =
+  | { status: 'converted'; joint: string; components?: [string, string]; residual?: { distance: number; angle: number } }
+  | { status: 'skipped'; reason: string; components?: [string, string]; residual?: { distance: number; angle: number } };
+
+export interface SldasmMate {
+  type: string;
+  name: string;
+  id: number;
+  class: string | null;
+  a: SldasmMateOperand | null;
+  b: SldasmMateOperand | null;
+  more: SldasmMateOperand[];
+  suppressed: boolean;
+  /** Side records found in the mate's record. */
+  sides: number;
+  check: { status: 'holds' | 'violated' | 'unchecked'; reason: string | null; residual: number | null };
+  outcome?: SldasmMateOutcome;
+}
+
+export interface SldasmFrame { o: number[]; x: number[]; y: number[]; z: number[] }
+
+/** A connector joint written for a pair of rigid bodies (`component` = the `insertPart` feature id). */
+export interface SldasmJoint {
+  id: string;
+  kind: 'fastened' | 'revolute' | 'slider' | 'cylindrical' | 'planar';
+  a: { component: string; name: string; connector: string };
+  b: { component: string; name: string; connector: string };
+  /** Names of the mates it stands for. */
+  mates: string[];
+  /** The joint frame in the assembly (mm). */
+  frame: SldasmFrame;
+  /** The kernel's residual of the joint at the stored placements (mm, rad). */
+  residual: { distance: number; angle: number };
+}
+
+export interface SldasmTreeOk {
+  ok: true;
+  name: string;
+  configuration: string;
+  configurations: { name: string; active: boolean; id: number | null }[];
+  count: number;
+  components: SldasmComponent[];
+  /** The component taken as grounded: the first one not suppressed (the file stores no fixed flag that was confirmed). */
+  grounded: { name: string; by: 'first-component' } | null;
+  notes: string[];
+  mates?: SldasmMate[];
+  matesStream?: string | null;
+  mateSummary?: { total: number; suppressed?: number; folders?: number; byType?: Record<string, number>; holds?: number; violated?: number; unchecked?: number; converted?: number; skipped?: number };
+  mateNotes?: string[];
+  /** With `asPart`: the assembly as a part document of `insertPart` features (and connectors and mates with `joints`). */
+  part?: Record<string, unknown>;
+  /** With `asPart`: referenced part files that were not supplied. */
+  unresolved?: string[];
+  /** With `asPart`: every document the components refer to, and whether it was supplied. */
+  referenced?: { file: string; kind: 'part' | 'assembly' | null; supplied: boolean }[];
+  partNotes?: string[];
+  suppressedSkipped?: number;
+  mateMapping?: { mapped: number; skipped?: number; joints?: SldasmJoint[]; reason: string };
+}
+
+export interface SldasmTreeFailed { ok: false; code: string; reason: string }
+
+export type SldasmTreeResult = SldasmTreeOk | SldasmTreeFailed;
+
+export interface SldasmTreeOpts {
+  /** Configuration of the top assembly (default: the one the file was saved in). */
+  configuration?: string;
+  /** Also answer `part`, a part document of `insertPart` features. */
+  asPart?: boolean;
+  /** The parts' documents by referenced file name (case-insensitive), e.g. from `sldprtAsPart`; others stay empty stand-ins. */
+  parts?: Record<string, unknown>;
+  /** `nested` keeps each rigid sub-assembly as one component (default `flatten`). */
+  subassemblies?: 'flatten' | 'nested';
+  /** Decode the mates (default true). */
+  mates?: boolean;
+  /** With `asPart`: convert the mates that give an exact connector joint (each checked at the stored placements). */
+  joints?: boolean;
+}
+
+/**
+ * The component tree of a SolidWorks .SLDASM file (base64 of the bytes), its mates and, with `asPart`, a part document that
+ * places the supplied parts; with `joints` the mates become connector joints where that is exact, each mate's `outcome` saying
+ * what became of it. Read only. A file that is not a readable assembly answers `{ok:false, code, reason}`.
+ */
+export async function sldasmTree(kernel: KernelTransport, data: string, opts: SldasmTreeOpts = {}): Promise<SldasmTreeResult> {
+  const msg: Record<string, unknown> = { type: 'sldasmTree', data };
+  for (const k of ['configuration', 'asPart', 'parts', 'subassemblies', 'mates', 'joints'] as const) {
+    if (opts[k] !== undefined) msg[k] = opts[k];
+  }
+  return call<SldasmTreeResult>(kernel, msg);
+}
+
 /**
  * Import a SketchUp .skp file (base64 of the file bytes; both the 2021+ and the classic containers) into a fresh tag.
  * The body is a surface model of planar faces (holes kept); `import.faceMaterials[n]` is the index into `import.materials`

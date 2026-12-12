@@ -875,6 +875,9 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     let basis_memo: std::cell::RefCell<std::collections::HashMap<(u64, u64), BasisPts>> = Default::default();
     let rational = matches!(surf, Surface::BSpline(bs) if bs.weights.is_some());
     let memo_rows = std::cell::Cell::new(0usize);
+    // (the span and basis rows of the last u and v of an offset's spline base: the Gauss points of an inner integral share
+    // their v)
+    let basis2: std::cell::RefCell<ck_geom::nurbs::bsurf::Basis2Cache> = Default::default();
     let cone_t = match surf {
         Surface::Cone { semi_angle, .. } => semi_angle.tan(),
         _ => 0.0,
@@ -1006,9 +1009,10 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
                                 let rho = major + minor * cv;
                                 (frame.o + rad * rho + frame.z * (minor * sv), (tan * rho).cross(rad * (-minor * sv) + frame.z * (minor * cv)))
                             }
+                            // (the point and first partials only: an offset's second partials need its base's third ones)
                             _ => {
-                                let d = surf.derivs2(s, v);
-                                (d.p, d.du.cross(d.dv))
+                                let (p, du, dv) = surf.point_and_partials_cached(s, v, &mut basis2.borrow_mut());
+                                (p, du.cross(dv))
                             }
                         },
                     };
@@ -1684,9 +1688,116 @@ pub fn signed_volume(b: &Body, faces: &[FaceId]) -> f64 {
         if ck_core::budget::expired() {
             return 0.0;
         }
-        total += face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0];
+        total += face_volume_about(b, f, r);
     }
     total
+}
+
+thread_local! {
+    /// One face's share of [`signed_volume`] about a reference point, by the face's full content (see `face_content_key`).
+    static FACE_VOL_ABOUT: std::cell::RefCell<std::collections::HashMap<[u64; 5], f64>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Entries of `FACE_VOL_ABOUT` before it is cleared.
+const FACE_VOL_ABOUT_CAP: usize = 1 << 16;
+
+/// Face `f`'s share of [`signed_volume`] about `r`, memoised. The same faces come back again and again: every
+/// `rebuild_lumps` of a body with more than one shell measures each shell's volume, and an import (or a regen of it)
+/// rebuilds the lumps of the same body several times (healing a copy, sorting, after healing). On an open shell of large
+/// free-form faces (an imported surface model) each pass was seconds to tens of seconds. The key is the face's whole
+/// content (not its ids, which a rebuild renumbers) and the bits of `r`, so a hit is the very number the integral
+/// gives: the integral is a function of exactly these.
+fn face_volume_about(b: &Body, f: FaceId, r: Vec3) -> f64 {
+    let c = face_content_key(b, f);
+    let key = [c[0], c[1], r.x.to_bits(), r.y.to_bits(), r.z.to_bits()];
+    if let Some(x) = FACE_VOL_ABOUT.with(|m| m.borrow().get(&key).copied()) {
+        return x;
+    }
+    let x = face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0];
+    FACE_VOL_ABOUT.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= FACE_VOL_ABOUT_CAP {
+            m.clear();
+        }
+        m.insert(key, x);
+    });
+    x
+}
+
+/// A 128-bit hash of everything a face's boundary integral reads: its surface and sense, and per loop and coedge (in
+/// order) the coedge's direction and pcurve, its edge's curve, trim range and end vertices, and which earlier coedge of
+/// the face uses the same edge (a seam). Curves and analytic surfaces enter by the bits of every field
+/// (`Curve::push_key`, `Surface::push_key`), a B-spline surface by its content hash (`fingerprint`, what the kernel's
+/// other per-surface memos key on), so equal keys mean equal content up to a hash collision.
+fn face_content_key(b: &Body, f: FaceId) -> [u64; 2] {
+    use ck_geom::curve::push_vec3;
+    fn push_v2(w: &mut Vec<u64>, p: Vec2) {
+        w.extend([p.x.to_bits(), p.y.to_bits()]);
+    }
+    fn push_pcurve(w: &mut Vec<u64>, pc: &Option<Curve2>) {
+        match pc {
+            None => w.push(0),
+            Some(Curve2::Line { o, d }) => {
+                w.push(1);
+                push_v2(w, *o);
+                push_v2(w, *d);
+            }
+            Some(Curve2::Circle { c, x, r, ccw }) => {
+                w.push(2);
+                push_v2(w, *c);
+                push_v2(w, *x);
+                w.extend([r.to_bits(), *ccw as u64]);
+            }
+            Some(Curve2::Ellipse { c, x, a, b, ccw }) => {
+                w.push(3);
+                push_v2(w, *c);
+                push_v2(w, *x);
+                w.extend([a.to_bits(), b.to_bits(), *ccw as u64]);
+            }
+            Some(Curve2::BSpline(bs)) => {
+                w.extend([4, bs.degree as u64, bs.knots.len() as u64, bs.ctrl.len() as u64]);
+                w.extend(bs.knots.iter().map(|k| k.to_bits()));
+                for &p in &bs.ctrl {
+                    push_v2(w, p);
+                }
+                match &bs.weights {
+                    None => w.push(0),
+                    Some(ws) => {
+                        w.push(ws.len() as u64 + 1);
+                        w.extend(ws.iter().map(|x| x.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+    let face = b.face(f);
+    let mut w: Vec<u64> = vec![];
+    face.surface.push_key(&mut w);
+    w.push(face.sense as u64);
+    let mut edges: Vec<crate::body::EdgeId> = vec![];
+    for &l in &face.loops {
+        let lp = b.lp(l);
+        w.extend([0x100, lp.alive as u64, lp.coedges.len() as u64]);
+        for &c in &lp.coedges {
+            let co = b.coedge(c);
+            let ed = b.edge(co.edge);
+            let twin = edges.iter().position(|&e| e == co.edge).map_or(0, |i| i as u64 + 1);
+            edges.push(co.edge);
+            w.extend([0x200, co.rev as u64, co.alive as u64, twin]);
+            push_pcurve(&mut w, &co.pcurve);
+            ed.curve.push_key(&mut w);
+            w.extend([ed.t0.to_bits(), ed.t1.to_bits(), ed.alive as u64]);
+            push_vec3(&mut w, b.vertex(ed.v0).p);
+            push_vec3(&mut w, b.vertex(ed.v1).p);
+        }
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h0 = std::collections::hash_map::DefaultHasher::new();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    0x5eed_f00d_0b0d_7001u64.hash(&mut h1);
+    w.hash(&mut h0);
+    w.hash(&mut h1);
+    [h0.finish(), h1.finish()]
 }
 
 /// Signed volume of a set of faces to about 1e-3, for sign tests (orientation, `VOLUME_NONPOSITIVE`):

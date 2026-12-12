@@ -440,7 +440,9 @@ pub fn loft(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts) -> Result<Lo
     // natural spline through widths 38, 47.5, 20 bulges 12 mm past the 47.5 section. The solid's excess over the union of
     // the section boxes is reported in `overshoot` either way; with `Auto` the local rails are tried above
     // [`OVERSHOOT_REL`] and the better of the two kept.
-    if let Some((lo, hi, size)) = section_box(profiles, opts) {
+    // a space (non-planar) centre line carries the sections out of their own box by design: no overshoot measure
+    let space = opts.centre.as_ref().map_or(false, |c| c.is_space() && !c.straight);
+    if let Some((lo, hi, size)) = section_box(profiles, opts).filter(|_| !space) {
         out.overshoot = overshoot_of(&out.body, lo, hi);
         if opts.rails == RailSmoothing::Auto && out.overshoot > OVERSHOOT_REL * size && local_applies(profiles, opts) {
             if let Ok(mut alt) = smooth::with_local(true, || loft_gated(feature, profiles, opts)) {
