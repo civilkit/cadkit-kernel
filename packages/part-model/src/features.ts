@@ -658,8 +658,9 @@ export interface MateFeature {
   kind:
     | 'coincident' | 'concentric' | 'distance' | 'angle' | 'parallel'
     | 'perpendicular' | 'tangent' | 'lock' | 'symmetric' | 'width' | 'center'
-    | 'hinge' | 'slot' | 'screw' | 'gear' | 'rackPinion' | 'limits'
+    | 'hinge' | 'slide' | 'slot' | 'screw' | 'gear' | 'rackPinion' | 'limits'
     | 'fastened' | 'revolute' | 'slider' | 'cylindrical' | 'planar'
+    | 'couple'
     | string;
   a?: string | ConnectorRef | null;
   b?: string | ConnectorRef | null;
@@ -671,7 +672,8 @@ export interface MateFeature {
   /** `center`: the part's second face. */
   d?: string | null;
   distance?: Expr;
-  /** Mate-level local offset `[dx, dy, dz]` (or scalar Z offset) for connector mates. */
+  /** Connector mates: the mate-level local offset `[dx, dy, dz]` (or a scalar Z offset). `couple` (linear): the scalar
+   *  `offset` in follower = `ratio` x leader + `offset`. */
   offset?: [Expr, Expr, Expr] | Expr;
   /** Mate-level Z rotation (degrees) for connector mates. */
   rotateZ?: Expr;
@@ -680,12 +682,21 @@ export interface MateFeature {
   ratio?: Expr;
   pitch?: Expr;
   radius?: Expr;
-  /** `limits` / `revolute` / `slider`: range of the measured distance (mm) or angle (degrees). */
+  /** `limits` / `revolute` / `slider`: range of the measured distance (mm) or angle (degrees); `hinge` (degrees), `slot` and
+   *  `slide` (mm): range of the drive value in motion studies. */
   min?: Expr;
   max?: Expr;
   of?: 'distance' | 'angle';
   /** Travel direction of a planar rack. */
   dir?: [number, number, number];
+  /** `couple`: the leading and following drivers (mate ids); values in each driver's unit (degrees or mm). */
+  leader?: string;
+  follower?: string;
+  /** `couple`: the follower read off a monotone cubic Hermite curve (PCHIP) through `[leader, follower]` rows instead of
+   *  `ratio` / `offset`: at least 4 rows, leader values strictly rising, every row hit exactly, C1. */
+  table?: Array<[number, number]>;
+  /** `couple` with `table`: the curve repeats every `period` of the leader (rows within one period). */
+  period?: Expr;
   flip?: boolean;
   [key: string]: unknown;
 }

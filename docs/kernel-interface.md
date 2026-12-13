@@ -93,9 +93,11 @@ first keys are always present:
 
 `body` carries the bounding box, the faces (id, kind, whether planar, the feature and entity that made it),
 the edges, the silhouette and the display mesh. Optional keys follow when they have content: `threads`,
-`limits`, `assembly`, `warnings`, `cacheStats`, `partVersionNewer`. Options in `opts` include `upTo`
-(regenerate only the first n features), `solveSketches`, `sketchStatus`, `featureTimeMs`, `regenTimeMs`,
-`autoHeal`, `noCache`, `noView`, `cacheStats` and `validate`. The complete field list is in `book/src/protocol/regen.md`.
+`limits`, `assembly`, `warnings`, `featureTimes`, `cacheStats`, `partVersionNewer`. Options in `opts` include `upTo`
+(regenerate only the first n features), `solveSketches`, `sketchStatus`, `featureTimeMs` (default 120 s),
+`regenTimeMs` (default 15 min), `featureTimes` (adds the per-feature build times `featureTimes:
+[{id, type, ms, reused?}]`; also added unasked when a time limit cut the run short), `autoHeal`, `noCache`, `noView`,
+`cacheStats` and `validate`. The complete field list is in `book/src/protocol/regen.md`.
 
 ### Regen cache and time limits
 
@@ -103,8 +105,9 @@ the edges, the silhouette and the display mesh. Optional keys follow when they h
 the limits. Each stored state remembers what building it took (the host clock, summed over the chain of features from the
 first one, plus its slowest single feature). A request is served from a stored state only if that build would have met its
 limits: total time <= `regenTimeMs` and slowest feature <= `featureTimeMs` (the default feature limit counts; `0` or none =
-unlimited). Otherwise that state is skipped, a shorter stored prefix may serve instead, and the rest is rebuilt under the
-request's limits, so a repeated preview with a tighter limit stops with `featureBudgetExceeded` / `regenBudgetExceeded`
+unlimited; the default regen limit counts too). Otherwise that state is skipped, a shorter stored prefix may serve
+instead, and the rest is rebuilt under the request's limits, with the stored prefix's build time already counted against
+`regenTimeMs`, so a repeated preview with a tighter limit stops with `featureBudgetExceeded` / `regenBudgetExceeded`
 exactly as a cold run would, never an instant `ok`. Without a host clock times are 0 and every state fits. A run a limit cut
 short stores no state and no display snapshot, so it cannot be replayed later. Test: `crates/ck-wasm/tests/regen_cache_limits.rs`.
 
@@ -120,6 +123,33 @@ stays a warning. The deeper checks stop after 300 ms, so they can only be skippe
 have their own larger limit (1500 ms). If even they could not finish on the clock, the feature is "not judged": one
 `resultUnchecked` info warning is given (`detail` names the checks that did not finish), no fault count is recorded, `error`
 mode does not refuse the feature, and the next feature is not blamed for what the unchecked one left.
+
+Verdicts are keyed by the body's arena lengths and a digest of every entity: topology, alive flags, tolerances, vertex
+positions, edge curves, pcurves, face surfaces and senses. A feature that flips a face or raises a tolerance is
+therefore judged again, even when the vertex counts and coordinates are unchanged. A feature counts as "left the body
+as it was" only when the key is unchanged.
+
+An `insertPart` only appends the part's lumps to the body. In that case the check can look at the appended part only and
+keep the previous counts, but only when all of these hold:
+- the previous verdict is of exactly the body before the insert (same key), found no topology (tier-1) fault, and
+  measured every lump from its own faces;
+- the earlier entities are unchanged (same lengths and digest), and no entity refers across the boundary between old
+  and new;
+- the part checks clean on the clock, and every lump in it is also measured from its own faces.
+
+"Measured from its own faces" means the lump's volume is the per-face sum from the origin. It is not that when the lump
+is not exactly its own closed components, or when the quick sum cancels. The volume is then integrated about the
+bounding-box centre of the whole body, so another part far away can change that lump's verdict.
+
+Every other check is a sum over single entities or over groups joined by shared topology, so under these conditions the
+result equals the whole-body check. In any other case the whole body is checked, which reports the fault in the usual
+words. Without the shortcut, a document of N inserts cost N whole-body checks, which grows quadratically.
+
+Tests:
+- `central_validate::tests` (unit, including the counterexamples of a review: a lump split across lumps, an open patch
+  measured about the centre, a thin plate far away);
+- `inserted_parts_are_judged_the_same_by_their_part_alone_as_by_the_whole_body` in
+  `crates/ck-model/tests/central_validate.rs`.
 
 ### Exact bounds and `boundsPartial`
 

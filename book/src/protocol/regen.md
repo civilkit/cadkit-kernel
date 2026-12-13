@@ -24,7 +24,8 @@
 | `sketchStatus` | boolean | `false` | Add a solver `status` block to every entry of `sketches`. |
 | `solveSketches` | boolean | `false` | Solve every sketch from its stored coordinates with all its constraints, and use the solved coordinates, in the reply and for the features built from them. Implies `sketchStatus`. |
 | `featureTimeMs` | number | `120000` | Time budget of one feature, in milliseconds on the host clock. `0` or less means unlimited. A feature that exceeds it fails with `featureBudgetExceeded`. See the caching limitation below. |
-| `regenTimeMs` | number | unlimited | Time budget of the whole regen. When it is used up, the feature that is running fails and later features are not started: each fails with `regenBudgetExceeded`. |
+| `regenTimeMs` | number | `900000` | Time budget of the whole regen (15 minutes), in milliseconds on the host clock. `0` or less means unlimited. When it is used up, the feature that is running fails and later features are not started: each fails with `regenBudgetExceeded`, so every feature of the document is still listed. A regen that continues from a cached state counts the time that state took to build, so it stops where a cold run would. A regen of a part nested in another (an inserted or mated part) runs under the limit of the outer regen. |
+| `featureTimes` | boolean | `false` | Add `featureTimes`, the build time of each feature, to the result. It is added without being asked when a time budget cut the regen short. |
 | `autoHeal` | boolean | `false` | After each feature, if the body has validation issues, try to repair a copy and keep the repair when it has fewer issues. |
 | `healTol` | number | `1e-5` | The tolerance used by `autoHeal`, in mm. |
 | `cacheCap` | number >= 0 | 256 MiB | Size cap in bytes of the regen cache; the display caches are scaled with it. |
@@ -54,7 +55,7 @@ The result is an object. The first nine keys are always present, in this order:
 }
 ```
 
-That is the whole result for a part with no features. Optional keys follow when they have content: `threads`, `limits`, `assembly`, `warnings`, then `cacheStats` and `partVersionNewer`.
+That is the whole result for a part with no features. Optional keys follow when they have content: `threads`, `limits`, `assembly`, `warnings`, then `featureTimes`, `cacheStats` and `partVersionNewer`.
 
 | Key | Type | Content |
 |---|---|---|
@@ -71,6 +72,7 @@ That is the whole result for a part with no features. Optional keys follow when 
 | `limits` | array | `[featureId, { maxHeight }]`. Only when there are some. |
 | `assembly` | object | Degrees-of-freedom report. Only for added mate kinds, or with `dofReport`. |
 | `warnings` | array | Non-fatal notes, same shape as `errors`. Only when there are some. |
+| `featureTimes` | array | `{ id, type, ms, reused? }` for each feature that started, in document order: the build time in milliseconds on the host clock (0 without one), rounded to 0.1 ms. `reused: true` marks a feature this regen did not run because it continued from a cached state; its time is that of the run that built it. Features not started (suppressed, past `upTo`, or after the whole-regen budget ran out) are not listed. Only with `opts.featureTimes`, or when a time budget cut the regen short (any `...BudgetExceeded` error). |
 | `cacheStats` | object | Only with `opts.cacheStats`. |
 | `partVersionNewer` | object | `{ file, kernel }`, only when the document's `version` is higher than the kernel's. |
 
@@ -104,6 +106,7 @@ One entry per sketch feature that ran, in the form `[ "F1", { frame, profiles, s
 | `profiles` | The closed regions the sketch contains, and whether it also has open chains (below). |
 | `sketch` | The sketch as the kernel used it: the feature object with normalised fields. With `solveSketches` (or when an `expr` changed a constraint value) the point coordinates are the solved ones. |
 | `status` | Only with `sketchStatus` or `solveSketches` (below). |
+| `fitTangents` | Only with `sketchStatus` or `solveSketches`, and only for a sketch with a `spline`: `{ "<spline id>": [[dx, dy], ...] \| null }`, the first derivative (with respect to the chord-length parameter) at each fit point in `pts` order. See [spline tangent handles](../format/sketches.md#spline-tangent-handles). |
 
 `profiles` is `{ "regions": [ { "outer": [segment, ...], "holes": [[segment, ...], ...] } ], "open": false }`. The regions are the closed areas that the sketch curves enclose, so curves that cross split an area into several regions; each region has one outer loop and the loops of the holes inside it. Construction geometry is left out. A segment is `{ "kind", "tag", "a", "b" }`: `kind` is `line`, `arc` (arcs, circles and ellipses) or `spline`; `tag` is the id of the sketch entity it came from; `a` and `b` are the start and end points in sketch coordinates (equal for a full circle, up to rounding). `open` is true when the sketch has curves but no closed region at all. Extrudes and the other profile consumers build from these regions.
 
@@ -212,7 +215,7 @@ Features that make sheets instead of solids (`surfaceExtrude` and the other surf
 
 ## Limits and known gaps
 
-- Time: a regen runs on one thread to completion; there is no cancel. Use `featureTimeMs` and `regenTimeMs` to bound it, and `upTo` to find the slow feature. The default per-feature budget is two minutes.
+- Time: a regen runs on one thread to completion; there is no cancel. Use `featureTimeMs` and `regenTimeMs` to bound it, and `featureTimes` (or `upTo`) to find the slow feature. The default budgets are two minutes per feature and fifteen for the whole regen.
 - Feature types that the kernel names but does not build yet fail with a code that starts `TODO(rebuild)`: `dome`, `splitLine`, `spattern` (`missingSketch` without a sketch, otherwise `TODO(rebuild)`), `fillpattern`, `surfaceOffset` and `cutWithSurface` (each a run on a plate, with an empty feature). The code refuses some options of implemented features the same way: a drafted mid-plane extrude that needs a union, a `lip` on curved or several rim faces, an `extend` with a shape other than `same`, a `deleteFace` with fill or heal, and a surface `sweep` of an open profile. [Known limits](../quality/limits.md) collects the current gaps.
 - `inspect` of a face, edge, curve or plane on a regenerated body is not implemented; see [Queries](queries.md#inspect).
 - `body.faces` carries no areas or radii, `body.edges` no lengths: use `measure`, `describe` or `massProps`.

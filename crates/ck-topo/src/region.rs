@@ -1440,6 +1440,68 @@ mod tests {
         }
     }
 
+    /// A lattice of points around and through several bodies (a holed plate, a U-shaped block, a sphere, three shells),
+    /// near and far, on and off the planes of faces: the far-point shortcuts give exactly the answer of the full winding
+    /// integral over every face at every point, and the lattice reaches both the certified and the exterior paths.
+    #[test]
+    fn far_shortcuts_agree_with_the_full_winding_integral_on_a_lattice() {
+        let v = Vec2::new;
+        let holed = {
+            let circ = ProfileLoop::new(vec![ProfileSeg::circle("c", Vec2::new(20.0, 10.0), 5.0).reversed()]);
+            let p = Profile::new(Frame::identity(), vec![ProfileRegion { outer: rect(["a", "b", "c", "d"], 0.0, 0.0, 40.0, 20.0), holes: vec![circ] }]);
+            extrude("F2", &p, ExtrudeOpts::blind(10.0)).unwrap()
+        };
+        let u = {
+            let pts = [v(0.0, 0.0), v(30.0, 0.0), v(30.0, 20.0), v(20.0, 20.0), v(20.0, 5.0), v(10.0, 5.0), v(10.0, 20.0), v(0.0, 20.0)];
+            let tags = ["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7"];
+            let outer = ProfileLoop::new((0..8).map(|i| ProfileSeg::line(tags[i], pts[i], pts[(i + 1) % 8])).collect());
+            extrude("F2", &Profile::new(Frame::identity(), vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(10.0)).unwrap()
+        };
+        let shells = {
+            let fr = Frame { o: Vec3::new(0.0, 0.0, 0.0), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+            let p = Profile::new(fr, vec![ProfileRegion { outer: rect(["e0", "e1", "e2", "e3"], 30.0, 0.0, 40.0, 10.0), holes: vec![] }]);
+            let mut b = extrude("F1", &p, ExtrudeOpts::blind(10.0)).unwrap();
+            b.append(&sphere10());
+            rebuild_lumps(&mut b);
+            b
+        };
+        let (mut certified, mut exterior, mut total) = (0usize, 0usize, 0usize);
+        for (name, b) in [("holed plate", &holed), ("U block", &u), ("sphere", &sphere10()), ("shells", &shells)] {
+            let faces: Vec<FaceId> = b.face_ids().collect();
+            let (lo, hi) = b.bbox();
+            let (lo, hi) = (lo - (hi - lo) * 0.6, hi + (hi - lo) * 0.6);
+            let groups = shell_groups(b, &faces);
+            let n = 7;
+            for i in 0..n {
+                for j in 0..n {
+                    for k in 0..n {
+                        // (an irrational-ish jitter keeps lattice points off the faces' planes and edges)
+                        let t = |a: usize, s: f64| (a as f64 + 0.5 + 0.037 * s) / n as f64;
+                        let q = Vec3::new(
+                            lo.x + (hi.x - lo.x) * t(i, 1.0),
+                            lo.y + (hi.y - lo.y) * t(j, 2.0),
+                            lo.z + (hi.z - lo.z) * t(k, 3.0),
+                        );
+                        let fast = classify_with(b, q, 1e-6, true);
+                        let exact = classify_with(b, q, 1e-6, false);
+                        assert_eq!(fast, exact, "{name} {q:?}");
+                        total += 1;
+                        if groups.iter().all(|(_, bx)| bx.is_some_and(|bx| !in_box_padded(q, bx, 1e-6))) {
+                            exterior += 1;
+                        } else if let Some(nr) = nearest_in(b, &faces, q) {
+                            let (blo, bhi) = b.bbox();
+                            if nr.d >= 0.01 * (bhi - blo).len() && far_side_certain(b, &faces, q, &nr, 1e-6) {
+                                certified += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("lattice: {total} points, {exterior} exterior, {certified} certified far");
+        assert!(certified > 0 && exterior > 0, "{certified} certified, {exterior} exterior of {total}");
+    }
+
     /// Box of edge and face: a sure box holds every sample of its face (a sphere face holds its whole sphere; a cone
     /// face its apex), and the surface lower bound never exceeds the true distance.
     #[test]

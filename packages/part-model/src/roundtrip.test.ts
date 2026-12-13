@@ -53,9 +53,11 @@ const SKIP_REGEN: Record<string, string> = {
   'largeSampleFull.ckpart': '115s regen',
   'torsion_spring_000054.ckpart.json': '39s regen',
   'coil_spring_000026.ckpart.json': '22s regen',
-  // the original regen of F9 (a boolean) runs past its 12000 ms budget on the build machine (19.8 s, booleanBudgetExceeded) and the rebuilt one does not,
-  // so the two error lists differ with the load. Skipped only for that; the slow boolean is an open performance item, not closed by this.
-  'propeller_000192.ckpart.json': 'F9 boolean exceeds the 12 s budget on the build machine',
+  // the original regen of F9 (a pattern union) runs past its 12000 ms budget on the build machine (booleanBudgetExceeded) and the
+  // rebuilt one does not, so the two error lists differ with the load. Before the speed fixes (ecffc542, a00727ab) it took
+  // 19.8 s; after them it still took 12.7 s on the box at load 10 to 16 (2026-12-13, 4 of 4 runs failed). Skipped only for
+  // that; the slow boolean, and a budget that makes a regen result depend on machine load, stay open performance items.
+  'propeller_000192.ckpart.json': 'F9 boolean still exceeds the 12 s budget on the build machine (12.7 s after the speed fixes)',
 };
 
 describe('round-trip', () => {

@@ -35,16 +35,9 @@ fn tier1_unfinished(ctl: &ck_check::Ctl) -> Vec<&'static str> {
     v
 }
 
-/// Cheap identity of a body: counts of its arenas and a sum over the vertex coordinates.
+/// Cheap identity of a body: counts of its arenas and a sum over the vertex coordinates (used by the editing session; the
+/// check itself keys its verdicts by the stronger [`Key`]).
 pub type Fingerprint = (usize, usize, usize, u64);
-
-/// Judged result of the body after a feature: fingerprint, tier-1 count, tier-2 count (`None`: tier 2 not run).
-pub type Verdict = (Fingerprint, usize, Option<usize>);
-
-/// A fillet or chamfer: held to a valid result (see the module notes).
-fn is_blend(f: &crate::Feature) -> bool {
-    matches!(f.type_name.as_str(), "fillet" | "chamfer")
-}
 
 pub fn fingerprint(b: &Body) -> Fingerprint {
     let mut h = 0u64;
@@ -54,20 +47,281 @@ pub fn fingerprint(b: &Body) -> Fingerprint {
     (b.vertices.len(), b.edges.len(), b.faces.len(), h)
 }
 
-/// What a feature left behind before the check: the body fingerprint, and (error mode) the body and tool count to go back to.
+/// Identity of a body for the check: its arena lengths and [`digest`] (topology, flags, tolerances and geometry of every
+/// entity). Two bodies with the same key are, short of a 64-bit hash collision, the same body for every check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    pub lens: [usize; 7],
+    pub digest: u64,
+}
+
+/// Judged result of the body after a feature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Verdict {
+    /// The body judged.
+    pub key: Key,
+    /// Tier-1 count.
+    pub n1: usize,
+    /// Tier-2 count (`None`: tier 2 not run).
+    pub n2: Option<usize>,
+    /// Every lump was measured from its own faces alone (`ck_check::validate_tier_local`): the findings are a sum over
+    /// parts of the body that share no entity. `false`: some lump was measured about the whole body's bounding-box centre.
+    pub local: bool,
+}
+
+/// A fillet or chamfer: held to a valid result (see the module notes).
+fn is_blend(f: &crate::Feature) -> bool {
+    matches!(f.type_name.as_str(), "fillet" | "chamfer")
+}
+
+/// What a feature left behind before the check: whether there was a body and its key, and (error mode) the body and tool
+/// count to go back to.
 pub struct Before {
-    fp: Option<Fingerprint>,
+    had_body: bool,
+    key: Option<Key>,
     keep: Option<(Option<Body>, usize)>,
+}
+
+/// A feature whose result is the body before it with new lumps appended after all its entities, nothing else touched
+/// (`Brep::append_body`). Its result can be judged by its appended part alone ([`appended_verdict`]).
+fn appends_only(f: &crate::Feature) -> bool {
+    f.type_name == "insertPart"
+}
+
+/// One entity's hash, mixed word by word.
+struct Mix(u64);
+impl Mix {
+    fn new(arena: usize, index: usize) -> Mix {
+        let mut m = Mix(0xcbf2_9ce4_8422_2325 ^ (arena as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        m.w(index as u64);
+        m
+    }
+    fn w(&mut self, x: u64) {
+        self.0 = (self.0 ^ x).wrapping_mul(0x0000_0100_0000_01b3);
+        self.0 ^= self.0 >> 29;
+    }
+    fn f(&mut self, x: f64) {
+        self.w(x.to_bits());
+    }
+    fn words(&mut self, ws: &[u64]) {
+        ws.iter().for_each(|&x| self.w(x));
+    }
+    /// Final avalanche, so the per-entity hashes add without structure.
+    fn done(self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+
+/// The words of a surface: exact for analytic ones (`Surface::push_key`), a checksum of every control point, knot and
+/// weight for a B-spline net (no allocation and no shared cache).
+fn surface_words(s: &ck_geom::surface::Surface, m: &mut Mix, buf: &mut Vec<u64>) {
+    use ck_geom::surface::Surface;
+    match s {
+        Surface::BSpline(bs) => {
+            m.words(&[18, bs.deg_u as u64, bs.deg_v as u64, bs.nu as u64, bs.nv as u64]);
+            bs.knots_u.iter().chain(&bs.knots_v).for_each(|&k| m.f(k));
+            for p in &bs.ctrl {
+                m.f(p.x);
+                m.f(p.y);
+                m.f(p.z);
+            }
+            bs.weights.iter().flatten().for_each(|&x| m.f(x));
+        }
+        Surface::Offset { base, dist } => {
+            m.w(20);
+            surface_words(base, m, buf);
+            m.f(*dist);
+        }
+        other => {
+            buf.clear();
+            other.push_key(buf);
+            m.words(buf);
+        }
+    }
+}
+
+fn pcurve_words(c: &ck_geom::curve2::Curve2, m: &mut Mix) {
+    use ck_geom::curve2::Curve2;
+    match c {
+        Curve2::Line { o, d } => [1.0, o.x, o.y, d.x, d.y].iter().for_each(|&x| m.f(x)),
+        Curve2::Circle { c, x, r, ccw } => {
+            [2.0, c.x, c.y, x.x, x.y, *r].iter().for_each(|&v| m.f(v));
+            m.w(*ccw as u64);
+        }
+        Curve2::Ellipse { c, x, a, b, ccw } => {
+            [3.0, c.x, c.y, x.x, x.y, *a, *b].iter().for_each(|&v| m.f(v));
+            m.w(*ccw as u64);
+        }
+        Curve2::BSpline(bc) => {
+            m.words(&[4, bc.degree as u64, bc.knots.len() as u64, bc.ctrl.len() as u64]);
+            bc.knots.iter().for_each(|&k| m.f(k));
+            bc.ctrl.iter().for_each(|p| {
+                m.f(p.x);
+                m.f(p.y)
+            });
+            bc.weights.iter().flatten().for_each(|&x| m.f(x));
+        }
+    }
+}
+
+/// Additive digest of the entities at arena positions `from[k]..to[k]`: the wrapping sum of one hash per entity over its
+/// arena, position, alive flag, every id it refers to, vertex positions and tolerances, edge curves, ranges and
+/// tolerances, coedge directions and pcurves, face surfaces and senses (not names: no check reads them but for its
+/// text). Being a sum by absolute position, the digest of a body is the digest of its first entities plus that of the
+/// rest. `None` when an entity in the range refers to one outside it.
+fn digest_range(b: &Body, from: [usize; 7], to: [usize; 7], buf: &mut Vec<u64>) -> Option<u64> {
+    let lens = b.lens();
+    if (0..7).any(|k| from[k] > to[k] || to[k] > lens[k]) {
+        return None;
+    }
+    let ok = |k: usize, x: u32| (x as usize) >= from[k] && (x as usize) < to[k];
+    let mut sum = 0u64;
+    for i in from[0]..to[0] {
+        let v = &b.vertices[i];
+        let mut m = Mix::new(0, i);
+        [v.p.x, v.p.y, v.p.z, v.tol].iter().for_each(|&x| m.f(x));
+        m.w(v.alive as u64);
+        sum = sum.wrapping_add(m.done());
+    }
+    for i in from[1]..to[1] {
+        let e = &b.edges[i];
+        if !ok(0, e.v0.0) || !ok(0, e.v1.0) || !e.coedges.iter().all(|c| ok(2, c.0)) {
+            return None;
+        }
+        let mut m = Mix::new(1, i);
+        m.words(&[e.v0.0 as u64, e.v1.0 as u64, e.alive as u64, e.coedges.len() as u64]);
+        e.coedges.iter().for_each(|c| m.w(c.0 as u64));
+        [e.t0, e.t1, e.tol].iter().for_each(|&x| m.f(x));
+        buf.clear();
+        e.curve.push_key(buf);
+        m.words(buf);
+        sum = sum.wrapping_add(m.done());
+    }
+    for i in from[2]..to[2] {
+        let c = &b.coedges[i];
+        if !ok(1, c.edge.0) || !ok(3, c.lp.0) {
+            return None;
+        }
+        let mut m = Mix::new(2, i);
+        m.words(&[c.edge.0 as u64, c.lp.0 as u64, c.rev as u64, c.alive as u64, c.pcurve.is_some() as u64]);
+        if let Some(pc) = &c.pcurve {
+            pcurve_words(pc, &mut m);
+        }
+        sum = sum.wrapping_add(m.done());
+    }
+    for i in from[3]..to[3] {
+        let l = &b.loops[i];
+        if !ok(4, l.face.0) || !l.coedges.iter().all(|c| ok(2, c.0)) {
+            return None;
+        }
+        let mut m = Mix::new(3, i);
+        m.words(&[l.face.0 as u64, l.alive as u64, l.coedges.len() as u64]);
+        l.coedges.iter().for_each(|c| m.w(c.0 as u64));
+        sum = sum.wrapping_add(m.done());
+    }
+    for i in from[4]..to[4] {
+        let f = &b.faces[i];
+        if !ok(5, f.shell.0) || !f.loops.iter().all(|l| ok(3, l.0)) {
+            return None;
+        }
+        let mut m = Mix::new(4, i);
+        m.words(&[f.shell.0 as u64, f.alive as u64, f.sense as u64, f.loops.len() as u64]);
+        f.loops.iter().for_each(|l| m.w(l.0 as u64));
+        surface_words(&f.surface, &mut m, buf);
+        sum = sum.wrapping_add(m.done());
+    }
+    for i in from[5]..to[5] {
+        let s = &b.shells[i];
+        if !ok(6, s.lump.0) || !s.faces.iter().all(|f| ok(4, f.0)) {
+            return None;
+        }
+        let mut m = Mix::new(5, i);
+        m.words(&[s.lump.0 as u64, s.alive as u64, s.faces.len() as u64]);
+        s.faces.iter().for_each(|f| m.w(f.0 as u64));
+        sum = sum.wrapping_add(m.done());
+    }
+    for i in from[6]..to[6] {
+        let l = &b.lumps[i];
+        if !l.shells.iter().all(|s| ok(5, s.0)) {
+            return None;
+        }
+        let mut m = Mix::new(6, i);
+        m.words(&[l.alive as u64, l.shells.len() as u64]);
+        l.shells.iter().for_each(|s| m.w(s.0 as u64));
+        sum = sum.wrapping_add(m.done());
+    }
+    Some(sum)
+}
+
+/// The [`Key`] of a body (`None` when it refers to an entity it does not have).
+pub fn key(b: &Body) -> Option<Key> {
+    digest_range(b, [0; 7], b.lens(), &mut vec![]).map(|digest| Key { lens: b.lens(), digest })
+}
+
+/// The result of an appending feature split at the arena lengths of the body before it: (the digest of the first
+/// entities, of the appended ones), each closed in itself; `None` when either refers outside itself.
+fn split_digest(b: &Body, n: [usize; 7]) -> Option<(u64, u64)> {
+    let mut buf = vec![];
+    Some((digest_range(b, [0; 7], n, &mut buf)?, digest_range(b, n, b.lens(), &mut buf)?))
+}
+
+/// The verdict of a result made by appending lumps to a judged body, from the appended part alone; `None` (judge the whole
+/// body) whenever that cannot be shown to equal the whole-body check.
+///
+/// The findings of `ck_check::validate_tier_local` with `local` set are a sum over single entities or over groups joined
+/// by shared topology: edges (face uses, orientation, deviation), shells (connectivity), edge-connected face components
+/// (Euler), faces (loops, crossings), lumps (volume and outer shells from the per-face shares of their own components,
+/// taken from the origin and memoised by the face's content, not its position in the arenas). `local` is false when a
+/// lump was measured about the bounding-box centre of the whole body (its faces are not exactly its own components, or
+/// a quick sum could not be trusted): such a verdict depends on every other face, so it is never carried. So when the
+/// body is `P` followed by `A`, `P`'s entities refer only to `P`'s, `A`'s only to `A`'s, and both are judged local, the
+/// findings of the whole body are those of `P` plus those of `A` checked on its own (only the entity numbers in their
+/// text differ). This is used only when:
+/// - the previous verdict is of exactly the body before the feature (same [`Key`]), was local and found no tier-1 fault
+///   (no open, inside-out or malformed lump anywhere before);
+/// - the first part of the result is that body unchanged: the same digest over the same lengths (refusing a reference
+///   out of it), and the appended part is closed (refusing a reference out of it);
+/// - the deep checks run on the part exactly when they would on the whole body, and the previous verdict has their count;
+/// - the part's checks all finished on the clock, are local and found nothing: any fault in it (or a clock that ran out)
+///   goes to the whole-body check, which then names the fault in the same words as without this shortcut.
+/// The result is then the previous counts, unchanged. Two parts that overlap or touch in space share no entity, and the
+/// local checks compare no geometry across entities that share none, so they are judged the same both ways.
+fn appended_verdict(b: &Body, before: Option<Key>, split: Option<(u64, u64)>, prev: Option<Verdict>, key: Key, deep: bool) -> Option<Verdict> {
+    let (k, (p, _)) = (before?, split?);
+    let v = prev?;
+    if v.key != k || p != k.digest || !v.local || v.n1 != 0 || (deep && v.n2.is_none()) {
+        return None;
+    }
+    let part = b.tail(k.lens)?;
+    if part.faces.is_empty() {
+        return None;
+    }
+    let ctl = ck_check::Ctl::new(Some(if deep { LIMIT_MS } else { TIER1_LIMIT_MS }));
+    let (issues, local) = ck_check::validate_tier_local(&part, super::TOL, deep, &ctl);
+    if !local || ctl.exceeded() || !tier1_unfinished(&ctl).is_empty() {
+        return None;
+    }
+    let t1 = issues.iter().filter(|i| ck_check::is_tier1(i.code)).count();
+    if t1 > 0 || (deep && issues.len() > t1) {
+        return None;
+    }
+    Some(Verdict { key, n1: 0, n2: if deep { v.n2 } else { None }, local: true })
 }
 
 impl Brep {
     /// Called before the feature runs.
     pub(super) fn central_before(&self, mode: ValidateMode, f: &crate::Feature) -> Before {
         if mode == ValidateMode::Off {
-            return Before { fp: None, keep: None };
+            return Before { had_body: false, key: None, keep: None };
         }
         Before {
-            fp: self.body.as_ref().map(fingerprint),
+            had_body: self.body.is_some(),
+            key: self.body.as_ref().and_then(key),
             keep: (mode == ValidateMode::Error || is_blend(f)).then(|| (self.body.clone(), self.tools.len())),
         }
     }
@@ -79,18 +333,30 @@ impl Brep {
             return Ok(());
         }
         let Some(b) = self.body.as_ref() else { return Ok(()) };
-        let fp = fingerprint(b);
-        if before.fp == Some(fp) {
+        let prev = self.validated;
+        // the result's key; for an appending feature in two halves (the body before, the appended part)
+        let split = before.key.filter(|_| appends_only(f) && !self.whole_check_for_test).and_then(|k| split_digest(b, k.lens));
+        let key = match split {
+            Some((p, t)) => Some(Key { lens: b.lens(), digest: p.wrapping_add(t) }),
+            None => key(b),
+        };
+        if before.key.is_some() && before.key == key {
             return Ok(()); // the feature left the body as it was
         }
         let deep = b.num_faces() < DEEP_FACES;
+        if let Some(v) = key.and_then(|k| appended_verdict(b, before.key, split, prev, k, deep)) {
+            // lumps appended to a judged, valid body, and the appended part is valid: the counts stand (no new fault)
+            self.validated = Some(v);
+            self.appended_checks += 1;
+            return Ok(());
+        }
         let mut ctl = ck_check::Ctl::new(Some(if deep { LIMIT_MS } else { TIER1_LIMIT_MS }));
-        let mut issues = ck_check::validate_tier(b, super::TOL, deep, &ctl);
+        let (mut issues, mut local) = ck_check::validate_tier_local(b, super::TOL, deep, &ctl);
         let mut deep = deep && !ctl.exceeded();
         if !tier1_unfinished(&ctl).is_empty() {
             // the deeper pass used up its short limit before tier 1 was done: run tier 1 alone under its own limit
             ctl = ck_check::Ctl::new(Some(TIER1_LIMIT_MS));
-            issues = ck_check::validate_tier(b, super::TOL, false, &ctl);
+            (issues, local) = ck_check::validate_tier_local(b, super::TOL, false, &ctl);
             deep = false;
         }
         let unfinished = tier1_unfinished(&ctl);
@@ -102,13 +368,15 @@ impl Brep {
             return Ok(());
         }
         let (t1, t2): (Vec<_>, Vec<_>) = issues.iter().partition(|i| ck_check::is_tier1(i.code));
-        let verdict: Verdict = (fp, t1.len(), deep.then_some(t2.len()));
+        // a body that refers to an entity it does not have has no key: its verdict is not kept for the next feature
+        let verdict = key.map(|key| Verdict { key, n1: t1.len(), n2: deep.then_some(t2.len()), local });
         // the baseline: what the body had before this feature (none: no body before, so nothing to blame on an earlier owner)
-        let base: Option<(usize, Option<usize>)> = match (before.fp, self.validated) {
-            (None, _) => Some((0, Some(0))),
-            (Some(bf), Some((vf, n1, n2))) if vf == bf => Some((n1, n2)),
+        let linked = prev.filter(|v| before.key == Some(v.key));
+        let base: Option<(usize, Option<usize>)> = match (before.had_body, linked) {
+            (false, _) => Some((0, Some(0))),
+            (true, Some(v)) => Some((v.n1, v.n2)),
             // a blend's input not judged before: judged now (its body is kept), so the blend is still held to its own faults
-            (Some(_), _) if is_blend(f) => before.keep.as_ref().and_then(|(b, _)| b.as_ref()).and_then(|b0| {
+            (true, None) if is_blend(f) => before.keep.as_ref().and_then(|(b, _)| b.as_ref()).and_then(|b0| {
                 let c = ck_check::Ctl::new(Some(if deep { LIMIT_MS } else { TIER1_LIMIT_MS }));
                 let is = ck_check::validate_tier(b0, super::TOL, deep, &c);
                 (tier1_unfinished(&c).is_empty() && !c.exceeded()).then(|| {
@@ -118,7 +386,9 @@ impl Brep {
             }),
             _ => None, // not judged before (resume, or the check was off): record only
         };
-        self.validated = Some(verdict);
+        self.validated = verdict;
+        // the verdict of the body before, for a feature refused (its body goes back)
+        let restored = |n1: usize, n2: Option<usize>| linked.or_else(|| before.key.map(|key| Verdict { key, n1, n2, local: false }));
         let Some((b1, b2)) = base else { return Ok(()) };
         if is_blend(f) {
             let new1 = t1.len().saturating_sub(b1);
@@ -149,7 +419,7 @@ impl Brep {
                     self.body = body;
                     self.tools.truncate(tools);
                 }
-                self.validated = Some((before.fp.unwrap_or(fp), b1, b2));
+                self.validated = restored(b1, b2);
                 state.result.warnings.retain(|w| w.feature != f.id);
                 return Err(FeatureError::new("blendResultInvalid")
                     .with("detail", Json::Str(format!("the blend was built but its result is not a valid solid ({detail}); the result was not used")))
@@ -182,10 +452,304 @@ impl Brep {
                 self.body = body;
                 self.tools.truncate(tools);
             }
-            self.validated = base.map(|(n1, n2)| (before.fp.unwrap_or(fp), n1, n2));
+            self.validated = restored(b1, b2);
             return Err(e);
         }
         state.result.warnings.push(RegenError { feature: f.id.clone(), error: e });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The verdict from the appended part against the whole-body check, on synthetic assemblies: whenever the shortcut gives
+    //! a verdict it is the whole-body one, it gives one for valid parts however they sit (apart, touching, overlapping), and
+    //! it gives none (the whole body is checked) for a faulty part, a changed first part or a part that is not closed.
+    use super::*;
+    use ck_geom::{Frame, Vec2, Vec3};
+    use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+
+    /// A plate `w` x `w` x 10 at (x, y) with a round boss of radius 4 on top and a through hole of radius 2.
+    fn plate(x: f64, y: f64, w: f64) -> Body {
+        let fr = Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let p = [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + w), Vec2::new(x, y + w)];
+        let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{i}"), p[i], p[(i + 1) % 4])).collect());
+        let hole = ProfileLoop::new(vec![ProfileSeg::circle("h", Vec2::new(x + w / 2.0, y + w / 2.0), 2.0)]);
+        let mut b = extrude("F1", &Profile::new(fr, vec![ProfileRegion { outer, holes: vec![hole] }]), ExtrudeOpts::blind(10.0)).unwrap();
+        let fr2 = Frame { o: Vec3::new(0.0, 0.0, 10.0), ..fr };
+        let boss = ProfileLoop::new(vec![ProfileSeg::circle("b", Vec2::new(x + w / 4.0, y + w / 4.0), 1.5)]);
+        let c = extrude("F2", &Profile::new(fr2, vec![ProfileRegion { outer: boss, holes: vec![] }]), ExtrudeOpts::blind(5.0)).unwrap();
+        b.append(&c);
+        b
+    }
+
+    fn drop_a_face(b: &mut Body) {
+        let f = b.face_ids().next().unwrap();
+        b.faces[f.idx()].alive = false;
+        for l in b.faces[f.idx()].loops.clone() {
+            b.loops[l.idx()].alive = false;
+            for c in b.loops[l.idx()].coedges.clone() {
+                b.coedges[c.idx()].alive = false;
+            }
+        }
+    }
+
+    fn inside_out(b: &mut Body) {
+        let all: Vec<_> = b.face_ids().collect();
+        for f in all {
+            ck_topo::orient::flip_face(b, f);
+        }
+    }
+
+    /// The whole-body check's counts (tier 1, tier 2 when `deep`).
+    fn whole(b: &Body, deep: bool) -> (usize, Option<usize>) {
+        let v = verdict_of(b, deep);
+        (v.n1, v.n2)
+    }
+
+    /// The whole-body check's verdict of `b`.
+    fn verdict_of(b: &Body, deep: bool) -> Verdict {
+        let (is, local) = ck_check::validate_tier_local(b, super::super::TOL, deep, &ck_check::Ctl::unlimited());
+        let n1 = is.iter().filter(|i| ck_check::is_tier1(i.code)).count();
+        Verdict { key: key(b).unwrap(), n1, n2: deep.then_some(is.len() - n1), local }
+    }
+
+    /// `p` judged as a whole, then `a` appended: (the verdict from the appended part, the whole-body verdict).
+    fn judge(p: &Body, a: &Body, deep: bool) -> (Option<Verdict>, Verdict) {
+        let prev = verdict_of(p, deep);
+        let mut b = p.clone();
+        b.append(a);
+        let split = split_digest(&b, p.lens());
+        let full = verdict_of(&b, deep);
+        let (x, y) = split.unwrap();
+        assert_eq!(x.wrapping_add(y), full.key.digest, "the digest of the halves adds up to the whole");
+        (appended_verdict(&b, key(p), split, Some(prev), full.key, deep), full)
+    }
+
+    fn assembly(n: usize) -> Body {
+        let mut b = Body::new();
+        for i in 0..n {
+            b.append(&plate(i as f64 * 30.0, 0.0, 20.0));
+        }
+        b
+    }
+
+    #[test]
+    fn valid_parts_apart_touching_or_overlapping_get_the_whole_body_verdict() {
+        let p = assembly(3);
+        for deep in [true, false] {
+            for (what, a) in [
+                ("apart", plate(200.0, 0.0, 20.0)),
+                ("touching a face", plate(80.0, 0.0, 20.0)),
+                ("touching an edge", plate(80.0, 20.0, 20.0)),
+                ("overlapping", plate(10.0, 5.0, 20.0)),
+                ("coincident", plate(0.0, 0.0, 20.0)),
+                ("inside", plate(4.0, 4.0, 12.0)),
+                ("far away", plate(0.0, 0.0, 5000.0)),
+            ] {
+                let (inc, full) = judge(&p, &a, deep);
+                assert!(full.local && full.n1 == 0, "{what}");
+                assert_eq!(inc, Some(full), "{what}, deep {deep}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_faulty_appended_part_goes_to_the_whole_body_check() {
+        let p = assembly(3);
+        for deep in [true, false] {
+            for (what, damage) in [("open", drop_a_face as fn(&mut Body)), ("inside out", inside_out)] {
+                let mut a = plate(200.0, 0.0, 20.0);
+                damage(&mut a);
+                let (inc, full) = judge(&p, &a, deep);
+                assert_eq!(inc, None, "{what}, deep {deep}");
+                assert!(full.n1 > 0, "{what}: the whole-body check must see the fault");
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_part_with_a_tier1_fault_goes_to_the_whole_body_check() {
+        for deep in [true, false] {
+            for damage in [drop_a_face as fn(&mut Body), inside_out] {
+                let mut p = assembly(3);
+                damage(&mut p);
+                let (inc, full) = judge(&p, &plate(10.0, 5.0, 20.0), deep);
+                assert!(full.n1 > 0);
+                assert_eq!(inc, None, "deep {deep}");
+            }
+        }
+    }
+
+    /// A valid 10 x 10 plate `t` thick at height `z`: far from the origin and thin, its per-face shares cancel to below
+    /// 1e-6 of their sum, so its volume is measured about the bounding-box centre of the whole body (not local).
+    fn far_thin_plate(z: f64, t: f64) -> Body {
+        let fr = Frame { o: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
+        let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{i}"), p[i], p[(i + 1) % 4])).collect());
+        extrude("F1", &Profile::new(fr, vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(t)).unwrap()
+    }
+
+    #[test]
+    fn a_lump_measured_about_the_whole_body_centre_goes_to_the_whole_body_check() {
+        let thin = far_thin_plate(1e5, 0.01);
+        let v = verdict_of(&thin, true);
+        assert!(!v.local, "the thin far plate must take the centre-based volume");
+        for deep in [true, false] {
+            // in the part
+            let (inc, _) = judge(&assembly(2), &thin, deep);
+            assert_eq!(inc, None, "a part measured about the centre, deep {deep}");
+            // in the body before
+            let mut p = assembly(2);
+            p.append(&thin);
+            let (inc, full) = judge(&p, &plate(200.0, 0.0, 20.0), deep);
+            assert!(!full.local);
+            assert_eq!(inc, None, "a body before measured about the centre, deep {deep}");
+        }
+    }
+
+    #[test]
+    fn a_changed_first_part_or_a_part_that_refers_into_it_goes_to_the_whole_body_check() {
+        let p = assembly(2);
+        let prev = verdict_of(&p, true);
+        let before = key(&p);
+        let mut b = p.clone();
+        b.append(&plate(200.0, 0.0, 20.0));
+        let go = |x: &Body, prev: Option<Verdict>| key(x).and_then(|k| appended_verdict(x, before, split_digest(x, p.lens()), prev, k, true));
+        assert!(go(&b, Some(prev)).is_some());
+        let changes: [(&str, fn(&mut Body, usize, usize)); 8] = [
+            ("a face of the first part killed", |x, _, _| drop_a_face(x)),
+            ("an edge of the first part given a coedge of the part", |x, _, c| x.edges[0].coedges.push(ck_topo::body::CoedgeId(c as u32))),
+            ("an appended coedge on an edge of the first part", |x, _, c| x.coedges[c].edge = ck_topo::body::EdgeId(0)),
+            ("a vertex of the first part moved", |x, _, _| x.vertices[0].p.x += 1e-9),
+            ("a face of the first part flipped", |x, _, _| x.faces[0].sense = !x.faces[0].sense),
+            ("an edge tolerance of the first part raised", |x, _, _| x.edges[0].tol = 1.0),
+            ("a surface of the first part replaced, its vertices not", |x, _, _| x.faces[0].surface = ck_geom::surface::Surface::plane(Vec3::new(1.0, 2.0, 3.0), Vec3::Z)),
+            ("an edge curve of the first part changed", |x, _, _| x.edges[0].curve = ck_geom::curve::Curve::Line { o: Vec3::new(1.0, 2.0, 3.0), d: Vec3::X }),
+        ];
+        for (what, change) in changes {
+            let mut x = b.clone();
+            change(&mut x, p.lens()[1], p.lens()[2]);
+            assert_eq!(go(&x, Some(prev)), None, "{what}");
+        }
+        // a flipped face or raised tolerance leaves the old fingerprint as it was but not the key
+        let mut x = p.clone();
+        x.faces[0].sense = !x.faces[0].sense;
+        x.edges[0].tol = 1.0;
+        assert_eq!(fingerprint(&x), fingerprint(&p));
+        assert_ne!(key(&x), key(&p));
+        // the previous verdict is of another body, not local, faulty, has no deep count when the deep checks run, or is none
+        assert_eq!(go(&b, Some(Verdict { key: key(&b).unwrap(), ..prev })), None);
+        assert_eq!(go(&b, Some(Verdict { local: false, ..prev })), None);
+        assert_eq!(go(&b, Some(Verdict { n1: 1, ..prev })), None);
+        assert_eq!(go(&b, Some(Verdict { n2: None, ..prev })), None);
+        assert_eq!(go(&b, None), None);
+    }
+
+    // ---- counterexamples: the volume of a lump is not always a function of that lump alone ----
+    //
+    // `solid::check` measures a lump through `signed_volume_quick` (per-face shares from the origin), but it falls back to
+    // `ck_topo::mass::signed_volume`, which integrates about `ref_point(b)` = the bounding-box centre of the WHOLE body, when
+    // (a) the lump's faces are not exactly the components whose first face lies in it (a closed component split across
+    // lumps), or (b) the quick sum cancels (|total| <= 1e-6 of the shares, zero shares, or a non-finite share). For a closed
+    // shell in one lump the integral does not depend on the reference point; for an open face set it does. Appending a part
+    // moves the bounding box, so a VOLUME_NONPOSITIVE of another lump can appear or vanish with no shared topology.
+
+    /// A `w` x `w` x `w` block with its corner at (x, y, z).
+    fn block(x: f64, y: f64, z: f64, w: f64) -> Body {
+        let fr = Frame { o: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let p = [Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + w), Vec2::new(x, y + w)];
+        let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{i}"), p[i], p[(i + 1) % 4])).collect());
+        extrude("F1", &Profile::new(fr, vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(w)).unwrap()
+    }
+
+    /// The live face whose vertices all lie at height `z`.
+    fn face_at(b: &Body, z: f64) -> Option<ck_topo::body::FaceId> {
+        b.face_ids().find(|&f| b.face_edges(f).into_iter().all(|e| [b.edge(e).v0, b.edge(e).v1].iter().all(|&v| (b.vertex(v).p.z - z).abs() < 1e-9)))
+    }
+
+    /// Move the top face of `b` (one closed block) into a shell and lump of its own: the closed component now spans two lumps.
+    fn split_top_into_own_lump(b: &mut Body) {
+        use ck_topo::body::{Lump, LumpId, Shell, ShellId};
+        let zmax = b.vertex_ids().map(|v| b.vertex(v).p.z).fold(f64::MIN, f64::max);
+        let top = face_at(b, zmax).unwrap();
+        let old = b.faces[top.idx()].shell;
+        b.shells[old.idx()].faces.retain(|&f| f != top);
+        let (s, l) = (ShellId(b.shells.len() as u32), LumpId(b.lumps.len() as u32));
+        b.lumps.push(Lump { shells: vec![s], alive: true, name: None });
+        b.shells.push(Shell { faces: vec![top], lump: l, alive: true });
+        b.faces[top.idx()].shell = s;
+    }
+
+    /// Kill every face of `b` but its bottom one (an open flat patch, here in the plane z = 0 through the origin).
+    fn keep_only_bottom(b: &mut Body) {
+        let zmin = b.vertex_ids().map(|v| b.vertex(v).p.z).fold(f64::MAX, f64::min);
+        let keep = face_at(b, zmin).unwrap();
+        let all: Vec<_> = b.face_ids().filter(|&f| f != keep).collect();
+        for f in all {
+            b.faces[f.idx()].alive = false;
+            for l in b.faces[f.idx()].loops.clone() {
+                b.loops[l.idx()].alive = false;
+                for c in b.loops[l.idx()].coedges.clone() {
+                    b.coedges[c.idx()].alive = false;
+                }
+            }
+        }
+    }
+
+    /// The property the shortcut rests on: when it gives a verdict, the whole-body check gives the same one.
+    fn violations(what: &str, p: &Body, a: &Body) -> Vec<String> {
+        let mut bad = vec![];
+        for deep in [true, false] {
+            let (inc, full) = judge(p, a, deep);
+            if inc.is_some() && inc != Some(full) {
+                bad.push(format!("{what}, deep {deep}: shortcut {inc:?}, whole body {full:?}"));
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn counterexample_a_valid_part_far_away_flips_the_volume_sign_of_a_split_lump_before_it() {
+        // the first part: a block whose top face is a lump of its own; alone (bbox centre at its middle) both lumps have a
+        // positive volume, so it is judged clean
+        let mut p = block(0.0, 0.0, 0.0, 10.0);
+        split_top_into_own_lump(&mut p);
+        assert_eq!(whole(&p, true), (0, Some(0)), "the first part alone is judged clean");
+        // an ordinary valid block far above: the whole body's bbox centre moves to z ~ 505, and the top-face lump's volume
+        // about it is negative
+        let a = block(0.0, 0.0, 1000.0, 10.0);
+        assert_eq!(whole(&a, true), (0, Some(0)));
+        let bad = violations("valid block appended above a split lump", &p, &a);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert!(!verdict_of(&p, true).local, "a lump whose faces are not its own components is not local");
+        assert!([true, false].iter().all(|&d| judge(&p, &a, d).0.is_none()), "the shortcut must decline");
+    }
+
+    #[test]
+    fn counterexample_a_split_part_is_judged_clean_alone_but_not_beside_the_body_before_it() {
+        let p = block(0.0, 0.0, 1000.0, 10.0);
+        let mut a = block(0.0, 0.0, 0.0, 10.0);
+        split_top_into_own_lump(&mut a);
+        assert_eq!(whole(&a, true), (0, Some(0)), "the part alone is judged clean");
+        let bad = violations("split part appended below a block", &p, &a);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert!([true, false].iter().all(|&d| judge(&p, &a, d).0.is_none()), "the shortcut must decline");
+    }
+
+    #[test]
+    fn counterexample_an_open_flat_patch_before_the_part_changes_its_volume_verdict() {
+        // the first part: a valid block and an open flat patch in the plane z = 0 (its share from the origin is zero, so it
+        // is measured about the bbox centre); the part: a valid block far below, which moves that centre below the patch
+        let mut patch = block(100.0, 0.0, 0.0, 10.0);
+        keep_only_bottom(&mut patch);
+        let mut p = block(0.0, 0.0, 0.0, 10.0);
+        p.append(&patch);
+        let a = block(0.0, 0.0, -1000.0, 10.0);
+        let bad = violations("valid block appended below an open patch", &p, &a);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert!([true, false].iter().all(|&d| judge(&p, &a, d).0.is_none()), "the shortcut must decline");
+        // and the other way round: the block and the patch appended to a valid block far below
+        assert!([true, false].iter().all(|&d| judge(&block(0.0, 0.0, -1000.0, 10.0), &p, d).0.is_none()));
     }
 }

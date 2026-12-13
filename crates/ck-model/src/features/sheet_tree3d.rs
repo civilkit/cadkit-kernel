@@ -5,10 +5,10 @@
 //! the chain of bend transforms from the root. Roles (`P<n>.front`, `P<n>.side.<tag>`, `B<n>.front`, ...) are made from the same
 //! corner points.
 
-use super::sheet::{Rule, P};
+use super::sheet::{FlatPattern, LoopArc, Rule, P};
 use super::sheet_features::{strip, unsupported, xform_role, Model, Sec, Step};
 use super::sheet_roles::{plane_role, RoleGeo};
-use super::sheet_tree::{Flat3, FlatArc, Poly, TBend, Tree};
+use super::sheet_tree::{Flat3, FlatArc, Panel, Poly, TBend, Tree};
 use crate::regen::FeatureError;
 use ck_core::linalg::{Frame, Mat3, Vec3};
 use ck_core::xform::Xform;
@@ -132,111 +132,53 @@ pub fn ring_loop(poly: &Poly) -> ProfileLoop {
     ProfileLoop::new(segs)
 }
 
-/// A hole: a full circle when its points are equally spaced on one, else a polygon.
-pub fn hole_loop(h: &[P], tag: &str) -> ProfileLoop {
-    let n = h.len();
-    if n >= 12 {
-        let c = [h.iter().map(|p| p[0]).sum::<f64>() / n as f64, h.iter().map(|p| p[1]).sum::<f64>() / n as f64];
-        let r = (h[0][0] - c[0]).hypot(h[0][1] - c[1]);
-        let round = r > 1e-9 && h.iter().all(|p| ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < 1e-7 * r.max(1.0));
-        let step = |a: P, b: P| {
-            let (u, v) = ([a[0] - c[0], a[1] - c[1]], [b[0] - c[0], b[1] - c[1]]);
-            (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1])
-        };
-        let s0 = step(h[0], h[1]);
-        let even = (0..n).all(|i| (step(h[i], h[(i + 1) % n]) - s0).abs() < 1e-6);
-        if round && even {
-            return ProfileLoop::new(vec![ProfileSeg::circle(tag, v2(c), r)]);
-        }
-    }
-    // runs of samples of one arc (a slot end, a rounded corner of a window, the arc of a cut) stay true arcs, the rest are lines
-    let arcs = arc_runs(h);
-    if arcs.is_empty() {
-        return ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("{tag}{i}"), v2(h[i]), v2(h[(i + 1) % n]))).collect());
-    }
-    let mut segs = vec![];
-    let start = arcs[0].0;
-    let mut i = start;
-    let mut k = 0;
-    loop {
-        match arcs.iter().find(|a| a.0 == i) {
-            Some(&(_, m, c)) => {
-                let (pa, pm, pb) = (h[i], h[(i + m / 2) % n], h[(i + m) % n]);
-                let ccw = (pm[0] - pa[0]) * (pb[1] - pm[1]) - (pm[1] - pa[1]) * (pb[0] - pm[0]) > 0.0;
-                let name = format!("{tag}{i}");
-                segs.push(if ccw { ProfileSeg::arc(&name, v2(c), v2(pa), v2(pb)) } else { ProfileSeg::arc(&name, v2(c), v2(pb), v2(pa)).reversed() });
-                i = (i + m) % n;
-                k += m;
-            }
-            None => {
-                segs.push(ProfileSeg::line(&format!("{tag}{i}"), v2(h[i]), v2(h[(i + 1) % n])));
-                i = (i + 1) % n;
-                k += 1;
-            }
-        }
-        if k >= n {
-            break;
-        }
-    }
-    ProfileLoop::new(segs)
-}
-
-/// The runs of a closed polygon that are samples of one circular arc: `(first point, edge count, centre)`. A run is at least
-/// three edges of equal length turning by the same angle (below 0.5 rad) at every inner point, all its points on one circle.
-/// Not the whole loop (a full circle is handled by the caller).
-fn arc_runs(h: &[P]) -> Vec<(usize, usize, P)> {
-    let n = h.len();
-    if n < 4 {
-        return vec![];
-    }
-    let edge = |i: usize| [h[(i + 1) % n][0] - h[i % n][0], h[(i + 1) % n][1] - h[i % n][1]];
-    let elen = |i: usize| edge(i)[0].hypot(edge(i)[1]);
-    let turn = |i: usize| {
-        // the turn from edge i to edge i + 1
-        let (a, b) = (edge(i), edge(i + 1));
-        (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1])
-    };
-    // link[i]: edges i and i + 1 continue one arc
-    let link: Vec<bool> = (0..n)
-        .map(|i| {
-            let (la, lb) = (elen(i), elen(i + 1));
-            let tw = turn(i);
-            la > 1e-9 && (la - lb).abs() < 1e-6 * la.max(1.0) && tw.abs() > 1e-9 && tw.abs() < 0.5
-        })
-        .collect();
-    // equal turns along a run
-    let same = |i: usize| (turn(i) - turn((i + n - 1) % n)).abs() < 1e-6;
-    let Some(s0) = (0..n).find(|&i| !link[(i + n - 1) % n]) else { return vec![] };
+/// The arcs the panel outlines were built with: every run of samples tagged `ra...` (a rounded corner, a round corner relief, a
+/// curved plate edge), as `ring_loop` builds them into the folded solid. The tag, not the point positions, says it is an arc.
+pub fn tagged_arcs(panels: &[Panel]) -> Vec<FlatArc> {
     let mut out = vec![];
-    let mut i = s0;
-    let mut k = 0;
-    while k < n {
-        // edges i, i + 1, ..., i + m - 1 form a run when each link between them holds with the same turn
-        let mut m = 1;
-        while m < n - k && link[(i + m - 1) % n] && (m == 1 || same((i + m - 1) % n)) {
-            m += 1;
-        }
-        if m >= 3 && m < n {
-            let (pa, pm, pb) = (h[i], h[(i + m / 2) % n], h[(i + m) % n]);
-            if let Some(c) = circumcenter(pa, pm, pb) {
-                let r = (pa[0] - c[0]).hypot(pa[1] - c[1]);
-                if (0..=m).all(|q| {
-                    let p = h[(i + q) % n];
-                    ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < 1e-7 * r.max(1.0)
-                }) {
-                    out.push((i, m, c));
-                }
+    for pn in panels {
+        let poly = &pn.poly;
+        let n = poly.len();
+        let arc = |i: usize| poly[i % n].1.starts_with("ra");
+        let same = |i: usize, j: usize| arc(i) && arc(j) && poly[i % n].1 == poly[j % n].1;
+        let Some(start) = (0..n).find(|&i| !same(i + n - 1, i)) else { continue };
+        let mut k = 0;
+        while k < n {
+            let i = start + k;
+            if !arc(i) {
+                k += 1;
+                continue;
             }
+            let mut m = 1;
+            while k + m < n && same(i + m - 1, i + m) {
+                m += 1;
+            }
+            let pts: Vec<P> = (0..=m).map(|q| poly[(i + q) % n].0).collect();
+            if let Some(c) = circumcenter(pts[0], pts[m / 2], pts[m]) {
+                let r = (pts[0][0] - c[0]).hypot(pts[0][1] - c[1]);
+                out.push(FlatArc { c, r, pts, closed: false });
+            }
+            k += m;
         }
-        i = (i + m) % n;
-        k += m;
     }
     out
 }
 
+/// A hole of a panel: lines, and true arcs or a circle only where its points are recorded samples of one of the tree's exact
+/// arcs (`exact_loop`). Points that merely lie on a circle (a polygon with its corners on one) stay a polygon: the folded panels
+/// are built from the same arcs as the flat solid.
+pub fn hole_loop(h: &[P], arcs: &[FlatArc], tag: &str) -> ProfileLoop {
+    let mut l = exact_loop(h, arcs, tag);
+    // a whole circle keeps the hole's own tag
+    if let [s] = l.segs.as_mut_slice() {
+        s.tag = tag.to_string();
+    }
+    l
+}
+
 fn panel_body(tree: &Tree, i: usize, t: f64, id: &str) -> Result<Body, FeatureError> {
     let pn = &tree.panels[i];
-    let holes: Vec<ProfileLoop> = pn.holes.iter().enumerate().map(|(k, h)| hole_loop(h, &format!("h{k}"))).collect();
+    let holes: Vec<ProfileLoop> = pn.holes.iter().enumerate().map(|(k, h)| hole_loop(h, &tree.arcs, &format!("h{k}"))).collect();
     let reg = ProfileRegion { outer: ring_loop(&pn.poly), holes };
     let prof = Profile::new(frame_of(&tree.flat), vec![reg]).normalized();
     ck_topo::make::extrude(id, &prof, ext_opts(&tree.flat, t)).map_err(|e| FeatureError::new(&e))
@@ -323,17 +265,14 @@ pub fn parts(m: &Model, tree: &Tree, roles: &mut Vec<RoleGeo>) -> Result<Vec<Bod
     Ok(out)
 }
 
-/// A closed loop of the flat pattern as profile segments: lines, except where consecutive points are consecutive samples of one
-/// of the tree's exact arcs (`Tree::arcs`). Such a run, joined with the runs next to it on the same circle, is one true arc; a
-/// loop that goes round one circle is a circle. Only the recorded samples of an edge that was a true circle count: a run of
-/// points that merely lies on a circle stays lines.
-pub fn exact_loop(l: &[P], arcs: &[FlatArc], tag: &str) -> ProfileLoop {
+/// Points of a loop and recorded arc samples closer than this are the same point; circles with centres and radii this close
+/// are the same circle.
+const ARC_T: f64 = 1e-7;
+
+/// For every edge of a loop (edge `i` from `l[i]` to `l[i + 1]`), the recorded arc whose consecutive samples it joins.
+fn arc_edges(l: &[P], arcs: &[FlatArc]) -> Vec<Option<usize>> {
+    const T: f64 = ARC_T;
     let n = l.len();
-    let lines = || ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("{tag}{i}"), v2(l[i]), v2(l[(i + 1) % n]))).collect());
-    if arcs.is_empty() || n < 2 {
-        return lines();
-    }
-    const T: f64 = 1e-7;
     let key = |p: P| ((p[0] / T).round() as i64, (p[1] / T).round() as i64);
     let mut at: std::collections::HashMap<(i64, i64), Vec<(usize, usize)>> = std::collections::HashMap::new();
     for (a, arc) in arcs.iter().enumerate() {
@@ -358,7 +297,7 @@ pub fn exact_loop(l: &[P], arcs: &[FlatArc], tag: &str) -> ProfileLoop {
     };
     let hp: Vec<Vec<(usize, usize)>> = l.iter().map(|p| hits(*p)).collect();
     // edge i (l[i] to l[i+1]) lies on the arc whose samples it joins (adjacent sample indices, round the end of a closed one)
-    let on: Vec<Option<usize>> = (0..n)
+    (0..n)
         .map(|i| {
             hp[i].iter().find_map(|&(a, k)| {
                 let m = arcs[a].pts.len();
@@ -367,7 +306,63 @@ pub fn exact_loop(l: &[P], arcs: &[FlatArc], tag: &str) -> ProfileLoop {
                 hp[(i + 1) % n].iter().any(|&(a2, k2)| a2 == a && k2 != k && next(k2)).then_some(a)
             })
         })
-        .collect();
+        .collect()
+}
+
+/// The exact circles of a closed flat-pattern loop, as `exact_loop` reads them: the runs of consecutive edges that join
+/// recorded samples of one circle (`Tree::arcs`). An edge that is not such a sample pair is a line, whatever its points lie on.
+pub fn loop_arcs(l: &[P], arcs: &[FlatArc]) -> Vec<LoopArc> {
+    let n = l.len();
+    if arcs.is_empty() || n < 2 {
+        return vec![];
+    }
+    let on = arc_edges(l, arcs);
+    let circ = |i: usize| on[i % n].map(|a| (arcs[a].c, arcs[a].r));
+    let same = |i: usize, j: usize| match (circ(i), circ(j)) {
+        (Some((ca, ra)), Some((cb, rb))) => (ca[0] - cb[0]).hypot(ca[1] - cb[1]) <= ARC_T && (ra - rb).abs() <= ARC_T,
+        _ => false,
+    };
+    // start where a run begins (its predecessor is a line or another circle); none: the whole loop is on one circle
+    let Some(start) = (0..n).find(|&i| !same(i + n - 1, i)) else {
+        let (c, r) = circ(0).expect("an edge on a circle");
+        return vec![LoopArc { from: 0, edges: n, c, r }];
+    };
+    let mut out = vec![];
+    let mut k = 0;
+    while k < n {
+        let i = start + k;
+        match circ(i) {
+            Some((c, r)) => {
+                let mut m = 1;
+                while k + m < n && same(i + m - 1, i + m) {
+                    m += 1;
+                }
+                out.push(LoopArc { from: i % n, edges: m, c, r });
+                k += m;
+            }
+            None => k += 1,
+        }
+    }
+    out
+}
+
+/// Record in a flat pattern the exact circles of its loops (`FlatPattern::arcs`), from the recorded arcs its points were sampled from.
+pub fn set_flat_arcs(fp: &mut FlatPattern, arcs: &[FlatArc]) {
+    fp.arcs = if arcs.is_empty() { vec![] } else { fp.outline.iter().map(|l| loop_arcs(l, arcs)).collect() };
+}
+
+/// A closed loop of the flat pattern as profile segments: lines, except where consecutive points are consecutive samples of one
+/// of the tree's exact arcs (`Tree::arcs`). Such a run, joined with the runs next to it on the same circle, is one true arc; a
+/// loop that goes round one circle is a circle. Only the recorded samples of an edge that was a true circle count: a run of
+/// points that merely lies on a circle stays lines.
+pub fn exact_loop(l: &[P], arcs: &[FlatArc], tag: &str) -> ProfileLoop {
+    let n = l.len();
+    let lines = || ProfileLoop::new((0..n).map(|i| ProfileSeg::line(&format!("{tag}{i}"), v2(l[i]), v2(l[(i + 1) % n]))).collect());
+    if arcs.is_empty() || n < 2 {
+        return lines();
+    }
+    const T: f64 = ARC_T;
+    let on = arc_edges(l, arcs);
     if on.iter().all(|o| o.is_none()) {
         return lines();
     }

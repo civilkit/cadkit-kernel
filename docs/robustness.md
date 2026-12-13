@@ -33,14 +33,25 @@ and tools without a clock are never cut short, so unit tests stay deterministic)
 | option (regen `opts`) | default | meaning |
 |---|---|---|
 | `featureTimeMs` | 120000 | one feature; `0` = unlimited |
-| `regenTimeMs` | none | the whole document; `0`/absent = unlimited |
+| `regenTimeMs` | 900000 | the whole document (15 min); `0` = unlimited |
 
 The feature default is 120 s so that a result does not depend on machine load: the same pattern that takes 5 s on a
-quiet machine took over 30 s on a busy one and made the edit fail with `featureBudgetExceeded`. The whole-document limit
-has no default (it is only ever as large as the caller chooses; pick it larger than `featureTimeMs`, for example
-`featureTimeMs * 2` as `tools/crash_fuzz.mjs --budget-ms` does). A kit that wants a tighter or looser limit passes
+quiet machine took over 30 s on a busy one and made the edit fail with `featureBudgetExceeded`. The whole-document default
+is 15 min (`ck_core::budget::DEFAULT_REGEN_MS`), so that a document of many slow features ends in `regenBudgetExceeded`
+instead of running for hours: well above the largest real models measured (a 3,472-part engine assembly builds in about
+4 min since `region::classify` stopped integrating the winding number for far points), and above the feature default so
+one slow feature still meets its own limit first. A kit that wants a tighter or looser limit passes
 `opts: {featureTimeMs, regenTimeMs}` on its `regen` request (milliseconds; `0` = no limit); `Session` sends no options,
 so it runs with these defaults. The budget stays: a feature that really runs away still ends in a structured error.
+
+The whole-document limit is set by the outermost regen of a thread (`ck_core::budget::RegenScope`): the regen of a part
+nested in another (an inserted or mated part) runs under the outer document's limit, and can neither lift nor extend it
+(before, a nested regen without a limit removed the outer one while it ran). A regen that continues from a cached state
+counts the time that state took to build against the limit (`RegenOpts::spent_ms`), so a resumed run stops where a cold
+run would. When a limit cuts a run short, the reply carries `featureTimes` (the build time of every feature that started)
+so the caller can show which feature took the time; it is also there on request (`opts.featureTimes: true`). Every
+feature after the cut is listed with `regenBudgetExceeded`, the document itself is the caller's and is untouched, and
+nothing of the cut run is cached, so the same document (or an edit of it) builds again in full once time allows.
 
 Loops poll `ck_core::budget::poll()` (cheap: reads the clock every 16th call) or `expired()` and stop when it
 returns true. Polled today: every boolean attempt and the retry ladder, the imprint face-pair loop, the pattern

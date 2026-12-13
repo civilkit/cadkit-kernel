@@ -40,12 +40,21 @@ use ck_topo::body::Body;
 pub const INSERT_PART_ERRORS: &str = "insertPartErrors";
 pub const MATE_CONFLICT: &str = "mateConflict";
 pub const MATE_GEOMETRY: &str = "mateGeometry";
+/// Motion studies: a solve given up because the caller's deadline ([`Assembly::deadline`]) passed; says nothing of the pose.
+/// Internal to the sweep (it never reaches a reply), so not a wire code.
+pub(crate) const MOTION_DEADLINE: &str = "motionDeadline";
 pub const MATE_SAME_BODY: &str = "mateSameBody";
 pub const MATE_FIXED: &str = "mateFixed";
 pub const MATE_CENTER_NOT_PLANAR: &str = "mateCenterNotPlanar";
 pub const MATE_CENTER_SAME_FACE: &str = "mateCenterSameFace";
 pub const MATE_CENTER_NOT_PARALLEL: &str = "mateCenterNotParallel";
 pub const MATE_CENTER_SPLIT: &str = "mateCenterSplit";
+/// A `couple` whose `table` (or `period`) cannot be used; `detail` names the row or the value.
+pub const COUPLE_TABLE_INVALID: &str = "coupleTableInvalid";
+/// Motion: a pose drives the follower of a table `couple` whose table has no single leader value for it; `detail` says why.
+pub const COUPLE_NOT_INVERTIBLE: &str = "coupleNotInvertible";
+/// A `slide` whose two faces are not on one axis where the other mates leave the parts; `detail` gives the gap.
+pub const MATE_SLIDE_NOT_COAXIAL: &str = "mateSlideNotCoaxial";
 
 /// Index ranges of a component's entities inside the assembly body
 /// (components are appended, so their arenas are contiguous).
@@ -241,6 +250,19 @@ pub struct CoupleRec {
     pub follower: String,
     pub ratio: f64,
     pub offset: f64,
+    /// `table` (and `period`): the follower read off the rows instead of `ratio` / `offset` (see [`super::couple_table`]).
+    pub table: Option<super::couple_table::CoupleTable>,
+}
+
+impl CoupleRec {
+    /// The follower's value for the leader value `v`: `ratio` x `v` + `offset`, or the table's curve at `v` (`None` outside the
+    /// rows of a table without a period).
+    pub fn follow(&self, v: f64) -> Option<f64> {
+        match &self.table {
+            Some(t) => t.eval(v),
+            None => Some(self.ratio * v + self.offset),
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -270,6 +292,12 @@ pub struct Assembly {
     pub soft: bool,
     /// Motion studies: components held where a drive put them (their mates still pull the others).
     pub frozen: Vec<usize>,
+    /// Motion studies: host clock reading (ms, [`ck_core::budget::mark`]) past which a solve gives up (`motionDeadline`, internal)
+    /// (checked once per component move; `None`, the default, or no host clock: never).
+    pub deadline: Option<f64>,
+    /// Motion studies: the components on closed loops are solved together ([`super::motion_loop`]) and every pose is checked at
+    /// the tight tolerance before it is returned (off, the default: the Gauss-Seidel pass alone, as at regen).
+    pub joint_loops: bool,
 }
 
 impl Assembly {
@@ -455,10 +483,50 @@ impl Brep {
     }
 }
 
+/// A `place` frame moves a part rigidly: its `x`, `y`, `z` must be unit length, square to each other and right-handed
+/// (a rotation). The map applies the frame to points as given but keeps circles round and normals unit, so any other frame
+/// gives a wrong body: one of rank 2 or less squashes the part flat, a stretch or shear leaves edges off their faces, a
+/// mirror turns it inside out. Those are refused with the reason (`invalidValue`). A frame within 1e-3 of a rotation
+/// (directions written with a few decimals, such as 0.7071) is read as that rotation (x kept, y made square to it, z = x × y).
+fn check_place(fr: &Frame) -> Result<Frame, FeatureError> {
+    const SNAP: f64 = 1e-3;
+    let (x, y, z) = (fr.x, fr.y, fr.z);
+    let refuse = |detail: &str| {
+        FeatureError::new(regen::codes::INVALID_VALUE)
+            .with("detail", Json::Str(detail.into()))
+            .with("hint", Json::Str("give place x, y and z as unit directions square to each other with z = x cross y (a rotation); scale or mirror the part inside it".into()))
+    };
+    if ![x, y, z, fr.o].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+        return Err(refuse("the place frame of the inserted part has a value that is not a finite number"));
+    }
+    let det = x.dot(y.cross(z));
+    let size = x.len() * y.len() * z.len();
+    if size == 0.0 || det.abs() <= 1e-9 * size {
+        return Err(refuse("the place frame of the inserted part is flat: its x, y and z directions do not span space, so the part would be squashed to a plane, a line or a point"));
+    }
+    let unit = [x, y, z].iter().all(|v| (v.len() - 1.0).abs() <= SNAP);
+    let square = x.dot(y).abs() <= SNAP && y.dot(z).abs() <= SNAP && z.dot(x).abs() <= SNAP;
+    if !unit || !square {
+        return Err(refuse("the place frame of the inserted part stretches or shears it: x, y and z are not unit directions square to each other"));
+    }
+    if det < 0.0 {
+        return Err(refuse("the place frame of the inserted part mirrors it (z is minus x cross y), which would turn the part inside out"));
+    }
+    // an exact rotation is used bit for bit as written
+    let exact = [x, y, z].iter().all(|v| (v.len() - 1.0).abs() <= 1e-12) && x.dot(y).abs() <= 1e-12 && y.dot(z).abs() <= 1e-12 && z.dot(x).abs() <= 1e-12;
+    if exact {
+        return Ok(*fr);
+    }
+    let xs = x * (1.0 / x.len());
+    let yp = y - xs * y.dot(xs);
+    let ys = yp * (1.0 / yp.len());
+    Ok(Frame { o: fr.o, x: xs, y: ys, z: xs.cross(ys) })
+}
+
 /// Initial placement of an insert.
 fn placement(state: &RegenState, f: &Feature, p: &Placement) -> Result<Xf, FeatureError> {
     if let Some(fr) = &p.frame {
-        return Ok(Xf::from_frame(fr));
+        return Ok(Xf::from_frame(&check_place(fr)?));
     }
     let mut x = Xf::IDENTITY;
     if let Some(ax) = p.axis.as_ref().and_then(super::pattern::axis_of) {
@@ -651,11 +719,11 @@ impl Assembly {
         Ok(out)
     }
 
-    /// [`recs_for`] plus, for the mates a component is the *target* of, the same mate seen from the component's side (hinges that
-    /// pull both ways): what a closed loop needs, where every part must follow the ones around it (motion studies).
+    /// [`recs_for`] plus, for the mates a component is the *target* of, the same mate seen from the component's side (hinges and
+    /// slides, which pull both ways): what a closed loop needs, where every part must follow the ones around it (motion studies).
     pub fn recs_for_loop(&self, b: &Body, k: usize) -> Result<Vec<Rec>, FeatureError> {
         let mut out = self.recs_for(b, k)?;
-        for m in self.mates.iter().filter(|m| m.mover != k && m.kind == super::MateKind::Hinge) {
+        for m in self.mates.iter().filter(|m| m.mover != k && matches!(m.kind, super::MateKind::Hinge | super::MateKind::Slide)) {
             let Some(e) = m.ext.as_deref() else { continue };
             if e.tc != k {
                 continue;
@@ -664,7 +732,18 @@ impl Assembly {
             e2.m2 = e.t2.clone();
             e2.t2 = e.m2.clone();
             e2.tc = m.mover;
-            let rev = MateRec { id: m.id.clone(), kind: m.kind, mover: k, moving: m.target.clone(), target: m.moving.clone(), distance: m.distance, flip: m.flip, range: m.range, ext: Some(Box::new(e2)) };
+            // the axial stop seen from the other side: the gap is measured along the other face's normal, so two stop faces that
+            // face the same way (a gap between them, not touching) need the gap with the other sign
+            let mut distance = m.distance;
+            if let (Some(m2), Some(t2), true) = (e.m2.as_deref(), e.t2.as_deref(), m.distance != 0.0) {
+                use super::mate_kinds::{geo, G};
+                if let (Some(G::Plane { n: nm, .. }), Some(G::Plane { n: nt, .. })) = (geo(b, m2), geo(b, t2)) {
+                    if nm.dot(nt) > 0.0 {
+                        distance = -distance;
+                    }
+                }
+            }
+            let rev = MateRec { id: m.id.clone(), kind: m.kind, mover: k, moving: m.target.clone(), target: m.moving.clone(), distance, flip: m.flip, range: m.range, ext: Some(Box::new(e2)) };
             out.extend(super::mate_kinds::recs_ext(self, b, &rev)?);
         }
         Ok(out)
@@ -677,6 +756,11 @@ impl Assembly {
 pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError> {
     let n = br.asm.components.len();
     let order: Vec<usize> = std::iter::once(first).chain((0..n).filter(|&k| k != first)).collect();
+    // closed loops are solved jointly first (motion studies); the pass below then places the rest and finds the loops closed
+    let joint = br.asm.soft && br.asm.joint_loops;
+    if joint {
+        super::motion_loop::solve_loops(br, &order)?;
+    }
     let mut moves = 0usize;
     loop {
         let mut changed = false;
@@ -693,6 +777,11 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
                 moves += 1;
                 if moves > n * if br.asm.move_budget > 0 { br.asm.move_budget } else { 8 } {
                     return Err(FeatureError::new(MATE_CONFLICT));
+                }
+                if let Some(d) = br.asm.deadline {
+                    if ck_core::budget::mark().is_some_and(|t| t > d) {
+                        return Err(FeatureError::new(MOTION_DEADLINE));
+                    }
                 }
             }
         }
@@ -718,6 +807,10 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
                     }
                 }
             }
+            if joint {
+                // the pose is returned only when every mate holds, measured afresh from the placed parts
+                super::motion_loop::verify(br)?;
+            }
             return Ok(());
         }
     }
@@ -733,7 +826,10 @@ fn solve_one(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
     }
     let range = br.asm.components[k].range.clone();
     let bx = comp_box(body, &range);
-    DEBUG.with(|d| d.borrow_mut().push(format!("box {:?}", bx)));
+    let trace = DEBUG_ON.with(|d| d.get());
+    if trace {
+        DEBUG.with(|d| d.borrow_mut().push(format!("box {:?}", bx)));
+    }
     let (c, scale) = match bx {
         Some((lo, hi)) => {
             let (ex, ey, ez) = (hi.x - lo.x, hi.y - lo.y, hi.z - lo.z);
@@ -741,9 +837,13 @@ fn solve_one(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
         }
         None => (Vec3::ZERO, 0.0),
     };
-    DEBUG.with(|d| d.borrow_mut().push(format!("solve comp {k} center {:?} scale {:?} recs {:?}", c, scale, recs)));
+    if trace {
+        DEBUG.with(|d| d.borrow_mut().push(format!("solve comp {k} center {:?} scale {:?} recs {:?}", c, scale, recs)));
+    }
     let sv = if br.asm.soft { solve_soft(&recs, c, scale) } else { solve(&recs, c, scale) }.ok_or_else(|| FeatureError::new(MATE_CONFLICT))?;
-    DEBUG.with(|d| d.borrow_mut().push(format!("  -> iters {} delta {:?}", sv.iterations, sv.x)));
+    if trace {
+        DEBUG.with(|d| d.borrow_mut().push(format!("  -> iters {} delta {:?}", sv.iterations, sv.x)));
+    }
     if sv.iterations == 0 {
         return Ok(false);
     }
@@ -1055,8 +1155,11 @@ impl Xf {
 // ------------------------------------------------------------ mate solver
 
 thread_local! {
-    /// Solver trace for native debugging (`examples/asm_debug.rs`).
+    /// Solver trace for native debugging (`examples/asm_debug.rs`), written only while [`DEBUG_ON`] is set (a motion study makes
+    /// thousands of component moves; tracing them all cost time and grew without end in a long-lived session).
     pub static DEBUG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Turns the [`DEBUG`] trace on (this thread).
+    pub static DEBUG_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One constraint record of the moving component (kernel 352-byte records,

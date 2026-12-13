@@ -19,9 +19,27 @@ export type SketchEntity =
   | { id: string; type: 'arc'; c: string; p1: string; p2: string }
   | { id: string; type: 'ellipse'; c: string; p: string; r: number }
   | { id: string; type: 'point'; p: string }
-  | { id: string; type: 'spline'; pts: string[]; closed?: boolean }
+  | { id: string; type: 'spline'; pts: string[]; closed?: boolean; tangents?: SplineTangent[] }
   | { id: string; type: 'cvspline'; pts: string[]; degree?: number; knots?: number[]; weights?: number[]; closed?: boolean }
   | SketchText;
+
+/**
+ * A tangent handle on a fit point of a `spline` (book/src/format/sketches.md "Spline tangent handles").
+ * `d` is the first derivative of the curve at point `p` with respect to the chord-length parameter s, in sketch
+ * units (|d| = 1 is natural speed). The curve passes through `p` with exactly this derivative from both sides
+ * (C1 there, C2 elsewhere); closed splines honour it at every point, the seam included. Kept as a vector when
+ * points move (never rescaled). Set data: adds no solver unknowns. Refused (sketch error) when `p` is not in
+ * `pts`, a point has two entries, or `d` is zero / non-finite: `splineTangentBad`; when the built curve fails the
+ * independent check: `splineTangentCheck`.
+ */
+export interface SplineTangent { p: string; d: [number, number] }
+
+/**
+ * `sketches[i][1].fitTangents` of a regen reply with `sketchStatus` / `solveSketches` (only for a sketch with a
+ * spline): per spline id, the effective first derivative (w.r.t. the chord-length parameter) at every fit point in
+ * `pts` order, a handle's `d` exactly where one is set; null when the spline does not build.
+ */
+export type SplineFitTangents = Record<string, Array<[number, number]> | null>;
 
 /** Lettering (docs/text.md): fixed geometry, outlines of a baked-in font as closed loops. */
 export interface SketchText {

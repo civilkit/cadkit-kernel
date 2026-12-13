@@ -190,6 +190,8 @@ pub struct Stats {
     pub hits: u64,
     pub stored: u64,
     pub evicted: u64,
+    /// States not stored because they alone were larger than the cap (they would have been evicted at once).
+    pub skipped: u64,
 }
 
 pub struct RegenCache {
@@ -410,6 +412,9 @@ pub struct Recorder {
     keys: Vec<Key>,
     stride: usize,
     prev: Option<(Rc<RegenResult>, BrepSnap)>,
+    /// `prev` is the state after `features[..prev_at]` (`None`: not known to be the state right before some feature, e.g.
+    /// the hit a run resumed from). A suppressed feature reuses `prev` only when it is the state right before it.
+    prev_at: Option<usize>,
     /// Build time so far (chain total and slowest feature, ms) and the clock reading at the last checkpoint.
     cum_ms: f64,
     max_ms: f64,
@@ -421,7 +426,7 @@ impl Recorder {
     /// first new snapshot).
     pub fn new(keys: Vec<Key>, resumed: Option<(RegenResult, BrepSnap)>) -> Recorder {
         let stride = (keys.len().saturating_sub(1)).div_ceil(MAX_CHECKPOINTS).max(1);
-        Recorder { keys, stride, prev: resumed.map(|(r, s)| (Rc::new(r), s)), cum_ms: 0.0, max_ms: 0.0, last: ck_core::budget::mark() }
+        Recorder { keys, stride, prev: resumed.map(|(r, s)| (Rc::new(r), s)), prev_at: None, cum_ms: 0.0, max_ms: 0.0, last: ck_core::budget::mark() }
     }
 
     /// The run continues from a state that took `cum_ms` to build (slowest feature `max_ms`).
@@ -434,8 +439,13 @@ impl Recorder {
 
 impl Checkpoint for Recorder {
     fn after(&mut self, i: usize, ran: bool, state: &RegenState, exec: &mut dyn FeatureExec) {
-        let took = ck_core::budget::since(self.last);
-        self.last = ck_core::budget::mark();
+        // the reading regen_from took just before this call (no reading of its own: a stepping host clock moves on each)
+        let now = ck_core::budget::last_reading();
+        let took = match (self.last, now) {
+            (Some(a), Some(b)) => (b - a).max(0.0),
+            _ => 0.0,
+        };
+        self.last = now;
         self.cum_ms += took;
         self.max_ms = self.max_ms.max(took);
         // a time limit ran out: the failure depends on the machine and the moment, not on the document, so neither this
@@ -455,17 +465,36 @@ impl Checkpoint for Recorder {
                 (self.cum_ms, self.max_ms) = (c, m);
             }
             self.prev = Some(p);
+            self.prev_at = Some(i + 1);
             return;
         }
-        let (result, snap) = if !ran && self.prev.is_some() {
-            // suppressed feature: nothing changes
-            self.prev.clone().unwrap()
-        } else {
-            let Some(snap) = exec.save(self.prev.as_ref().map(|p| &p.1)) else { return };
-            (Rc::new(state.result.clone()), snap)
+        let (result, snap) = match &self.prev {
+            // suppressed feature right after the stored state: nothing changes (with a stride > 1 the stored state can be
+            // several features older, and then it is not the state after this feature)
+            Some(p) if !ran && self.prev_at == Some(i) => p.clone(),
+            _ => {
+                // a state larger than the whole cap would be evicted again as soon as it is stored: do not copy it, and do
+                // not hold on to an older one either (memory of very large assemblies; docs/regen-cache.md)
+                let cap = with(|c| c.cap());
+                if exec.snap_bytes().is_some_and(|b| b > cap) {
+                    with(|c| c.stats.skipped += 1);
+                    self.prev = None;
+                    self.prev_at = None;
+                    return;
+                }
+                let Some(snap) = exec.save(self.prev.as_ref().map(|p| &p.1)) else { return };
+                (Rc::new(state.result.clone()), snap)
+            }
         };
         with(|c| c.insert(key, result.clone(), state.axes.clone(), snap.clone(), (self.cum_ms, self.max_ms)));
-        self.prev = Some((result, snap));
+        // an entry over the cap on its own is dropped at once: keeping it only for sharing would hold the copy alive
+        if with(|c| c.contains(&key)) {
+            self.prev = Some((result, snap));
+            self.prev_at = Some(i + 1);
+        } else {
+            self.prev = None;
+            self.prev_at = None;
+        }
     }
 }
 

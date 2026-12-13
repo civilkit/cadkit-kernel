@@ -126,6 +126,12 @@ pub fn sketch_entity_samples(sk: &SketchResult, id: &str) -> Option<Vec<Vec3>> {
             let (a, z) = b.domain();
             Some(sample(CURVED, &|t| b.eval(a + (z - a) * t)))
         }
+        SketchEntity::Spline { pts, closed, tangents, .. } if !tangents.is_empty() => {
+            // tangent handles: the sketch's own spline (the profile's curve), mapped onto the plane
+            let sp = crate::sketch::spline::sketch_spline(pts, *closed, tangents, |p| s.point_xy(p)).ok()??;
+            let len = sp.length();
+            Some(sample(CURVED, &|t| to3(sp.eval(len * t))))
+        }
         SketchEntity::Spline { pts, closed, .. } => {
             let mut p3: Vec<Vec3> = pts.iter().filter_map(|q| pt(q)).collect();
             if *closed && !p3.is_empty() {

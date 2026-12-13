@@ -7,19 +7,17 @@
 //! `CUT_INNER` (holes and cut-outs), `BEND_UP` and `BEND_DOWN` (bend centre lines, dashed), `BEND_TANGENT` (the two
 //! tangent lines of every bend, that is the two ends of the bend allowance; off by default) and `BEND_NOTES` (a text
 //! `B1 UP 90%%d R2` beside each bend line; off by default). The flat pattern keeps the outlines as polylines (curves are
-//! sampled); the writer recovers lines, arcs and circles from them: consecutive collinear pieces become one `LINE`, a run
-//! of at least [`MIN_ARC_POINTS`] equally spaced points on one circle becomes an `ARC` (or a `CIRCLE` when it closes).
+//! sampled) and names the runs of edges that are samples of an exact circle (`FlatPattern::arcs`, from the sketched or
+//! converted circles and arcs): such a run becomes an `ARC` (or a `CIRCLE` when it closes), consecutive collinear pieces
+//! become one `LINE`. Points that merely lie on a circle (a polygon with its corners on one) stay lines.
 //! Inner contours are written before the outer one, then the bends, each followed by its note.
 //!
 //! Bend table: CSV with the columns of [`CSV_HEADER`] (numbers with 9 decimals, `\r\n` line ends) or a JSON document with
 //! `bends`, `bend_zones`, `outline`, `cutouts`, `cutout_shapes`, `flat_size_mm`, `rule`, `thickness`, `k_factor`, `body`. The CSV `k_factor` column is the k of that bend; the JSON bends carry `k_factor`
 //! too when the rule has a bendTable.
 
-use super::sheet::{BendRow, FlatPattern, P};
+use super::sheet::{BendRow, FlatPattern, LoopArc, P};
 use ck_json::{Json, Obj};
-
-/// Fewest sample points on a circle (equally spaced) that are read back as an arc or a circle.
-pub const MIN_ARC_POINTS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DxfVersion {
@@ -146,114 +144,67 @@ fn norm(a: P) -> f64 {
     a[0].hypot(a[1])
 }
 
-/// Circumcircle of three points (`None` when they are (nearly) collinear or the circle is huge).
-fn circum(a: P, b: P, c: P) -> Option<(P, f64)> {
-    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
-    if d.abs() < 1e-12 {
-        return None;
-    }
-    let (a2, b2, c2) = (dot(a, a), dot(b, b), dot(c, c));
-    let ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d;
-    let uy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d;
-    let r = norm(sub(a, [ux, uy]));
-    (r.is_finite() && r < 1e7).then_some(([ux, uy], r))
-}
-
 fn angle(c: P, p: P) -> f64 {
     (p[1] - c[1]).atan2(p[0] - c[0])
 }
 
-fn wrap_pi(mut a: f64) -> f64 {
-    use std::f64::consts::{PI, TAU};
-    while a > PI {
-        a -= TAU;
-    }
-    while a <= -PI {
-        a += TAU;
-    }
-    a
-}
-
-#[derive(Clone, Copy)]
-struct ArcMark {
-    c: P,
-    r: f64,
-    step: f64,
-}
-
-fn same_circle(a: &ArcMark, b: &ArcMark) -> bool {
-    norm(sub(a.c, b.c)) <= 1e-7 * a.r.max(1.0) && (a.r - b.r).abs() <= 1e-7 * a.r.max(1.0) && (a.step - b.step).abs() <= 1e-6
-}
-
-/// Read a closed polygon back as lines, arcs and circles (see the module doc).
-pub fn recover(p: &[P]) -> Vec<Seg> {
+/// Read a closed polygon back as lines, arcs and circles: the edges `arcs` names (the recorded exact circles of the loop,
+/// `FlatPattern::arcs`) are arcs, joined while they stay on one circle and turn the same way about it, a loop that goes round
+/// one circle is a circle; every other edge is a line (collinear ones joined). Nothing is read from the point positions alone.
+pub fn recover(p: &[P], arcs: &[LoopArc]) -> Vec<Seg> {
     let n = p.len();
     if n < 2 {
         return vec![];
     }
-    // edge i runs from p[i] to p[i+1]; mark[i] = the circle it lies on, when it is part of a long enough run
-    let mut mark: Vec<Option<ArcMark>> = vec![None; n];
-    if n >= MIN_ARC_POINTS {
-        for i in 0..n {
-            let (a, b, c) = (p[i], p[(i + 1) % n], p[(i + 2) % n]);
-            let Some((ctr, r)) = circum(a, b, c) else { continue };
-            let step = wrap_pi(angle(ctr, b) - angle(ctr, a));
-            if step.abs() < 1e-9 {
-                continue;
-            }
-            let tol = 1e-8 * r.max(1.0);
-            // extend: points i, i+1, ... that stay on the circle at the same angular step
-            let mut pts = 3;
-            while pts <= n {
-                let q0 = p[(i + pts - 1) % n];
-                let prev = p[(i + pts - 2) % n];
-                if (norm(sub(q0, ctr)) - r).abs() > tol || (wrap_pi(angle(ctr, q0) - angle(ctr, prev)) - step).abs() > 1e-6 {
-                    break;
-                }
-                pts += 1;
-            }
-            // `pts - 1` points verified from the start; the run covers edges i .. i + pts - 2
-            let points = pts - 1;
-            if points >= MIN_ARC_POINTS {
-                let m = ArcMark { c: ctr, r, step };
-                for e in 0..points - 1 {
-                    mark[(i + e) % n].get_or_insert(m);
-                }
-            }
+    // on[i]: the circle edge i (p[i] to p[i+1]) lies on; a run whose points are not on its circle is ignored (lines)
+    let mut on: Vec<Option<(P, f64)>> = vec![None; n];
+    for a in arcs {
+        if a.from >= n || a.edges == 0 || a.edges > n || !(a.r > 0.0) {
+            continue;
+        }
+        let tol = 1e-6 * a.r.max(1.0);
+        if (0..=a.edges).any(|e| (norm(sub(p[(a.from + e) % n], a.c)) - a.r).abs() > tol) {
+            continue;
+        }
+        for e in 0..a.edges {
+            on[(a.from + e) % n] = Some((a.c, a.r));
         }
     }
-    // a loop that is one circle
-    if let Some(m0) = mark[0] {
-        if mark.iter().all(|m| m.map_or(false, |m| same_circle(&m, &m0))) && (m0.step.abs() * n as f64 - std::f64::consts::TAU).abs() < 1e-6 {
-            return vec![Seg::Circle { c: m0.c, r: m0.r }];
-        }
-    }
-    // start at an edge that begins a group (its predecessor is another group or a line)
-    let begins = |i: usize| -> bool {
-        let prev = mark[(i + n - 1) % n];
-        match (prev, mark[i]) {
-            (Some(a), Some(b)) => !same_circle(&a, &b),
-            (None, None) => true,
-            _ => true,
-        }
+    let step = |i: usize, c: P| {
+        let (u, w) = (sub(p[i], c), sub(p[(i + 1) % n], c));
+        cross(u, w).atan2(dot(u, w))
     };
-    let start = (0..n).find(|&i| begins(i)).unwrap_or(0);
+    let same = |a: (P, f64), b: (P, f64)| norm(sub(a.0, b.0)) <= 1e-7 && (a.1 - b.1).abs() <= 1e-7;
+    // edges i and i + 1 continue one arc: the same circle, turning the same way about it
+    let joins = |i: usize| match (on[i], on[(i + 1) % n]) {
+        (Some(a), Some(b)) => same(a, b) && step(i, a.0).signum() == step((i + 1) % n, a.0).signum(),
+        _ => false,
+    };
+    if (0..n).all(joins) {
+        let (c, r) = on[0].expect("an edge on a circle");
+        let sweep: f64 = (0..n).map(|i| step(i, c)).sum();
+        if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-6 {
+            return vec![Seg::Circle { c, r }];
+        }
+    }
+    let start = (0..n).find(|&i| !joins((i + n - 1) % n)).unwrap_or(0);
     let mut segs: Vec<Seg> = vec![];
     let mut k = 0;
     while k < n {
         let i = (start + k) % n;
-        match mark[i] {
+        match on[i] {
             None => {
                 segs.push(Seg::Line(p[i], p[(i + 1) % n]));
                 k += 1;
             }
-            Some(m) => {
+            Some((c, r)) => {
                 let mut cnt = 1;
-                while k + cnt < n && mark[(start + k + cnt) % n].map_or(false, |x| same_circle(&x, &m)) {
+                while k + cnt < n && joins((i + cnt - 1) % n) {
                     cnt += 1;
                 }
                 let (from, to) = (p[i], p[(i + cnt) % n]);
-                segs.push(Seg::Arc { c: m.c, r: m.r, start: angle(m.c, from).to_degrees(), sweep: (m.step * cnt as f64).to_degrees(), from, to });
+                let sweep: f64 = (0..cnt).map(|q| step((i + q) % n, c)).sum();
+                segs.push(Seg::Arc { c, r, start: angle(c, from).to_degrees(), sweep: sweep.to_degrees(), from, to });
                 k += cnt;
             }
         }
@@ -482,6 +433,11 @@ pub struct DxfOut {
     pub bounds: [f64; 4],
 }
 
+/// The exact circles of loop `k` (none: all lines).
+fn loop_arcs(fp: &FlatPattern, k: usize) -> &[LoopArc] {
+    fp.arcs.get(k).map_or(&[], |v| v.as_slice())
+}
+
 /// The flat pattern as a DXF file.
 pub fn flat_pattern_dxf(fp: &FlatPattern, o: &DxfOptions) -> DxfOut {
     let s = o.units.scale();
@@ -513,10 +469,10 @@ pub fn flat_pattern_dxf(fp: &FlatPattern, o: &DxfOptions) -> DxfOut {
 
     // ---- entities (their handles come after the fixed ones)
     let mut inner: Vec<Seg> = vec![];
-    for l in fp.outline.iter().skip(1) {
-        inner.extend(recover(l));
+    for (k, l) in fp.outline.iter().enumerate().skip(1) {
+        inner.extend(recover(l, loop_arcs(fp, k)));
     }
-    let outer: Vec<Seg> = fp.outline.first().map(|l| recover(l)).unwrap_or_default();
+    let outer: Vec<Seg> = fp.outline.first().map(|l| recover(l, loop_arcs(fp, 0))).unwrap_or_default();
     let ln_inner = name("inner");
     for sg in &inner {
         w.seg(ln_inner, sg, s);
@@ -829,9 +785,10 @@ fn pj(p: P) -> Json {
 pub fn cutout_shapes(fp: &FlatPattern) -> Vec<Json> {
     fp.outline
         .iter()
+        .enumerate()
         .skip(1)
-        .map(|l| {
-            let segs = recover(l);
+        .map(|(k, l)| {
+            let segs = recover(l, loop_arcs(fp, k));
             if let [Seg::Circle { c, r }] = segs.as_slice() {
                 return Obj::new().put("circle", Obj::new().put("center", pj(*c)).put("radius", *r).build()).build();
             }
@@ -989,6 +946,16 @@ pub fn flat_pattern_from_json(j: &Json) -> Result<FlatPattern, String> {
         .filter_map(|z| z.as_f64_vec().and_then(|v| <[f64; 4]>::try_from(v).ok()))
         .collect();
     let size = j.get("flatSize").and_then(|s| s.as_vec3()).unwrap_or([0.0, 0.0, num("thickness")?]);
+    // the exact circles of the loops (absent in a pattern without any: every edge a line)
+    let mut arcs = vec![];
+    for l in j.get_arr("arcs").unwrap_or(&[]) {
+        let mut runs = vec![];
+        for a in l.as_arr().ok_or_else(|| bad("`arcs` holds one array per loop"))? {
+            let g = |k: &str| a.get_f64(k).ok_or_else(|| bad(&format!("an arc run has no `{k}`")));
+            runs.push(LoopArc { from: g("from")? as usize, edges: g("edges")? as usize, c: a.get("center").and_then(p2).ok_or_else(|| bad("an arc run has no `center`"))?, r: g("radius")? });
+        }
+        arcs.push(runs);
+    }
     Ok(FlatPattern {
         rule: j.get_str("rule").unwrap_or("").to_string(),
         thickness: num("thickness")?,
@@ -1001,6 +968,7 @@ pub fn flat_pattern_from_json(j: &Json) -> Result<FlatPattern, String> {
         unfolded: super::b(j, "unfolded"),
         printed,
         hinges: vec![],
+        arcs,
     })
 }
 
@@ -1340,9 +1308,13 @@ mod tests {
         }).collect()
     }
 
+    fn run(from: usize, edges: usize, c: P, r: f64) -> Vec<LoopArc> {
+        vec![LoopArc { from, edges, c, r }]
+    }
+
     #[test]
     fn full_circle_is_one_circle() {
-        let segs = recover(&circle_pts([5.0, 6.0], 2.5, 32, 0.0, std::f64::consts::TAU, true));
+        let segs = recover(&circle_pts([5.0, 6.0], 2.5, 32, 0.0, std::f64::consts::TAU, true), &run(0, 32, [5.0, 6.0], 2.5));
         assert_eq!(segs.len(), 1);
         match segs[0] {
             Seg::Circle { c, r } => {
@@ -1350,35 +1322,46 @@ mod tests {
             }
             _ => panic!("circle expected"),
         }
+        // a run that starts anywhere round the loop is the same circle
+        let segs = recover(&circle_pts([5.0, 6.0], 2.5, 32, 0.0, std::f64::consts::TAU, true), &run(7, 32, [5.0, 6.0], 2.5));
+        assert!(matches!(segs.as_slice(), [Seg::Circle { .. }]));
     }
 
     #[test]
     fn rectangle_with_rounded_corner() {
-        // (0,0) (10,0) (10,6) arc to (8,8) (0,8)
+        // (0,0) (10,0) (10,6) arc to (8,8) (0,8): the arc is edges 2 .. 33
         let mut p = vec![[0.0, 0.0], [10.0, 0.0]];
         p.extend(circle_pts([8.0, 6.0], 2.0, 32, 0.0, std::f64::consts::FRAC_PI_2, false));
         p.push([0.0, 8.0]);
-        let segs = recover(&p);
+        let segs = recover(&p, &run(2, 32, [8.0, 6.0], 2.0));
         assert_eq!(segs.iter().filter(|s| matches!(s, Seg::Line(..))).count(), 4);
         let arcs: Vec<_> = segs.iter().filter(|s| matches!(s, Seg::Arc { .. })).collect();
         assert_eq!(arcs.len(), 1);
         if let Seg::Arc { c, r, start, sweep, .. } = arcs[0] {
             assert!((c[0] - 8.0).abs() < 1e-9 && (r - 2.0).abs() < 1e-9 && start.abs() < 1e-9 && (sweep - 90.0).abs() < 1e-9);
         }
+        // the same points with no recorded arc: 32 short lines and the 4 sides
+        assert_eq!(recover(&p, &[]).len(), 32 + 4);
     }
 
     #[test]
     fn collinear_pieces_join() {
         let p = [[0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [10.0, 5.0], [10.0, 10.0], [0.0, 10.0]];
-        let segs = recover(&p);
+        let segs = recover(&p, &[]);
         assert_eq!(segs.len(), 4);
     }
 
     #[test]
-    fn small_polygons_stay_lines() {
-        // a hexagon on a circle is a polygon, not a circle
-        let segs = recover(&circle_pts([0.0, 0.0], 5.0, 6, 0.0, std::f64::consts::TAU, true));
-        assert_eq!(segs.len(), 6);
+    fn polygons_on_a_circle_stay_lines() {
+        // equally spaced points on a circle are a polygon unless the pattern records them as samples of a circle
+        for n in [6, 12, 24, 64] {
+            let segs = recover(&circle_pts([0.0, 0.0], 5.0, n, 0.0, std::f64::consts::TAU, true), &[]);
+            assert_eq!(segs.len(), n, "{n}-gon");
+            assert!(segs.iter().all(|s| matches!(s, Seg::Line(..))), "{n}-gon");
+        }
+        // a run whose points are not on its circle is not trusted
+        let segs = recover(&circle_pts([0.0, 0.0], 5.0, 24, 0.0, std::f64::consts::TAU, true), &run(0, 24, [0.0, 0.0], 5.5));
+        assert_eq!(segs.len(), 24);
     }
 
     #[test]

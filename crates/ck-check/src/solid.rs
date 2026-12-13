@@ -10,9 +10,16 @@
 
 use crate::Issue;
 use ck_topo::body::{Body, FaceId};
-use ck_topo::mass::{lump_faces, signed_volume_quick as signed_volume};
+use ck_topo::mass::{lump_faces, signed_volume, signed_volume_quick_how};
 
 pub fn check(b: &Body, out: &mut Vec<Issue>) {
+    check_local(b, out, &mut true);
+}
+
+/// [`check`]; `local` is cleared when a lump was measured about the bounding-box centre of the whole body (its faces are
+/// not exactly its own components, or a component's quick per-face sum could not be trusted): its verdict may then
+/// depend on faces outside it.
+pub fn check_local(b: &Body, out: &mut Vec<Issue>, local: &mut bool) {
     let comps = ck_topo::region::components(b);
     for l in b.lump_ids() {
         let fs = lump_faces(b, l);
@@ -22,9 +29,22 @@ pub fn check(b: &Body, out: &mut Vec<Issue>) {
         let ent = format!("lump#{}", b.lump_index(l));
         // one quadrature per connected component: the lump's volume is their sum
         // (a free-form face costs ~10 ms to integrate, a big import has hundreds)
-        let mine: Vec<(&Vec<FaceId>, f64)> = comps.iter().filter(|c| b.face_lump(c[0]) == l).map(|c| (c, signed_volume(b, c))).collect();
+        let mine: Vec<(&Vec<FaceId>, f64)> = comps
+            .iter()
+            .filter(|c| b.face_lump(c[0]) == l)
+            .map(|c| {
+                let (v, own) = signed_volume_quick_how(b, c);
+                *local &= own;
+                (c, v)
+            })
+            .collect();
         let covered: usize = mine.iter().map(|(c, _)| c.len()).sum();
-        let v = if covered == fs.len() { mine.iter().map(|m| m.1).sum() } else { signed_volume(b, &fs) };
+        let v = if covered == fs.len() {
+            mine.iter().map(|m| m.1).sum()
+        } else {
+            *local = false;
+            signed_volume(b, &fs)
+        };
         if !(v > 0.0) {
             out.push(Issue { code: "VOLUME_NONPOSITIVE", entity: ent.clone(), detail: format!("signed volume {v:.6e} (inside-out or degenerate)") });
             continue;

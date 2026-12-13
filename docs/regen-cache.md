@@ -138,6 +138,22 @@ is self-contained, so any subset of entries is valid.
 `opts.cacheCap: <bytes>` sets the cap of the instance (persists; `0`
 disables storing; tests use tiny values to force eviction).
 
+### Tried and did not help: sharing assembly bodies behind `Rc`
+
+Idea: `Nested` (the assembly cache entries, `ck-model/src/features/mate.rs`) held each part body by value, so
+every checkpoint clone of an assembly deep-copied every part. Holding them as `Rc<Body>` (and `Rc::try_unwrap`
+on insert) was tried on a 3,472-part engine that took 8+ minutes and about 8 GB.
+
+Result: no measurable change in build time or peak memory. The time was not in copying; it was the inside/outside
+containment test for parts that do not touch (`region::classify`, a winding integral over every face of a large
+casting, about 68 s per call). The memory grows with model size (checkpoint body clones plus many small
+allocations); it is not a leak, and the sharing did not reduce it. The change was dropped, not committed.
+What did help for time is the far-point shortcut in `ck-topo/src/region.rs` (159 s to 9 s on a head plus retainer).
+That shortcut takes a far point's side from its nearest feature only with a certificate (outside every closed
+shell's sure box, or no face meets the segment from the point to the feature and every face there agrees on the
+side); anything else falls back to the winding number over the shells whose sure box holds the point.
+`CK_FAR_NEAREST=0` restores the plain path (the winding number over every face for every far point).
+
 ## Checkpoints (the sparse policy)
 
 The recorder (`Recorder` in `regen_cache.rs`) keeps the *state* after a feature
@@ -153,6 +169,20 @@ nearest stored checkpoint before it — the features after that point re-run,
 because a prefix key cannot reuse a later feature whose input body changed.
 Nothing is lost by the sparsening: `reusedFeatures` counts from the checkpoint,
 so the gap of at most `stride - 1` features is re-run either way.
+
+A suppressed feature changes nothing, so the recorder stores the previous state
+again instead of copying it. That is only the state right before the suppressed
+feature when that state was itself stored: with a stride above 1 the last stored
+state can be up to `stride - 1` features older, and storing it under the
+suppressed feature's key lost the features in between (an edit resuming there
+came back without them; `a_suppressed_feature_at_a_stride_position_stores_the_state_before_it`).
+The recorder now tracks which state it holds and copies the live state otherwise.
+
+A state larger than the whole cap on its own (`Brep::snap_bytes`: the estimated
+bytes of the body, the nested assembly results and the surface bodies, a lower
+bound of what the entry would count) is not stored: it would push out every
+other entry and then be evicted itself. The recorder does not copy it and drops
+the previous copy it held for sharing; `cacheStats.skipped` counts these.
 
 Measured on SELENE-functional (7797 features, so `stride` 31) with a warm
 prefix, release wasm, one instance, cpu on the development machine:
@@ -172,6 +202,42 @@ after the edit are 13–16 s of the 32–35 s. A denser policy (a checkpoint aft
 each expensive feature) or a larger cap would therefore buy at most a few
 seconds on an edit in the middle and nothing at all near either end.
 
+## Memory of a many-part assembly
+
+`crates/ck-wasm/tests/assembly_memory.rs` builds a synthetic assembly (`N` `insertPart` features of `D` distinct small
+parts: a plate with a boss and a through hole, about a dozen faces each, on a grid so no two touch) and regenerates it
+through the server path with a counting allocator: peak and retained live bytes of the regen, allocation count, `VmHWM`
+on Linux. `CK_ASM_N=3472 CK_ASM_D=600 cargo test --profile fast -p ck-wasm --test assembly_memory -- --nocapture` runs
+the bench, one process per mode (`CK_ASM_MODES=default,cap16,noStore,noView` picks some). build machine, fast profile:
+
+| N / D | mode | time | peak | retained | VmHWM | allocations |
+|---|---|---|---|---|---|---|
+| 3472 / 600 | default | 946 s | 1062 MB | 842 MB | 1346 MB | 1.40 G |
+| 3472 / 600 | caches off (`cacheCap: 0`) | 827 s | 728 MB | 253 MB | 903 MB | 1.36 G |
+
+Where it goes (N 1500, D 300; before -> after the changes above):
+
+| mode | time | peak | retained | VmHWM | held by the caches |
+|---|---|---|---|---|---|
+| default | 208 -> 212 s | 643 -> 643 MB | 546 -> 546 MB | 796 -> 795 MB | states 255 MB (est.), faces 74 MB, view 64 MB |
+| `cacheCap` 16 MB (state above the cap) | 224 -> 208 s | 321 -> 277 MB | 206 -> 119 MB | 445 -> 390 MB | view 64 -> 0 MB |
+| caches off | 209 -> 193 s | 314 -> 270 MB | 108 -> 108 MB | 406 -> 382 MB | none |
+
+* The three caches are bounded by their caps (256 + 128 + 96 MB of estimate; the estimate is within about 10 % of the
+  allocator's count) and were full here. They do not grow with the model; everything else does.
+* Before: the view snapshot cache kept its newest entry even when it alone was larger than its cap, so the snapshot of
+  a big assembly (wire JSON plus meshes) stayed in memory beside the reply; and the wire JSON was copied for the cache
+  even when nothing would be stored (`noCache`, cap 0). The regen cache copied every stored state of an assembly whose
+  state is larger than the whole cap, evicted it at once, and the recorder kept the last copy alive for sharing.
+* The peak is set while the reply is built (wire JSON tree, meshes, the 45 MB reply): about 160 MB above what is
+  retained for a body of about 20 MB estimated. The rest that grows with the model is the tag's state (the body and the
+  assembly with every distinct part's nested result).
+* Time and the allocation count are dominated by the central result check: every `insertPart` changes the body, and the
+  tier-1 check walks the whole body so far, so a regen of N inserts is quadratic (1.36 G allocations with the caches off).
+
+`a_state_larger_than_the_cap_is_not_copied` (regular tier, 13 s on a quiet box, 31 s in a loaded quick run) holds a 200-part assembly with `cacheCap: 4096`
+to the peak and retained memory of the same regen with the caches off (it failed before: 16.5 MB against 12.4 MB).
+
 ## Reuse statistics
 
 `opts.cacheStats: true` appends a `cacheStats` object at the end of the
@@ -180,7 +246,7 @@ seconds on an edit in the middle and nothing at all near either end.
 ```
 {"enabled": bool, "reusedFeatures": n, "ranFeatures": n, "fullHit": bool,
  "entries": n, "bytes": est, "cap": bytes,
- "lookups": n, "hits": n, "stored": n, "evicted": n}
+ "lookups": n, "hits": n, "stored": n, "evicted": n, "skipped": n}
 ```
 
 `reusedFeatures + ranFeatures` is the number of features the regen runs
@@ -231,7 +297,9 @@ cached too, because for a part like the dome cap they cost more than the feature
   (undo / redo, slider back to a value seen before), replays the stored JSON and re-attaches the typed arrays to
   the new reply's buffer area in the pinned order (`positions, normals, mids, triFace, silhouette`, body before
   surfaces). The key covers everything the regen cache key covers, so the replay is byte-identical. Bypassed by
-  `noCache` and by debug (trace) requests. Cap 96 MB.
+  `noCache` and by debug (trace) requests. Cap 96 MB. A snapshot larger than the whole cap is not stored (it was kept as
+  the newest entry, above the cap, for as long as nothing else was shown) and its wire JSON is then not copied for the
+  cache either.
 * **Face meshes** (`ck_tess::mesh::tessellate_memo`): every face is keyed by the exact inputs of `mesh_face`
   (surface, sense, each live coedge's edge curve, pcurve, parameter range, final edge samples, seam flag, end
   vertices, periodic cut, tolerance) as a byte string compared exactly, so a hit is bit-identical to meshing.

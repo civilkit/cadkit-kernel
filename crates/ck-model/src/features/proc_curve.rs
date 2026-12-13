@@ -175,6 +175,14 @@ fn sketch_entity(sk: &crate::regen::SketchResult, e: &SketchEntity) -> Option<Pi
             let (t0, t1) = b.domain();
             Some(Piece { c: Curve::BSpline(b), t0, t1 })
         }
+        SketchEntity::Spline { pts, closed, tangents, .. } if !tangents.is_empty() => {
+            // tangent handles: the sketch's own spline (the profile's curve), mapped onto the plane
+            let sp = crate::sketch::spline::sketch_spline(pts, *closed, tangents, |p| s.point_xy(p)).ok()??;
+            let len = sp.length();
+            let c = fit_fn(&|t| to3(sp.eval(t)), (0.0, len), len)?;
+            let (t0, t1) = c.range();
+            Some(Piece { c, t0, t1 })
+        }
         SketchEntity::Spline { pts, closed, .. } => {
             let mut p3: Vec<Vec3> = pts.iter().filter_map(|q| pt(q)).collect();
             if *closed && !p3.is_empty() {

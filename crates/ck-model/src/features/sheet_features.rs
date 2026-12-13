@@ -382,7 +382,12 @@ fn flat_of(m: &Model) -> Result<FlatPattern, FeatureError> {
             let plan = c.plan(&m.sheet.rule).map_err(plan_error)?;
             c.flat_pattern(&m.sheet.rule, &plan)
         }
-        None => m.sheet.flat_pattern(),
+        None => {
+            // the loops are the sketch's samples (`sample`): its circles and arcs are the exact ones
+            let mut fp = m.sheet.flat_pattern();
+            sheet_tree3d::set_flat_arcs(&mut fp, &profile_arcs(&m.profile));
+            fp
+        }
     };
     fp.unfolded = m.unfolded;
     Ok(fp)
@@ -608,7 +613,8 @@ fn arc_samples(c: P, from: P, sweep: f64) -> Vec<P> {
 /// The `profile` of a shaped flange: an inline list of segments `{"line":[[v,h],[v,h]]}` / `{"arc":{"center","from","to","ccw"}}`
 /// forming one closed loop, or `{"sketch": id}` (the outer loop of the sketch's region; the lower left corner of its box is the
 /// origin). Points `(v, h)` with their edge tags: lines `p<k>`, arcs `ra<k>` (a run of samples of one arc).
-fn parse_profile(j: &Json, state: &RegenState, f: &Feature) -> Result<(Vec<(P, String)>, Vec<Vec<P>>), FeatureError> {
+/// Also the holes of the sketch's region and their exact arcs (`FlatArc`, sampled as the holes are), in the same coordinates.
+fn parse_profile(j: &Json, state: &RegenState, f: &Feature) -> Result<(Vec<(P, String)>, Vec<Vec<P>>, Vec<FlatArc>), FeatureError> {
     let hint = "profile: [{\"line\":[[v,h],[v,h]]},{\"arc\":{\"center\":[v,h],\"from\":[v,h],\"to\":[v,h],\"ccw\":true}}, ...] a closed loop, v along the flange from its start, h from the height reference; or {\"sketch\":\"S2\"}";
     if let Some(id) = j.get_str("sketch") {
         let sk = state.sketch(id).ok_or_else(|| FeatureError::new(codes::MISSING_SKETCH))?;
@@ -619,17 +625,21 @@ fn parse_profile(j: &Json, state: &RegenState, f: &Feature) -> Result<(Vec<(P, S
         let shift = |q: P| [q[0] - x0, q[1] - y0];
         let outer = (0..pts.len()).map(|i| (shift(pts[i]), if line[i] { format!("p{}", tags[i]) } else { format!("ra{}", tags[i]) })).collect();
         let holes = region.holes.iter().map(|h| sample(h).0.into_iter().map(shift).collect()).collect();
-        return Ok((outer, holes));
+        let arcs = region.holes.iter().flat_map(loop_arcs).map(|a| FlatArc { c: shift(a.c), pts: a.pts.iter().map(|q| shift(*q)).collect(), ..a }).collect();
+        return Ok((outer, holes, arcs));
     }
-    Ok((parse_loop(j, hint)?, vec![]))
+    Ok((parse_loop(j, hint, &mut vec![])?, vec![], vec![]))
 }
 
-/// One closed loop of `[v, h]` segments: lines `p<k>`, arcs sampled and tagged `ra<k>`.
-fn parse_loop(j: &Json, hint: &str) -> Result<Vec<(P, String)>, FeatureError> {
+/// One closed loop of `[v, h]` segments: lines `p<k>`, arcs sampled and tagged `ra<k>`. The arcs are added to `arcs` (their
+/// samples and end point).
+fn parse_loop(j: &Json, hint: &str, arcs: &mut Vec<FlatArc>) -> Result<Vec<(P, String)>, FeatureError> {
     let segs = j.as_arr().filter(|a| a.len() >= 3).ok_or_else(|| invalid("profile", "a profile is a list of at least three segments", hint))?;
     let mut out: Vec<(P, String)> = vec![];
     let mut first: Option<P> = None;
     let mut prev_end: Option<P> = None;
+    // the arc of the previous segment: it ends exactly where this one starts
+    let mut open_arc: Option<usize> = None;
     for (k, sg) in segs.iter().enumerate() {
         let (start, end, kind) = if let Some(l) = sg.get_arr("line") {
             let (a, b) = (l.first().and_then(pair), l.get(1).and_then(pair));
@@ -647,6 +657,9 @@ fn parse_loop(j: &Json, hint: &str) -> Result<Vec<(P, String)>, FeatureError> {
             }
         }
         first.get_or_insert(a);
+        if let Some(i) = open_arc.take() {
+            arcs[i].pts.push(a);
+        }
         match kind {
             None => out.push((a, format!("p{k}"))),
             Some((c, ccw)) => {
@@ -656,9 +669,12 @@ fn parse_loop(j: &Json, hint: &str) -> Result<Vec<(P, String)>, FeatureError> {
                 if sweep.abs() < 1e-9 {
                     return Err(invalid("profile", format!("arc {k} has no sweep (split a full circle in two arcs)"), hint));
                 }
-                for q in arc_samples(c, a, sweep) {
-                    out.push((q, format!("ra{k}")));
+                let q = arc_samples(c, a, sweep);
+                for p in &q {
+                    out.push((*p, format!("ra{k}")));
                 }
+                arcs.push(FlatArc { c, r: (a[0] - c[0]).hypot(a[1] - c[1]), pts: q, closed: false });
+                open_arc = Some(arcs.len() - 1);
             }
         }
         prev_end = Some(b);
@@ -667,13 +683,16 @@ fn parse_loop(j: &Json, hint: &str) -> Result<Vec<(P, String)>, FeatureError> {
         if (fi[0] - pe[0]).hypot(fi[1] - pe[1]) > 1e-6 {
             return Err(invalid("profile", "the profile is not closed", "the last segment ends where the first starts"));
         }
+        if let Some(i) = open_arc {
+            arcs[i].pts.push(fi);
+        }
     }
     Ok(out)
 }
 
 /// The `holes` of a shaped flange: each `{"circle":{"center":[v,h],"radius":r}}` or a closed loop of segments as for the profile
-/// (a loop is faceted: only circles are true cylinders).
-fn parse_holes(j: &Json) -> Result<Vec<Vec<P>>, FeatureError> {
+/// (its arcs are true arcs, its lines stay lines), with the exact arcs of the holes added to `arcs`.
+fn parse_holes(j: &Json, arcs: &mut Vec<FlatArc>) -> Result<Vec<Vec<P>>, FeatureError> {
     let hint = "holes: [{\"circle\":{\"center\":[v,h],\"radius\":r}}, [segments...], ...]";
     let a = j.as_arr().ok_or_else(|| invalid("holes", "holes is a list", hint))?;
     a.iter()
@@ -682,12 +701,14 @@ fn parse_holes(j: &Json) -> Result<Vec<Vec<P>>, FeatureError> {
                 let (Some(ctr), Some(r)) = (c.get("center").and_then(pair), c.get_f64("radius").filter(|r| *r > 0.0)) else {
                     return Err(invalid("holes", "a circle needs a center [v,h] and a radius above 0", hint));
                 };
-                return Ok((0..64).map(|i| {
+                let pts: Vec<P> = (0..64).map(|i| {
                     let t = std::f64::consts::TAU * i as f64 / 64.0;
                     [ctr[0] + r * t.cos(), ctr[1] + r * t.sin()]
-                }).collect());
+                }).collect();
+                arcs.push(FlatArc { c: ctr, r, pts: pts.clone(), closed: true });
+                return Ok(pts);
             }
-            Ok(parse_loop(h, hint)?.into_iter().map(|p| p.0).collect())
+            Ok(parse_loop(h, hint, arcs)?.into_iter().map(|p| p.0).collect())
         })
         .collect()
 }
@@ -1696,16 +1717,16 @@ fn exec_flange_tree(br: &mut Brep, state: &mut RegenState, f: &Feature, hem: boo
         };
         let profile_raw = if hem { None } else { get("profile").filter(|j| !matches!(j, Json::Null)) };
         let hint = if hem { "length: to the outer face of the hem, in mm" } else { "height: the flange height in mm" };
-        let (profile_pts, mut hole_pts) = match profile_raw {
+        let (profile_pts, mut hole_pts, mut hole_arcs) = match profile_raw {
             Some(j) => {
-                let (p, h) = parse_profile(j, state, f)?;
-                (Some(p), h)
+                let (p, h, a) = parse_profile(j, state, f)?;
+                (Some(p), h, a)
             }
-            None => (None, vec![]),
+            None => (None, vec![], vec![]),
         };
         if profile_pts.is_some() {
             if let Some(hj) = get("holes").filter(|j| !matches!(j, Json::Null)) {
-                hole_pts.extend(parse_holes(hj)?);
+                hole_pts.extend(parse_holes(hj, &mut hole_arcs)?);
             }
         }
         let height = match &profile_pts {
@@ -1764,6 +1785,7 @@ fn exec_flange_tree(br: &mut Brep, state: &mut RegenState, f: &Feature, hem: boo
         let to_edge = |q: P| [if forward { origin + q[0] } else { origin - q[0] }, q[1]];
         let profile: Option<sheet_tree::Poly> = profile_pts.map(|pr| pr.into_iter().map(|(q, tg)| (to_edge(q), tg)).collect());
         let profile_holes: Vec<Vec<P>> = hole_pts.into_iter().map(|h| h.into_iter().map(to_edge).collect()).collect();
+        let profile_arcs: Vec<FlatArc> = hole_arcs.into_iter().map(|a| FlatArc { c: to_edge(a.c), pts: a.pts.into_iter().map(to_edge).collect(), ..a }).collect();
         let relief = match get("relief") {
             None | Some(Json::Null) => None,
             Some(Json::Str(s)) if s == "none" => None,
@@ -1779,7 +1801,7 @@ fn exec_flange_tree(br: &mut Brep, state: &mut RegenState, f: &Feature, hem: boo
         if profile.is_some() && !then.is_empty() {
             return Err(unsupported("`then` on a flange with a profile", "chain the bends as flanges on the edges of the leg"));
         }
-        reqs.push(FlangeReq { panel, edge, height, angle: angle_r, radius, from, pos, up: if hem { !cap ^ flip } else { cap ^ flip }, hem, then: then.clone(), span, profile, profile_holes, relief });
+        reqs.push(FlangeReq { panel, edge, height, angle: angle_r, radius, from, pos, up: if hem { !cap ^ flip } else { cap ^ flip }, hem, then: then.clone(), span, profile, profile_holes, profile_arcs, relief });
     }
     // a hem sits against the plate beside it: no neighbouring flange (and a flange next to a hem collides with it)
     for r in &reqs {

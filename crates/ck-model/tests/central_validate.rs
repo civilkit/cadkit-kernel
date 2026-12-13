@@ -272,3 +272,94 @@ fn a_blend_with_an_invalid_result_is_refused_in_warn_mode() {
     let r = run(&fillet, ValidateMode::Off, Some(open_after_fillet));
     assert!(r.errors().is_empty(), "{:?}", r.errors());
 }
+
+/// A small part: a 20 x 20 x 10 plate with a round boss and a through hole.
+fn small_part() -> String {
+    r#"{"format":"ck-part","version":1,"features":[
+ {"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"a","x":0,"y":0},{"id":"b","x":20,"y":0},{"id":"c","x":20,"y":20},{"id":"d","x":0,"y":20}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}],"constraints":[]},
+ {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10},
+ {"type":"sketch","id":"F3","plane":{"kind":"std","id":"top"},"points":[{"id":"o","x":10,"y":10}],"entities":[{"type":"circle","id":"e1","c":"o","r":5}],"constraints":[]},
+ {"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":16},
+ {"type":"sketch","id":"F5","plane":{"kind":"std","id":"top"},"points":[{"id":"o","x":10,"y":10}],"entities":[{"type":"circle","id":"e1","c":"o","r":2}],"constraints":[]},
+ {"type":"extrude","id":"F6","op":"cut","sketch":"F5","end":"throughBoth"}]}"#
+        .to_string()
+}
+
+/// Inserts of the small part at x offsets `dx` (the plate is 20 wide: 20 apart touches, less overlaps).
+fn inserts(dx: &[f64]) -> String {
+    let p = small_part();
+    dx.iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let fixed = if i == 0 { r#","fixed":true"# } else { "" };
+            format!(r#"{{"type":"insertPart","id":"F{}","name":"P{}","part":{p},"dx":{x},"dy":0{fixed}}}"#, i + 1, i + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `run` with the whole-body check forced or not; also the verdict left and how many results were judged by their appended part.
+fn run_check(features: &str, validate: ValidateMode, corrupt: Option<fn(&mut Body)>, whole: bool) -> (Run, String, usize) {
+    let src = format!(r#"{{"format":"ck-part","version":1,"features":[{features}]}}"#);
+    let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
+    let mut brep = Brep::new();
+    brep.corrupt_for_test = corrupt;
+    brep.whole_check_for_test = whole;
+    let mut ex = Exec(brep);
+    let res = regen::regen(&part, &RegenOpts { validate, ..RegenOpts::default() }, &mut ex);
+    let v = format!("{:?}", ex.0.validated);
+    let n = ex.0.appended_checks;
+    (Run { res, body: ex.0.body.clone() }, v, n)
+}
+
+fn drop_last_face(b: &mut Body) {
+    let f = b.face_ids().last().unwrap();
+    b.faces[f.idx()].alive = false;
+    for l in b.faces[f.idx()].loops.clone() {
+        b.loops[l.idx()].alive = false;
+        for c in b.loops[l.idx()].coedges.clone() {
+            b.coedges[c.idx()].alive = false;
+        }
+    }
+}
+
+fn last_lump_inside_out(b: &mut Body) {
+    let l = b.lump_ids().last().unwrap();
+    for f in ck_topo::mass::lump_faces(b, l) {
+        ck_topo::orient::flip_face(b, f);
+    }
+}
+
+/// An assembly of inserted parts (apart, touching, overlapping, coincident) is judged the same whether each insert's result
+/// is checked whole or by the part it appended: same warnings, errors, body and verdict, with and without a damaged part
+/// (the new part, or the parts already there), in warn and error mode. Without damage, every insert after the first is
+/// judged by its part alone.
+#[test]
+fn inserted_parts_are_judged_the_same_by_their_part_alone_as_by_the_whole_body() {
+    let feats = inserts(&[0.0, 60.0, 20.0, 10.0, 0.0, 200.0]);
+    let hooks: [(&str, Option<fn(&mut Body)>); 4] =
+        [("none", None), ("new part open", Some(drop_last_face)), ("new part inside out", Some(last_lump_inside_out)), ("first part open", Some(drop_a_face))];
+    for mode in [ValidateMode::Warn, ValidateMode::Error] {
+        for (what, hook) in hooks {
+            let (a, va, na) = run_check(&feats, mode, hook, false);
+            let (b, vb, nb) = run_check(&feats, mode, hook, true);
+            assert_eq!(nb, 0);
+            assert_eq!(a.warnings(), b.warnings(), "{what} {mode:?}");
+            assert_eq!(a.errors(), b.errors(), "{what} {mode:?}");
+            assert_eq!(format!("{:?}", a.res.warnings), format!("{:?}", b.res.warnings), "{what} {mode:?}");
+            assert_eq!(format!("{:?}", a.res.errors), format!("{:?}", b.res.errors), "{what} {mode:?}");
+            assert_eq!(va, vb, "{what} {mode:?}");
+            assert!(a.body == b.body, "{what} {mode:?}");
+            match what {
+                "none" => {
+                    assert_eq!(na, 5, "{mode:?}");
+                    assert!(a.warnings().is_empty() && a.errors().is_empty(), "{:?} {:?}", a.warnings(), a.errors());
+                }
+                _ => {
+                    assert_eq!(na, 0, "{what} {mode:?}: a damaged result is judged whole");
+                    assert!(!a.warnings().is_empty() || !a.errors().is_empty(), "{what} {mode:?}");
+                }
+            }
+        }
+    }
+}

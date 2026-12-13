@@ -101,10 +101,12 @@ pub mod lip;
 pub mod match_surface;
 pub mod max_size;
 pub mod loft;
+pub mod couple_table;
 pub mod mate;
 pub mod mate_kinds;
 pub mod motion;
 pub mod motion_contact;
+pub(crate) mod motion_loop;
 pub mod move_body;
 pub mod move_face;
 pub mod offset_body;
@@ -364,6 +366,8 @@ pub enum MateKind {
     Width,
     Center,
     Hinge,
+    /// Concentric axes plus a drive distance along them (mm, measured from the pose at creation), like `hinge` for a turn.
+    Slide,
     Slot,
     Screw,
     Gear,
@@ -374,7 +378,8 @@ pub enum MateKind {
     Slider,
     Cylindrical,
     Planar,
-    /// A relation between two drivers (no geometry): the follower's value is `ratio` x the leader's + `offset`.
+    /// A relation between two drivers (no geometry): the follower's value is `ratio` x the leader's + `offset`, or read off a
+    /// `table` (see `mate_kinds::CoupleTable`).
     Couple,
     Unknown,
 }
@@ -403,6 +408,7 @@ impl MateKind {
             MateKind::Width => "width",
             MateKind::Center => "center",
             MateKind::Hinge => "hinge",
+            MateKind::Slide => "slide",
             MateKind::Slot => "slot",
             MateKind::Screw => "screw",
             MateKind::Gear => "gear",
@@ -668,6 +674,7 @@ impl FeatureKind {
                     "width" => MateKind::Width,
                     "center" => MateKind::Center,
                     "hinge" => MateKind::Hinge,
+                    "slide" => MateKind::Slide,
                     "slot" => MateKind::Slot,
                     "screw" => MateKind::Screw,
                     "gear" => MateKind::Gear,
@@ -789,6 +796,9 @@ pub struct Brep {
     pub retry_perturb: bool,
     /// The fuzzy value that decided the last boolean of the feature (reported as the `booleanFuzzy` warning).
     pub fuzz_used: Option<f64>,
+    /// A join that came out larger than its two operands together (reported as the `booleanGapClosed` warning): the
+    /// material it added, and the gap between the operands' boxes when they are apart.
+    pub gap_closed: Option<(f64, Option<f64>)>,
     /// The bounded perturbation that rescued a failing boolean of the feature (reported as the `booleanPerturbed` warning).
     pub perturb_used: Option<ck_ops::boolean::perturb::Perturbation>,
     /// Sheet rules and the sheet metal model (sheet_features.rs).
@@ -797,6 +807,11 @@ pub struct Brep {
     pub validated: Option<central_validate::Verdict>,
     /// Test hook: damages the body of every feature that ran, before the central result check judges it.
     pub corrupt_for_test: Option<fn(&mut ck_topo::body::Body)>,
+    /// Test switch: judge every result with the whole-body check, never by its appended part alone (see
+    /// `central_validate.rs`), so a test can compare the two.
+    pub whole_check_for_test: bool,
+    /// How many results were judged by their appended part alone (counted for tests).
+    pub appended_checks: usize,
     /// Body names a joining `combine` union consumed, with the origin feature of the lump each became
     /// (see [`bodies::lumps_named_or_absorbed`]).
     pub absorbed: Vec<(String, String)>,
@@ -919,6 +934,14 @@ impl Brep {
         }
     }
 
+    /// Estimated bytes of the body, the nested assembly results and the surface bodies (`Body::est_bytes`): a lower
+    /// bound of what [`Brep::save`] would copy when nothing is shared, computed without copying.
+    pub fn snap_bytes(&self) -> usize {
+        self.body.as_ref().map_or(0, |b| b.est_bytes())
+            + self.asm.cache.iter().map(|(_, n)| n.body.as_ref().map_or(0, |b| b.est_bytes())).sum::<usize>()
+            + self.surfs.iter().map(|(_, b)| b.est_bytes()).sum::<usize>()
+    }
+
     /// Replace the accumulated state by a snapshot (the pieces are copied, the
     /// snapshot stays intact).
     pub fn load(&mut self, s: &BrepSnap) {
@@ -985,6 +1008,8 @@ impl Brep {
             (Some(b), c) => {
                 let op = if c == extrude::Combine::Cut { BOp::Cut } else { BOp::Union };
                 let (r, used, perturbed) = fuzzy_boolean(b, tool, op, tol, self.fuzz, self.auto_fuzz, self.retry_perturb);
+                // (a join decided by a fuzzy value or a perturbation already carries its own note)
+                let plain = used.is_none() && perturbed.is_none();
                 if used.is_some() {
                     self.fuzz_used = used;
                 }
@@ -997,6 +1022,9 @@ impl Brep {
                         if let Some(m) = &out.mismatch {
                             // wrong but valid: do not commit it, report it
                             return Err(volume_mismatch(m));
+                        }
+                        if op == BOp::Union && !out.no_effect && plain {
+                            self.gap_closed = join_added(b, tool, &out.body);
                         }
                         // a hollow tool that envelops the body (the body sits in the tool's
                         // cavity) and removes nothing is a valid no-op: the body is unchanged.
@@ -1020,9 +1048,7 @@ impl Brep {
                         }
                         if !out.no_effect && op == BOp::Cut && warn_no_effect && cut_left_nothing(b, &out.body) {
                             // wrong but valid-looking: an empty body is not a result, keep the body as it was
-                            return Err(FeatureError::new(CUT_REMOVED_BODY)
-                                .with("detail", Json::Str("the cut removes the whole body: nothing solid is left".into()))
-                                .with("hint", Json::Str("make the cut smaller than the part (a countersink or counterbore head narrower than the part, a cut that leaves some material)".into())));
+                            return Err(removed_body_error(b, tool));
                         }
                         if !out.no_effect {
                             let mut nb = out.body;
@@ -1117,9 +1143,7 @@ impl Brep {
             return if warn_no_effect && !envelops(&b, tool) { Err(no_effect_error(&b, tool, tol)) } else { Ok(()) };
         }
         if warn_no_effect && cut_left_nothing(&b, &out) {
-            return Err(FeatureError::new(CUT_REMOVED_BODY)
-                .with("detail", Json::Str("the cut removes the whole body: nothing solid is left".into()))
-                .with("hint", Json::Str("make the cut smaller than the part (a countersink or counterbore head narrower than the part, a cut that leaves some material)".into())));
+            return Err(removed_body_error(&b, tool));
         }
         renumber_duplicates(&mut out);
         self.body = Some(out);
@@ -1726,11 +1750,108 @@ impl Brep {
 
 /// Feature warning: a cut that removes nothing (kernel.strings).
 pub const CUT_NO_EFFECT: &str = "cutNoEffect";
+/// Warning: an add whose shape lies wholly inside the body; the body is unchanged.
+pub const ADD_NO_EFFECT: &str = "addNoEffect";
+/// Warning: an intersect whose tool encloses the body (or the target); the body is unchanged.
+pub const INTERSECT_NO_EFFECT: &str = "intersectNoEffect";
+/// An add or intersect measured before its boolean ([`Brep::no_effect_probe`]): the operation, the body's volume and the
+/// tool's. When the body's volume after is the same, the warning says the feature changed nothing.
+#[derive(Clone, Copy)]
+struct NoEffectProbe {
+    combine: extrude::Combine,
+    v0: f64,
+    vt: f64,
+}
+
+impl NoEffectProbe {
+    /// The body's volume after the boolean is the one before, to 1e-9 of the body (an intersect) or of the larger of the body
+    /// and the tool (an add, whose tool may be the larger).
+    fn unchanged(&self, v1: f64) -> bool {
+        let scale = if self.combine == extrude::Combine::Add { self.v0.abs().max(self.vt) } else { self.v0.abs() };
+        (v1 - self.v0).abs() <= 1e-9 * scale
+    }
+
+    /// `addNoEffect` (the tool lies wholly inside the body) or `intersectNoEffect` (the tool encloses the body).
+    fn warning(&self) -> crate::regen::FeatureError {
+        let vt = self.vt;
+        match self.combine {
+            extrude::Combine::Intersect => crate::regen::FeatureError::new(INTERSECT_NO_EFFECT)
+                .with("detail", Json::Str("the shape encloses the body, so the intersect keeps all of it and the body did not change".into()))
+                .with("hint", Json::Str("make the shape smaller than the body where it should trim it, or drop the intersect".into())),
+            _ => crate::regen::FeatureError::new(ADD_NO_EFFECT)
+                .with("detail", Json::Str(format!("the added shape ({vt:.6} mm3) lies wholly inside the body, so the body did not change")))
+                .with("hint", Json::Str("flip the direction so the shape runs out of the body, move the profile, or use cut or intersect".into())),
+        }
+    }
+}
+
 /// `intersectNoOverlap {detail, hint}`: an `op: "intersect"` whose tool shares no volume with the body (or with any body its
 /// `target` names): the result would be empty, so the feature is refused and the body stays as it was.
 pub const INTERSECT_NO_OVERLAP: &str = "intersectNoOverlap";
 /// `cutRemovedBody {detail, hint}`: a cut whose result holds no solid (the tool took the whole body); the body stays as it was.
 pub const CUT_REMOVED_BODY: &str = "cutRemovedBody";
+
+/// `booleanGapClosed {added, gap?, detail, hint}`: a join whose result holds more material than its two operands together. The
+/// welding of the boolean treats faces closer than its tolerance band (up to 1e-4 mm on its fallback ladder) as touching,
+/// so a join of bodies 1e-5 apart (or a plug 1e-5 smaller than its hole) fills the gap. The body is kept, with this note.
+pub const BOOLEAN_GAP_CLOSED: &str = "booleanGapClosed";
+
+fn gap_closed_warning(added: f64, gap: Option<f64>) -> crate::regen::FeatureError {
+    let between = match gap {
+        Some(g) => format!("the bodies were {g:.1e} mm apart"),
+        None => "the bodies' faces came within the model's tolerance band of each other without touching".into(),
+    };
+    let mut w = crate::regen::FeatureError::new(BOOLEAN_GAP_CLOSED).with("added", Json::Num(added));
+    if let Some(g) = gap {
+        w = w.with("gap", Json::Num(g));
+    }
+    w.with("detail", Json::Str(format!("joined across a gap: {between}, and the join filled it with {added:.2e} mm3 of material")))
+        .with("hint", Json::Str("to keep them separate, move them more than 0.001 mm apart; to join them, overlap them by more than 0.001 mm".into()))
+}
+
+/// Material a join added beyond its operands: `v(result) - v(a) - v(b)`, when that is more than 1e-8 of the operands (the
+/// face integrals of analytic faces are good to far better; the check is skipped for free-form faces and large bodies,
+/// whose integrals are not). With the gap between the operands' boxes, when they are apart. Independent of how the
+/// boolean was built: a union can never hold more than both operands.
+fn join_added(a: &ck_topo::body::Body, b: &ck_topo::body::Body, r: &ck_topo::body::Body) -> Option<(f64, Option<f64>)> {
+    use ck_geom::surface::Surface;
+    let analytic = |x: &ck_topo::body::Body| x.face_ids().all(|f| matches!(x.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }));
+    if a.num_faces() + b.num_faces() > 400 || !analytic(a) || !analytic(b) || !analytic(r) {
+        return None;
+    }
+    let (va, vb, vr) = (ck_topo::mass::mass_props(a).volume, ck_topo::mass::mass_props(b).volume, ck_topo::mass::mass_props(r).volume);
+    if !(va > 0.0 && vb > 0.0 && vr.is_finite()) {
+        return None;
+    }
+    let added = vr - va - vb;
+    if added <= 1e-8 * (va + vb) {
+        return None;
+    }
+    let ((alo, ahi), (blo, bhi)) = (body_box(a), body_box(b));
+    let gap = [blo.x - ahi.x, alo.x - bhi.x, blo.y - ahi.y, alo.y - bhi.y, blo.z - ahi.z, alo.z - bhi.z].into_iter().fold(f64::NEG_INFINITY, f64::max);
+    Some((added, (gap > 0.0).then_some(gap)))
+}
+
+/// `cutRemovedBody` for a cut of `tool` that left nothing of `b`. When the body's box reaches out of the tool's box by a
+/// tolerance-sized amount only (a cut that stops 1e-7 short of the far face), the material the cut would leave is a layer
+/// thinner than the tolerance, which no solid can hold: the error says so, with the thickness, rather than claiming the
+/// tool covers the part.
+pub(crate) fn removed_body_error(b: &ck_topo::body::Body, tool: &ck_topo::body::Body) -> crate::regen::FeatureError {
+    let ((blo, bhi), (tlo, thi)) = (body_box(b), body_box(tool));
+    let left = [tlo.x - blo.x, bhi.x - thi.x, tlo.y - blo.y, bhi.y - thi.y, tlo.z - blo.z, bhi.z - thi.z].into_iter().fold(0.0f64, f64::max);
+    let fe = crate::regen::FeatureError::new(CUT_REMOVED_BODY);
+    if left > 1e-12 * (1.0 + (bhi - blo).len()) && left <= 100.0 * TOL {
+        return fe
+            .with("detail", Json::Str(if left <= TOL * (1.0 + 1e-6) {
+                format!("the cut would leave only a layer about {left:.1e} mm thick, below the model's tolerance ({TOL:.0e} mm), so nothing solid is left")
+            } else {
+                format!("the cut would leave only a layer about {left:.1e} mm thick, too thin for the boolean to keep as a solid, so nothing solid is left")
+            }))
+            .with("hint", Json::Str("stop the cut at least 0.001 mm short of the far face to keep a thin wall, or cut right through to remove the body".into()));
+    }
+    fe.with("detail", Json::Str("the cut removes the whole body: nothing solid is left".into()))
+        .with("hint", Json::Str("make the cut smaller than the part (a countersink or counterbore head narrower than the part, a cut that leaves some material)".into()))
+}
 
 /// A cut of a solid body that leaves no faces, or only a sliver of zero volume. Surface bodies (no volume to begin with)
 /// and bodies with material left never match.
@@ -1740,8 +1861,8 @@ fn no_effect_error(b: &ck_topo::body::Body, tool: &ck_topo::body::Body, tol: f64
     let mut fe = crate::regen::FeatureError::new(CUT_NO_EFFECT);
     if let Some(depth) = graze_depth(b, tool, tol) {
         fe = fe
-            .with("detail", Json::Str(format!("the tool only grazes the body: it reaches {depth:.2e} mm into it, within the geometric tolerance, so it removes nothing")))
-            .with("hint", Json::Str("move the tool deeper into the body (by more than the tolerance) to remove material, or leave the cut out".into()));
+            .with("detail", Json::Str(format!("the tool only grazes the body: it reaches {depth:.2e} mm into it, below the model's tolerance, so the boolean merges it away and it removes nothing")))
+            .with("hint", Json::Str("make the cut deeper than 0.001 mm, or move the tool away from the face".into()));
     }
     fe
 }
@@ -1828,7 +1949,8 @@ fn graze_depth(body: &ck_topo::body::Body, tool: &ck_topo::body::Body, tol: f64)
     let o = [overlap(blo.x, bhi.x, tlo.x, thi.x), overlap(blo.y, bhi.y, tlo.y, thi.y), overlap(blo.z, bhi.z, tlo.z, thi.z)];
     let least = o.iter().cloned().fold(f64::INFINITY, f64::min);
     let limit = 10.0 * tol.max(1e-9 * (bhi - blo).len());
-    (least > 0.0 && least <= limit).then_some(least)
+    // (a relative hair over the limit: 1e-5 deep at the origin and 1 km out must read the same)
+    (least > 0.0 && least <= limit * (1.0 + 1e-6)).then_some(least)
 }
 
 /// Joins the pieces of one ellipse or circle that a boolean left as several edges between the same two faces, at vertices
@@ -2122,6 +2244,9 @@ impl crate::regen::FeatureExec for Brep {
     fn save(&self, prev: Option<&BrepSnap>) -> Option<BrepSnap> {
         Some(Brep::save(self, prev))
     }
+    fn snap_bytes(&self) -> Option<usize> {
+        Some(Brep::snap_bytes(self))
+    }
     fn load(&mut self, snap: &BrepSnap) {
         Brep::load(self, snap)
     }
@@ -2202,6 +2327,7 @@ impl crate::regen::FeatureExec for Brep {
         };
         self.fuzz_used = None;
         self.perturb_used = None;
+        self.gap_closed = None;
         self.legacy_bodies = state.part.legacy_bodies();
         let prior = self.body.as_ref().map(bodies::named).unwrap_or_default();
         let central = self.central_before(state.validate, f);
@@ -2219,6 +2345,9 @@ impl crate::regen::FeatureExec for Brep {
         if let (Some(t), true) = (self.fuzz_used.take(), r.is_ok()) {
             let w = crate::regen::FeatureError::new("booleanFuzzy").with("tolerance", Json::Num(t));
             state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+        }
+        if let (Some((added, gap)), true) = (self.gap_closed.take(), r.is_ok()) {
+            state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: gap_closed_warning(added, gap) });
         }
         if let (Some(p), true) = (self.perturb_used.take(), r.is_ok()) {
             let w = crate::regen::FeatureError::new("booleanPerturbed")
@@ -2390,11 +2519,67 @@ impl Brep {
             },
             _ => None,
         };
+        let tool_box = body_box(&tool.body);
+        // an add whose shape lies wholly in the body (a sweep or extrude run back into its own block), or an intersect whose
+        // shape encloses the body, leaves the body as it was: right, but the feature must not read as a success that changed
+        // something, so it says so. One measurement for both: the body's volume before and after the boolean, independent of it.
+        let probe = self.no_effect_probe(&tool);
         let r = self.apply_feature(f, tool, on_face.as_deref());
+        if let (Ok(()), Some(p)) = (&r, probe) {
+            let v1 = self.body.as_ref().map_or(f64::NAN, |b| ck_topo::mass::mass_props(b).volume);
+            if p.unchanged(v1) {
+                state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: p.warning() });
+            }
+        }
         match r {
-            Err(e) if e.code == CUT_NO_EFFECT && !e.params.iter().any(|(k, _)| k == "detail") => Err(self.other_way_hint(state, f).unwrap_or(e)),
+            Err(e) if e.code == CUT_NO_EFFECT && !e.params.iter().any(|(k, _)| k == "detail") => Err(self.other_way_hint(state, f).unwrap_or_else(|| self.no_material_reason(e, tool_box))),
             r => r,
         }
+    }
+
+    /// A `cutNoEffect` with no reason yet, for a tool whose box runs well into the body's box (not a miss, not a graze): the
+    /// tool lies where the body has no material, or meets it only on its surface. Said in words, so that a cut merged away
+    /// because its faces come within the tolerance of the body's (a hole re-drilled 1e-6 wider) does not read as a miss.
+    fn no_material_reason(&self, e: crate::regen::FeatureError, (tlo, thi): (ck_core::linalg::Vec3, ck_core::linalg::Vec3)) -> crate::regen::FeatureError {
+        let Some(b) = self.body.as_ref() else { return e };
+        let (blo, bhi) = body_box(b);
+        let o = [thi.x.min(bhi.x) - tlo.x.max(blo.x), thi.y.min(bhi.y) - tlo.y.max(blo.y), thi.z.min(bhi.z) - tlo.z.max(blo.z)];
+        let least = o.iter().cloned().fold(f64::INFINITY, f64::min);
+        if least <= 0.0 {
+            return e;
+        }
+        if least <= 100.0 * TOL {
+            // (the boxes of curved faces are sampled, so a graze just past `graze_depth`'s limit lands here)
+            return e
+                .with("detail", Json::Str(format!("the tool only grazes the body: it reaches about {least:.1e} mm into it, below what the boolean resolves, so it is merged away and removes nothing")))
+                .with("hint", Json::Str("make the cut deeper than 0.001 mm, or move the tool away from the face".into()));
+        }
+        e.with("detail", Json::Str("the tool lies where the body has no material: in a hole or pocket of it, or on its surface (faces that coincide with the body's, or come within the model's tolerance of them, as a hole re-drilled less than 0.001 mm wider)".into()))
+            .with("hint", Json::Str("change the size or place of the cut by more than 0.001 mm, or leave it out".into()))
+    }
+
+    /// The body's volume before an add or an intersect that may leave it unchanged, for [`NoEffectProbe`]. An add can only
+    /// change nothing when its tool's box lies within the body's box (cheap filter: no volume is integrated for an add that
+    /// reaches out of it); an intersect is always measured (rare, and the case is an enclosing tool). `None` for every other
+    /// operation, an assembly, or an empty body or tool.
+    fn no_effect_probe(&self, tool: &extrude::Tool) -> Option<NoEffectProbe> {
+        if !matches!(tool.combine, extrude::Combine::Add | extrude::Combine::Intersect) || !self.asm.components.is_empty() {
+            return None;
+        }
+        let b = self.body.as_ref()?;
+        if b.num_faces() == 0 || tool.body.num_faces() == 0 {
+            return None;
+        }
+        if tool.combine == extrude::Combine::Add {
+            let ((blo, bhi), (tlo, thi)) = (body_box(b), body_box(&tool.body));
+            let eps = 1e-6 * (1.0 + (bhi - blo).len());
+            let within = tlo.x >= blo.x - eps && thi.x <= bhi.x + eps && tlo.y >= blo.y - eps && thi.y <= bhi.y + eps && tlo.z >= blo.z - eps && thi.z <= bhi.z + eps;
+            if !within {
+                return None;
+            }
+        }
+        let vt = ck_topo::mass::mass_props(&tool.body).volume;
+        (vt > 0.0).then(|| NoEffectProbe { combine: tool.combine, v0: ck_topo::mass::mass_props(b).volume, vt })
     }
 
     /// For a blind or through extrude cut that removed nothing: when the same profile cut the other way removes material (a

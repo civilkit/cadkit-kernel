@@ -43,8 +43,13 @@ fn mesh_bytes(m: &Mesh) -> usize {
 
 impl BodyView {
     fn bytes(&self) -> usize {
-        json_bytes(&self.json) + mesh_bytes(&self.mesh)
+        body_bytes(&self.json, &self.mesh)
     }
+}
+
+/// Estimated bytes of one body of a snapshot (what [`View`] counts against the cap), before it is built.
+pub fn body_bytes(json: &Json, mesh: &Mesh) -> usize {
+    json_bytes(json) + mesh_bytes(mesh)
 }
 
 impl View {
@@ -91,8 +96,12 @@ impl ViewCache {
         if self.entries.contains_key(&k) {
             return v;
         }
-        self.tick += 1;
         let b = v.bytes();
+        // a snapshot larger than the whole cap is not kept: it would push out every other entry and stay above the cap
+        if b > self.cap {
+            return v;
+        }
+        self.tick += 1;
         self.bytes += b;
         self.entries.insert(k, (v.clone(), self.tick, b));
         self.stats.stored += 1;
@@ -109,6 +118,9 @@ impl ViewCache {
 
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
+    }
+    pub fn cap(&self) -> usize {
+        self.cap
     }
     pub fn len(&self) -> usize {
         self.entries.len()

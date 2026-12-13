@@ -3,7 +3,8 @@
 //!
 //! Two nested limits, both off until a clock is installed (`set_clock`; ck-wasm wires the host clock, native
 //! tests install none, so they are never cut short):
-//! * the regen limit (`opts.regenTimeMs`, default none): the whole document;
+//! * the regen limit (`opts.regenTimeMs`, default [`DEFAULT_REGEN_MS`]): the whole document, set by the outermost
+//!   regen of a thread ([`RegenScope`]; a nested regen keeps it);
 //! * the feature limit (`opts.featureTimeMs`, default [`DEFAULT_FEATURE_MS`]): one feature.
 //!
 //! A loop calls [`poll`] once per iteration (cheap: the clock is read every [`STRIDE`] calls) and, when it
@@ -13,6 +14,10 @@ use std::cell::Cell;
 
 /// Default per-feature budget (ms) when the host has a clock.
 pub const DEFAULT_FEATURE_MS: f64 = 120_000.0;
+/// Default whole-regen budget (ms) when the host has a clock: long enough for the largest assemblies measured (a
+/// 3,472-part engine builds in about 4 minutes), short enough that a runaway document ends in `regenBudgetExceeded`
+/// instead of a hang.
+pub const DEFAULT_REGEN_MS: f64 = 900_000.0;
 /// The clock is read on every `STRIDE`-th poll.
 const STRIDE: u32 = 16;
 
@@ -33,6 +38,10 @@ thread_local! {
     /// The work count past which the running work limit ([`WorkScope`]) has run out, and its latched expiry.
     static WORK_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
     static EXP_WORK: Cell<bool> = const { Cell::new(false) };
+    /// The last clock reading of this thread ([`last_reading`]).
+    static LAST: Cell<Option<f64>> = const { Cell::new(None) };
+    /// How many [`RegenScope`]s are live on this thread (only the outermost sets the regen limit).
+    static REGEN_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Which limit ran out.
@@ -48,7 +57,21 @@ pub fn set_clock(f: Clock) {
 }
 
 fn now() -> Option<f64> {
-    CLOCK.with(|c| c.get()).map(|f| f())
+    let t = CLOCK.with(|c| c.get()).map(|f| f());
+    if t.is_some() {
+        LAST.with(|l| l.set(t));
+    }
+    t
+}
+
+/// The most recent clock reading on this thread (by any limit, poll or [`mark`]), without reading the clock again: a
+/// host clock may be a test's stepping clock, where every reading moves time on (and so moves the time-based progress
+/// throttle), so a measurement that can reuse a reading just taken should. `None` without a clock.
+pub fn last_reading() -> Option<f64> {
+    if CLOCK.with(|c| c.get()).is_none() {
+        return None;
+    }
+    LAST.with(|l| l.get())
 }
 
 fn cell(which: Which) -> (&'static std::thread::LocalKey<Cell<Option<(f64, f64, f64)>>>, &'static std::thread::LocalKey<Cell<bool>>) {
@@ -68,11 +91,18 @@ pub struct Scope {
 impl Scope {
     /// Start a limit of `ms` (none, zero, negative or non-finite: no limit). Without a clock there is no limit.
     pub fn start(which: Which, ms: Option<f64>) -> Scope {
+        Scope::start_spent(which, ms, 0.0)
+    }
+
+    /// [`Scope::start`] with `spent` ms of the limit already used (work done earlier that counts against it): the limit
+    /// passes `ms - spent` from now, and [`report`] counts the spent time as elapsed.
+    pub fn start_spent(which: Which, ms: Option<f64>, spent: f64) -> Scope {
         let (limit, exp) = cell(which);
         let prev = limit.with(|c| c.get());
         let prev_exp = exp.with(|e| e.replace(false));
+        let spent = if spent.is_finite() { spent.max(0.0) } else { 0.0 };
         let new = match (now(), ms) {
-            (Some(t), Some(ms)) if ms.is_finite() && ms > 0.0 => Some((t + ms, t, ms)),
+            (Some(t), Some(ms)) if ms.is_finite() && ms > 0.0 => Some((t + ms - spent, t - spent, ms)),
             _ => None,
         };
         limit.with(|c| c.set(new));
@@ -85,6 +115,27 @@ impl Drop for Scope {
         let (limit, exp) = cell(self.which);
         limit.with(|c| c.set(self.prev));
         exp.with(|e| e.set(self.prev_exp));
+    }
+}
+
+/// The whole-document limit of one regen run. The outermost run on a thread sets it (`ms`; `spent`: ms of it already used
+/// by the cached prefix the run continues from, so a resumed run stops where a cold run would). A regen started inside
+/// another (an inserted or mated part) keeps the limit of the one around it: a nested part can neither lift nor extend
+/// the document's limit, whatever its own options say.
+pub struct RegenScope {
+    _inner: Option<Scope>,
+}
+
+impl RegenScope {
+    pub fn start(ms: Option<f64>, spent: f64) -> RegenScope {
+        let depth = REGEN_DEPTH.with(|d| d.replace(d.get() + 1));
+        RegenScope { _inner: (depth == 0).then(|| Scope::start_spent(Which::Regen, ms, spent)) }
+    }
+}
+
+impl Drop for RegenScope {
+    fn drop(&mut self) {
+        REGEN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -363,6 +414,37 @@ mod tests {
             assert_eq!(report().unwrap().0, Which::Regen);
         }
         assert!(expired());
+        CLOCK.with(|c| c.set(None));
+    }
+
+    /// The outermost regen sets the limit, counting time already spent (a resumed cached prefix) as elapsed; a nested
+    /// regen keeps the outer limit even when it asks for none or for a longer one.
+    #[test]
+    fn a_regen_scope_counts_spent_time_and_a_nested_one_keeps_the_outer_limit() {
+        set_clock(fake);
+        T.with(|t| t.set(0.0));
+        {
+            let _r = RegenScope::start(Some(1000.0), 900.0);
+            assert_eq!(remaining_ms(), Some(100.0));
+            {
+                let _nested = RegenScope::start(None, 0.0);
+                assert_eq!(remaining_ms(), Some(100.0));
+                let _nested2 = RegenScope::start(Some(1e9), 0.0);
+                assert_eq!(remaining_ms(), Some(100.0));
+                T.with(|t| t.set(150.0));
+                assert!(expired());
+                assert_eq!(report().unwrap(), (Which::Regen, 1000.0, 1050.0));
+            }
+            // the nested scopes ended: the outer limit is still the one that ran out
+            assert!(expired());
+        }
+        assert_eq!(remaining_ms(), None);
+        assert!(!expired());
+        // after all of them ended, a new outermost regen sets its own limit again
+        {
+            let _r = RegenScope::start(Some(500.0), 0.0);
+            assert_eq!(remaining_ms(), Some(500.0));
+        }
         CLOCK.with(|c| c.set(None));
     }
 

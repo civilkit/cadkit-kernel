@@ -219,7 +219,10 @@ C('combine intersect of overlapping lumps', 'combine', two(-25, [comb('intersect
 C('combine split by an overlapping lump', 'combine', two(-25, [comb('split', 'A', ['B'])]), 1000, { lumps: 2 });
 C('combine cut, keepTools', 'combine', two(-25, [comb('cut', 'A', ['B'], true)]), 500 + 1000, { lumps: 2 });
 C('combine union of lumps sharing a face', 'combine', two(-20, [comb('union', 'A', ['B'])]), 2000, { lumps: 1 });
-C('combine cut of lumps sharing a face (no effect)', 'combine', two(-20, [comb('cut', 'A', ['B'])]), 2000, { noEffectOk: true });
+// a cut whose tool only touches the target removes nothing; the tool is consumed as in any cut (not keepTools), so one
+// 1000 box is left, and the cutNoEffect warning must say why (touch) and that the tool is gone
+C('combine cut of lumps sharing a face (no effect)', 'combine', two(-20, [comb('cut', 'A', ['B'])]), 1000, { lumps: 1, wantWarn: ['cutNoEffect', /only touches the target.*no longer in the part/] });
+C('combine cut of lumps sharing a face, keepTools (no effect)', 'combine', two(-20, [comb('cut', 'A', ['B'], true)]), 2000, { lumps: 2, wantWarn: ['cutNoEffect', /only touches the target.*stay as they were/] });
 C('combine union of identical lumps', 'combine', two(-30, [comb('union', 'A', ['B'])]), 1000, { lumps: 1, noEffectOk: true });
 C('combine intersect of identical lumps', 'combine', two(-30, [comb('intersect', 'A', ['B'])]), 1000, { lumps: 1, noEffectOk: true });
 C('combine cut of identical lumps (empty)', 'combine', two(-30, [comb('cut', 'A', ['B'])]), 0, { emptyOk: true });
@@ -285,7 +288,8 @@ function run(c) {
   const fail = bad.find((e) => e.code === 'booleanFailed');
   if (fail) return { cls: 'booleanFailed', detail: `${fail.id} ${JSON.stringify(Object.fromEntries(Object.entries(fail).filter(([k]) => !['id', 'code'].includes(k))))}`, ms };
   if (bad.length) {
-    if (c.emptyOk && bad.every((e) => ['nothingToCut', 'emptyResult', 'cutEmpty', 'booleanEmpty'].includes(e.code))) return { cls: 'ok', detail: `empty (${bad[0].code})`, ms };
+    // an empty result is refused in words (cutRemovedBody {detail, hint}: the body is kept as it was)
+    if (c.emptyOk && bad.every((e) => ['nothingToCut', 'emptyResult', 'cutEmpty', 'booleanEmpty', 'cutRemovedBody'].includes(e.code))) return { cls: 'ok', detail: `empty, refused (${bad[0].code}${bad[0].detail ?? bad[0].params?.detail ? ': ' + (bad[0].detail ?? bad[0].params?.detail) : ''})`, ms };
     return { cls: `error:${bad.map((e) => e.code).join(',')}`, detail: bad.map((e) => `${e.id}:${e.code}${e.params && e.code === 'booleanVolumeMismatch' ? ' ' + JSON.stringify({ what: e.params.what, min: e.params.expected_min, max: e.params.expected_max, got: e.params.got }) : ''}`).join(' '), ms };
   }
   if (vol == null || vol === 0) {
@@ -302,6 +306,11 @@ function run(c) {
   if (issues.length) return { cls: 'invalid', detail: [...new Set(issues.map((i) => i.code))].join(','), ms };
   if (c.meshClosed) { const o = openMeshEdges(rr, r); if (o !== 0) return { cls: 'openMesh', detail: `${o} open mesh edges (vol ${vol.toPrecision(9)})`, ms }; }
   const lumps = m.result?.bodies?.length ?? null;
+  if (c.wantWarn) {
+    const w = (r.result?.warnings ?? []).map(([, x]) => x).find((x) => x.code === c.wantWarn[0]);
+    const text = w ? JSON.stringify(w) : '';
+    if (!w || !c.wantWarn[1].test(text)) return { cls: 'missingNote', detail: `want warning ${c.wantWarn[0]} ${c.wantWarn[1]}, got ${text || 'none'}`, ms };
+  }
   if (c.lumps != null && lumps != null && lumps !== c.lumps && !(c.gap && lumps >= 1)) return { cls: 'wrongLumps', detail: `${lumps} want ${c.lumps}`, ms };
   return { cls: sawNoEffect ? 'okNoEffect' : 'ok', detail: vol.toPrecision(9) + (warns.includes('booleanFuzzy') ? ' fuzzy' : ''), ms };
 }

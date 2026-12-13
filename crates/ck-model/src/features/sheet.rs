@@ -901,6 +901,26 @@ pub struct FlatPattern {
     /// A printed-hinge sheet: the bends are hinges, `hinges` holds their grooves (empty and `false` for metal).
     pub printed: bool,
     pub hinges: Vec<HingeRow>,
+    /// The exact circles of the loops, parallel to `outline` (a loop without an entry is all lines): only edges that join
+    /// recorded samples of a source circle or arc (`Tree::arcs`, the sketched circles and arcs) are listed. The exports write
+    /// these as arcs and circles and every other edge as a line: points that merely lie on a circle stay a polygon.
+    pub arcs: Vec<Vec<LoopArc>>,
+}
+
+/// A run of edges of a flat-pattern loop on one exact circle: edges `from .. from + edges` (round the end of the loop; edge
+/// `i` runs from point `i` to point `i + 1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopArc {
+    pub from: usize,
+    pub edges: usize,
+    pub c: P,
+    pub r: f64,
+}
+
+impl LoopArc {
+    pub fn to_json(&self) -> Json {
+        Obj::new().put("from", self.from as f64).put("edges", self.edges as f64).put("center", pt(self.c)).put("radius", self.r).build()
+    }
 }
 
 /// A printed hinge in the flat pattern (row `bend` of `bends`): its line (the middle of the web), the web and the groove.
@@ -975,7 +995,16 @@ impl FlatPattern {
             unfolded: false,
             printed: false,
             hinges: vec![],
+            arcs: vec![],
         }
+    }
+
+    /// `arcs` as the wire writes it, when any loop has one.
+    fn arcs_json(&self, o: Obj) -> Obj {
+        if self.arcs.iter().all(|a| a.is_empty()) {
+            return o;
+        }
+        o.put("arcs", Json::Arr(self.arcs.iter().map(|l| Json::Arr(l.iter().map(|a| a.to_json()).collect())).collect()))
     }
 
     pub fn to_json(&self) -> Json {
@@ -998,7 +1027,7 @@ impl FlatPattern {
             })
             .collect();
         if self.printed {
-            return Obj::new()
+            let o = Obj::new()
                 .put("rule", self.rule.as_str())
                 .put("process", "printedHinge")
                 .put("thickness", self.thickness)
@@ -1007,10 +1036,10 @@ impl FlatPattern {
                 .put("bends", Json::Arr(bends))
                 .put("bendZones", Json::Arr(self.zones.iter().map(|z| Json::Arr(z.iter().map(|v| Json::Num(*v)).collect())).collect()))
                 .put("hinges", Json::Arr(self.hinges.iter().map(|h| h.to_json(self.thickness)).collect()))
-                .put("unfolded", self.unfolded)
-                .build();
+                .put("unfolded", self.unfolded);
+            return self.arcs_json(o).build();
         }
-        Obj::new()
+        let o = Obj::new()
             .put("rule", self.rule.as_str())
             .put("thickness", self.thickness)
             .put("kFactor", self.k_factor)
@@ -1018,8 +1047,8 @@ impl FlatPattern {
             .put("outline", Json::Arr(self.outline.iter().map(|l| Json::Arr(l.iter().map(|p| pt(*p)).collect())).collect()))
             .put("bends", Json::Arr(bends))
             .put("bendZones", Json::Arr(self.zones.iter().map(|z| Json::Arr(z.iter().map(|v| Json::Num(*v)).collect())).collect()))
-            .put("unfolded", self.unfolded)
-            .build()
+            .put("unfolded", self.unfolded);
+        self.arcs_json(o).build()
     }
 }
 

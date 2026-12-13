@@ -55,8 +55,145 @@ pub struct InterpSpline {
     /// Chord lengths per span.
     pub h: Vec<f64>,
     pub knots: Vec<f64>,
-    /// Second-derivative moments per coordinate.
+    /// Second-derivative moments per coordinate, one per point: the second derivative at the START of span `u`
+    /// (the right side of point `u`); for the last point of an open spline, its (left) second derivative.
     pub m: [Vec<f64>; 2],
+    /// `None` (no tangent handles): the spline is C2 and the second derivative at the END of span `s` is `m[(s+1) % n]`.
+    /// `Some`: one value per span, the second derivative at the end of span `s` (the left side of point `s+1`); it
+    /// differs from `m[s+1]` only at a point with a tangent handle, where the curve is C1 but not C2.
+    pub m_end: Option<[Vec<f64>; 2]>,
+    /// Tangent handle per kept point (`d` = first derivative with respect to the chord-length parameter), empty when
+    /// the spline has none.
+    pub tangents: Vec<Option<[f64; 2]>>,
+}
+
+/// One `tangents` entry of a sketch spline: `{"p": "<fit point id>", "d": [dx, dy]}`. `d` is `None` when the entry
+/// is malformed (missing or non-numeric `d`, `p` not a string); building the spline refuses it with a reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplineTangent {
+    pub p: String,
+    pub d: Option<[f64; 2]>,
+}
+
+/// The interpolating spline of a sketch `spline` entity: `pos` resolves a point id (unresolved ids are skipped, as
+/// the profile always did). No `tangents`: exactly [`InterpSpline::new`]. `Err`: the reason the tangent entries
+/// or the curve built from them are refused.
+pub fn sketch_spline(
+    pts: &[String],
+    closed: bool,
+    tangents: &[SplineTangent],
+    pos: impl Fn(&str) -> Option<[f64; 2]>,
+) -> Result<Option<InterpSpline>, String> {
+    if tangents.is_empty() {
+        let ps: Vec<[f64; 2]> = pts.iter().filter_map(|p| pos(p)).collect();
+        return Ok(InterpSpline::new(&ps, closed));
+    }
+    let slots = tangent_slots(pts, tangents)?;
+    let (mut ps, mut ts) = (vec![], vec![]);
+    for (p, t) in pts.iter().zip(slots) {
+        if let Some(q) = pos(p) {
+            ps.push(q);
+            ts.push(t);
+        }
+    }
+    InterpSpline::with_tangents(&ps, closed, &ts)
+}
+
+/// The effective first derivative (with respect to the chord-length parameter) at every entry of `pts`, in `pts`
+/// order: the handle's `d` where one is set, else the curve's own derivative there. `None` when the spline does not
+/// build (fewer than 2 distinct points, an unresolved point id, or refused tangents).
+pub fn fit_tangents(
+    pts: &[String],
+    closed: bool,
+    tangents: &[SplineTangent],
+    pos: impl Fn(&str) -> Option<[f64; 2]>,
+) -> Option<Vec<[f64; 2]>> {
+    let xy: Vec<[f64; 2]> = pts.iter().map(|p| pos(p)).collect::<Option<_>>()?;
+    let sp = sketch_spline(pts, closed, tangents, &pos).ok()??;
+    let tk = sp.point_tangents();
+    // map every input point onto its kept point (coincident neighbours and a closing repeat collapse onto one)
+    let o = sp.p.len();
+    let mut out = Vec::with_capacity(xy.len());
+    let mut u = 0usize;
+    for q in &xy {
+        let near = |k: usize| (sp.p[k][0] - q[0]).hypot(sp.p[k][1] - q[1]) <= 1e-9;
+        if !near(u) {
+            if u + 1 < o && near(u + 1) {
+                u += 1;
+            } else if near(0) {
+                u = 0;
+            } else {
+                return None;
+            }
+        }
+        out.push(tk[u]);
+    }
+    Some(out)
+}
+
+/// Error code of a refused `tangents` entry (messages_table.rs).
+pub const TANGENT_CODE: &str = "splineTangentBad";
+/// Error code of a spline whose built curve fails the independent check of its tangents (messages_table.rs).
+pub const TANGENT_CHECK_CODE: &str = "splineTangentCheck";
+
+/// Parse a spline's `tangents` array (absent or not an array: none).
+pub fn parse_tangents(j: Option<&ck_json::Json>) -> Vec<SplineTangent> {
+    use ck_json::Json;
+    let Some(a) = j.and_then(|v| v.as_arr()) else { return vec![] };
+    a.iter()
+        .map(|e| {
+            let p = e.get("p").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let d = match e.get("d") {
+                Some(Json::Arr(v)) if v.len() == 2 => match (&v[0], &v[1]) {
+                    (Json::Num(x), Json::Num(y)) => Some([*x, *y]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match p {
+                Some(p) => SplineTangent { p, d },
+                None => SplineTangent { p: String::new(), d: None },
+            }
+        })
+        .collect()
+}
+
+/// The tangent handle of each fit point of a spline (in `pts` order), or the reason the entries are refused:
+/// a malformed entry, a point id that is not one of `pts`, two entries for one point, a zero or non-finite `d`.
+/// A spline that lists one point id twice (a closed loop drawn back to its start) takes the entry at every
+/// occurrence.
+pub fn tangent_slots(pts: &[String], tangents: &[SplineTangent]) -> Result<Vec<Option<[f64; 2]>>, String> {
+    let mut slots = vec![None; pts.len()];
+    let mut seen: Vec<&str> = vec![];
+    for (i, t) in tangents.iter().enumerate() {
+        if t.p.is_empty() {
+            return Err(format!("tangents[{i}] has no fit point id \"p\""));
+        }
+        let Some(d) = t.d else {
+            return Err(format!("tangents[{i}] (point {}) has no direction \"d\": [dx, dy] with two numbers", t.p));
+        };
+        if !(d[0].is_finite() && d[1].is_finite()) {
+            return Err(format!("tangents[{i}] (point {}) has a non-finite direction", t.p));
+        }
+        if d[0].hypot(d[1]) <= 1e-12 {
+            return Err(format!("tangents[{i}] (point {}) has a zero direction: give a non-zero [dx, dy]", t.p));
+        }
+        if seen.contains(&t.p.as_str()) {
+            return Err(format!("tangents lists point {} twice: keep one entry per fit point", t.p));
+        }
+        seen.push(&t.p);
+        let mut hit = false;
+        for (k, q) in pts.iter().enumerate() {
+            if *q == t.p {
+                slots[k] = Some(d);
+                hit = true;
+            }
+        }
+        if !hit {
+            return Err(format!("tangents[{i}] names point {}, which is not a fit point of the spline", t.p));
+        }
+    }
+    Ok(slots)
 }
 
 impl InterpSpline {
@@ -126,7 +263,181 @@ impl InterpSpline {
             }
             m[l] = gauss_jordan(&a, &d);
         }
-        Some(InterpSpline { p: n, closed, h, knots, m })
+        Some(InterpSpline { p: n, closed, h, knots, m, m_end: None, tangents: vec![] })
+    }
+
+    /// Build with optional tangent handles, one slot per entry of `pts` (`tangents` empty or all `None`: exactly
+    /// [`InterpSpline::new`]). `Ok(None)`: fewer than 2 distinct points (3 when closed), as `new`. `Err`: two
+    /// coincident consecutive points carry different tangents, or the built curve fails [`InterpSpline::verify`].
+    ///
+    /// At a point with a handle `d` the curve passes through the point with first derivative exactly `d` (with
+    /// respect to the chord-length parameter `s`, so `|d| = 1` is natural speed) on both sides; the second
+    /// derivative may jump there (C1, not C2). Every other point keeps the C2 condition, and an open end without a
+    /// handle keeps the natural (zero curvature) condition. Closed splines treat every point, the seam point 0
+    /// included, as interior.
+    pub fn with_tangents(pts: &[[f64; 2]], closed: bool, tangents: &[Option<[f64; 2]>]) -> Result<Option<InterpSpline>, String> {
+        if tangents.iter().all(|t| t.is_none()) {
+            return Ok(InterpSpline::new(pts, closed));
+        }
+        let dist = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        let merge = |slot: &mut Option<[f64; 2]>, t: Option<[f64; 2]>| -> Result<(), String> {
+            match (*slot, t) {
+                (_, None) => Ok(()),
+                (None, Some(d)) => {
+                    *slot = Some(d);
+                    Ok(())
+                }
+                (Some(a), Some(b)) if a == b => Ok(()),
+                _ => Err("two coincident fit points carry different tangents".to_string()),
+            }
+        };
+        let mut n: Vec<[f64; 2]> = Vec::new();
+        let mut tn: Vec<Option<[f64; 2]>> = Vec::new();
+        for (i, p) in pts.iter().enumerate() {
+            let t = tangents.get(i).copied().flatten();
+            if i == 0 || dist(*p, n[n.len() - 1]) > 1e-9 {
+                n.push(*p);
+                tn.push(t);
+            } else {
+                let k = tn.len() - 1;
+                merge(&mut tn[k], t)?;
+            }
+        }
+        if n.len() < 2 || (closed && n.len() < 3) {
+            return Ok(None);
+        }
+        if closed && n.len() > 2 && dist(n[0], n[n.len() - 1]) < 1e-12 {
+            n.pop();
+            let t = tn.pop().flatten();
+            merge(&mut tn[0], t)?;
+        }
+        let closed = closed && n.len() > 2;
+        let o = n.len();
+        let spans = if closed { o } else { o - 1 };
+        let h: Vec<f64> = (0..spans).map(|l| dist(n[(l + 1) % o], n[l]).max(1e-12)).collect();
+        let mut knots = vec![0.0];
+        for l in &h {
+            knots.push(knots[knots.len() - 1] + l);
+        }
+        // unknowns: one second derivative per point, two (left / right of the point) at a point with a handle that
+        // has a span on both sides
+        let (mut li, mut ri) = (vec![0usize; o], vec![0usize; o]);
+        let mut nv = 0;
+        for u in 0..o {
+            let two = tn[u].is_some() && (closed || (u != 0 && u != o - 1));
+            li[u] = nv;
+            ri[u] = if two { nv + 1 } else { nv };
+            nv += if two { 2 } else { 1 };
+        }
+        let mut m = [vec![0.0; o], vec![0.0; o]];
+        let mut m_end = [vec![0.0; spans], vec![0.0; spans]];
+        for l in 0..2 {
+            let c: Vec<f64> = n.iter().map(|q| q[l]).collect();
+            let mut a = vec![vec![0.0; nv]; nv];
+            let mut d = vec![0.0; nv];
+            for u in 0..o {
+                let has_left = closed || u > 0;
+                let has_right = closed || u + 1 < o;
+                let mm = (u + o - 1) % o;
+                let pp = (u + 1) % o;
+                match tn[u] {
+                    None if !(has_left && has_right) => {
+                        // natural open end
+                        a[li[u]][li[u]] = 1.0;
+                    }
+                    None => {
+                        // C2: the first derivatives from both sides agree (one shared second derivative)
+                        let (g, k) = (h[mm], h[u]);
+                        a[li[u]][ri[mm]] += g;
+                        a[li[u]][li[u]] += 2.0 * (g + k);
+                        a[li[u]][li[pp]] += k;
+                        d[li[u]] = 6.0 * ((c[pp] - c[u]) / k - (c[u] - c[mm]) / g);
+                    }
+                    Some(t) => {
+                        // S'(u-) = t: (c_u - c_mm)/g + g (M_mm+ + 2 M_u-)/6 = t
+                        if has_left {
+                            let g = h[mm];
+                            a[li[u]][ri[mm]] += g;
+                            a[li[u]][li[u]] += 2.0 * g;
+                            d[li[u]] = 6.0 * (t[l] - (c[u] - c[mm]) / g);
+                        }
+                        // S'(u+) = t: (c_pp - c_u)/k - k (2 M_u+ + M_pp-)/6 = t
+                        if has_right {
+                            let k = h[u];
+                            a[ri[u]][ri[u]] += 2.0 * k;
+                            a[ri[u]][li[pp]] += k;
+                            d[ri[u]] = 6.0 * ((c[pp] - c[u]) / k - t[l]);
+                        }
+                    }
+                }
+            }
+            let x = gauss_jordan(&a, &d);
+            for u in 0..o {
+                m[l][u] = if closed || u + 1 < o { x[ri[u]] } else { x[li[u]] };
+            }
+            for s in 0..spans {
+                m_end[l][s] = x[li[(s + 1) % o]];
+            }
+        }
+        let sp = InterpSpline { p: n, closed, h, knots, m, m_end: Some(m_end), tangents: tn };
+        sp.verify(pts)?;
+        Ok(Some(sp))
+    }
+
+    /// Independent check of a spline with tangent handles: the curve passes through every input point (within
+    /// 1e-9 of the point scale), and at every point with a handle `d` the one-sided finite-difference derivatives
+    /// of the evaluated curve (second-order differences, step 1e-3 of the neighbouring span) both match `d`
+    /// within `1e-5 * (1 + |d|)`. Uses only [`InterpSpline::eval`], not the moments.
+    pub fn verify(&self, pts: &[[f64; 2]]) -> Result<(), String> {
+        let scale = pts.iter().fold(1.0f64, |m, p| m.max(p[0].abs()).max(p[1].abs()));
+        let o = self.p.len();
+        for q in pts {
+            let hit = (0..o).any(|u| {
+                let e = self.eval(self.knots[u]);
+                (e[0] - q[0]).hypot(e[1] - q[1]) <= 1e-9 * scale
+            });
+            if !hit {
+                return Err(format!("the curve misses the fit point ({}, {})", q[0], q[1]));
+            }
+        }
+        for u in 0..o {
+            let Some(d) = self.tangents.get(u).copied().flatten() else { continue };
+            let s0 = self.knots[u];
+            let tol = 1e-5 * (1.0 + d[0].hypot(d[1]));
+            let mut sides = vec![];
+            if self.closed || u + 1 < o {
+                sides.push((1.0, self.h[u]));
+            }
+            if self.closed || u > 0 {
+                sides.push((-1.0, self.h[(u + o - 1) % o]));
+            }
+            for (sg, span) in sides {
+                let e = 1e-3 * span;
+                // at an open end the left side of point 0 / right side of the last point do not exist
+                let at = |k: f64| {
+                    let s = s0 + sg * k * e;
+                    let s = if self.closed && s < 0.0 { s + self.length() } else { s };
+                    self.eval(s)
+                };
+                let (f0, f1, f2) = (at(0.0), at(1.0), at(2.0));
+                let fd = [
+                    sg * (-3.0 * f0[0] + 4.0 * f1[0] - f2[0]) / (2.0 * e),
+                    sg * (-3.0 * f0[1] + 4.0 * f1[1] - f2[1]) / (2.0 * e),
+                ];
+                if !((fd[0] - d[0]).hypot(fd[1] - d[1]) <= tol) {
+                    return Err(format!(
+                        "at fit point {u} the curve leaves in direction ({:.6}, {:.6}) instead of the tangent ({}, {})",
+                        fd[0], fd[1], d[0], d[1]
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first derivative at each kept point (a handle's `d` exactly where one is set, else the curve's own).
+    pub fn point_tangents(&self) -> Vec<[f64; 2]> {
+        (0..self.p.len()).map(|u| self.tangents.get(u).copied().flatten().unwrap_or_else(|| self.at(self.knots[u], 1))).collect()
     }
 
     pub fn length(&self) -> f64 {
@@ -168,7 +479,7 @@ impl InterpSpline {
         let l = a - i;
         let mut out = [0.0; 2];
         for k in 0..2 {
-            let (c, hh) = (self.m[k][s], self.m[k][o]);
+            let (c, hh) = (self.m[k][s], self.m_end.as_ref().map_or(self.m[k][o], |me| me[k][s]));
             let (d, u) = (self.p[s][k], self.p[o][k]);
             out[k] = match deriv {
                 0 => (c * l * l * l + hh * i * i * i) / (6.0 * a) + (d / a - (c * a) / 6.0) * l + (u / a - (hh * a) / 6.0) * i,

@@ -96,7 +96,7 @@ The native service is built with a separate `service` profile that keeps unwindi
 | limit | request option | default |
 |---|---|---|
 | one feature | `opts.featureTimeMs` | 120000 ms (`0` = unlimited) |
-| the whole regeneration | `opts.regenTimeMs` | none |
+| the whole regeneration | `opts.regenTimeMs` | 900000 ms (`0` = unlimited); a nested part's regeneration runs under the outer one's limit |
 
 The limits are active only where the host installed a clock. The WebAssembly build wires the host's `ck_now`, so a host must return real time from it: under the book's own runner `ck_now` returns 0, so the budgets never fire there. A loop that finds its limit passed stops and returns its own `...BudgetExceeded` code; the regeneration driver turns any failure that happened while a limit was running out into `featureBudgetExceeded` or `regenBudgetExceeded`, with the elapsed and permitted milliseconds and the code the feature would have reported in `cause`. See [feature errors](../validation/diagnostics.md).
 

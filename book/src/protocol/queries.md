@@ -544,7 +544,7 @@ The regen of this assembly with `"opts": { "dofReport": true }` reports `compone
 
 Drives an assembly through poses without editing the model: each pose is `{ <mate id>: value }`, degrees for an angle driver, mm for a distance driver. A driver a pose does not list stays where the pose before left it.
 
-Result: `{ drivers, poses }`. `poses` is `[{ ok, places, contact?, error?, mate? }]`, one per pose. `drivers` lists every drivable mate: `{ mate, kind, unit, value }`, `kind` `angle` (unit `deg`) for a hinge, revolute, angle, gear, screw or rackPinion, `distance` (unit `mm`) for a slot, slider or distance mate, `value` the assembled value (0 for hinges and slots, which are measured from the pose they were created at).
+Result: `{ drivers, poses }`. `poses` is `[{ ok, places, contact?, error?, mate? }]`, one per pose. `drivers` lists every drivable mate: `{ mate, kind, unit, value }`, `kind` `angle` (unit `deg`) for a hinge, revolute, angle, gear, screw or rackPinion, `distance` (unit `mm`) for a slot, slide, slider or distance mate, `value` the assembled value (0 for hinges, slides and slots, which are measured from the pose they were created at). A slide also carries `axis`, the world direction a positive value moves its part.
 
 A gear, screw or rackPinion entry also carries:
 
@@ -559,6 +559,42 @@ Two hinged cylinders `F5`, `F6` and a gear `F7` with `ratio` 1.5 (`a` on the par
 ```json
 { "mate": "F7", "kind": "angle", "unit": "deg", "value": 0, "couples": ["F5", "F6"], "ratio": -0.6666666666666666 }
 ```
+
+Either side of a gear, rackPinion or screw can be driven. Driving the follower's own hinge or slot (`F6` above) turns the other side
+from it by the ratio (gear: the driver turns follower x ratio, with the gear's sign; rackPinion: the pinion turns travel / radius; a
+driven screw places the other part so the screw motion leads to the held one). A pose that holds both sides at values the coupling
+cannot join (both hinges listed, the follower's hinge and the coupling's own drive, or the follower's hinge while the other side is
+a fixed part) is refused, never solved by dropping one of them: `{ ok: false, error: "mateConflict", mate, mates, coupling, detail }`,
+`mates` the two drives (the side the coupling leads from first; the coupling itself when its own drive or a fixed part holds that
+side), `coupling` the gear, rackPinion or screw, `detail` a sentence naming them. Values the coupling does join (for `F7` above,
+`F6 = -F5 / 1.5`) are not a conflict.
+
+`couple` relations (see the mate kinds in the part format): a pose that sets a leader sets its follower, through `ratio` / `offset`
+or a `table`. In an assembly with a table couple a pose that sets a follower alone sets its leader through the inverse, and each
+couple both of whose drivers the pose sets is measured from the placed parts after the solve. Refusals: `outOfRange` (a leader
+outside the rows of a table without a period, or a driver beyond its `min` / `max`), `coupleNotInvertible` (a follower driven whose
+table repeats, rises and falls, or does not reach the value), `mateConflict` (both sides of a couple listed, a driver set from two
+sides to different values, or a couple that misses in the placed parts). The couple refusals carry `coupling` (the couple id),
+`mates` (`[leader, follower]`) and `detail`; `mate` is the couple id, except for `mateConflict` when both sides are listed (`mate` is
+then the follower, as before).
+
+Closed loops (a slider-crank: crank, rod and piston back to the ground) are solved jointly: the parts on a loop move together to
+the placement where every mate holds, from the pose before. Every pose is checked before it is returned: each mate within 1e-6 mm
+and 1e-8 rad, measured afresh from the placed parts, and no `limits` mate or joint range passed. A pose where a loop cannot close
+(a rod too short for its crank past the angle it reaches) is refused: `{ ok: false, error: "mateConflict", mate, mates }`, `mates`
+up to three mates that miss most, worst first (no `coupling`).
+
+### sweepDriver
+
+Walks one driver from `from` (default 0) toward `to` in `steps` coarse steps (default 200), each pose solved from the one before, and bisects the first blocked step down to `tol` (default 0.01, in the driver's unit). Other drivers can be held with `hold: { <mate id>: value }`; `contact`, `clearance` and `chord` are as in `solvePoses`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `bisectTimeMs` | 5000 | Wall-clock budget of the bisection near the stop, in ms (host clock). `0` means unlimited. A failing pose costs the solver its whole move budget, so on a closed loop one bisection step can take seconds. |
+
+Result: `{ driver, from, to, reached, stop, startContacts, posesSolved, bisectCapped? }`. `reached` is the farthest value that solved freely; `stop` is `{ reason, value, ... }` (`value` equals `reached`) with `reason` one of `range`, `limit` (`mate`, `bound`, `bound_value`), `contact` (`a`, `b`, `near`, `distance`, `at`), `solver` (`error`) or `branchJump` (`component`); a `solver` stop that is a coupling held from both sides also carries `mates`, `coupling` and `detail` as in `solvePoses`. `posesSolved` counts the solves tried, failed ones included.
+
+`bisectCapped: true` appears only when the bisection ran out of `bisectTimeMs`. `reached` is then still a value that solved (the last free one), but the true stop may lie farther than `tol` beyond it (at most one coarse step). A solver stop is reported as `solver` and not checked further for a `limit`. Every other reply is unchanged: a sweep that meets no stop, or whose bisection ends in time, has no `bisectCapped` key.
 
 ## Verification and measurement
 
@@ -873,6 +909,7 @@ Result: `{ tolerance, tiny, findings, chains, profile }`. A finding has a `kind`
 | `tinySegment` | length under `tiny` | `length` |
 | `branch` | more than two entity ends at one point | `degree` |
 | `isolatedPoint` | a point no entity uses | |
+| `splineTangent` | a spline whose `tangents` the regen refuses (`splineTangentBad` / `splineTangentCheck`) | |
 | `selfIntersection` | two entities cross inside their interiors | |
 
 `chains` are the connected sets of entities, each `{ entities, closed, construction }`. `profile.closedChains` counts closed non-construction chains; when it is 0, `profile.reason` says why: the biggest `openEnd` finding, `{ "kind": "empty" }` or `{ "kind": "constructionOnly" }`. For the plate sketch: `{ "tolerance": 0.01, "tiny": 0.001, "findings": [], "chains": [ { "entities": ["e1","e2","e3","e4"], "closed": true, "construction": false } ], "profile": { "closedChains": 1 } }`. Errors: `sketchAnalyze: featureId must be a string`, `sketchAnalyze: sketch F9 not found`. With neither a body nor a `part`: `null`.

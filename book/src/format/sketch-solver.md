@@ -224,7 +224,7 @@ Reply:
 ```
 
 
-Finding kinds: `openEnd` (an end touches nothing; `gap` is the distance to the nearest other open end and `nearest` its entity), `nearCoincident` (two points closer than `tolerance` with no coincident constraint between them), `duplicate`, `overlap` (collinear lines whose interiors intersect), `zeroLength`, `tinySegment`, `branch` (more than two ends at a point), `isolatedPoint` and `selfIntersection`. `chains` lists the connected pieces and whether each is closed. `profile.closedChains` counts the closed chains a profile can be built from; when it is 0, `profile.reason` names the biggest `openEnd` gap, `{"kind": "empty"}` for a sketch with no curves, or `{"kind": "constructionOnly"}`.
+Finding kinds: `openEnd` (an end touches nothing; `gap` is the distance to the nearest other open end and `nearest` its entity), `nearCoincident` (two points closer than `tolerance` with no coincident constraint between them), `duplicate`, `overlap` (collinear lines whose interiors intersect), `zeroLength`, `tinySegment`, `branch` (more than two ends at a point), `isolatedPoint`, `selfIntersection` and `splineTangent` (a spline whose `tangents` the regen refuses). `chains` lists the connected pieces and whether each is closed. `profile.closedChains` counts the closed chains a profile can be built from; when it is 0, `profile.reason` names the biggest `openEnd` gap, `{"kind": "empty"}` for a sketch with no curves, or `{"kind": "constructionOnly"}`.
 
 ## Limits
 

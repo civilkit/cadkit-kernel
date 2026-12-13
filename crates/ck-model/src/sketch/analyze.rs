@@ -580,6 +580,17 @@ pub fn analyze(sk: &Sketch, tolerance: f64, tiny: f64) -> Analysis {
         }
     }
 
+    // splineTangent: a spline whose `tangents` entries are refused (or whose curve fails their check); the regen
+    // fails the sketch with `splineTangentBad` / `splineTangentCheck` and the reason. Tangent handles are set data:
+    // they add no unknowns and take none away (dof and freedoms count fit points only).
+    for e in &sk.entities {
+        if let SketchEntity::Spline { id, pts, closed, tangents, .. } = e {
+            if !tangents.is_empty() && super::spline::sketch_spline(pts, *closed, tangents, |p| pos(sk, p)).is_err() {
+                findings.push(Finding::new("splineTangent").ent(&[id]).at_opt(midpoint_of(sk, e)));
+            }
+        }
+    }
+
     // duplicate: same kind, same referenced points, same radius
     for i in 0..curves.len() {
         for j in i + 1..curves.len() {

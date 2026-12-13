@@ -39,6 +39,9 @@ fn refuse(detail: &str, hint: &str) -> FeatureError {
     invalid(detail).with("hint", Json::Str(hint.into()))
 }
 
+/// Largest extent (mm) a scaled body may have along an axis: 10 km.
+const MAX_SIZE: f64 = 1e7;
+
 const HINT_ACROSS: &str = "scale it by one factor on all three axes, or only along the axis of the round faces (a cylinder stretched along its own axis stays exact)";
 
 fn num(state: &RegenState, j: Option<&Json>) -> Result<f64, FeatureError> {
@@ -411,6 +414,26 @@ pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     // every selected body is checked before the first changes
     let mut trial: Vec<Body> = vec![];
     let work = |b: &Body, faces: &[FaceId]| -> Result<Body, FeatureError> {
+        // A factor that squashes the selection below the model tolerance along an axis (its edges collapse, its volume
+        // goes to 0: a flat, rank-2 image), or blows it past any model size (the numbers overflow), gives no body worth
+        // keeping: refused with the size it would have.
+        let (lo, hi) = b.bbox_of_faces(faces);
+        let ext = [hi.x - lo.x, hi.y - lo.y, hi.z - lo.z];
+        for (k, axis) in ["x", "y", "z"].iter().enumerate() {
+            let e = ext[k] * fac[k];
+            if ext[k] > 0.0 && e < 10.0 * super::TOL {
+                return Err(refuse(
+                    &format!("the factor {:e} along {axis} squashes the body to {e:.1e} mm across, below the model tolerance, so it would be flat", fac[k]),
+                    "use a factor that keeps the body thicker than 0.00001 mm along every axis",
+                ));
+            }
+            if !e.is_finite() || e > MAX_SIZE {
+                return Err(refuse(
+                    &format!("the factor {:e} along {axis} makes the body {e:.1e} mm across, past the largest model size of {MAX_SIZE:.0e} mm", fac[k]),
+                    "use a smaller factor",
+                ));
+            }
+        }
         let mut c = b.clone();
         scale_faces(&mut c, faces, &m)?;
         Ok(c)

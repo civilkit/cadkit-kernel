@@ -1,6 +1,6 @@
 # Boolean coincidence corpus
 
-`tools/boolean_corpus.mjs` builds 136 cases through the wasm (extrude / revolve add and cut, `moveBody`, and the body-level `combine` feature), each with an analytic expected volume (and a lump count where one is defined), and classifies the outcome: `ok` (valid, volume within 1e-4 relative, lumps as expected), `okNoEffect` (`cutNoEffect` where nothing should change), `booleanFailed`, `error:<code>`, `invalid` (validate issues), `wrongVolume`, `wrongLumps`, `trap`, `unsupported` (feature not in that wasm). `--fuzz N` runs N random add / cut sequences of integer-grid boxes whose exact volume is the number of unit cells.
+`tools/boolean_corpus.mjs` builds 148 cases (136 in the first version) through the wasm (extrude / revolve add and cut, `moveBody`, and the body-level `combine` feature), each with an analytic expected volume (and a lump count where one is defined), and classifies the outcome: `ok` (valid, volume within 1e-4 relative, lumps as expected), `okNoEffect` (`cutNoEffect` where nothing should change), `booleanFailed`, `error:<code>`, `invalid` (validate issues), `wrongVolume`, `wrongLumps`, `trap`, `unsupported` (feature not in that wasm). `--fuzz N` runs N random add / cut sequences of integer-grid boxes whose exact volume is the number of unit cells.
 
 ```
 node tools/boolean_corpus.mjs [--wasm path] [--only substr] [--tol 1e-5] [--auto] [--json out.json] [--md out.md] [--quiet]
@@ -10,7 +10,60 @@ tools/remote_build.sh --checks none      # builds the wasm on the CI box first
 
 `--tol t` sets `tolerance: t` on every extrude / revolve; `--auto` sets `autoFuzzy: true`. In those modes a gap or sliver within the fuzzy value may legitimately close, so a `cutNoEffect` / empty result and a volume change of up to `t x 500` mm3 are accepted for the near-coincident cases.
 
-## Summary
+## Current count (2026-12-12)
+
+Re-run on kernel main 985fedc0 (wasm built on the build machine): 140 / 147 ok, the same as the 2026-11-29 count. None of the 7 misses was a wrong body:
+
+- 6 `cutRemovedBody` (A cut A for a box and a cylinder, a cylinder cut by an equal one past both ends, the sliver plates 1e-9 and 1e-7 thick, a sphere cut by a cylinder of its own radius). Each result is empty and the kernel refuses it in words, keeping the body as it was. The corpus only accepted `nothingToCut` / `emptyResult` / `cutEmpty` / `booleanEmpty` for an expected empty result; it now accepts `cutRemovedBody` as well. For the sliver plates the refusal now names the leftover layer and its thickness ("the cut would leave only a layer about 1.0e-7 mm thick, below the model's tolerance").
+- 1 `wrongVolume`, "combine cut of lumps sharing a face (no effect)": 1000 against 2000 expected. The expectation was wrong. A combine cut consumes its tools unless `keepTools` is set, also when it removes nothing (documented in `features/combine.rs`, tested in `combine_cut_noop.rs`), so one 1000 box is left. The case now expects 1000 and a `cutNoEffect` warning that says the tool only touches the target and is used up. A `keepTools` twin expects 2000.
+
+After this: 148 / 148 ok (one case added).
+
+## Near-miss corpus (S01)
+
+`tools/boolean_nearmiss.mjs` builds 158 synthetic cases and runs each twice, at the origin and with everything 1 000 000 mm out on each axis: 316 runs, about 20 s on the wasm. `tools/remote_build.sh --checks boolcorpus` runs it on the build machine after the coincidence corpus. A quick subset (7 cases, both places) is the Rust test `crates/ck-model/tests/boolean_near_miss.rs`, listed in `tools/ci/quick_tests.txt`.
+
+```
+node tools/boolean_nearmiss.mjs [--wasm path] [--only substr] [--near-only] [--far-only] [--json out] [--md out] [--quiet]
+```
+
+Families, each for d = 1e-2, 1e-3 ... 1e-8 mm:
+
+| group | cases |
+|---|---|
+| depth | a pocket d deep into a top face, a notch d into a side wall, a slab d off the whole top, a pocket tool d above the face (a miss) |
+| fuse | boxes overlapping by d, boxes d apart, a small box d into a face |
+| cylpair | equal cylinders side by side overlapping by d, fuse and cut |
+| coaxial | a bore r5 in a rod r5+d (a wall d thick), a hole r5 re-drilled r5+d, a plug r5-d in a hole r5 |
+| seam | a hole r1 crossing the wall of a cylinder r10 with its edge d beside the seam, and d past it; a slot whose side is d from the seam |
+| tangent | a lying cylinder pressed d into a block (fuse and cut), a ball pressed d into a block, a hole leaving a wall d thick, a hole breaking a wall by d |
+| coplanar | a box turned by 1e-3 ... 1e-9 rad about its corner on the side of another (a thin wedge of overlap), fuse and cut |
+| touch | exact contact (d = 0) for reference |
+
+Every case has the exact analytic volume and, where the near miss could legitimately close, the volume of the snapped (d = 0) reading. Classes (acceptable = starts with `ok`):
+
+- `ok`: valid, volume equal to the exact one (to 1e-9 of the part, or 1 % of the tiny change), lumps as expected.
+- `okNoted`: the snapped volume with a note on the feature (any warning, e.g. `booleanGapClosed`, `booleanFuzzy`).
+- `okSnapTol`: the snapped volume without a note, for d at most the linear tolerance (1e-6).
+- `okNoEffect`: `cutNoEffect` with a reason, for a cut that removes no more than a layer of 10 tolerances (or that should remove nothing).
+- `okRefused`: any other refusal in words (an error with a detail).
+- Wrong: `wrongNoEffect` ("removes nothing", or the body unchanged, although the cut removes more than a tolerance-sized layer, or with no reason), `silentSnap` (the snapped volume with no note although d is above the tolerance), `wrongVolume`, `invalid`, `wrongLumps`, `trap`, `bareRefusal`.
+
+| wasm | acceptable | of which refused | wrong |
+|---|---|---|---|
+| main 985fedc0 | 305 / 316 | 9 | 11: 4 `silentSnap`, 7 `wrongNoEffect` |
+| branch `boolfix` | 311 / 316 | 9 | 5: 4 `silentSnap`, 1 `wrongNoEffect` |
+| branch `boolnearmiss` | 316 / 316 | 9 | 0 |
+
+What was wrong on main, and what changed:
+
+- `silentSnap` (4): boxes 1e-5 apart fused into one lump of 2000.001 (the gap filled), and a plug r5-1e-5 fused into its hole r5 as a solid 4000 (the annular gap filled), at both places. No note. The join now compares its result with its operands. The check is independent of the boolean: a union can never hold more than both operands. When the result holds more than 1e-8 of the operands extra (analytic faces only, at most 400 faces), the body is kept with the warning `booleanGapClosed {added, gap?, detail, hint}`, e.g. "joined across a gap: the bodies were 1.0e-5 mm apart, and the join filled it with 1.00e-3 mm3 of material". Same for `combine` union.
+- `wrongNoEffect` (7): a hole r5 re-drilled r5+1e-5 / 1e-6 / 1e-7 (both places) and equal cylinders overlapping by 1e-5, cut (origin), refused with a bare `cutNoEffect`. These cuts remove a layer of 10 tolerances or less, so "removes nothing" is acceptable, but only with the reason. They now say the tool grazes the body (with the depth) or lies on its surface. Before, the depth limit of the graze text differed between the origin and 1 km out by a rounding.
+- `cutRemovedBody` for a wall left thinner than the boolean keeps (a bore r5 in a rod r5+1e-5 and thinner) now names the layer and its thickness.
+
+Still refused (acceptable, listed for follow-up): the bores leaving a wall 1e-5 ... 1e-8 thick (8 runs, the layer is named); equal cylinders overlapping by 1e-3, cut, 1 km out (`booleanFailed`, the same case at the origin is cut exactly; the only origin / far difference left).
+
+## Summary (2026-11 boolean work)
 
 Baseline = the wasm before this work (main at 5205716), after = this branch.
 

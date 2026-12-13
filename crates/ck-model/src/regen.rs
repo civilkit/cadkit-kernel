@@ -31,6 +31,7 @@ use crate::expr::{self, Vars};
 use crate::features::FeatureKind;
 use crate::sketch::profile::{profiles_with, Profiles};
 use crate::sketch::solver::SolveOpts;
+use crate::sketch::SketchEntity;
 use crate::{Feature, GeomRef, Part, Sketch};
 use ck_core::linalg::{Frame, Vec3};
 use ck_json::Json;
@@ -52,8 +53,16 @@ pub struct RegenOpts {
     /// `opts.featureTimeMs`: wall-clock budget of one feature in ms (`None`: the default,
     /// `ck_core::budget::DEFAULT_FEATURE_MS`; `<= 0`: unlimited). Only enforced where the host installed a clock.
     pub feature_time_ms: Option<f64>,
-    /// `opts.regenTimeMs`: wall-clock budget of the whole regen in ms (`None` or `<= 0`: unlimited).
+    /// `opts.regenTimeMs`: wall-clock budget of the whole regen in ms (`None`: the default,
+    /// `ck_core::budget::DEFAULT_REGEN_MS`; `<= 0`: unlimited). Only enforced where the host installed a clock, and only
+    /// by the outermost regen of a thread (a nested part's regen runs under the document's limit).
     pub regen_time_ms: Option<f64>,
+    /// Ms of the regen limit already used: the build time of the cached prefix a run continues from (set by the host's
+    /// regen cache, not read from `opts`), so a resumed run stops where a cold run would.
+    pub spent_ms: f64,
+    /// `opts.featureTimes: true`: the host puts the per-feature build times ([`RegenResult::feature_times`]) on the wire
+    /// (it always does when a time limit cut the run short).
+    pub feature_times: bool,
     /// `opts.validate`: what the central result check does with a bad result (see [`ValidateMode`]).
     pub validate: ValidateMode,
     /// `opts.foldFraction`: how far printed-hinge sheets are folded (0 the flat plate, 1 the target angles; `None`: 1). Checked
@@ -91,15 +100,15 @@ impl ValidateMode {
 }
 
 impl RegenOpts {
-    /// The limits a run of these options enforces, in ms: `(feature, regen)`, `None` = unlimited (the feature limit's
-    /// default applied, `<= 0` meaning none). The regen cache compares them with the build time of a stored state.
+    /// The limits a run of these options enforces, in ms: `(feature, regen)`, `None` = unlimited (the defaults applied,
+    /// `<= 0` meaning none). The regen cache compares them with the build time of a stored state.
     pub fn effective_limits(&self) -> (Option<f64>, Option<f64>) {
-        let feature = match self.feature_time_ms {
-            None => Some(ck_core::budget::DEFAULT_FEATURE_MS),
+        let limit = |v: Option<f64>, default: f64| match v {
+            None => Some(default),
             Some(ms) if ms > 0.0 => Some(ms),
             Some(_) => None,
         };
-        (feature, self.regen_time_ms.filter(|ms| *ms > 0.0))
+        (limit(self.feature_time_ms, ck_core::budget::DEFAULT_FEATURE_MS), limit(self.regen_time_ms, ck_core::budget::DEFAULT_REGEN_MS))
     }
 
     /// Parse `msg.opts` (`{"upTo": n}`; negative / non-numbers ignored).
@@ -115,6 +124,8 @@ impl RegenOpts {
             solve_sketches,
             feature_time_ms: ms("featureTimeMs"),
             regen_time_ms: ms("regenTimeMs"),
+            spent_ms: 0.0,
+            feature_times: j.and_then(|o| o.get("featureTimes")).map_or(false, |v| matches!(v, Json::Bool(true))),
             validate: ValidateMode::from_json(j.and_then(|o| o.get("validate"))),
             // any number is kept (also NaN): the sheet features refuse what is outside 0..1, so nothing is clamped
             fold_fraction: j.and_then(|o| o.get("foldFraction")).and_then(|v| v.as_f64()),
@@ -500,6 +511,24 @@ pub struct SketchResult {
     pub sketch: Sketch,
     /// Solver status; only computed when `opts.sketchStatus` is set.
     pub status: Option<crate::sketch::status::SketchStatus>,
+    /// `fitTangents` per interpolating spline (entity id, effective first derivative at each fit point in `pts`
+    /// order, `None` when the spline does not build); only computed when `opts.sketchStatus` (or `solveSketches`)
+    /// is set, and empty for a sketch without splines (book/src/format/sketches.md "Spline tangent handles").
+    pub fit_tangents: Vec<(String, Option<Vec<[f64; 2]>>)>,
+}
+
+/// `{"<spline id>": [[dx, dy], ..] | null, ..}` (entity order).
+fn fit_tangents_json(v: &[(String, Option<Vec<[f64; 2]>>)]) -> Json {
+    Json::Obj(
+        v.iter()
+            .map(|(id, t)| {
+                let t = t.as_ref().map_or(Json::Null, |t| {
+                    Json::Arr(t.iter().map(|d| Json::Arr(vec![Json::Num(d[0]), Json::Num(d[1])])).collect())
+                });
+                (id.clone(), t)
+            })
+            .collect(),
+    )
 }
 
 /// `{"o":[..],"x":[..],"y":[..],"z":[..]}`.
@@ -544,6 +573,20 @@ pub struct RegenResult {
     pub subd: Vec<(String, Json)>,
     /// `connector` features (Mate Connectors): `(id, name, frame)`. Only on the wire when non-empty.
     pub connectors: Vec<(String, String, Frame)>,
+    /// How long each feature that started took to build, in run order (host clock, ms; 0 without a clock). Features a
+    /// run continued past (a cached prefix) keep the time of the run that built them and are marked `reused`. Not part
+    /// of [`RegenResult::to_json`]: the host adds `featureTimes` ([`RegenResult::feature_times_json`]) on request.
+    pub feature_times: Vec<FeatureTime>,
+}
+
+/// One entry of [`RegenResult::feature_times`].
+#[derive(Debug, Clone)]
+pub struct FeatureTime {
+    pub id: String,
+    pub type_name: String,
+    pub ms: f64,
+    /// Built by an earlier run (the regen continued from a cached state after it).
+    pub reused: bool,
 }
 
 fn upsert<T>(v: &mut Vec<T>, key: impl Fn(&T) -> &str, item: T) {
@@ -562,6 +605,22 @@ fn sorted<'a, T>(v: &'a [T], key: impl Fn(&T) -> &str) -> Vec<&'a T> {
 }
 
 impl RegenResult {
+    /// `featureTimes` on the wire: `[{"id", "type", "ms", "reused"?}, ...]` in run order, `ms` rounded to 0.1 ms.
+    pub fn feature_times_json(&self) -> Json {
+        Json::Arr(
+            self.feature_times
+                .iter()
+                .map(|t| {
+                    let mut o = vec![("id".into(), Json::Str(t.id.clone())), ("type".into(), Json::Str(t.type_name.clone())), ("ms".into(), Json::Num((t.ms * 10.0).round() / 10.0))];
+                    if t.reused {
+                        o.push(("reused".into(), Json::Bool(true)));
+                    }
+                    Json::Obj(o)
+                })
+                .collect(),
+        )
+    }
+
     pub fn put_error(&mut self, e: RegenError) {
         upsert(&mut self.errors, |x| &x.feature, e);
     }
@@ -675,7 +734,11 @@ impl RegenResult {
                                     ("frame".into(), frame_json(&s.frame)),
                                     ("profiles".into(), s.profiles.to_json()),
                                     ("sketch".into(), s.sketch.to_json()),
-                                ].into_iter().chain(s.status.as_ref().map(|t| ("status".to_string(), t.to_json()))).collect()),
+                                ]
+                                .into_iter()
+                                .chain(s.status.as_ref().map(|t| ("status".to_string(), t.to_json())))
+                                .chain((!s.fit_tangents.is_empty()).then(|| ("fitTangents".to_string(), fit_tangents_json(&s.fit_tangents))))
+                                .collect()),
                             ])
                         })
                         .collect(),
@@ -811,6 +874,11 @@ pub trait FeatureExec {
     fn save(&self, _prev: Option<&crate::features::BrepSnap>) -> Option<crate::features::BrepSnap> {
         None
     }
+    /// Estimated bytes a [`FeatureExec::save`] would copy (a lower bound; `None` = unknown). The regen cache skips a
+    /// state larger than its whole cap instead of copying it only to evict it again.
+    fn snap_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Replace the executor's state by a snapshot made by [`FeatureExec::save`].
     fn load(&mut self, _snap: &crate::features::BrepSnap) {}
 }
@@ -824,7 +892,10 @@ pub struct Resume {
 }
 
 /// Called by [`regen_from`] after every feature of the run (suppressed ones
-/// included, `ran = false`), with the state a continuation would need.
+/// included, `ran = false`), with the state a continuation would need. With a
+/// host clock, [`regen_from`] reads it just before each call (the feature's
+/// build time in `state` is closed by that reading): an implementation that
+/// measures time uses `ck_core::budget::last_reading()`, not a reading of its own.
 pub trait Checkpoint {
     fn after(&mut self, index: usize, ran: bool, state: &RegenState, exec: &mut dyn FeatureExec);
 }
@@ -962,6 +1033,21 @@ fn regen_sketch(state: &mut RegenState, exec: &mut dyn FeatureExec, f: &Feature,
             }
         }
     }
+    // spline tangent handles: a refused entry, or a curve that fails the independent check, fails the sketch with
+    // the reason (sketch/spline.rs `sketch_spline`, book/src/format/sketches.md "Spline tangent handles")
+    for e in &sk.entities {
+        let SketchEntity::Spline { id, pts, closed, tangents, .. } = e else { continue };
+        if tangents.is_empty() {
+            continue;
+        }
+        let code = match crate::sketch::spline::tangent_slots(pts, tangents) {
+            Err(_) => crate::sketch::spline::TANGENT_CODE,
+            Ok(_) => crate::sketch::spline::TANGENT_CHECK_CODE,
+        };
+        if let Err(m) = crate::sketch::spline::sketch_spline(pts, *closed, tangents, |p| sk.point(p).map(|q| [q.x, q.y])) {
+            return Err(FeatureError::new(code).with("entity", Json::Str(id.clone())).with("detail", Json::Str(m)));
+        }
+    }
     let texts = crate::sketch::text::layout_all(&sk);
     if let Some((_, e)) = crate::sketch::text::first_error(&texts) {
         return Err(FeatureError::new(e.code()).with("detail", Json::Str(e.message())));
@@ -974,7 +1060,21 @@ fn regen_sketch(state: &mut RegenState, exec: &mut dyn FeatureExec, f: &Feature,
     }
     let profiles = profiles_with(&sk, &texts);
     let status = state.sketch_status.then(|| crate::sketch::status::sketch_status(&sk));
-    state.result.put_sketch(SketchResult { id: sk.id.clone(), frame, profiles, sketch: sk, status });
+    let fit_tangents = if state.sketch_status {
+        sk.entities
+            .iter()
+            .filter_map(|e| match e {
+                SketchEntity::Spline { id, pts, closed, tangents, .. } => Some((
+                    id.clone(),
+                    crate::sketch::spline::fit_tangents(pts, *closed, tangents, |p| sk.point(p).map(|q| [q.x, q.y])),
+                )),
+                _ => None,
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    state.result.put_sketch(SketchResult { id: sk.id.clone(), frame, profiles, sketch: sk, status, fit_tangents });
     Ok(())
 }
 
@@ -1179,7 +1279,7 @@ fn budget_error(e: FeatureError) -> FeatureError {
         out = out.with("stoppedIn", Json::Str(e.code.clone()));
     }
     let hint = match which {
-        Which::Regen => "the whole document used up its time budget (opts.regenTimeMs); this feature was not run. Simplify the model, reduce pattern counts, or raise regenTimeMs",
+        Which::Regen => "the whole document used up its time budget (opts.regenTimeMs, default 15 minutes); this feature was not run. featureTimes in the reply shows which features took the time: simplify or suppress them, reduce pattern counts, or raise regenTimeMs",
         Which::Feature => "this feature used up its time budget (opts.featureTimeMs) and was stopped; its result is not applied. Reduce the amount of geometry it works on (pattern count, number of edges or faces), split it into steps, or raise featureTimeMs",
     };
     out.with("budgetMs", Json::Num(limit.round())).with("elapsedMs", Json::Num(elapsed.round())).with("hint", Json::Str(hint.to_string()))
@@ -1272,20 +1372,35 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
     if let Some(r) = resume {
         start = r.next;
         state.result = r.result;
+        for t in &mut state.result.feature_times {
+            t.reused = true;
+        }
         state.axes = r.axes;
     }
     let n = run_len(part, opts);
     let run: Vec<&Feature> = part.features[..n].iter().filter(|f| !f.suppressed).collect();
     exec.prepare(&state, &run);
-    let _regen_budget = ck_core::budget::Scope::start(ck_core::budget::Which::Regen, opts.regen_time_ms);
-    let feature_ms = opts.effective_limits().0;
+    let (feature_ms, regen_ms) = opts.effective_limits();
+    let _regen_budget = ck_core::budget::RegenScope::start(regen_ms, opts.spent_ms);
     // progress to the host (outermost regen only; nothing without a hook): before each feature, throttled, and at
     // the end; features resumed from the cache or suppressed count as done
     let mut progress = ck_core::budget::ProgressRun::start(n, start.min(n));
     let last_run = part.features[..n].iter().rposition(|f| !f.suppressed);
+    // per-feature build times from clock readings already taken (each feature's budget scope reads the clock as it
+    // starts): a feature's time runs from its own start reading to the next one, the last to one reading at the end.
+    // With a checkpoint (the host's regen cache) the feature is closed by one reading just before it, so the stored
+    // state carries the feature's time; the checkpoint measures with that same reading (budget::last_reading) instead of
+    // its own. So a stepping host clock (and the progress throttle on it) moves no more than without the times.
+    let mut open: Option<(usize, f64)> = None;
+    fn close(times: &mut [FeatureTime], open: &mut Option<(usize, f64)>, t: Option<f64>) {
+        if let (Some((k, t0)), Some(t)) = (open.take(), t) {
+            times[k].ms = (t - t0).max(0.0);
+        }
+    }
     for (i, f) in part.features[..n].iter().enumerate().skip(start) {
         if f.suppressed {
             if let Some(c) = ck.as_deref_mut() {
+                close(&mut state.result.feature_times, &mut open, ck_core::budget::mark());
                 c.after(i, false, &state, exec);
             }
             continue;
@@ -1295,8 +1410,18 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
         let span = exec.tracer().map(|t| t.begin(&label));
         let r = {
             let _feature_budget = ck_core::budget::Scope::start(ck_core::budget::Which::Feature, feature_ms);
+            let t0 = ck_core::budget::last_reading();
+            close(&mut state.result.feature_times, &mut open, t0);
             // the regen budget ran out in an earlier feature: do not start this one
-            let r = if ck_core::budget::expired() { Err(FeatureError::new(codes::REGEN_BUDGET)) } else { run_feature(&mut state, exec, f) };
+            let r = if ck_core::budget::expired() {
+                Err(FeatureError::new(codes::REGEN_BUDGET))
+            } else {
+                if let Some(t0) = t0 {
+                    open = Some((state.result.feature_times.len(), t0));
+                }
+                state.result.feature_times.push(FeatureTime { id: f.id.clone(), type_name: f.type_name.clone(), ms: 0.0, reused: false });
+                run_feature(&mut state, exec, f)
+            };
             r.map_err(budget_error)
         };
         let faces = exec.face_count();
@@ -1327,8 +1452,12 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
             state.result.warnings.push(RegenError { feature: f.id.clone(), error: w });
         }
         if let Some(c) = ck.as_deref_mut() {
+            close(&mut state.result.feature_times, &mut open, ck_core::budget::mark());
             c.after(i, true, &state, exec);
         }
+    }
+    if open.is_some() {
+        close(&mut state.result.feature_times, &mut open, ck_core::budget::mark());
     }
     match part.features[..n].last() {
         Some(f) => progress.finish(&f.id, &f.name, &f.type_name),
@@ -1359,6 +1488,79 @@ mod tests {
         let wire = e.wire_params(crate::messages::Sev::Error);
         let cause = wire.iter().find(|(k, _)| k == "cause").and_then(|(_, v)| v.as_str().map(str::to_string)).unwrap_or_default();
         assert!(!cause.contains("booleanFailed"), "{cause}");
+    }
+
+    /// The whole-regen limit has a default; `regenTimeMs: 0` turns it off.
+    #[test]
+    fn the_whole_regen_limit_has_a_default() {
+        assert_eq!(RegenOpts::default().effective_limits(), (Some(ck_core::budget::DEFAULT_FEATURE_MS), Some(ck_core::budget::DEFAULT_REGEN_MS)));
+        let o = |s: &str| RegenOpts::from_json(Some(&ck_json::parse(s).unwrap()));
+        assert_eq!(o(r#"{"regenTimeMs":0,"featureTimeMs":0}"#).effective_limits(), (None, None));
+        assert_eq!(o(r#"{"regenTimeMs":5000}"#).effective_limits().1, Some(5000.0));
+        assert!(o(r#"{"featureTimes":true}"#).feature_times && !o("{}").feature_times);
+        assert!(ck_core::budget::DEFAULT_REGEN_MS > ck_core::budget::DEFAULT_FEATURE_MS);
+    }
+
+    /// A tiny whole-regen limit on a fake clock (100 ms per reading): the features after the cut each report
+    /// `regenBudgetExceeded` (so every feature of the history is still listed), the ones that ran keep their results
+    /// and build times; the same document with time to spare builds in full; a run that continues from a state that
+    /// already used most of the limit (`spent_ms`) stops where a cold run would, and keeps the earlier build times
+    /// marked `reused`.
+    #[test]
+    fn a_tiny_regen_limit_cuts_the_run_keeps_the_history_and_counts_resumed_time() {
+        std::thread::spawn(|| {
+            thread_local! { static T: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
+            fn step() -> f64 {
+                T.with(|t| {
+                    t.set(t.get() + 100.0);
+                    t.get()
+                })
+            }
+            ck_core::budget::set_clock(step);
+            let ids = ["F1", "F2", "F3", "F4", "F5", "F6"];
+            let sk = |id: &str| format!(r#"{{"type":"sketch","id":"{id}","plane":{{"kind":"std","id":"top"}},"points":[],"entities":[],"constraints":[]}}"#);
+            let src = format!(r#"{{"format":"ck-part","features":[{}]}}"#, ids.iter().map(|i| sk(i)).collect::<Vec<_>>().join(","));
+            let part = Part::parse(&src).unwrap();
+            let time_ids = |r: &RegenResult| r.feature_times.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+
+            let full = regen(&part, &RegenOpts::default(), &mut NoGeometry);
+            assert!(full.errors.is_empty(), "{:?}", full.errors);
+            assert_eq!(time_ids(&full), ids);
+            assert!(full.feature_times.iter().all(|t| t.ms >= 100.0 && !t.reused && t.type_name == "sketch"), "{:?}", full.feature_times);
+            let wire = ck_json::to_string(&full.feature_times_json());
+            assert!(wire.starts_with(r#"[{"id":"F1","type":"sketch","ms":"#) && !wire.contains("reused"), "{wire}");
+
+            let cut = regen(&part, &RegenOpts { regen_time_ms: Some(700.0), ..RegenOpts::default() }, &mut NoGeometry);
+            let k = ids.len() - cut.errors.len();
+            assert!(k >= 1 && k < ids.len(), "{:?}", cut.errors);
+            let failed: Vec<&str> = cut.errors.iter().map(|e| e.feature.as_str()).collect();
+            assert_eq!(failed, ids[k..], "every feature after the cut is listed");
+            assert!(cut.errors.iter().all(|e| e.error.code == codes::REGEN_BUDGET), "{:?}", cut.errors);
+            let p = |e: &RegenError, k: &str| e.error.params.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_f64());
+            assert_eq!(p(&cut.errors[0], "budgetMs"), Some(700.0));
+            assert!(p(&cut.errors[0], "elapsedMs").is_some_and(|ms| ms >= 700.0), "{:?}", cut.errors[0]);
+            assert_eq!(time_ids(&cut), ids[..k], "build times of the features that started");
+            assert_eq!(cut.sketches.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ids[..k], "the features that ran keep their results");
+
+            // time to spare: the whole history builds again
+            let again = regen(&part, &RegenOpts { regen_time_ms: Some(0.0), ..RegenOpts::default() }, &mut NoGeometry);
+            assert!(again.errors.is_empty() && again.sketches.len() == ids.len(), "{:?}", again.errors);
+
+            // continue after F3 with 9950 of a 10000 ms limit already spent: stopped at once; with nothing spent: whole
+            let prefix = regen(&part, &RegenOpts { up_to: Some(3), ..RegenOpts::default() }, &mut NoGeometry);
+            let resume = || Some(Resume { next: 3, result: prefix.clone(), axes: vec![] });
+            let late = regen_from(&part, &RegenOpts { regen_time_ms: Some(10_000.0), spent_ms: 9_950.0, ..RegenOpts::default() }, &mut NoGeometry, resume(), None);
+            let failed: Vec<&str> = late.errors.iter().map(|e| e.feature.as_str()).collect();
+            assert_eq!(failed, ["F4", "F5", "F6"], "{:?}", late.errors);
+            assert!(p(&late.errors[0], "elapsedMs").is_some_and(|ms| ms >= 10_000.0), "the spent time counts as elapsed: {:?}", late.errors[0]);
+            let fresh = regen_from(&part, &RegenOpts { regen_time_ms: Some(10_000.0), ..RegenOpts::default() }, &mut NoGeometry, resume(), None);
+            assert!(fresh.errors.is_empty(), "{:?}", fresh.errors);
+            assert_eq!(time_ids(&fresh), ids);
+            assert_eq!(fresh.feature_times.iter().map(|t| t.reused).collect::<Vec<_>>(), [true, true, true, false, false, false]);
+            assert!(ck_json::to_string(&fresh.feature_times_json()).contains(r#"{"id":"F3","type":"sketch","ms":"#));
+        })
+        .join()
+        .unwrap();
     }
 
     /// The regen reply as the oracle sent it: the user-text fields added later (`cause`, `action`, `values`,

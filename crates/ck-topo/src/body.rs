@@ -778,6 +778,73 @@ impl Body {
         out
     }
 
+    /// Arena lengths: vertices, edges, coedges, loops, faces, shells, lumps (dead entities included).
+    pub fn lens(&self) -> [usize; 7] {
+        [self.vertices.len(), self.edges.len(), self.coedges.len(), self.loops.len(), self.faces.len(), self.shells.len(), self.lumps.len()]
+    }
+
+    /// The entities from arena positions `from` (as [`Body::lens`]) to the end, as a body of their own with the ids shifted
+    /// down: the inverse of [`Body::append`] (`a.append(&x)` then `a.tail(lens before)` gives `x` back). `None` when `from`
+    /// lies past an arena's end or an entity of the range refers to one outside it: the range is then not a closed part
+    /// of the body.
+    pub fn tail(&self, from: [usize; 7]) -> Option<Body> {
+        let lens = self.lens();
+        if from.iter().zip(&lens).any(|(f, l)| f > l) {
+            return None;
+        }
+        // id `x` of arena `k`, shifted down; `None` outside the range
+        let s = |k: usize, x: u32| -> Option<u32> { ((x as usize) >= from[k] && (x as usize) < lens[k]).then(|| (x as usize - from[k]) as u32) };
+        let mut out = Body::new();
+        out.vertices = self.vertices[from[0]..].to_vec();
+        for e in &self.edges[from[1]..] {
+            let mut e = e.clone();
+            e.v0 = VertexId(s(0, e.v0.0)?);
+            e.v1 = VertexId(s(0, e.v1.0)?);
+            for c in &mut e.coedges {
+                *c = CoedgeId(s(2, c.0)?);
+            }
+            out.edges.push(e);
+        }
+        for c in &self.coedges[from[2]..] {
+            let mut c = c.clone();
+            c.edge = EdgeId(s(1, c.edge.0)?);
+            c.lp = LoopId(s(3, c.lp.0)?);
+            out.coedges.push(c);
+        }
+        for l in &self.loops[from[3]..] {
+            let mut l = l.clone();
+            l.face = FaceId(s(4, l.face.0)?);
+            for c in &mut l.coedges {
+                *c = CoedgeId(s(2, c.0)?);
+            }
+            out.loops.push(l);
+        }
+        for f in &self.faces[from[4]..] {
+            let mut f = f.clone();
+            f.shell = ShellId(s(5, f.shell.0)?);
+            for l in &mut f.loops {
+                *l = LoopId(s(3, l.0)?);
+            }
+            out.faces.push(f);
+        }
+        for sh in &self.shells[from[5]..] {
+            let mut sh = sh.clone();
+            sh.lump = LumpId(s(6, sh.lump.0)?);
+            for f in &mut sh.faces {
+                *f = FaceId(s(4, f.0)?);
+            }
+            out.shells.push(sh);
+        }
+        for l in &self.lumps[from[6]..] {
+            let mut l = l.clone();
+            for x in &mut l.shells {
+                *x = ShellId(s(5, x.0)?);
+            }
+            out.lumps.push(l);
+        }
+        Some(out)
+    }
+
     /// Append `@inst` to every face name (pattern instance / insertPart).
     pub fn push_instance(&mut self, inst: &str) {
         for f in &mut self.faces {
@@ -1220,6 +1287,32 @@ pub fn transform_surface(s: &Surface, x: &Xform) -> Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_is_the_inverse_of_append_and_refuses_a_range_that_is_not_closed() {
+        let a = crate::make::tests::box_body();
+        let mut x = crate::make::tests::box_body();
+        x.transform(&Xform::translation(Vec3::new(100.0, 0.0, 0.0)));
+        let mut b = a.clone();
+        let n = b.lens();
+        b.append(&x);
+        assert_eq!(b.tail(n).as_ref(), Some(&x));
+        assert_eq!(b.tail([0; 7]).as_ref(), Some(&b));
+        assert_eq!(b.tail(b.lens()), Some(Body::new()));
+        // past an arena's end
+        let mut over = b.lens();
+        over[3] += 1;
+        assert!(b.tail(over).is_none());
+        // an appended coedge that refers to an edge of the first part
+        let mut c = b.clone();
+        let k = n[2];
+        c.coedges[k].edge = EdgeId(0);
+        assert!(c.tail(n).is_none());
+        // a range that starts inside the second part (its faces refer to loops before the cut)
+        let mut mid = n;
+        mid[3] += 1;
+        assert!(b.tail(mid).is_none());
+    }
 
     #[test]
     fn seam_split_arcs_export_as_one_edge() {

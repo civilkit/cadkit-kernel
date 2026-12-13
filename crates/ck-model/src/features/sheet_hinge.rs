@@ -376,7 +376,7 @@ pub fn check_zones(tree: &Tree) -> Result<(), FeatureError> {
 /// The panel extruded by the thickness, its grooves cut away, in the flat layout.
 fn panel_body(tree: &Tree, t: f64, i: usize, sides: &[Side], id: &str) -> Result<Body, FeatureError> {
     let pn = &tree.panels[i];
-    let holes: Vec<ProfileLoop> = pn.holes.iter().enumerate().map(|(k, h)| hole_loop(h, &format!("h{k}"))).collect();
+    let holes: Vec<ProfileLoop> = pn.holes.iter().enumerate().map(|(k, h)| hole_loop(h, &tree.arcs, &format!("h{k}"))).collect();
     let reg = ProfileRegion { outer: ring_loop(&pn.poly), holes };
     let prof = Profile::new(frame_of(&tree.flat), vec![reg]).normalized();
     let body = ck_topo::make::extrude(id, &prof, ext_opts(&tree.flat, t)).map_err(|e| FeatureError::new(&e))?;
@@ -617,7 +617,7 @@ pub fn analytic_volume(tree: &Tree, spec: &HingeSpec, t: f64, sides: &[Side]) ->
         }
         let mut a = ring_loop(&pn.poly).signed_area().abs();
         for (k, h) in pn.holes.iter().enumerate() {
-            a -= hole_loop(h, &format!("h{k}")).signed_area().abs();
+            a -= hole_loop(h, &tree.arcs, &format!("h{k}")).signed_area().abs();
         }
         v += a * t - groove_volume(tree, t, i, sides);
     }

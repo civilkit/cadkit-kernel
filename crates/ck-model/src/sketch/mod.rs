@@ -77,8 +77,9 @@ pub enum SketchEntity {
     /// `p` is a point on the major axis; `r` the minor radius.
     Ellipse { id: String, c: String, p: String, r: f64, construction: bool },
     Point { id: String, p: String },
-    /// Interpolating spline through `pts`.
-    Spline { id: String, pts: Vec<String>, closed: bool, construction: bool },
+    /// Interpolating spline through `pts`. `tangents` (wire `tangents: [{p, d: [dx, dy]}]`, optional): tangent
+    /// handles at fit points, see `spline::InterpSpline::with_tangents` and book/src/format/sketches.md "Spline tangent handles".
+    Spline { id: String, pts: Vec<String>, closed: bool, construction: bool, tangents: Vec<spline::SplineTangent> },
     /// Control-point spline.
     CvSpline { id: String, pts: Vec<String>, degree: u32, knots: Option<Vec<f64>>, weights: Option<Vec<f64>>, closed: bool, construction: bool },
     /// Lettering (fixed geometry, see `text`).
@@ -277,6 +278,7 @@ impl SketchEntity {
                 pts: jstr_list(j.get("pts")),
                 closed: jtruthy(j.get("closed")),
                 construction: cons,
+                tangents: spline::parse_tangents(j.get("tangents")),
             },
             "cvspline" => SketchEntity::CvSpline {
                 id,

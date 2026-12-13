@@ -1007,6 +1007,8 @@ pub const UP_TO_NEXT_NONE: &str = "upToNextNone";
 /// upToNext add whose tool never meets the body (oracle code).
 pub const UP_TO_NEXT_OPEN: &str = "upToNextOpen";
 pub const MISSING_AXIS: &str = "missingAxis";
+/// The revolve axis is not a line in the profile's plane.
+pub const REVOLVE_AXIS_NOT_IN_PLANE: &str = "revolveAxisNotInPlane";
 
 /// Error for a feature or option that is not built yet: the stable code `notImplemented` with the
 /// name of the feature or option in `what` (see `FeatureError::new`).
@@ -1031,6 +1033,24 @@ pub(super) fn sketch_axis(state: &RegenState, sk: &SketchResult, axis: &Json) ->
     Some((a, d))
 }
 
+/// The largest distance of the profile's boundary (sampled) from the axis line through `o` along unit `d`.
+fn profile_reach(profile: &Profile, o: Vec3, d: Vec3) -> f64 {
+    let fr = &profile.frame;
+    let mut reach = 0.0f64;
+    for reg in &profile.regions {
+        for l in reg.loops() {
+            for s in &l.segs {
+                for k in 0..=8 {
+                    let q = s.curve.eval(s.t0 + (s.t1 - s.t0) * k as f64 / 8.0);
+                    let r = (fr.o + fr.x * q.x + fr.y * q.y) - o;
+                    reach = reach.max((r - d * r.dot(d)).len());
+                }
+            }
+        }
+    }
+    reach
+}
+
 /// `revolve`.
 pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<Tool, FeatureError> {
     let FeatureKind::Revolve { op, end, flip, .. } = &f.kind else { unreachable!() };
@@ -1042,6 +1062,29 @@ pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<T
         .and_then(|a| sketch_axis(state, sk, a))
         .ok_or_else(|| FeatureError::new(MISSING_AXIS))?;
     let (profile, _) = super::thin::feature_profile(state, sk, f)?;
+    // An axis out of the profile's plane (square to it, tilted, or in a parallel plane) would turn the profile through
+    // itself or off its own plane: refused with the reason (the builder refuses it too, with the bare code).
+    let fz = profile.frame.z;
+    if fz.dot(d).abs() > 1e-9 || fz.dot(o - profile.frame.o).abs() > 1e-6 {
+        let why = if fz.dot(d).abs() > 1e-9 { "the axis is not parallel to the profile's sketch plane" } else { "the axis lies in a plane parallel to the profile's but apart from it" };
+        return Err(FeatureError::new(REVOLVE_AXIS_NOT_IN_PLANE)
+            .with("detail", Json::Str(format!("{why}: a revolve turns the profile about a line in its own plane")))
+            .with("hint", Json::Str("pick an axis line drawn in the profile's sketch, or in a sketch on the same plane".into())));
+    }
+    // A turn of 0 (or one so small that no point of the profile moves by more than the model tolerance) sweeps no solid:
+    // its start and end faces lie on each other. Refused with the reason before anything is built.
+    let reach = profile_reach(&profile, o, d);
+    let travel = reach * angle.abs().min(360.0).to_radians();
+    if !angle.is_finite() || angle.abs() < 1e-9 || travel <= 10.0 * super::TOL {
+        let detail = if angle.is_finite() && angle.abs() >= 1e-9 {
+            format!("the revolve angle of {angle:e} deg moves the profile by {travel:.1e} mm at most, less than the model tolerance, so it makes no solid")
+        } else {
+            "the revolve angle is 0 deg, so the profile is not turned and makes no solid".into()
+        };
+        return Err(FeatureError::new(codes::INVALID_VALUE)
+            .with("detail", Json::Str(detail))
+            .with("hint", Json::Str("enter an angle above 0 deg (360 for a full turn)".into())));
+    }
     // pinned: a region on both sides of the axis -> profileCrossesAxis. A whole circle or ellipse centred on the axis (and
     // symmetric about it) revolved a full turn is read as its half (a sphere or spheroid); other crossings say why.
     let profile = if super::surface_extrude::crosses_axis(&profile, o, d) {
@@ -1061,10 +1104,6 @@ pub fn exec_revolve(state: &RegenState, f: &Feature, has_body: bool) -> Result<T
     } else {
         profile
     };
-    // GUESS: threshold for a zero angle (1e-12 deg is rejected).
-    if angle.abs() < 1e-9 {
-        return Err(FeatureError::new(codes::INVALID_VALUE));
-    }
     let combine = Combine::of(*op);
     if combine.needs_body() && !has_body {
         return Err(crate::messages::no_body());

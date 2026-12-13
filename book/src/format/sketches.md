@@ -39,11 +39,46 @@ Curves refer to points by id. Every entity has an `id` and a `type`; a `construc
 | `arc` | `c`, `p1`, `p2` | Counter-clockwise from `p1` to `p2` around `c`. The radius is the distance from `c` to `p1`; the solver keeps `p2` on the same circle. Swapping `p1` and `p2` gives the complementary arc. |
 | `ellipse` | `c`, `p`, `r` | Centre `c`; `p` is a point on the major axis, so the major semi-axis is the distance `c`-`p`; `r` is the minor semi-axis. |
 | `point` | `p` | A marker for a point. Used as hole centres and as a point section of a loft. |
-| `spline` | `pts`, `closed` | A cubic curve interpolating the points `pts` in order. `closed` joins the last point to the first. |
+| `spline` | `pts`, `closed`, `tangents` | A cubic curve interpolating the points `pts` in order. `closed` joins the last point to the first. `tangents` (optional) sets the direction and speed of the curve at chosen points, see [spline tangent handles](#spline-tangent-handles). |
 | `cvspline` | `pts`, `degree`, `knots`, `closed` | A B-spline whose control points are `pts`. `degree` defaults to 1 when absent and is at least 1. `knots` is optional. |
 | `text` | `string`, `height`, `at` or `p`, `font`, ... | Lettering whose outlines become closed profiles. See [text and fonts](../io/text.md). |
 
 An entity with a missing or unknown `type` is dropped when the sketch is read, without an error. Missing string fields (`p1`, `c`, ...) read as `""`, which names no point.
+
+#### Spline tangent handles
+
+A `spline` is a cubic through its points, parametrised by chord length: the parameter `s` runs from 0 at the first point and grows by the straight distance between consecutive points, so it is close to arc length. Without handles it is the natural cubic spline (zero curvature at the ends of an open spline) or, when `closed`, the periodic one; both are C2 (continuous curvature).
+
+`tangents` puts a handle on chosen fit points:
+
+```json
+{ "type": "spline", "id": "e1", "pts": ["p1", "p2", "p3", "p4"],
+  "tangents": [ { "p": "p1", "d": [1, 0] }, { "p": "p3", "d": [0, 2.5] } ] }
+```
+
+| Field | Meaning |
+|---|---|
+| `p` | Id of one of the spline's fit points (an entry of `pts`). |
+| `d` | `[dx, dy]` in sketch units: the first derivative of the curve at that point with respect to the chord-length parameter `s`, so `dC/ds = d`. Its direction is the tangent direction; its length is the speed (`|d| = 1` is natural speed; a longer `d` makes the curve run straighter through the point, a shorter one lets it turn sooner). |
+
+- The curve passes through every fit point and has first derivative exactly `d` at a point with a handle, from both sides. The second derivative may jump there: the curve is C1, not C2, at a handle. Every point without a handle keeps the C2 condition, and an open end without a handle keeps zero curvature. A handle on the first or last point of an open spline clamps that end.
+- `closed` splines honour handles at every point, the seam point (`pts[0]`) included: the curve leaves and returns to the seam along `d`.
+- A spline without `tangents` (or with an empty array) is exactly the curve it was before handles existed.
+- `d` is kept as given: when the points move (a re-solve, a drag) the handle keeps its vector, it is not rotated or rescaled with the chord lengths, so a handle's speed is in sketch units per unit of `s`.
+- Handles are set data, like a fixed coordinate: they add no unknowns to the solver and remove none, so `status.dof` and `sketchFreedoms` count only the fit points. A handle does not move a point.
+- The echoed sketch keeps `tangents` as sent.
+- Every reader of the curve uses the handles: the profile regions, the segments and the faces of extrudes and revolves built from them, `sketchOffset`, lettering along the spline, curve references, and the solver constraints that evaluate the spline (`onCurve` on the spline, and `g1` / `g2` / `g3` with the spline as the other curve).
+
+Refusals. The sketch feature fails (an `errors` entry with `entity` = the spline id and a `detail` naming the entry) when:
+
+| Code | When |
+|---|---|
+| `splineTangentBad` | an entry has no string `p`, has no `d` of two numbers, has a non-finite or zero `d` (length at most 1e-12), names a point that is not in `pts`, or a point has two entries. |
+| `splineTangentCheck` | two consecutive fit points at the same place (closer than 1e-9) carry different handles, or the built curve fails the independent check: every fit point is evaluated on the curve (within 1e-9 of the point scale), and at every handle the one-sided second-order finite differences of the evaluated curve (step 1e-3 of the neighbouring span) on both sides match `d` within `1e-5 * (1 + |d|)`. |
+
+`sketchAnalyze` reports a refused spline as the finding `splineTangent` (with the spline in `entities`).
+
+The regen reply carries the effective tangent at every fit point: with `sketchStatus` or `solveSketches`, a sketch with at least one `spline` gets `fitTangents` beside `status` in its `sketches` entry, `{ "<spline id>": [[dx, dy], ...] }` with one entry per item of `pts` in order (the handle's `d` exactly where one is set, the curve's own `dC/ds` elsewhere). A spline that does not build (fewer than two distinct points, a missing point, refused handles) gives `null`.
 
 ### Constraints
 

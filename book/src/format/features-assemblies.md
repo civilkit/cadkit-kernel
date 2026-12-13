@@ -143,7 +143,7 @@ A mate constrains two components by one face on each. The mate moves the compone
 | `c` | face name | none | The mirror face of `symmetric`. |
 | `angle` | number or expression | kind dependent | Degrees: the angle of an `angle` mate, or the drive of `gear`, `rackPinion` and `screw`. |
 | `ratio`, `pitch`, `radius` | number or expression | `1`, `1`, none | Gear ratio, screw pitch (length per turn), pinion pitch radius. |
-| `min`, `max`, `of` | | | `limits`: the range, and `of: "distance"` (default) or `"angle"`. |
+| `min`, `max`, `of` | | | `limits`: the range, and `of: "distance"` (default) or `"angle"`. `hinge` (degrees), `slot` and `slide` (mm): the range of the drive value in motion studies. |
 | `dir` | `[x, y, z]` | none | Travel direction of a planar rack. |
 
 Kinds. "Leaves" is the freedom a free component keeps when mated once to a fixed one (an observed value for the examples run; a second mate removes more):
@@ -162,6 +162,7 @@ Kinds. "Leaves" is the freedom a free component keeps when mated once to a fixed
 | `width` | `a`, `a2` parallel planes of a tab; `b`, `b2` of a slot | The tab centred in the slot. | 3 |
 | `hinge` | cylinders or cones; optional `a2`, `b2` stop planes | Concentric axes, and the stop faces in contact at `distance`. | 1 turn (2 without the stop) |
 | `slot` | `a` a pin (cylinder); `b` (and `b2`) planar slot walls | Pin parallel to the walls and centred between them. | 4 |
+| `slide` | cylinders or cones (a stem and its guide) | Concentric axes, as `concentric`, plus a drive distance along them in motion studies (see below). | 2 (the slide and a turn about the axis) |
 | `screw` | cylinders (screw, nut) | Concentric, advance = `pitch` x turns; with `angle` the nut is placed that far along the thread. | 1; 0 with `angle` |
 | `gear` | cylinders | The follower turns by `-angle / ratio` about its axis for a drive `angle` of `a`, measured from the pose at the time of the mate. | one coupling |
 | `rackPinion` | pinion cylinder, rack cylinder or plane with `dir` | Rack travel = `radius` x pinion angle. | one coupling |
@@ -257,6 +258,80 @@ Axis on axis, leaving a slide and a turn along the axis:
 Run result: no errors; 6 faces, volume 3141.5927 mm³. The axis of `F2` is on the axis of `F1`: `F1` dof 0, origin [0,0,0]; `F2` dof 2, origin [0,0,0].
 
 
+### slide
+
+A `slide` puts the axis of `a` on the axis of `b` (the same records as `concentric`, so at regen it leaves the slide and the turn
+about the axis) and makes the slide along the axis a driver, as `hinge` does for the turn:
+
+- **Zero.** The drive value is 0 at the pose the mate leaves the parts in when it is made (after it is solved), exactly as a hinge's
+  zero angle. A value moves the component of `a` (the mover; the component of `b` when `a` is fixed) along `b`'s axis by that many
+  mm from there, carried with `b` wherever `b` goes; a driven slide also holds the turn about the axis at its zero pose.
+- **Direction.** Positive along the axis direction of `b`'s face. `solvePoses` lists it in `drivers` as
+  `{ mate, kind: "distance", unit: "mm", value: 0, axis: [x, y, z] }`, `axis` the world direction a positive value moves the
+  mover.
+- **Limits.** `min` / `max` (mm) bound the drive value: a value beyond them is refused (`outOfRange`), and `sweepDriver` stops there
+  with a `limit` stop.
+- **Refusals.** `mateGeometry` (`detail` "slide: a and b must be cylindrical or conical faces ...") when a face has no axis;
+  `mateSlideNotCoaxial` (`detail` with the gap in mm and degrees, `mates` the slide and the earlier mates on its parts) when the two
+  axes do not lie on one line where the mates leave the parts, checked afresh from the faces after the solve (within 1e-6 mm and
+  1e-8 rad), for example a part that already turns on a hinge whose axis is off the guide's.
+
+```json
+{"type": "mate", "id": "F13", "kind": "slide", "a": "F2.S.e1@F8.1", "b": "F2.S.e1@F4.1", "min": -1, "max": 8}
+```
+
+### couple
+
+A `couple` relates two drivers (mates a motion study can drive: hinge, slide, slot, distance, angle, revolute, slider, gear, screw,
+rackPinion); it places nothing itself. `leader` and `follower` are the two mate ids. Values are in each driver's own unit: degrees
+for a hinge, revolute, angle, gear, screw or rackPinion drive, mm for a slide, slot, slider or distance. Whenever a motion pose sets
+the leader, the follower is set from it; a follower may follow one couple only, and couples may chain but not form a cycle.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `leader`, `follower` | mate ids | required | The two drivers. |
+| `ratio`, `offset` | number or expression | `1`, `0` | Linear: follower = `ratio` x leader + `offset`. |
+| `table` | `[[leader, follower], ...]` | none | The follower read off a curve through these rows instead (not together with `ratio` / `offset`). |
+| `period` | number or expression | none | With `table`: the curve repeats every `period` of the leader. |
+
+A linear couple from a hinge to a slide has `ratio` in mm per degree: a rocker arm of length `L` mm lifting a valve gives
+`ratio = L x pi / 180` (the rack-and-pinion `ratio` in `drivers` is in the same unit).
+
+**Table.** At least 4 rows of two finite numbers, leader values strictly rising. The curve is a monotone piecewise cubic Hermite
+(Fritsch-Carlson, the "PCHIP" of numerical libraries): between two rows the cubic through both rows with a slope at each row, the
+slope the weighted harmonic mean of the chord slopes on either side (0 where they differ in sign or one is flat). It passes through
+every row exactly, its slope is continuous (the follower's speed has no jumps), and it never overshoots the rows: a flat run stays
+flat, rising rows give a rising curve. Without a `period` the two end slopes are the one-sided three-row estimate, and a leader value
+outside `[first, last]` is refused in the pose (`outOfRange`, `mate` the couple). With a `period` P the rows must lie within one
+period (`last - first < P`; a last row at exactly `first + P` must repeat the first row's value and is then dropped), the curve
+closes from the last row to the first row + P with the slopes taken across the wrap, and any leader value is read at its place in
+`[first, first + P)`. A cam that turns once per two crank turns is a table on the cam's hinge with `period: 360`, its hinge led by
+the crank with `ratio: 0.5`.
+
+**Driving the follower.** In an assembly with a table couple, a pose that sets a follower and not its leader sets the leader from
+it: through the inverse of the table, or (follower - offset) / ratio for a linear couple, and further up a chain. A table has an
+inverse only when it has no `period` and its follower values strictly rise (or strictly fall) row to row; the leader is then found by
+bisection between the bracketing rows and accepted only when the curve gives the value back. Otherwise the pose is refused with
+`coupleNotInvertible` (a periodic table, a table that rises and falls, a value outside the follower's rows, a ratio of 0). In an
+assembly without a table couple a follower listed alone moves alone, as before. A pose that lists both sides of a couple, or sets a
+driver from two sides to values that disagree, is `mateConflict`.
+
+**Checked.** In an assembly with a table couple every couple whose two drivers a pose sets is measured from the placed parts after
+the solve: the leader at its value (hinge and revolute within 1e-8 rad, modulo a turn; slide, slot and slider within 1e-6 mm) and
+the follower at the couple's value for it; a miss is `mateConflict`. Couples are relations between drivers, not mates between parts,
+so they take no part in the closed-loop solve: their drivers are placed by their drives, and the loop solver then closes the loops.
+
+Refusals in a pose (`solvePoses`, and `sweepDriver` as a `solver` stop) carry `coupling` (the couple), `mates` (`[leader, follower]`)
+and `detail`. Refusals at regen: `coupleTableInvalid` with `detail` naming the row or value (fewer than 4 rows, a row that is not two
+finite numbers, a repeated or falling leader value, a period that is not positive or shorter than the rows' span, a closing row
+whose value differs, a table with `ratio` / `offset`, a `period` without a table), `missingReference` (no such mate), `mateGeometry`
+(a mate that is not a driver, a mate following itself, a second couple on one follower, a cycle).
+
+```json
+{"type": "mate", "id": "F15", "kind": "couple", "leader": "F11", "follower": "F12", "period": 360,
+ "table": [[0,0],[60,0],[100,4],[140,9],[175,10],[220,9],[260,4],[300,0]]}
+```
+
 A hinge with a stop face leaves one turn:
 
 ```json
@@ -313,6 +388,8 @@ Run result: no errors; 6 faces, volume 3141.5927 mm³. `F2` sits on top of `F1` 
 | `mateFixed` | Both components are fixed (and for `rackPinion` a fixed rack). |
 | `mateGeometry {detail}` | The kind cannot use the geometry of these faces, or the kind is unknown. |
 | `mateConflict` | The solver cannot satisfy this mate together with the earlier ones. |
+| `mateSlideNotCoaxial {detail}` | A `slide` whose two axes do not lie on one line where the mates leave the parts. |
+| `coupleTableInvalid {detail}` | A `couple` table or period that cannot be used (see couple). |
 | `nothingToCut` | The document has no body yet. |
 
 A rejected mate leaves every component where the earlier mates put it, and the other mates still run.

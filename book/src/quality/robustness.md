@@ -19,9 +19,9 @@ Wall-clock limits are active only where the host installs a clock (`ck-wasm` tak
 | Option | Default | Meaning |
 |---|---|---|
 | `opts.featureTimeMs` | 120000 | Time allowed for one feature; `0` means unlimited |
-| `opts.regenTimeMs` | none | Time allowed for the whole document; `0` or absent means unlimited |
+| `opts.regenTimeMs` | 900000 | Time allowed for the whole document (15 minutes); `0` means unlimited |
 
-The feature default is large so that a result does not depend on machine load: a pattern that takes 5 s on a quiet machine took over 30 s on a busy one and failed with a budget error. Choose `regenTimeMs` larger than `featureTimeMs`. The budget is polled in every boolean attempt and its retry ladder, the face-pair imprint loop and the pattern instance loop.
+The feature default is large so that a result does not depend on machine load: a pattern that takes 5 s on a quiet machine took over 30 s on a busy one and failed with a budget error. Choose `regenTimeMs` larger than `featureTimeMs`. The whole-document default bounds a document of many slow features (it is well above the largest real models measured, a 3,472-part engine assembly at about 4 minutes); a regen cut short by it lists every feature after the cut with `regenBudgetExceeded` and adds `featureTimes`, the build time of each feature that started, so the slow one can be found and suppressed or simplified. The budget is polled in every boolean attempt and its retry ladder, the face-pair imprint loop and the pattern instance loop.
 
 | Code | When | Parameters |
 |---|---|---|

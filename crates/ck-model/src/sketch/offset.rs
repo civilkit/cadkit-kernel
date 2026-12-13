@@ -27,7 +27,6 @@
 //! kernel may insert round joins); spline sampling is uniform in chord
 //! length, so curve points are not bit-identical to the kernel's.
 
-use super::spline::InterpSpline;
 use super::{Sketch, SketchEntity};
 use ck_json::Json;
 use std::f64::consts::PI;
@@ -213,9 +212,8 @@ fn offset_item(sk: &Sketch, it: &Item, d: f64) -> Result<Option<OffSeg>, &'stati
             }
             OffSeg::Circle { c, r }
         }
-        SketchEntity::Spline { pts, closed, .. } => {
-            let ps: Vec<P> = pts.iter().filter_map(|p| pt(p)).collect();
-            let Some(s) = InterpSpline::new(&ps, *closed) else { return Ok(None) };
+        SketchEntity::Spline { pts, closed, tangents, .. } => {
+            let Ok(Some(s)) = super::spline::sketch_spline(pts, *closed, tangents, |p| pt(p)) else { return Ok(None) };
             let n = s.h.len() * 16;
             let mut out: Vec<P> = (0..=n)
                 .map(|i| {

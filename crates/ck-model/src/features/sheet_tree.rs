@@ -761,6 +761,10 @@ impl Tree {
         }
         let mut fp = FlatPattern::new(rule, loops, bends, zones);
         fp.unfolded = unfolded;
+        // the exports write as arcs only the recorded circles and the arcs the panels were built with
+        let mut arcs = self.arcs.clone();
+        arcs.extend(super::sheet_tree3d::tagged_arcs(&self.panels));
+        super::sheet_tree3d::set_flat_arcs(&mut fp, &arcs);
         fp
     }
 
@@ -1163,6 +1167,10 @@ impl Tree {
                             return Err("a hole in the flange reaches the bend: keep it beyond the end of the bend".into());
                         }
                         holes.push(h.iter().map(|q| add(add(p.o, mul(p.d, q[0])), mul(p.nu, z[1] + (q[1] - p.reach)))).collect());
+                    }
+                    let place = |q: P| add(add(p.o, mul(p.d, q[0])), mul(p.nu, z[1] + (q[1] - p.reach)));
+                    for a in &r.profile_arcs {
+                        self.arcs.push(FlatArc { c: place(a.c), r: a.r, pts: a.pts.iter().map(|q| place(*q)).collect(), closed: a.closed });
                     }
                 }
                 self.panels.push(Panel { poly, holes, via: Some(self.bends.len()) });
@@ -1738,8 +1746,11 @@ pub struct FlangeReq {
     /// reference line, outward), the tag of each edge leaving a point (`ra...`: a run of samples of one arc). The leg is the
     /// part of it beyond the end of the bend; `height` is its largest `h`.
     pub profile: Option<Poly>,
-    /// Holes in the shaped leg, in the same `(v, h)` coordinates (a hole made of equally spaced points on a circle is a true circle).
+    /// Holes in the shaped leg, in the same `(v, h)` coordinates.
     pub profile_holes: Vec<Vec<P>>,
+    /// The exact arcs of those holes (their circles and arcs, sampled as the holes are), in `(v, h)`: only these come back as
+    /// true arcs in the solid, a polygon with its corners on a circle stays a polygon.
+    pub profile_arcs: Vec<FlatArc>,
     /// Relief at the ends of a partial flange that stop inside the edge: `(width, depth)` of a rectangle cut into the plate
     /// beside the zone, `depth` beyond the bend's start line.
     pub relief: Option<(f64, f64)>,

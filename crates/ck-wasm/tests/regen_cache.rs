@@ -127,7 +127,8 @@ fn tiny_cap_evicts_and_stays_identical() {
             assert_eq!(plain, c);
         }
         let st = stats(&regen(&docs[0], r#"{"cacheCap":6000,"cacheStats":true}"#, "main"));
-        assert!(st.get_f64("evicted").unwrap() > 0.0, "{st:?}");
+        // a state larger than the whole cap is not stored at all (`skipped`) instead of being stored and evicted at once
+        assert!(st.get_f64("evicted").unwrap() + st.get_f64("skipped").unwrap() > 0.0, "{st:?}");
     })
     .join()
     .unwrap();
@@ -423,6 +424,38 @@ fn cache_cap_zero_still_returns_the_body() {
         let r = parse(&regen(&part(40.0, 10.0, 10.0, 2.0, ""), r#"{"cacheCap":0}"#, "main"));
         let res = r.get("result").unwrap();
         assert!(matches!(res.get("body"), Some(Json::Obj(_))), "{}", ck_json::to_string(res).chars().take(300).collect::<String>());
+    })
+    .join()
+    .unwrap();
+}
+
+/// A long run stores every `stride`-th state. A suppressed feature at a stored position stores the state after the
+/// feature before it, which is not the last stored state when that feature was not stored: the extrude at index 2 must
+/// be in the state stored after the suppressed feature at index 3 (stride 2), or an edit resuming there loses it.
+#[test]
+fn a_suppressed_feature_at_a_stride_position_stores_the_state_before_it() {
+    std::thread::spawn(|| {
+        // `first`: the offset of the plane right after the suppressed feature (the edit), so the edit resumes from the
+        // state stored after index 3
+        let doc = |first: f64| {
+            let mut f = vec![
+                sketch("F1", 40.0),
+                sketch("F2", 10.0),
+                r#"{"type":"extrude","id":"F3","op":"add","sketch":"F1","end":"blind","depth":10}"#.to_string(),
+                r#"{"type":"extrude","id":"F4","op":"add","sketch":"F2","end":"blind","depth":30,"suppressed":true}"#.to_string(),
+            ];
+            // 300 features in all: stride 2, states stored after the odd indices (absolute positions)
+            for i in 4..300 {
+                let off = if i == 4 { first } else { i as f64 };
+                f.push(format!(r#"{{"type":"plane","id":"P{i}","mode":"offset","base":{{"kind":"std","id":"top"}},"offset":{off}}}"#));
+            }
+            format!(r#"{{"format":"ck-part","version":1,"features":[{}]}}"#, f.join(","))
+        };
+        let (a, b) = (doc(1.0), doc(2.0));
+        regen(&a, "{}", "main");
+        let warm = regen(&b, r#"{"cacheStats":true}"#, "main");
+        assert_eq!(stats(&warm).get_f64("reusedFeatures"), Some(4.0), "the edit resumes after the suppressed feature");
+        assert!(norm(&warm) == norm(&cold(&b, r#"{"cacheStats":true}"#)), "warm edit differs from cold: a stored state lost the extrude");
     })
     .join()
     .unwrap();

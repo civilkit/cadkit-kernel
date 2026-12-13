@@ -11,11 +11,11 @@ concave_fold regen=baef4cfd36d111be faces=12 vol=1.003769911e4 facesjson=ca88776
 concave_flanges regen=84c6a8d1b290e657 faces=16 vol=1.187946891e4 facesjson=2a1108e410e5d6d3 B1.dxf=6a53482d3ee0eebe B1.csv=8e32f0d5569235d3 E1.dxf=3a8f16800bcf9eed E1.csv=a74ae6f758c24922
 contour_l regen=e95d0cfe8ead95a5 faces=10 vol=3.736991118e3 facesjson=c54c1f04758dc678 C1.dxf=8c42fcd2cd425c9d C1.csv=422a6644169871a3
 contour_z_flanged regen=293eb04d0c043346 faces=25 vol=5.678477796e3 facesjson=27f44ca5dd0dfa3e C1.dxf=a46fe73f24c3c97f C1.csv=270cceb8c2465e09 E1.dxf=220332e33c3fb0a3 E1.csv=ab16834823d7c827
-relief_round regen=4d76a22fb539b9fe faces=17 vol=1.525203529e4 facesjson=170720a0f49cd39c B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=428d75e5b26402ed E1.csv=eb6c9a86de82c698
+relief_round regen=dae6c41384488aa6 faces=17 vol=1.525203529e4 facesjson=170720a0f49cd39c B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=b20956f95ab3dbc0 E1.csv=eb6c9a86de82c698
 relief_rect regen=06020ded18d2a645 faces=16 vol=1.524516803e4 facesjson=ffc525c3b1948a70 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=a5c23829ef45e665 E1.csv=eb6c9a86de82c698
 relief_tear regen=6b61d218b8ace105 faces=19 vol=1.542568356e4 facesjson=fbffd678b57a3fd1 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=3fe62f02fbc24bd2 E1.csv=7ed8454a44a5b89a
 cut_across_bend regen=9239194494f36141 faces=16 vol=1.461493797e4 facesjson=6bca424d7a1c8d13 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=4bd5b0dcc353db08 E1.csv=5b4777476bd25e4b X1.dxf=4d8c789efe1a0b25 X1.csv=5b4777476bd25e4b
-corner_round regen=5ddf46101552741e faces=8 vol=1.197853982e4 facesjson=76814d80e2e39472 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 K1.dxf=f534ddc9a4c7e876 K1.csv=8e32f0d5569235d3
+corner_round regen=29342346e85edc70 faces=8 vol=1.197853982e4 facesjson=76814d80e2e39472 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 K1.dxf=cb0f4820c264a79c K1.csv=8e32f0d5569235d3
 corner_chamfer regen=574ce1af94cc2002 faces=7 vol=1.198400000e4 facesjson=9c6d2f6d89c2c5e3 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 K1.dxf=bfcf468f43c624cb K1.csv=8e32f0d5569235d3
 unfold regen=c40c52914599d609 faces=6 vol=1.860955737e4 facesjson=bb33cdee05dd9ab9 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ec18438d9e9e7933 E1.csv=e085df36579e365a U1.dxf=ec18438d9e9e7933 U1.csv=e085df36579e365a
 refold regen=ad2c51ba57b16a27 faces=14 vol=1.868495559e4 facesjson=faabf19f74cb93d0 B1.dxf=debef2bcc9a9aed8 B1.csv=8e32f0d5569235d3 E1.dxf=ec18438d9e9e7933 E1.csv=e085df36579e365a U1.dxf=ec18438d9e9e7933 U1.csv=e085df36579e365a U2.dxf=ec18438d9e9e7933 U2.csv=e085df36579e365a

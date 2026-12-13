@@ -6,6 +6,7 @@ fn main() {
     let path = std::env::args().nth(1).expect("part.json");
     let part = ck_model::Part::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut ex = Brep::new();
+    ck_model::features::mate::DEBUG_ON.with(|d| d.set(true));
     let r = regen(&part, &RegenOpts::default(), &mut ex);
     for l in ck_model::features::mate::DEBUG.with(|d| d.borrow().clone()) {
         println!("{l}");

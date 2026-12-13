@@ -49,7 +49,8 @@ fn run_box_fillet(r: f64) -> Vec<regen::RegenError> {
     );
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
-    regen::regen(&part, &RegenOpts::default(), &mut ex).errors
+    // (no whole-regen limit: the clocks below jump seconds per reading, and this is about the feature's own refusal)
+    regen::regen(&part, &RegenOpts { regen_time_ms: Some(0.0), ..RegenOpts::default() }, &mut ex).errors
 }
 
 fn has_max_size(errors: &[regen::RegenError]) -> bool {
@@ -89,7 +90,7 @@ fn a_build_past_its_budget_is_refused() {
     );
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
-    let opts = RegenOpts { feature_time_ms: Some(1e12), ..RegenOpts::default() };
+    let opts = RegenOpts { feature_time_ms: Some(1e12), regen_time_ms: Some(0.0), ..RegenOpts::default() };
     let errors = regen::regen(&part, &opts, &mut ex).errors;
     assert_eq!(errors.len(), 1, "{:?}", errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
     assert!(errors[0].error.describe().contains("did not finish"), "{}", errors[0].error.describe());

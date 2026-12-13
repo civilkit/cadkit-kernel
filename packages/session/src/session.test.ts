@@ -250,6 +250,29 @@ describe('session ops (pure)', () => {
     assert.deepEqual(seen.find((m) => m.type === 'regen')?.opts, { featureTimeMs: 4000, regenTimeMs: 9000 });
   });
 
+  it('a regen cut short by a time limit: preview and edit carry the featureTimes, the document is unchanged', async () => {
+    const times = [{ id: 'F1', type: 'sketch', ms: 3 }, { id: 'F2', type: 'extrude', ms: 899000 }];
+    const cut = { errors: [['F2', { code: 'regenBudgetExceeded', params: { budgetMs: 900000, elapsedMs: 900100 } }]], body: null, featureTimes: times };
+    const kernel: KernelTransport = {
+      async request(msg: Record<string, unknown>) {
+        if (msg.type !== 'regen') throw new Error('unexpected ' + String(msg.type));
+        const slow = (msg.part as { features: Array<{ depth?: number }> }).features[1]?.depth === 5;
+        return { ok: true, result: slow ? cut : { errors: [], body: cleanBody, sketches: [] } };
+      },
+    };
+    const s = new Session(plateDoc(), kernel, 't');
+    const before = s.document;
+    const p = await s.preview([{ op: 'set', id: 'F2', path: 'depth', value: 5 }], { featureTimes: true });
+    assert.equal(p.ok, false);
+    assert.deepEqual(p.featureTimes, times);
+    const e = await s.edit([{ op: 'set', id: 'F2', path: 'depth', value: 5 }], 'slow', { lean: true, refCheck: 'none' });
+    assert.equal(e.ok, false);
+    assert.deepEqual(e.featureTimes, times);
+    assert.deepEqual(s.document, before, 'a rejected edit leaves the document and its history as they were');
+    assert.equal(s.history().length, 0);
+    assert.equal((await s.regenReport()).featureTimes, undefined);
+  });
+
   it('preview forwards opts.sketchStatus and returns the per-sketch status', async () => {
     const seen: Array<Record<string, unknown>> = [];
     const status = { dof: 0, fullyDefined: true, conflicts: [], redundant: [], solved: true, state: 'full', residual: 0 };

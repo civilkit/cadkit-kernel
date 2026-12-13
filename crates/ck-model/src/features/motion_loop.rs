@@ -1,0 +1,448 @@
+//! Closed kinematic loops in motion studies: the components of a loop solved together, and the check every returned pose passes.
+//!
+//! The motion solver ([`super::mate::solve_all`] in soft mode) moves one component at a time against its frozen neighbours
+//! (Gauss-Seidel). Around a closed loop (a slider-crank: crank, rod, piston, ground) that cannot work well: each component's
+//! least-squares step sees the others frozen in the old pose, so it shares the loop's misfit out between its own mates, and the
+//! angular rows of that least squares are unitless (radians) while the positional rows are millimetres, so a part prefers to
+//! tilt off its axis (cheap) rather than move along the mechanism (dear). The pass settles on a placement where no single
+//! component can improve, with the piston off its bore and tilted, and the pose is refused (`mateConflict`), or it burns the
+//! whole move budget.
+//!
+//! [`solve_loops`] finds the components that lie on a closed loop of mates (fixed and frozen ones count as one ground) and moves
+//! them together: Levenberg-Marquardt over all their poses at once, on the residual of every mate between them (positional rows
+//! in mm, angular rows times the scene length, so both weigh alike), from the previous pose (warm start). The damped steps have
+//! no part along a motion the mates leave free, so free slides do not wander. When it converges the loop is closed to well
+//! below [`POS_TOL`]; the components off the loops are then placed by the Gauss-Seidel pass as before. When it does not
+//! converge the pose is refused, naming the mates with the largest misfit. An assembly without a closed loop never comes here.
+//!
+//! [`verify`] is the independent check of a pose before it is returned: every mate's records evaluated afresh from the placed
+//! body, positional misfit at most [`POS_TOL`] mm and angular misfit at most [`ANG_TOL`] radians, and no `limits` mate or joint
+//! range passed.
+
+use super::mate::{comp_box, mate_recs, rows, Rec, Row, Xf, MATE_CONFLICT};
+use super::mate_kinds::{limit_violation, recs_ext};
+use super::{Brep, MateKind as K};
+use crate::regen::FeatureError;
+use ck_core::linalg::Vec3;
+use ck_json::Json;
+
+/// Largest positional misfit of a mate in a returned pose (mm).
+pub const POS_TOL: f64 = 1e-6;
+/// Largest angular misfit of a mate in a returned pose (radians).
+pub const ANG_TOL: f64 = 1e-8;
+
+/// Iterations of the joint solve.
+const MAX_IT: usize = 80;
+
+/// The component at the far end (target side) of mate `mi`; `usize::MAX` for the world (a connector on no component).
+fn far_end(br: &Brep, mi: usize) -> Option<usize> {
+    let m = &br.asm.mates[mi];
+    match m.ext.as_deref() {
+        Some(e) => Some(e.tc),
+        None => br.component_of(&m.target),
+    }
+}
+
+/// Components on a closed loop and the mates that tie them (to each other or to ground).
+struct Loops {
+    /// Free components on a loop, in component order.
+    vars: Vec<usize>,
+    /// Mates with one end on a loop component and the other on a loop component or on ground.
+    mates: Vec<usize>,
+}
+
+fn loops(br: &Brep, ends: &[Option<usize>]) -> Loops {
+    let asm = &br.asm;
+    let n = asm.components.len();
+    let ground = n;
+    let node = |k: usize| if k >= n || asm.components[k].fixed || asm.frozen.contains(&k) { ground } else { k };
+    // connections between nodes (several mates between the same two count as one)
+    let mut pairs: Vec<(usize, usize)> = vec![];
+    for (mi, m) in asm.mates.iter().enumerate() {
+        let Some(t) = ends[mi] else { continue };
+        let (a, b) = (node(m.mover), node(t));
+        if a != b {
+            let p = (a.min(b), a.max(b));
+            if !pairs.contains(&p) {
+                pairs.push(p);
+            }
+        }
+    }
+    fn root(up: &mut [usize], mut x: usize) -> usize {
+        while up[x] != x {
+            up[x] = up[up[x]];
+            x = up[x];
+        }
+        x
+    }
+    let mut on = vec![false; n + 1];
+    for (i, &(a, b)) in pairs.iter().enumerate() {
+        let mut up: Vec<usize> = (0..=n).collect();
+        for (j, &(c, d)) in pairs.iter().enumerate() {
+            if j != i {
+                let (rc, rd) = (root(&mut up, c), root(&mut up, d));
+                up[rc] = rd;
+            }
+        }
+        if root(&mut up, a) == root(&mut up, b) {
+            on[a] = true;
+            on[b] = true;
+        }
+    }
+    let vars: Vec<usize> = (0..n).filter(|&k| on[k]).collect();
+    let mates = (0..asm.mates.len())
+        .filter(|&mi| {
+            let Some(t) = ends[mi] else { return false };
+            let (a, b) = (node(asm.mates[mi].mover), node(t));
+            a != b && (on[a] || a == ground) && (on[b] || b == ground)
+        })
+        .collect();
+    Loops { vars, mates }
+}
+
+/// The records of a mate seen with its mover moved by `dm` and its target by `dt` (`keep_n`: the plane normals are world axes).
+fn map_rec(r: &Rec, dm: &Xf, dt: &Xf, keep_n: bool) -> Rec {
+    let (mp, mv) = (|p: Vec3| dm.point(p), |v: Vec3| dm.vec(v));
+    let (tp, tv) = (|p: Vec3| dt.point(p), |v: Vec3| dt.vec(v));
+    match *r {
+        Rec::Dir { a, b, s } => Rec::Dir { a: mv(a), b: tv(b), s },
+        Rec::PtPlane { p, q, n, d } => Rec::PtPlane { p: mp(p), q: tp(q), n: if keep_n { n } else { tv(n) }, d },
+        Rec::PtLine { p, q, u } => Rec::PtLine { p: mp(p), q: tp(q), u: tv(u) },
+        Rec::DirDot { a, b, c } => Rec::DirDot { a: mv(a), b: tv(b), c },
+        Rec::PtDist { p, q, d } => Rec::PtDist { p: mp(p), q: tp(q), d },
+        Rec::LineDist { p, q, u, d } => Rec::LineDist { p: mp(p), q: tp(q), u: tv(u), d },
+        Rec::PlanePt { p, n, q, d } => Rec::PlanePt { p: mp(p), n: mv(n), q: tp(q), d },
+    }
+}
+
+fn is_ang(r: &Rec) -> bool {
+    matches!(r, Rec::Dir { .. } | Rec::DirDot { .. })
+}
+
+/// One mate in the joint solve: its records at the start, which unknowns move its two sides.
+struct Term {
+    mate: usize,
+    recs: Vec<Rec>,
+    keep_n: bool,
+    mv: Option<usize>,
+    tv: Option<usize>,
+}
+
+impl Term {
+    /// Residual rows (mm; angular rows times `l`) with the unknowns at `d`.
+    fn eval(&self, d: &[Xf], l: f64, out: &mut Vec<f64>) {
+        let id = Xf::IDENTITY;
+        let dm = self.mv.map_or(&id, |v| &d[v]);
+        let dt = self.tv.map_or(&id, |v| &d[v]);
+        let mut rs: Vec<Row> = Vec::with_capacity(4);
+        for r in &self.recs {
+            rs.clear();
+            rows(&map_rec(r, dm, dt, self.keep_n), &id.r, Vec3::ZERO, Vec3::ZERO, &mut rs);
+            let k = if is_ang(r) { l } else { 1.0 };
+            out.extend(rs.iter().map(|x| x.r * k));
+        }
+    }
+}
+
+/// Rotation by the vector `w` (radians) about `c`, then the translation `t`.
+fn step_xf(c: Vec3, w: Vec3, t: Vec3) -> Xf {
+    let a = w.len();
+    let mut x = if a > 0.0 { Xf::rotation(w.scale(1.0 / a), a) } else { Xf::IDENTITY };
+    let rc = x.vec(c);
+    x.t = [c.x - rc.x + t.x, c.y - rc.y + t.y, c.z - rc.z + t.z];
+    x
+}
+
+/// Solve `a x = b` for a symmetric positive definite `a` (Cholesky); `None` when it is not.
+fn cholesky_solve(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    let mut l = vec![vec![0.0f64; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut s = a[i][j];
+            for k in 0..j {
+                s -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !(s > 0.0) || !s.is_finite() {
+                    return None;
+                }
+                l[i][i] = s.sqrt();
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    let mut y = vec![0.0f64; n];
+    for i in 0..n {
+        let mut s = b[i];
+        for k in 0..i {
+            s -= l[i][k] * y[k];
+        }
+        y[i] = s / l[i][i];
+    }
+    let mut x = vec![0.0f64; n];
+    for i in (0..n).rev() {
+        let mut s = y[i];
+        for k in i + 1..n {
+            s -= l[k][i] * x[k];
+        }
+        x[i] = s / l[i][i];
+    }
+    Some(x)
+}
+
+fn conflict(names: Vec<String>) -> FeatureError {
+    let e = FeatureError::new(MATE_CONFLICT);
+    if names.is_empty() {
+        e
+    } else {
+        e.with("mates", Json::Arr(names.into_iter().map(Json::Str).collect()))
+    }
+}
+
+/// Up to three mate ids, the largest misfit first, of the `(misfit, mate)` pairs above `tol`.
+fn worst(mut v: Vec<(f64, usize)>, br: &Brep, tol: f64) -> Vec<String> {
+    v.retain(|x| x.0 > tol || !x.0.is_finite());
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out: Vec<String> = vec![];
+    for (_, mi) in v {
+        let id = &br.asm.mates[mi].id;
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+        if out.len() == 3 {
+            break;
+        }
+    }
+    out
+}
+
+/// Joint solve of the components on closed loops (motion studies, see the module doc). `Ok(false)`: no loop, or one this solver
+/// does not take (a gear, screw or rack-and-pinion coupling, a symmetric mate, a frozen part riding on a loop part): the caller's
+/// Gauss-Seidel pass does everything as before. `Ok(true)`: the loops are closed (the parts moved there). `Err(mateConflict)`:
+/// no placement closes them, with the worst mates in `mates`.
+pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, FeatureError> {
+    if br.body.is_none() {
+        return Ok(false);
+    }
+    let n = br.asm.components.len();
+    let ends: Vec<Option<usize>> = (0..br.asm.mates.len()).map(|mi| far_end(br, mi)).collect();
+    let lp = loops(br, &ends);
+    if lp.vars.is_empty() {
+        return Ok(false);
+    }
+    let grounded = |k: usize| k >= n || br.asm.components[k].fixed || br.asm.frozen.contains(&k);
+    for (mi, m) in br.asm.mates.iter().enumerate() {
+        let on = lp.mates.contains(&mi);
+        if on && matches!(m.kind, K::Gear | K::RackPinion | K::Screw | K::Symmetric) {
+            return Ok(false);
+        }
+        // a frozen part is ground here only when it rides on ground: one driven on a loop part moves with it
+        if br.asm.frozen.contains(&m.mover) && m.ext.is_some() && ends[mi].is_some_and(|t| !grounded(t)) {
+            return Ok(false);
+        }
+    }
+    // the frozen (driven) parts go where their drives put them first, as the Gauss-Seidel pass would
+    for &k in order {
+        if br.asm.frozen.contains(&k) && !br.asm.components[k].fixed && br.asm.mates.iter().any(|m| m.mover == k && m.ext.is_some()) {
+            super::mate_kinds::apply_posts(br, k)?;
+        }
+    }
+    let body = br.body.as_ref().unwrap();
+    let slot = |k: usize| lp.vars.iter().position(|&v| v == k);
+    let mut terms: Vec<Term> = vec![];
+    for &mi in &lp.mates {
+        let m = &br.asm.mates[mi];
+        if m.kind == K::Limits {
+            // (an inequality: the limit post and the final check deal with it)
+            continue;
+        }
+        let recs = if m.ext.is_some() { recs_ext(&br.asm, body, m) } else { mate_recs(body, m) };
+        let Ok(recs) = recs else { return Ok(false) };
+        if recs.is_empty() {
+            continue;
+        }
+        let t = ends[mi].unwrap();
+        terms.push(Term { mate: mi, recs, keep_n: m.kind == K::Lock, mv: slot(m.mover), tv: if t < n { slot(t) } else { None } });
+    }
+    let nv = lp.vars.len();
+    let mut cen = vec![Vec3::ZERO; nv];
+    let mut l = 1.0f64;
+    for (v, &k) in lp.vars.iter().enumerate() {
+        if let Some((lo, hi)) = comp_box(body, &br.asm.components[k].range) {
+            cen[v] = (lo + hi).scale(0.5);
+            l = l.max(lo.dist(hi) * 0.5);
+        }
+    }
+    // rows of every term, and which terms each unknown touches
+    let eval_all = |d: &[Xf]| -> Vec<f64> {
+        let mut out = vec![];
+        for t in &terms {
+            t.eval(d, l, &mut out);
+        }
+        out
+    };
+    let mut offs = vec![0usize; terms.len() + 1];
+    {
+        let id = vec![Xf::IDENTITY; nv];
+        for (i, t) in terms.iter().enumerate() {
+            let mut o = vec![];
+            t.eval(&id, l, &mut o);
+            offs[i + 1] = offs[i] + o.len();
+        }
+    }
+    let nr = offs[terms.len()];
+    let touch: Vec<Vec<usize>> = (0..nv).map(|v| (0..terms.len()).filter(|&i| terms[i].mv == Some(v) || terms[i].tv == Some(v)).collect()).collect();
+    let nc = 6 * nv;
+    // converged: every row within this (mm; an angle row is the angle times l)
+    let eps = 1e-10 * l;
+    let maxabs = |r: &[f64]| r.iter().fold(0.0f64, |a, x| if x.is_finite() { a.max(x.abs()) } else { f64::INFINITY });
+    let sq = |r: &[f64]| r.iter().map(|x| x * x).sum::<f64>();
+    let mut d = vec![Xf::IDENTITY; nv];
+    let mut r = eval_all(&d);
+    let mut f = sq(&r);
+    let mut mu = 1e-6;
+    let mut converged = maxabs(&r) <= eps;
+    let h = 1e-5;
+    let mut it = 0;
+    while !converged && it < MAX_IT {
+        it += 1;
+        // Jacobian by central differences of a small twist of each unknown (rotation columns scaled by l)
+        let mut jac = vec![vec![0.0f64; nc]; nr];
+        for v in 0..nv {
+            let c = d[v].point(cen[v]);
+            for col in 0..6 {
+                let mut e = [0.0f64; 6];
+                for (sgn, slot_) in [(1.0, 0usize), (-1.0, 1usize)] {
+                    e[col] = sgn * h;
+                    let x = step_xf(c, Vec3::new(e[0], e[1], e[2]).scale(1.0 / l), Vec3::new(e[3], e[4], e[5]));
+                    let mut dd = d.clone();
+                    dd[v] = x.compose(&d[v]);
+                    for &ti in &touch[v] {
+                        let mut o = vec![];
+                        terms[ti].eval(&dd, l, &mut o);
+                        for (k, val) in o.iter().enumerate() {
+                            let row = offs[ti] + k;
+                            if slot_ == 0 {
+                                jac[row][6 * v + col] += val;
+                            } else {
+                                jac[row][6 * v + col] -= val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for row in jac.iter_mut() {
+            for x in row.iter_mut() {
+                *x /= 2.0 * h;
+            }
+        }
+        let mut a = vec![vec![0.0f64; nc]; nc];
+        let mut g = vec![0.0f64; nc];
+        for (ri, row) in jac.iter().enumerate() {
+            for i in 0..nc {
+                if row[i] == 0.0 {
+                    continue;
+                }
+                g[i] -= row[i] * r[ri];
+                for k in 0..nc {
+                    a[i][k] += row[i] * row[k];
+                }
+            }
+        }
+        let dmax = (0..nc).fold(0.0f64, |m, i| m.max(a[i][i])).max(1e-300);
+        let mut stepped = false;
+        while mu <= 1e8 {
+            let mut am = a.clone();
+            for i in 0..nc {
+                am[i][i] += mu * dmax;
+            }
+            let Some(x) = cholesky_solve(&am, &g) else {
+                mu *= 10.0;
+                continue;
+            };
+            let mut nd = d.clone();
+            for v in 0..nv {
+                let mut w = Vec3::new(x[6 * v], x[6 * v + 1], x[6 * v + 2]).scale(1.0 / l);
+                let wl = w.len();
+                if wl > 0.5 {
+                    w = w.scale(0.5 / wl);
+                }
+                let c = d[v].point(cen[v]);
+                nd[v] = step_xf(c, w, Vec3::new(x[6 * v + 3], x[6 * v + 4], x[6 * v + 5])).compose(&d[v]);
+            }
+            let nr_ = eval_all(&nd);
+            let nf = sq(&nr_);
+            if nf < f {
+                d = nd;
+                r = nr_;
+                f = nf;
+                mu = (mu * 0.1).max(1e-15);
+                stepped = true;
+                break;
+            }
+            mu *= 10.0;
+        }
+        converged = maxabs(&r) <= eps;
+        if !stepped {
+            break;
+        }
+    }
+    if !converged {
+        let mut v = vec![];
+        for (i, t) in terms.iter().enumerate() {
+            v.push((maxabs(&r[offs[i]..offs[i + 1]]), t.mate));
+        }
+        return Err(conflict(worst(v, br, eps)));
+    }
+    for (v, &k) in lp.vars.iter().enumerate() {
+        let x = d[v];
+        if x == Xf::IDENTITY {
+            continue;
+        }
+        let range = br.asm.components[k].range.clone();
+        x.range(br.body.as_mut().unwrap(), &range);
+        let c = &mut br.asm.components[k];
+        c.place = x.compose(&c.place);
+    }
+    Ok(true)
+}
+
+/// The check of a pose before it is returned (see the module doc): `Err(mateConflict)` with the worst mates when a mate is off
+/// by more than [`POS_TOL`] / [`ANG_TOL`] or a limit is passed. Couplings (gear, screw, rack and pinion) are placed exactly by
+/// their own step and are not measured here.
+pub(crate) fn verify(br: &Brep) -> Result<(), FeatureError> {
+    let Some(body) = br.body.as_ref() else { return Ok(()) };
+    let mut bad: Vec<(f64, usize)> = vec![];
+    for (mi, m) in br.asm.mates.iter().enumerate() {
+        if matches!(m.kind, K::Gear | K::RackPinion | K::Limits) {
+            continue;
+        }
+        let recs = if m.ext.is_some() { recs_ext(&br.asm, body, m) } else { mate_recs(body, m) };
+        let Ok(recs) = recs else {
+            bad.push((f64::INFINITY, mi));
+            continue;
+        };
+        let (mut pos, mut ang) = (0.0f64, 0.0f64);
+        let mut rs: Vec<Row> = vec![];
+        for r in &recs {
+            let (a, p) = rows(r, &Xf::IDENTITY.r, Vec3::ZERO, Vec3::ZERO, &mut rs);
+            pos = pos.max(p);
+            ang = ang.max(a);
+        }
+        if !(pos <= POS_TOL && ang <= ANG_TOL) {
+            bad.push(((pos / POS_TOL).max(ang / ANG_TOL), mi));
+        }
+    }
+    if !bad.is_empty() {
+        return Err(conflict(worst(bad, br, 0.0)));
+    }
+    if !br.asm.skip_limits {
+        if let Some(hit) = limit_violation(br) {
+            return Err(conflict(vec![hit.mate]));
+        }
+    }
+    Ok(())
+}

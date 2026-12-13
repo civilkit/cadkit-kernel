@@ -160,10 +160,13 @@ In Rust: `flat_pattern_dxf(&FlatPattern, &DxfOptions)`, `bend_table_csv`, `bend_
   declared when `bendNotes`). `layers: "single"` puts everything on layer `0`. `layerNames: "reference"` names the contour
   layers `OUTLINE` and `CUT`, as the reference tool does.
 * Entities: inner contours first, then the outer one, then per bend its centre line (start to end of the bend table) and
-  its note. The flat pattern holds polylines (curves are sampled), so the writer reads them back: consecutive collinear
-  pieces are one `LINE`, a run of at least 12 equally spaced points on one circle is an `ARC` (counter-clockwise start and
-  end angle in degrees) or, when the loop closes on itself, a `CIRCLE`. A polygon of fewer than 12 vertices on a circle
-  stays lines.
+  its note. The flat pattern holds polylines (curves are sampled) and, in `arcs` (one array per loop of `outline`, left out
+  when no loop has one), the runs of edges that are samples of an exact circle or arc of the source (a sketched circle or
+  arc, a converted cylinder): `{from, edges, center, radius}`, edges `from .. from + edges` round the loop. The writer
+  makes such a run an `ARC` (counter-clockwise start and end angle in degrees) or, when it goes round the whole loop, a
+  `CIRCLE`; every other edge is a `LINE`, consecutive collinear pieces joined. Points that only lie on a circle (a
+  24-sided polygon hole) stay lines; a `flatPattern` without `arcs` exports lines only. The bend table's `cutout_shapes`
+  read the loops the same way.
 * Notes (`bendNotes`): a `TEXT` on `BEND_NOTES` reading `B1 UP 90%%d R2` (bend number, direction, bend angle, inside
   radius), centred on the middle of the bend line, rotated along it (0 to 180 degrees) and set half a text height to its
   left (up for a bend along x, to -x for a bend along y). `noteHeight` is in mm, default 3.

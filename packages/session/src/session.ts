@@ -47,7 +47,7 @@ export interface ViewBody {
   mesh: import('../../render/src/mesh.js').MeshData;
   edges: Array<{ key?: string; pts: number[][] }>;
   box: { min: number[]; max: number[] };
-  sketches: Array<{ id: string; frame: ViewFrame; sketch: import('../../part-model/src/index.js').SketchFeature; status?: import('../../part-model/src/index.js').SketchSolverStatus }>;
+  sketches: Array<{ id: string; frame: ViewFrame; sketch: import('../../part-model/src/index.js').SketchFeature; status?: import('../../part-model/src/index.js').SketchSolverStatus; fitTangents?: import('../../part-model/src/index.js').SplineFitTangents }>;
   curves: Array<{ id: string; pts: number[][] }>;
   planes: Array<{ id: string; frame: ViewFrame }>;
   markers: unknown[];
@@ -84,6 +84,7 @@ async function viewOf(res: RegenRes): Promise<ViewBody | null> {
       frame: e.frame as ViewFrame,
       sketch: e.sketch as import('../../part-model/src/index.js').SketchFeature,
       ...(e.status ? { status: e.status as import('../../part-model/src/index.js').SketchSolverStatus } : {}),
+      ...(e.fitTangents ? { fitTangents: e.fitTangents as import('../../part-model/src/index.js').SplineFitTangents } : {}),
     })),
     curves: curves.map(([id, e]) => ({ id, pts: e.pts })),
     planes: planes.map(([id, frame]) => ({ id, frame: frame as ViewFrame })),
@@ -118,6 +119,18 @@ export interface PreviewResult {
   foldIssues?: FoldIssue[];
   /** true when a newer preview superseded this one before it finished: the result is dropped. */
   stale?: boolean;
+  /** Per-feature build times of the same regen (see `FeatureTime`): present when the preview asked for them
+   *  (`opts.featureTimes`) or a time limit cut the regen short. */
+  featureTimes?: FeatureTime[];
+}
+
+/** How long one feature took to build in a regen (the kernel's `featureTimes` entry, in run order; host clock, ms).
+ *  `reused`: built by an earlier regen whose cached state this one continued from (its time is that build's). */
+export interface FeatureTime {
+  id: string;
+  type: string;
+  ms: number;
+  reused?: boolean;
 }
 
 export interface BodyFacts {
@@ -167,6 +180,9 @@ export interface EditResult {
   repairOps?: EditOp[];
   errors?: RegenError[];
   hints?: ReturnType<typeof hintFor>[];
+  /** On an edit rejected because a time limit cut the regen short (`regenBudgetExceeded`, `featureBudgetExceeded`):
+   *  the build time of each feature that started, to show which one took the time. */
+  featureTimes?: FeatureTime[];
   schemaError?: string;
   /** Ids of the features this batch added (assigned when the op had none). */
   added?: string[];
@@ -459,14 +475,19 @@ interface RegenRes {
   threads: unknown[];
   warnings: unknown[];
   foldIssues: FoldIssue[];
+  /** The kernel's `featureTimes` (on request, or when a time limit cut the regen short); absent otherwise. */
+  featureTimes?: FeatureTime[];
 }
 
-/** Options a regen / preview call forwards to the kernel (`msg.opts`). `featureTimeMs` bounds one feature and
- *  `regenTimeMs` the whole regen, both on the host clock (a feature over its budget fails with `featureBudgetExceeded`).
+/** Options a regen / preview call forwards to the kernel (`msg.opts`). `featureTimeMs` bounds one feature (default
+ *  120 s) and `regenTimeMs` the whole regen (default 15 min), both on the host clock, `0` = no limit (a feature over its
+ *  budget fails with `featureBudgetExceeded`, the features after a spent whole-regen budget with `regenBudgetExceeded`).
+ *  `featureTimes: true` asks for the per-feature build times (`FeatureTime`; they also come unasked when a limit cut the
+ *  regen short).
  *  `foldFraction` (0 the printed plate .. 1 the target angles, the kernel's default) folds every printed-hinge sheet part
  *  way; `foldUnion: true` joins its panels at every fraction (docs/sheet-metal.md, "Fold fraction"). Given on a call they
  *  override the session's own (`Session.setFold`) for that call. */
-export interface RegenCallOpts { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean; featureTimeMs?: number; regenTimeMs?: number; foldFraction?: number; foldUnion?: boolean }
+export interface RegenCallOpts { upTo?: number; sketchStatus?: boolean; solveSketches?: boolean; featureTimeMs?: number; regenTimeMs?: number; featureTimes?: boolean; foldFraction?: number; foldUnion?: boolean }
 
 /** The fold options of a session or a call. */
 export interface FoldOpts { foldFraction?: number; foldUnion?: boolean }
@@ -624,6 +645,7 @@ export class Session {
       threads?: unknown[];
       warnings?: unknown[];
       sheetMetal?: unknown[];
+      featureTimes?: FeatureTime[];
     };
     const out: RegenRes = {
       errors: res.errors ?? [],
@@ -636,6 +658,7 @@ export class Session {
       threads: res.threads ?? [],
       warnings: res.warnings ?? [],
       foldIssues: foldIssuesOf(res.sheetMetal, doc.features.map((f) => f.id)),
+      ...(Array.isArray(res.featureTimes) ? { featureTimes: res.featureTimes } : {}),
     };
     if (mainPlain) this.memoMain = { key, res: out };
     if (tag === `${this.tag}-preview`) this.memoPreview = callOpts ? null : { key: this.docKey(doc), res: out };
@@ -654,9 +677,12 @@ export class Session {
   /** Errors with their repair hints, cosmetic thread markers, warnings, surface bodies and the `foldCheck` findings
    *  (`foldIssues`) of the current document: the regen of the document itself at the session's fold (answered from the last
    *  one when the kernel already holds it). No validate / check. */
-  async regenReport(): Promise<{ errors: RegenError[]; hints: ReturnType<typeof hintFor>[]; threads: unknown[]; warnings: unknown[]; surfaces: unknown; foldIssues: FoldIssue[] }> {
+  async regenReport(): Promise<{ errors: RegenError[]; hints: ReturnType<typeof hintFor>[]; threads: unknown[]; warnings: unknown[]; surfaces: unknown; foldIssues: FoldIssue[]; featureTimes?: FeatureTime[] }> {
     const r = await this.regen(this.doc);
-    return { errors: r.errors, hints: r.errors.map(([fid, err]) => hintFor(fid, err.code, err.params ?? {})), threads: r.threads, warnings: r.warnings, surfaces: r.surfaces, foldIssues: r.foldIssues };
+    return {
+      errors: r.errors, hints: r.errors.map(([fid, err]) => hintFor(fid, err.code, err.params ?? {})), threads: r.threads, warnings: r.warnings, surfaces: r.surfaces, foldIssues: r.foldIssues,
+      ...(r.featureTimes ? { featureTimes: r.featureTimes } : {}),
+    };
   }
 
   private async mass(): Promise<{ volume: number | null; solids: number }> {
@@ -738,11 +764,13 @@ export class Session {
         errors: regenRes.errors,
         hints: regenRes.errors.map(([fid, err]) => hintFor(fid, err.code, err.params ?? {})),
         body: null,
+        ...(regenRes.featureTimes ? { featureTimes: regenRes.featureTimes } : {}),
       };
     }
     const view = await viewOf(regenRes);
     const extras = {
       surfaces: regenRes.surfaces, threads: regenRes.threads, warnings: regenRes.warnings, foldIssues: regenRes.foldIssues,
+      ...(regenRes.featureTimes ? { featureTimes: regenRes.featureTimes } : {}),
       sketches: view?.sketches ?? [], curves: view?.curves ?? [], planes: view?.planes ?? [], markers: view?.markers ?? [],
     };
     if (!regenRes.body) return { ok: true, errors: [], hints: [], body: null, ...extras, ...(view ? { layers: view } : {}) };
@@ -781,7 +809,7 @@ export class Session {
     }
 
     const pre = lean ? null : await this.facts();
-    let regenRes: { errors: RegenError[]; body: Record<string, unknown> | null };
+    let regenRes: { errors: RegenError[]; body: Record<string, unknown> | null; featureTimes?: FeatureTime[] };
     try {
       const key = this.docKey(candidate);
       const pv = this.memoPreview;
@@ -815,6 +843,7 @@ export class Session {
         record: null,
         errors: regenRes.errors,
         hints: regenRes.errors.map(([fid, err]) => hintFor(fid, err.code, err.params ?? {})),
+        ...(regenRes.featureTimes ? { featureTimes: regenRes.featureTimes } : {}),
         ...(fix ? { repairs: fix.repairs, repairOps: fix.ops } : {}),
       };
     }
@@ -1077,7 +1106,7 @@ export class Session {
     return solvePoses(this.kernel, { poses, ...opts }, { tag: this.tag });
   }
   /** Motion studies: walk a driver and find where and why it stops. Read only. */
-  sweepDriver(req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number> }): Promise<SweepReport> {
+  sweepDriver(req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number; bisectTimeMs?: number }): Promise<SweepReport> {
     return sweepDriver(this.kernel, req, { tag: this.tag });
   }
   /** Exact cross-section loops at a plane. */

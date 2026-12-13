@@ -1416,6 +1416,7 @@ and `at` `[x, y]` (sketch coordinates) where a location makes sense:
 | `tinySegment` | `0 < length < tiny` | `length`, `at` = midpoint |
 | `branch` | more than two entity ends at one point | `degree`, `points: [point]` |
 | `isolatedPoint` | a point no entity references (lettering anchors count) | |
+| `splineTangent` | a spline whose `tangents` entries the regen refuses (`splineTangentBad` / `splineTangentCheck`) | |
 | `selfIntersection` | two entities cross inside their interiors (circles / ellipses too; crossings within `tolerance` of a shared endpoint are touches) | |
 
 `chains` are connected components over shared endpoint point ids (circles,

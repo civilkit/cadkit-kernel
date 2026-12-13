@@ -1804,19 +1804,27 @@ fn face_content_key(b: &Body, f: FaceId) -> [u64; 2] {
 /// the coarse quadrature tier with per-face memoisation, which is several times cheaper than
 /// [`signed_volume`] on free-form faces and shared between calls on the same faces.
 pub fn signed_volume_quick(b: &Body, faces: &[FaceId]) -> f64 {
+    signed_volume_quick_how(b, faces).0
+}
+
+/// [`signed_volume_quick`], and whether the value is the sum of the faces' own shares from the origin (a function of
+/// those faces alone). `false` when it fell back to [`signed_volume`], which integrates about the bounding-box centre of
+/// the whole body (so for an open set of faces it depends on every other face of the body), or when the time limit ran
+/// out (0).
+pub fn signed_volume_quick_how(b: &Body, faces: &[FaceId]) -> (f64, bool) {
     let mut parts: Vec<f64> = Vec::with_capacity(faces.len());
     for &f in faces {
         if ck_core::budget::expired() {
-            return 0.0;
+            return (0.0, false);
         }
         parts.push(face_volume_memo(b, f, true).0);
     }
     let (total, scale) = (parts.iter().sum::<f64>(), parts.iter().map(|x| x.abs()).sum::<f64>());
     // a total lost in cancellation (or a non-finite share, e.g. a pole-closed cone) is not a sign to trust
     if total.is_finite() && total.abs() > 1e-6 * scale && scale > 0.0 {
-        total
+        (total, true)
     } else {
-        signed_volume(b, faces)
+        (signed_volume(b, faces), false)
     }
 }
 

@@ -125,6 +125,9 @@ impl regen::FeatureExec for Exec<'_> {
     fn load(&mut self, snap: &ck_model::features::BrepSnap) {
         self.brep.load(snap)
     }
+    fn snap_bytes(&self) -> Option<usize> {
+        Some(self.brep.snap_bytes())
+    }
     fn exec(&mut self, state: &mut regen::RegenState, f: &ck_model::Feature) -> Result<(), regen::FeatureError> {
         let r = self.brep.exec(state, f);
         self.brep.flush_spans(&mut self.sink);
@@ -165,6 +168,7 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
         let mut ex = Exec { brep: Brep::new(), sink: TraceSink { trace: &mut *cx.trace, ids: vec![] }, auto_heal };
         let mut resume = None;
         let mut rec = None;
+        let mut run_opts = opts.clone();
         if use_cache && run_n > 0 {
             let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal, fold: (opts.fold_fraction, opts.fold_union) };
             let keys = regen_cache::chain_keys(part_json, &ko, run_n);
@@ -176,6 +180,8 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
             let mut chained = None;
             if let Some(mut h) = hit {
                 times = (h.cum_ms, h.max_ms);
+                // the prefix's build time counts against the whole-regen limit, as in a cold run
+                run_opts.spent_ms = h.cum_ms;
                 regen_cache::refresh_cosmetic(&mut h.result, &part.features);
                 ex.brep.load(&h.snap);
                 stats.0 = h.next;
@@ -185,7 +191,7 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
             rec = Some(regen_cache::Recorder::new(keys, chained).resumed_times(times.0, times.1));
         }
         let ck = rec.as_mut().map(|r| r as &mut dyn regen::Checkpoint);
-        let mut r = regen::regen_from(&part, &opts, &mut ex, resume, ck);
+        let mut r = regen::regen_from(&part, &run_opts, &mut ex, resume, ck);
         r.assembly = ex.brep.finalize_assembly(flag("dofReport"));
         r.components = ex.brep.components_json();
         let rn = ex.brep.renorm_faces();
@@ -198,6 +204,10 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
     // the snapshot depends on the document only (see view_cache.rs), so the final chain key finds it again
     // a run a time limit cut short has a partial body that is not the document's: it neither reads nor fills the snapshot cache
     let cut_short = result.errors.iter().any(|e| e.error.code.ends_with("BudgetExceeded"));
+    // per-feature build times: on request, and always when a limit cut the run short (to show which feature was slow)
+    if opts.feature_times || cut_short {
+        out.push("featureTimes", result.feature_times_json());
+    }
     let view_key = if use_cache && run_n > 0 && !cut_short { final_key } else { None };
     let tess_before = ck_tess::mesh::face_cache_stats();
     let mut view_hit = false;
@@ -220,14 +230,26 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
         }
         let tess_of = |b: &Body| if use_cache { ck_tess::mesh::tessellate_memo(b) } else { ck_tess::mesh::tessellate(b) };
         let mut keep = view_cache::View { body: None, surfaces: vec![] };
+        // room left in the snapshot cache: a snapshot larger than the whole cap is not stored, so it is not copied either
+        // (the copy of a very large assembly's wire JSON is a large part of the reply's peak memory)
+        let mut room = view_key.map(|_| view_cache::with(|c| c.cap()));
+        let mut fits = |json: &Json, mesh: &ck_tess::mesh::Mesh| {
+            let b = view_cache::body_bytes(json, mesh);
+            room = room.and_then(|r| r.checked_sub(b));
+            room.is_some()
+        };
         if let Some(b) = &body {
             let t = cx.trace.begin(String::new());
             let tess = tess_of(b);
             cx.trace.relabel(&t, format!("tessellate {} faces → {} triangles", b.num_faces(), tess.mesh.tri_face.len()));
             cx.trace.end(t);
             let json = body_static(b, &tess, &renorm);
-            set_body(&mut out, attach_mesh(json.clone(), &tess.mesh, cx));
-            keep.body = Some(view_cache::BodyView { json, mesh: tess.mesh });
+            if fits(&json, &tess.mesh) {
+                set_body(&mut out, attach_mesh(json.clone(), &tess.mesh, cx));
+                keep.body = Some(view_cache::BodyView { json, mesh: tess.mesh });
+            } else {
+                set_body(&mut out, attach_mesh(json, &tess.mesh, cx));
+            }
         }
         // surface bodies follow the solid body (buffer order is pinned)
         let mut sj = vec![];
@@ -235,11 +257,15 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
             let t = tess_of(sb);
             let mut json = body_static(sb, &t, &(vec![(0, sb.faces.len())], vec![]));
             mark_surface_faces(&mut json);
-            sj.push(Json::Arr(vec![Json::Str(id.clone()), attach_mesh(json.clone(), &t.mesh, cx)]));
-            keep.surfaces.push((id.clone(), view_cache::BodyView { json, mesh: t.mesh }));
+            if fits(&json, &t.mesh) {
+                sj.push(Json::Arr(vec![Json::Str(id.clone()), attach_mesh(json.clone(), &t.mesh, cx)]));
+                keep.surfaces.push((id.clone(), view_cache::BodyView { json, mesh: t.mesh }));
+            } else {
+                sj.push(Json::Arr(vec![Json::Str(id.clone()), attach_mesh(json, &t.mesh, cx)]));
+            }
         }
         set_key(&mut out, "surfaces", Json::Arr(sj));
-        if let Some(k) = view_key {
+        if let (Some(k), Some(_)) = (view_key, room) {
             view_cache::with(|c| c.put(k, keep));
         }
     });
@@ -259,6 +285,7 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
             .put("hits", st.hits as f64)
             .put("stored", st.stored as f64)
             .put("evicted", st.evicted as f64)
+            .put("skipped", st.skipped as f64)
             .put("viewHit", view_hit)
             .put("tessFaceLookups", (tess_after.lookups - tess_before.lookups) as f64)
             .put("tessFaceHits", (tess_after.hits - tess_before.hits) as f64)

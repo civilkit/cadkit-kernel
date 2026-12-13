@@ -101,6 +101,15 @@ fn t_and_k(x0: f64, a: f64, y0: f64, extra: &str) -> Run {
     run(&format!("{},{},{}", bx(1, "T", 0.0, 10.0, 0.0, 10.0, 0.0, 10.0), bx(2, "K", x0, x0 + 10.0, a, a + 10.0, y0, 10.0), cut(extra)))
 }
 
+/// `tools` and `kept` of a `cutNoEffect` warning, as `<tools json> <kept>`.
+fn tools_kept(p: &ck_json::Json) -> String {
+    format!("{} {}", ck_json::to_string(p.get("tools").unwrap()), ck_json::to_string(p.get("kept").unwrap()))
+}
+
+fn detail(p: &ck_json::Json) -> String {
+    p.get("detail").and_then(|d| d.as_str()).unwrap_or("").to_string()
+}
+
 fn assert_unchanged(r: &Run, why: &str) {
     assert!(r.errors().is_empty(), "{why}: {:?}", r.errors());
     assert_eq!(r.warnings(), vec!["C:cutNoEffect"], "{why}");
@@ -160,7 +169,9 @@ fn a_tool_wholly_inside_a_cavity_is_a_warning() {
 fn the_warning_names_the_tools_and_the_tools_are_consumed() {
     let r = t_and_k(30.0, 0.0, 0.0, "");
     let p = r.warning_params("cutNoEffect");
-    assert_eq!(ck_json::to_string(&p), r#"{"tools":["K"],"kept":false}"#);
+    assert_eq!(tools_kept(&p), r#"["K"] false"#);
+    let d = detail(&p);
+    assert!(d.contains("K misses the target") && d.contains("used up by the cut"), "{d}");
     // consumed: no lump K left, as after a cut that removes something
     assert_eq!(r.lumps(), 1);
 }
@@ -169,7 +180,9 @@ fn the_warning_names_the_tools_and_the_tools_are_consumed() {
 fn keep_tools_keeps_the_tool_lump_and_says_so() {
     let r = t_and_k(30.0, 0.0, 0.0, r#","keepTools":true"#);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
-    assert_eq!(ck_json::to_string(&r.warning_params("cutNoEffect")), r#"{"tools":["K"],"kept":true}"#);
+    let p = r.warning_params("cutNoEffect");
+    assert_eq!(tools_kept(&p), r#"["K"] true"#);
+    assert!(detail(&p).contains("the tools stay as they were"), "{}", detail(&p));
     assert_eq!(r.lumps(), 2);
     assert_eq!(r.names(), vec![Some("K".to_string()), Some("T".to_string())]);
     assert!((r.volume() - 2000.0).abs() < 1e-6);
@@ -192,7 +205,7 @@ fn several_tools_none_of_which_cuts_are_all_named() {
     );
     let r = run(&f);
     assert!(r.errors().is_empty(), "{:?}", r.errors());
-    assert_eq!(ck_json::to_string(&r.warning_params("cutNoEffect")), r#"{"tools":["K","L"],"kept":false}"#);
+    assert_eq!(tools_kept(&r.warning_params("cutNoEffect")), r#"["K","L"] false"#);
     assert_eq!(r.lumps(), 1);
 }
 
@@ -239,4 +252,18 @@ fn an_extrude_cut_that_misses_is_still_refused() {
         r#"{"type":"extrude","id":"X","op":"cut","sketch":"SC","end":"blind","depth":5}"#
     ));
     assert_eq!(r.errors(), vec!["X:cutNoEffect"]);
+}
+
+/// The warning says why the cut removed nothing: a tool on a face of the target only touches it; a tool pressed 1e-7 into
+/// the target (below the tolerance) is merged away, and the warning gives the depth; the consumed tool is said to be gone.
+#[test]
+fn the_warning_says_touch_or_merged_away() {
+    let touch = t_and_k(10.0, 0.0, 0.0, "");
+    let d = detail(&touch.warning_params("cutNoEffect"));
+    assert!(d.contains("K only touches the target"), "{d}");
+    let merged = t_and_k(10.0 - 1e-7, 0.0, 0.0, "");
+    assert_unchanged(&merged, "pressed 1e-7 in");
+    let d = detail(&merged.warning_params("cutNoEffect"));
+    assert!(d.contains("K reaches only 1.0e-7 mm into the target") && d.contains("merged away") && d.contains("no longer in the part"), "{d}");
+    assert!(merged.warning_params("cutNoEffect").get("hint").and_then(|h| h.as_str()).is_some_and(|h| h.contains("keepTools")));
 }

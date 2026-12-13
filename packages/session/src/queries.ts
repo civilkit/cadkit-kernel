@@ -336,6 +336,8 @@ export interface MotionDriver {
   ratio?: number;
   /** Screw: signed lead, mm per turn (left hand negative). */
   pitch?: number;
+  /** Slide: the world direction a positive value moves its part (unit vector). */
+  axis?: [number, number, number];
 }
 /** The first thing a pose touches: `contact` when two components' surfaces cross, `near` when closer than the clearance. */
 export interface MotionContact { a: string; b: string; kind: 'contact' | 'near'; distance: number; at: number[] }
@@ -343,9 +345,18 @@ export interface MotionPose {
   ok: boolean;
   places: Array<{ id: string; place: { o: number[]; x: number[]; y: number[]; z: number[] } }>;
   contact?: MotionContact;
-  /** Why the mates could not hold at this pose (`mateConflict`, ...) and the driver last set. */
+  /** Why the mates could not hold at this pose (`mateConflict`, `outOfRange`, `coupleNotInvertible`, ...) and the driver last set
+   *  (the couple for a couple refusal). */
   error?: string;
   mate?: string;
+  /** With `mateConflict` when the pose holds both sides of a gear, rackPinion or screw at values it cannot join: the two drives (the
+   *  side the coupling leads from first; the coupling itself when its own drive or a fixed part holds that side), the coupling, a reason.
+   *  With `mateConflict` on a closed loop that cannot close at this pose (no `coupling`): up to three mates that miss most, worst first.
+   *  With a `couple` refusal (`coupleNotInvertible`, `outOfRange` of a table, `mateConflict` of a couple): `[leader, follower]`,
+   *  `coupling` the couple. */
+  mates?: string[];
+  coupling?: string;
+  detail?: string;
 }
 export interface SolvePosesReport { drivers: MotionDriver[]; poses: MotionPose[] }
 export interface SweepReport {
@@ -367,10 +378,17 @@ export interface SweepReport {
     at?: number[];
     error?: string;
     component?: string;
+    /** A `solver` stop that is a coupling held from both sides, or a `couple` refusal: as `MotionPose.mates` / `coupling` / `detail`. */
+    mates?: [string, string];
+    coupling?: string;
+    detail?: string;
   };
   /** Pairs of components that already touched where the sweep started (ignored by it). */
   startContacts: string[][];
   posesSolved: number;
+  /** Present (true) only when the bisection near the stop ran out of `bisectTimeMs`: `reached` is still a value that solved, but the
+   *  true stop may lie farther than `tol` beyond it (at most one coarse step), and a solver stop is not classified further (no `limit`). */
+  bisectCapped?: true;
 }
 
 /** Solve poses of the tag's assembly (`[{mateId: value}]`, degrees / mm; a driver a pose does not list keeps its value); read only. Contact is checked unless `contact: false`. */
@@ -384,10 +402,11 @@ export async function solvePoses(
   return r;
 }
 
-/** Walk one driver from `from` (default 0) toward `to` and find where and why it stops: a `limits` mate, contact with a named part, the solver, a closed-loop flip, or the end of the range. Read only. */
+/** Walk one driver from `from` (default 0) toward `to` and find where and why it stops: a `limits` mate, contact with a named part, the solver, a closed-loop flip, or the end of the range. Read only.
+ *  `bisectTimeMs` (default 5000, 0 = unlimited) bounds the wall-clock time spent bisecting near the stop; see `SweepReport.bisectCapped`. */
 export async function sweepDriver(
   kernel: KernelTransport,
-  req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number },
+  req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number; bisectTimeMs?: number },
   opts: QueryOpts = {},
 ): Promise<SweepReport> {
   const r = await call<SweepReport & { error?: string; mate?: string }>(kernel, { type: 'sweepDriver', tag: opts.tag ?? 'main', ...req });

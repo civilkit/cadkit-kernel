@@ -53,8 +53,8 @@ pub fn solve_poses(cx: &mut Cx) -> Result<Json, String> {
     cx.query("solvePoses")
 }
 
-/// `{type:"sweepDriver", tag, driver, from?, to, clearance?, contact?, steps?, tol?, hold?}` -> `{driver, from, to, reached,
-/// stop:{reason, value, ...}, startContacts, posesSolved}` (read-only; see `ck_model::features::motion`).
+/// `{type:"sweepDriver", tag, driver, from?, to, clearance?, contact?, steps?, tol?, hold?, bisectTimeMs?}` -> `{driver, from, to, reached,
+/// stop:{reason, value, ...}, startContacts, posesSolved, bisectCapped?}` (read-only; see `ck_model::features::motion`).
 pub fn sweep_driver(cx: &mut Cx) -> Result<Json, String> {
     let has_body = cx.state()?.has_body;
     if cx.msg.get_str("driver").is_none() || cx.msg.get_f64("to").is_none() {

@@ -119,7 +119,7 @@ The codes of each feature are in its own chapter; [feature errors and diagnostic
 
 ### Time budgets
 
-When the host provides a clock, one feature may run for `opts.featureTimeMs` milliseconds (default 120000; 0 or less means unlimited) and the whole regen for `opts.regenTimeMs` (default unlimited). A feature that runs out fails with `featureBudgetExceeded`; once the regen limit has passed, the features not yet run fail with `regenBudgetExceeded`. The error carries `budgetMs`, `elapsedMs` and a `hint`, and `cause` when another error was a consequence of the limit.
+When the host provides a clock, one feature may run for `opts.featureTimeMs` milliseconds (default 120000; 0 or less means unlimited) and the whole regen for `opts.regenTimeMs` (default 900000, 15 minutes; 0 or less means unlimited). A feature that runs out fails with `featureBudgetExceeded`; once the regen limit has passed, the features not yet run fail with `regenBudgetExceeded`. The error carries `budgetMs`, `elapsedMs` and a `hint`, and `cause` when another error was a consequence of the limit.
 
 ## See also
 

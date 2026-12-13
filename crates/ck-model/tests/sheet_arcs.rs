@@ -26,6 +26,8 @@ struct Out {
     brep: Brep,
     errors: Vec<(String, String)>,
     details: Vec<String>,
+    /// The `flatPattern` of the last feature that reported one.
+    fp: Option<ck_json::Json>,
 }
 
 impl Out {
@@ -39,7 +41,14 @@ fn run(features: &[String]) -> Out {
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec(Brep::new());
     let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
+    // the flat pattern of the last feature that has one (the entries are sorted by id)
+    let wire = r.to_json();
+    let entries = wire.get_arr("sheetMetal").unwrap_or(&[]);
+    let fp = features.iter().rev().filter_map(|f| ck_json::parse(f).ok()?.get_str("id").map(str::to_string)).find_map(|id| {
+        entries.iter().find(|e| e.get_str("id") == Some(id.as_str())).and_then(|e| e.get("flatPattern").cloned())
+    });
     Out {
+        fp,
         brep: ex.0,
         errors: r.errors.iter().map(|e| (e.feature.clone(), e.error.code.clone())).collect(),
         details: r.errors.iter().map(|e| ck_json::Json::Obj(e.error.params.clone()).get_str("detail").unwrap_or("").to_string()).collect(),
@@ -281,4 +290,107 @@ fn ellipse_hole_and_polygon_stay_lines() {
     // the polygon keeps its 24 flat walls
     let planes = b.body().face_ids().filter(|&f| matches!(b.body().face(f).surface, Surface::Plane { .. })).count();
     assert!(planes >= 2 + 4 + 24, "{planes} planar faces");
+}
+
+/// The 24 corners of a regular polygon of circumradius `r` about `(cx, cy)`, and its area.
+fn gon24(cx: f64, cy: f64, r: f64) -> (Vec<(f64, f64)>, f64) {
+    let tau = std::f64::consts::TAU;
+    let pts = (0..24).map(|i| i as f64 * tau / 24.0).map(|t| (cx + r * t.cos(), cy + r * t.sin())).collect();
+    (pts, 0.5 * 24.0 * r * r * (tau / 24.0).sin())
+}
+
+fn planes(b: &Body) -> usize {
+    b.face_ids().filter(|&f| matches!(b.face(f).surface, Surface::Plane { .. })).count()
+}
+
+#[test]
+fn polygon_hole_stays_a_polygon_when_folded() {
+    // A 24-sided polygon hole (r 6) beside a true circle (r 5) in the 100 x 60 x 2 plate. The folded solid is rebuilt from the
+    // panel tree: the polygon (24 equally spaced points on a circle) must keep its 24 flat walls, not become a cylinder (a
+    // circle would take out 1.3 mm2 more per mm of thickness); the circle stays one cylinder.
+    let pi = std::f64::consts::PI;
+    let (gon, gon_area) = gon24(75.0, 30.0, 6.0);
+    let mut sk = Sk::new();
+    sk.poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]);
+    sk.circle(20.0, 30.0, 5.0);
+    sk.poly(&gon);
+    let s = sk.build("S1");
+    let check = |o: &Out, want: f64, what: &str| {
+        ok(o);
+        rel(valid_one_lump(o), want, 1e-9, what);
+        let cyl = cylinders(o.body());
+        assert!(with_radius(&cyl, 6.0).is_empty(), "{what}: the polygon became a cylinder: {cyl:?}");
+        assert_eq!(with_radius(&cyl, 5.0).len(), 1, "{what}: the round hole: {cyl:?}");
+        assert!(planes(o.body()) >= 2 + 4 + 24, "{what}: {} planar faces", planes(o.body()));
+    };
+    // a flat plate converted (its folded solid is the panel tree's)
+    let flat_want = (6000.0 - 25.0 * pi - gon_area) * 2.0;
+    check(&run(&fs(&[RULE, &s, EXTRUDE, CONVERT])), flat_want, "converted plate");
+    // a partial flange makes the base a panel tree; the same converted from its solid
+    let fl = r#"{"type":"edgeFlange","id":"E1","edges":[{"edge":0}],"height":20,"start":0,"length":100}"#;
+    let bend = 100.0 * (pi / 4.0) * (16.0 - 4.0);
+    let want = (100.0 * 56.0 - 25.0 * pi - gon_area) * 2.0 + bend + 16.0 * 100.0 * 2.0;
+    let tree = run(&fs(&[RULE, &s, BASE, fl]));
+    assert!(tree.brep.sheet.model.as_ref().unwrap().tree.is_some(), "a panel tree");
+    check(&tree, want, "flanged panel tree");
+    check(&run(&fs(&[RULE, &s, BASE, fl, CONVERT])), want, "flanged sheet converted");
+    // a polygon cut through the flanged sheet (sheetCut) takes out the polygon
+    let mut plain = Sk::new();
+    plain.poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]);
+    plain.circle(20.0, 30.0, 5.0);
+    let mut c = Sk::new();
+    c.poly(&gon);
+    let cut = r#"{"type":"sheetCut","id":"C1","sketch":"S2"}"#;
+    check(&run(&fs(&[RULE, &plain.build("S1"), BASE, fl, &c.build("S2"), cut])), want, "polygon cut");
+}
+
+#[test]
+fn polygon_hole_stays_a_polygon_in_the_dxf() {
+    // The flat-pattern DXF (and the bend table's cutout shapes) of the same sheets: the 24-gon hole (r 6) is 24 LINE entities,
+    // never a CIRCLE or ARC (that would cut the wrong part); the sketched circle (r 5) is one CIRCLE.
+    use ck_model::features::sheet_export::{bend_table_json, flat_pattern_dxf, flat_pattern_from_json, DxfOptions};
+    let (gon, _) = gon24(75.0, 30.0, 6.0);
+    let mut sk = Sk::new();
+    sk.poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]);
+    sk.circle(20.0, 30.0, 5.0);
+    sk.poly(&gon);
+    let s = sk.build("S1");
+    let check = |o: &Out, what: &str| {
+        ok(o);
+        let fp = flat_pattern_from_json(o.fp.as_ref().expect("a flat pattern")).unwrap();
+        let dxf = flat_pattern_dxf(&fp, &DxfOptions::default()).dxf;
+        let lines: Vec<&str> = dxf.lines().collect();
+        // (entity type, radius) of every CIRCLE and ARC
+        let mut round = vec![];
+        for (i, l) in lines.iter().enumerate() {
+            if lines.get(i.wrapping_sub(1)).map(|p| p.trim()) == Some("0") && (*l == "CIRCLE" || *l == "ARC") {
+                let r = (i + 1..lines.len()).step_by(2).find(|&k| lines[k].trim() == "40").map(|k| lines[k + 1].trim().parse::<f64>().unwrap()).unwrap();
+                round.push((l.to_string(), r));
+            }
+        }
+        assert_eq!(round.len(), 1, "{what}: one round entity (the r 5 hole), got {round:?}");
+        assert!(round[0].0 == "CIRCLE" && (round[0].1 - 5.0).abs() < 1e-9, "{what}: {round:?}");
+        let inner = flat_pattern_dxf(&fp, &DxfOptions::default()).counts.iter().find(|c| c.0 == "CUT_INNER").map_or(0, |c| c.1);
+        assert_eq!(inner, 1 + 24, "{what}: CUT_INNER entities");
+        let j = bend_table_json(&fp, "Body1");
+        let shapes = j.get_arr("cutout_shapes").unwrap();
+        assert_eq!(shapes.iter().filter(|s| s.get("circle").is_some()).count(), 1, "{what}: one circle cutout");
+        let segs: Vec<&ck_json::Json> = shapes.iter().filter_map(|s| s.get_arr("segments")).flatten().collect();
+        assert_eq!(segs.len(), 24, "{what}: the polygon cutout is 24 segments");
+        assert!(segs.iter().all(|g| g.get("line").is_some()), "{what}: the polygon cutout is lines only");
+    };
+    check(&run(&fs(&[RULE, &s, BASE])), "sketched base");
+    check(&run(&fs(&[RULE, &s, EXTRUDE, CONVERT])), "converted plate");
+    let fl = r#"{"type":"edgeFlange","id":"E1","edges":[{"edge":0}],"height":20,"start":0,"length":100}"#;
+    let tree = run(&fs(&[RULE, &s, BASE, fl]));
+    assert!(tree.brep.sheet.model.as_ref().unwrap().tree.is_some(), "a panel tree");
+    check(&tree, "flanged panel tree");
+    check(&run(&fs(&[RULE, &s, BASE, fl, CONVERT])), "flanged sheet converted");
+    let mut plain = Sk::new();
+    plain.poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]);
+    plain.circle(20.0, 30.0, 5.0);
+    let mut c = Sk::new();
+    c.poly(&gon);
+    let cut = r#"{"type":"sheetCut","id":"C1","sketch":"S2"}"#;
+    check(&run(&fs(&[RULE, &plain.build("S1"), BASE, fl, &c.build("S2"), cut])), "polygon cut");
 }

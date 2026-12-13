@@ -969,6 +969,14 @@ fn shaped_flange_with_holes() {
     let or = part(&[fr]);
     ok(&or);
     vol_close(valid_one_lump(&or), 12000.0 + bend_vol(40.0) + (40.0 * 18.0 - PI * 16.0) * 2.0, 1e-9, "true circle");
+    // a 24-sided polygon hole given as a loop of lines (its corners on a circle of r 4) stays a polygon, not a circle
+    let c: Vec<[f64; 2]> = (0..24).map(|i| i as f64 * PI / 12.0).map(|a| [20.0 + 4.0 * a.cos(), 14.0 + 4.0 * a.sin()]).collect();
+    let segs: Vec<String> = (0..24).map(|i| format!(r#"{{"line":[[{},{}],[{},{}]]}}"#, c[i][0], c[i][1], c[(i + 1) % 24][0], c[(i + 1) % 24][1])).collect();
+    let fg = flange_picks("E1", &[((50.0, 0.0, 2.0), r#""start":30"#)], &format!(r#""position":"outside","profile":{rect},"holes":[[{}]]"#, segs.join(",")));
+    let og = part(&[fg]);
+    ok(&og);
+    let gon = 0.5 * 24.0 * 16.0 * (PI / 12.0).sin();
+    vol_close(valid_one_lump(&og), 12000.0 + bend_vol(40.0) + (40.0 * 18.0 - gon) * 2.0, 1e-9, "24-gon hole");
     // a hole that reaches the bend is refused
     let bad = flange_picks("E1", &[((50.0, 0.0, 2.0), r#""start":30"#)], &format!(r#""position":"outside","profile":{rect},"holes":[{{"circle":{{"center":[20,6],"radius":4}}}}]"#));
     let ob = part(&[bad]);

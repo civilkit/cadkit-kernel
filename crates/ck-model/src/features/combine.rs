@@ -231,6 +231,10 @@ pub struct Out {
     pub disjoint: Vec<String>,
     /// `cut` tools that removed nothing from the target, listed only when none of them did (see [`CUT_NO_EFFECT`]).
     pub no_effect: Vec<String>,
+    /// One sentence per `no_effect` tool: why it removed nothing (misses, merged away within the tolerance, only touches).
+    pub no_effect_why: Vec<String>,
+    /// A `union` that came out larger than its operands together: the material added and the gap (see `booleanGapClosed`).
+    pub gap_closed: Option<(f64, Option<f64>)>,
     /// (name, origin feature) of the named tools a joining union consumed that touched nothing: their lumps now carry
     /// the result name.
     pub absorbed: Vec<(String, String)>,
@@ -238,6 +242,8 @@ pub struct Out {
     pub dropped: Vec<String>,
     /// `exclude` tools that overlap nothing (see [`NO_OVERLAP`]).
     pub no_overlap: Vec<String>,
+    /// An `intersect` whose tools enclose every lump of the target: the target is unchanged (see [`super::INTERSECT_NO_EFFECT`]).
+    pub intersect_unchanged: bool,
 }
 
 /// Warning of an `exclude` whose tools (all or some) overlap neither the target nor an earlier tool: such a tool is
@@ -260,7 +266,9 @@ pub const LUMP_DROPPED: &str = "combineLumpDropped";
 pub const UNION_DISJOINT: &str = "unionDisjoint";
 
 /// Warning of a `cut` none of whose tools removed anything from the target: the result is the target unchanged.
-/// `{tools: [name or "lump n", ..], kept: bool}` (`kept`: `keepTools`, the tools stay next to the target).
+/// `{tools: [name or "lump n", ..], kept: bool, detail, hint}` (`kept`: `keepTools`, the tools stay next to the target;
+/// `detail` says, per tool, whether it misses the target, only touches it, or reaches into it by no more than the
+/// tolerance and so was merged away, and whether the tools are gone).
 pub const CUT_NO_EFFECT_WARNING: &str = CUT_NO_EFFECT;
 
 fn comp_of(b: &Body, comps: &[Vec<FaceId>], s: &Sel, absorbed: &[(String, String)]) -> Result<usize, FeatureError> {
@@ -487,6 +495,9 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
     let mut pieces: Vec<Body> = vec![];
     let mut disjoint: Vec<String> = vec![];
     let mut no_effect: Vec<String> = vec![];
+    let mut no_effect_why: Vec<String> = vec![];
+    let mut gap_closed: Option<(f64, Option<f64>)> = None;
+    let mut intersect_unchanged = false;
     // tools (indices into `tool_ix`) that were united into the result; with `keepTools` a tool that touches nothing is
     // not merged, it stays the kept tool it is (merging it would duplicate it as a second lump)
     let mut merged = vec![true; tool_ix.len()];
@@ -508,6 +519,12 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             let mut cur = target;
             for (k, t) in tools.iter().enumerate() {
                 let out = run(&cur, t, BOp::Union)?;
+                if !out.no_effect && fuzz == 0.0 && !auto {
+                    // a join larger than its operands together filled a gap (see `booleanGapClosed`; a fuzzy join says so itself)
+                    if let Some((added, gap)) = super::join_added(&cur, t, &out.body) {
+                        gap_closed = Some(gap_closed.map_or((added, gap), |(a, g): (f64, Option<f64>)| (a + added, g.or(gap))));
+                    }
+                }
                 if !out.no_effect {
                     // no lump gained or lost: the tool shares nothing with what it was united with
                     if out.body.num_lumps() >= cur.num_lumps() + t.num_lumps() {
@@ -558,6 +575,20 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
                         None => format!("lump {i}"),
                     })
                     .collect();
+                // why each tool removed nothing, in words (a tool merged away by the tolerance must not look like a miss)
+                no_effect_why = tools
+                    .iter()
+                    .zip(&no_effect)
+                    .map(|(t, name)| {
+                        let met = lumps.iter().any(|l| boxes_meet(l, t));
+                        let graze = lumps.iter().filter_map(|l| super::graze_depth(l, t, TOL.max(fuzz))).fold(None, |a: Option<f64>, d| Some(a.map_or(d, |a| a.max(d))));
+                        match (met, graze) {
+                            (false, _) => format!("{name} misses the target"),
+                            (true, Some(d)) => format!("{name} reaches only {d:.1e} mm into the target, within the model's tolerance, so it is merged away"),
+                            (true, None) => format!("{name} only touches the target (on a face, along an edge or at a point) or lies in a cavity of it"),
+                        }
+                    })
+                    .collect();
             }
         }
         CombineOp::Intersect => {
@@ -588,6 +619,12 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             }
             if pieces.is_empty() {
                 return Err(FeatureError::new(COMBINE_EMPTY).with("detail", Json::Str("the lumps do not overlap".into())));
+            }
+            // every lump came out with its own volume: the tools enclose the target, which is returned unchanged (right,
+            // but not a success that changed anything: the warning `intersectNoEffect` says so)
+            if dropped.is_empty() && pieces.len() == lumps.len() {
+                let v = |b: &Body| ck_topo::mass::mass_props(b).volume;
+                intersect_unchanged = pieces.iter().zip(lumps).all(|(p, l)| (v(p) - v(l)).abs() <= 1e-9 * v(l).abs());
             }
         }
         CombineOp::Split => {
@@ -717,7 +754,7 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             out.lumps[l.idx()].name = Some(name);
         }
     }
-    Ok(Out { body: out, tolerance_used: used, perturb_used, spans, disjoint, no_effect, absorbed, dropped, no_overlap })
+    Ok(Out { body: out, tolerance_used: used, perturb_used, spans, disjoint, no_effect, no_effect_why, gap_closed, absorbed, dropped, no_overlap, intersect_unchanged })
 }
 
 /// One cell of the arrangement of a target and its tools ([`arrangement`]).
@@ -835,13 +872,26 @@ pub fn exec_combine(br: &mut Brep, _state: &mut RegenState, f: &Feature) -> Resu
         _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
     if !out.no_effect.is_empty() {
+        let fate = if spec.keep_tools { "the tools stay as they were" } else { "the tools are used up by the cut and are no longer in the part" };
+        let hint = if spec.keep_tools { "move the tools into the target to cut it" } else { "move the tools into the target to cut it, or set keepTools to keep them" };
         let w = FeatureError::new(CUT_NO_EFFECT_WARNING)
             .with("tools", Json::Arr(out.no_effect.iter().map(|n| Json::Str(n.clone())).collect()))
-            .with("kept", Json::Bool(spec.keep_tools));
+            .with("kept", Json::Bool(spec.keep_tools))
+            .with("detail", Json::Str(format!("the cut removes nothing: {}; {fate}", out.no_effect_why.join("; "))))
+            .with("hint", Json::Str(hint.into()));
+        _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+    }
+    if out.intersect_unchanged {
+        let w = FeatureError::new(super::INTERSECT_NO_EFFECT)
+            .with("detail", Json::Str("the tools enclose the target, so the intersect keeps all of it and the target did not change".into()))
+            .with("hint", Json::Str("move or resize the tools so that they cut into the target, or drop the intersect".into()));
         _state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
     if out.tolerance_used.is_some() {
         br.fuzz_used = out.tolerance_used;
+    }
+    if out.gap_closed.is_some() {
+        br.gap_closed = out.gap_closed;
     }
     if out.perturb_used.is_some() {
         br.perturb_used = out.perturb_used;

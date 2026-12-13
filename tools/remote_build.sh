@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the kernel wasm and run its checks on the CI box instead of this (busy) machine. See docs/remote-build.md.
-#   tools/remote_build.sh [--worktree DIR] [--checks gate,audit,large sample,herringbone,loft,apex,fillet,section,spline,thin,suite,lint,text,wrap,engrave,projcurve,dfm,propeller,crashfuzz,wasmparity,all|none]
+# Build the kernel wasm and run its checks on the build machine instead of this (busy) machine. See docs/remote-build.md.
+#   tools/remote_build.sh [--worktree DIR] [--checks gate,audit,large sample,herringbone,loft,apex,fillet,section,spline,thin,suite,lint,text,wrap,engrave,projcurve,dfm,propeller,boolcorpus,crashfuzz,wasmparity,all|none]
 #                         [--cargo-test CRATE|"-p a -p b"|all] [--out DIR] [--no-sync-back] [--no-wasm] [--wasm-features LIST] [--jobs N] [--reset]
 #                         [--test NAME] [--env K=V ...] [--fetch REL] [--musl-libm]
 #   --test NAME: with --cargo-test, run only that integration test, with --nocapture; --env K=V: set for the cargo
@@ -436,6 +436,8 @@ if [ -s "$W" ]; then
       crashfuzz) step crashfuzz crashfuzz_check
         node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const c={}; for (const r of j.results) c[r.cls]=(c[r.cls]||0)+1; console.log("crashfuzz classes", JSON.stringify(c)); for (const r of j.results) if (r.cls==="hang"||r.cls==="trap") console.log("  not ok:", r.id, r.cls, r.detail||"");' "$RUN/crash.json" ;;
       propeller) step propeller node tools/propeller_check.mjs --wasm "$W" ;;
+      # the boolean coincidence corpus and the near-miss corpus (S01, 316 cases at the origin and 1 km out, about a minute)
+      boolcorpus) step boolcorpus bash -c 'node tools/boolean_corpus.mjs --wasm "$1" --quiet && node tools/boolean_nearmiss.mjs --wasm "$1" --quiet' _ "$W" ;;
       suite) for s in $SUITE; do step "check-$s" node "tools/${s}_check.mjs" --wasm "$W"; done ;;
       *) echo "unknown check $c"; rec "check-$c" 64 0 ;;
     esac

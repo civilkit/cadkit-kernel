@@ -92,3 +92,105 @@ fn a_cached_success_is_not_served_past_the_regen_limit() {
         assert!(full_hit(&mid));
     });
 }
+
+/// `featureTimes` of a reply: `(id, ms, reused)` per entry, or `None` when the reply has none.
+fn times(r: &Json) -> Option<Vec<(String, f64, bool)>> {
+    let a = r.get_arr("featureTimes")?;
+    Some(a.iter().map(|t| (t.get_str("id").unwrap().to_string(), t.get_f64("ms").unwrap(), t.get_bool("reused") == Some(true))).collect())
+}
+
+fn regen_part(part: &str, opts: &str) -> Json {
+    result(&raw(&format!(r#"{{"type":"regen","tag":"preview","part":{part},"opts":{{"cacheStats":true{opts}}}}}"#)))
+}
+
+fn reused(r: &Json) -> f64 {
+    r.get("cacheStats").unwrap().get_f64("reusedFeatures").unwrap()
+}
+
+/// A second block on the first: sketch F3 and extrude F4.
+fn with_second_block(depth: f64) -> String {
+    PART.replace(
+        r#""depth":10}]}"#,
+        &format!(
+            r#""depth":10}},
+ {{"type":"sketch","id":"F3","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"p1","x":10,"y":5}},{{"id":"p2","x":30,"y":5}},{{"id":"p3","x":30,"y":15}},{{"id":"p4","x":10,"y":15}}],
+  "entities":[{{"type":"line","id":"e1","p1":"p1","p2":"p2"}},{{"type":"line","id":"e2","p1":"p2","p2":"p3"}},{{"type":"line","id":"e3","p1":"p3","p2":"p4"}},{{"type":"line","id":"e4","p1":"p4","p2":"p1"}}],"constraints":[]}},
+ {{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":{depth}}}]}}"#
+        ),
+    )
+}
+
+/// `featureTimes` is on the reply on request only (it is not part of the oracle's reply); a run continued from the cache
+/// keeps the times of the features it reused, marked `reused`.
+#[test]
+fn feature_times_on_request_and_reused_ones_marked() {
+    in_thread(|| {
+        let first = regen("");
+        assert!(times(&first).is_none(), "featureTimes only on request");
+        let again = regen(r#","featureTimes":true"#);
+        assert!(full_hit(&again));
+        let t = times(&again).expect("featureTimes");
+        assert_eq!(t.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["F1", "F2"]);
+        assert!(t.iter().all(|x| x.1 >= 100.0 && x.2), "{t:?}");
+        let longer = regen_part(&with_second_block(20.0), r#","featureTimes":true"#);
+        assert_eq!(codes(&longer), "[]");
+        let t = times(&longer).unwrap();
+        assert_eq!(t.iter().map(|x| (x.0.as_str(), x.2)).collect::<Vec<_>>(), [("F1", true), ("F2", true), ("F3", false), ("F4", false)]);
+    });
+}
+
+/// A run a tiny whole-regen limit cut short: every later feature is listed with `regenBudgetExceeded` (the history is
+/// whole), the reply carries `featureTimes` unasked (which feature took the time), and the same document, or an edit
+/// of it, then builds in full under the default limit: nothing of the cut run was kept.
+#[test]
+fn a_cut_short_part_keeps_its_history_and_stays_editable() {
+    in_thread(|| {
+        let doc = with_second_block(20.0);
+        let cut = regen_part(&doc, r#","regenTimeMs":600,"featureTimeMs":0"#);
+        let errs = cut.get_arr("errors").unwrap();
+        assert!(!errs.is_empty());
+        let failed: Vec<&str> = errs.iter().map(|e| e.as_arr().unwrap()[0].as_str().unwrap()).collect();
+        let ids = ["F1", "F2", "F3", "F4"];
+        assert_eq!(failed, ids[ids.len() - failed.len()..], "{}", codes(&cut));
+        assert!(codes(&cut).contains("regenBudgetExceeded"), "{}", codes(&cut));
+        let t = times(&cut).expect("featureTimes on a cut-short run");
+        assert!(!t.is_empty() && t.iter().all(|x| !x.2), "{t:?}");
+        let whole = regen_part(&doc, "");
+        assert_eq!(codes(&whole), "[]");
+        assert!(whole.get("body").is_some_and(|b| *b != Json::Null));
+        assert!(times(&whole).is_none());
+        let edited = regen_part(&with_second_block(25.0), "");
+        assert_eq!(codes(&edited), "[]");
+        assert!(edited.get("body").is_some_and(|b| *b != Json::Null));
+    });
+}
+
+/// A run continued from a cached state counts that state's build time against `regenTimeMs`, as a cold run would: at
+/// the smallest limit that admits the stored three-feature prefix, the fourth feature has no time left and stops.
+#[test]
+fn a_resumed_run_counts_the_cached_build_time_against_the_regen_limit() {
+    in_thread(|| {
+        let three = with_second_block(20.0).replace(r#",
+ {"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":20}]}"#, "]}");
+        assert!(!three.contains(r#""id":"F4""#) && three.contains(r#""id":"F3""#));
+        assert_eq!(codes(&regen_part(&three, "")), "[]");
+        let four = with_second_block(20.0);
+        let mut limit = 100.0;
+        loop {
+            let r = regen_part(&four, &format!(r#","regenTimeMs":{limit},"featureTimeMs":0"#));
+            if reused(&r) >= 3.0 {
+                assert_eq!(reused(&r), 3.0);
+                let errs = r.get_arr("errors").unwrap();
+                assert_eq!(errs.len(), 1, "{}", codes(&r));
+                let e = errs[0].as_arr().unwrap();
+                assert_eq!((e[0].as_str(), e[1].get_str("code")), (Some("F4"), Some("regenBudgetExceeded")), "{}", codes(&r));
+                assert!(e[1].get("params").and_then(|p| p.get_f64("elapsedMs")).is_some_and(|ms| ms >= limit), "{}", codes(&r));
+                let t = times(&r).unwrap();
+                assert_eq!(t.iter().map(|x| (x.0.as_str(), x.2)).collect::<Vec<_>>(), [("F1", true), ("F2", true), ("F3", true)]);
+                break;
+            }
+            limit += 100.0;
+            assert!(limit < 1e6, "the three-feature prefix was never served");
+        }
+    });
+}

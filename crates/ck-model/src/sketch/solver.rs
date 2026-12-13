@@ -679,7 +679,8 @@ enum Other {
     Ellipse { c: P2, p: P2, r: V },
     /// `end`: the shared end is control point 0 / the last one (`None` =
     /// interior point or closed — closest-param search).
-    Spline { pts: Vec<P2>, closed: bool, end: Option<usize> },
+    /// `tangents`: the tangent handle per point (`spline::tangent_slots`).
+    Spline { pts: Vec<P2>, closed: bool, end: Option<usize>, tangents: Vec<Option<[f64; 2]>> },
     CvSpline { pts: Vec<P2>, degree: f64, knots: Option<Vec<f64>>, closed: bool, end: Option<usize> },
 }
 
@@ -772,9 +773,9 @@ impl Other {
                     s(m * y, -u * w),
                 ])
             }
-            Other::Spline { pts, closed, end } => {
+            Other::Spline { pts, closed, end, tangents } => {
                 let d: Vec<[f64; 2]> = pts.iter().map(|p| v2s(x, *p)).collect();
-                let u = super::spline::InterpSpline::new(&d, *closed)?;
+                let u = super::spline::InterpSpline::with_tangents(&d, *closed, tangents).ok()??;
                 let m = match *end {
                     Some(0) => 0.0,
                     Some(_) => u.length(),
@@ -809,10 +810,11 @@ fn md(b: &Builder, id: &str, end: &str) -> Result<Other, String> {
         SketchEntity::Ellipse { c, p, r, .. } => {
             Other::Ellipse { c: b.point(c)?, p: b.point(p)?, r: b.var(&format!("{id}.r"), *r) }
         }
-        SketchEntity::Spline { pts, closed, .. } => Other::Spline {
+        SketchEntity::Spline { pts, closed, tangents, .. } => Other::Spline {
             pts: pts.iter().map(|p| b.point(p)).collect::<Result<_, _>>()?,
             closed: *closed,
             end: if *closed { None } else { end_index(pts, end) },
+            tangents: super::spline::tangent_slots(pts, tangents).map_err(|e| format!("spline {id}: {e}"))?,
         },
         SketchEntity::CvSpline { pts, degree, knots, closed, .. } => Other::CvSpline {
             pts: pts.iter().map(|p| b.point(p)).collect::<Result<_, _>>()?,
@@ -1147,7 +1149,7 @@ enum Curve2 {
     Circle { c: P2, r: V },
     Arc { c: P2, p1: P2, p2: P2 },
     Ellipse { c: P2, p: P2, r: V },
-    Spline { pts: Vec<P2>, closed: bool },
+    Spline { pts: Vec<P2>, closed: bool, tangents: Vec<Option<[f64; 2]>> },
     CvSpline { pts: Vec<P2>, degree: f64, knots: Option<Vec<f64>>, closed: bool },
 }
 
@@ -1208,9 +1210,9 @@ impl Curve2 {
                 }
                 Some((0.0, 2.0 * std::f64::consts::PI))
             }
-            Curve2::Spline { pts, closed } => {
+            Curve2::Spline { pts, closed, tangents } => {
                 let d: Vec<[f64; 2]> = pts.iter().map(|p| v2s(x, *p)).collect();
-                let u = super::spline::InterpSpline::new(&d, *closed)?;
+                let u = super::spline::InterpSpline::with_tangents(&d, *closed, tangents).ok()??;
                 Some((0.0, u.length()))
             }
             Curve2::CvSpline { pts, degree, knots, closed } => {
@@ -1257,9 +1259,9 @@ impl Curve2 {
                 let y = t.sin();
                 Some([cc[0] + iv[0] * w + ov[0] * y, cc[1] + iv[1] * w + ov[1] * y])
             }
-            Curve2::Spline { pts, closed } => {
+            Curve2::Spline { pts, closed, tangents } => {
                 let d: Vec<[f64; 2]> = pts.iter().map(|p| v2s(x, *p)).collect();
-                let u = super::spline::InterpSpline::new(&d, *closed)?;
+                let u = super::spline::InterpSpline::with_tangents(&d, *closed, tangents).ok()??;
                 Some(u.at(t, 0))
             }
             Curve2::CvSpline { pts, degree, knots, closed } => {
@@ -1283,9 +1285,10 @@ fn vo(b: &Builder, id: &str) -> Result<Curve2, String> {
         SketchEntity::Ellipse { c, p, r, .. } => {
             Curve2::Ellipse { c: b.point(c)?, p: b.point(p)?, r: b.var(&format!("{id}.r"), *r) }
         }
-        SketchEntity::Spline { pts, closed, .. } => Curve2::Spline {
+        SketchEntity::Spline { pts, closed, tangents, .. } => Curve2::Spline {
             pts: pts.iter().map(|p| b.point(p)).collect::<Result<_, _>>()?,
             closed: *closed,
+            tangents: super::spline::tangent_slots(pts, tangents).map_err(|e| format!("spline {id}: {e}"))?,
         },
         SketchEntity::CvSpline { pts, degree, knots, closed, .. } => Curve2::CvSpline {
             pts: pts.iter().map(|p| b.point(p)).collect::<Result<_, _>>()?,

@@ -356,9 +356,9 @@ fn curve_of(sk: &Sketch, e: &SketchEntity) -> Option<Curve> {
             let v = [-u[1] / lu * r, u[0] / lu * r];
             Curve { tag, kind: "arc", geom: Geom::Ellipse { c: cc, u, v }, t0: 0.0, t1: 2.0 * PI, closed: true }
         }
-        SketchEntity::Spline { pts, closed, .. } => {
-            let ps: Vec<P> = pts.iter().filter_map(|p| pt(p)).collect();
-            let Some(s) = InterpSpline::new(&ps, *closed) else { return None };
+        SketchEntity::Spline { pts, closed, tangents, .. } => {
+            // refused tangents never get here as a curve: the sketch feature fails with the reason (regen.rs)
+            let Ok(Some(s)) = super::spline::sketch_spline(pts, *closed, tangents, pt) else { return None };
             let (l, cl) = (s.length(), s.closed);
             Curve { tag, kind: "spline", geom: Geom::Spline(s), t0: 0.0, t1: l, closed: cl }
         }

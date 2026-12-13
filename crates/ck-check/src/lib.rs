@@ -174,16 +174,30 @@ pub fn is_tier1(code: &str) -> bool {
 /// Tier 2 (`deep` true): everything `validate_ctl` runs (adds edge / vertex deviation and loop crossings). Each check is
 /// timed and left out once `ctl`'s limit ran out, so it can degrade but never stall a regen.
 pub fn validate_tier(b: &Body, tol: f64, deep: bool, ctl: &Ctl) -> Vec<Issue> {
-    if deep {
-        return validate_ctl(b, tol, DEFAULT_TOL_CAP, false, ctl);
-    }
+    validate_tier_local(b, tol, deep, ctl).0
+}
+
+/// [`validate_tier`], and whether every finding is local: `true` when the solid checks ran and measured every lump from
+/// its own faces alone. Every other check is a sum over single entities or over groups joined by shared topology, so
+/// then the findings of two bodies that share no entity, appended into one, are the findings of each (see
+/// `ck-model` `central_validate.rs`). `false` when a lump was measured about the bounding-box centre of the whole body.
+pub fn validate_tier_local(b: &Body, tol: f64, deep: bool, ctl: &Ctl) -> (Vec<Issue>, bool) {
     let mut out = vec![];
+    let mut local = false;
     ctl.stage("shell", || shell::check(b, &mut out));
-    ctl.stage("loops", || wire::check(b, tol, false, ctl, &mut out));
-    ctl.stage("solids", || solid::check(b, &mut out));
-    ctl.skip("edges");
-    ctl.skip("loopCrossings");
-    out
+    ctl.stage("loops", || wire::check(b, tol, deep, ctl, &mut out));
+    if deep {
+        ctl.stage("edges", || edge::check(b, tol, DEFAULT_TOL_CAP, ctl, &mut out));
+    }
+    ctl.stage("solids", || {
+        local = true;
+        solid::check_local(b, &mut out, &mut local)
+    });
+    if !deep {
+        ctl.skip("edges");
+        ctl.skip("loopCrossings");
+    }
+    (out, local)
 }
 
 /// `validate_cap` under `ctl`: each check is timed and skipped once the limit ran out. `quick` runs only the topology

@@ -188,7 +188,7 @@ Budgets only fire when the host supplies a real clock through `ck_now`. A host w
 | code | meaning |
 |---|---|
 | `featureBudgetExceeded` | The feature used more than `opts.featureTimeMs` (default 120000 ms). Its result is not applied. It is not stored in the regeneration cache, so a later regen of the same document runs again. Parameters: `budgetMs`, `elapsedMs`, `hint`, and `stoppedIn` (the code the feature would have reported; `cause` is the user-facing sentence). |
-| `regenBudgetExceeded` | The document used more than `opts.regenTimeMs`. This feature and every later one did not run. It also appears, with the feature-budget hint, on every feature (sketches included) when the host clock advances by more than `featureTimeMs` between reads; see [errors](../protocol/errors.md). The same cache limitation applies. |
+| `regenBudgetExceeded` | The document used more than `opts.regenTimeMs` (default 900000 ms). This feature and every later one did not run; the reply's `featureTimes` gives the build time of each feature that did. It also appears, with the feature-budget hint, on every feature (sketches included) when the host clock advances by more than `featureTimeMs` between reads; see [errors](../protocol/errors.md). The same cache limitation applies. |
 | `healed` (in `errors`) | `opts.autoHeal` repaired the body after the feature: `fixed`, `codes`, `remaining`. Although it is informational it is stored in `errors`; it is not added when the feature already has an entry of its own. |
 | `partVersionNewer` | Not a feature error: a top-level key of the reply that says the document was written by a newer kernel (`file`, `kernel`). |
 
