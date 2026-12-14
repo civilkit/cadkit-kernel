@@ -90,6 +90,8 @@ pub struct EdgeReport {
     pub length: f64,
     pub kind: Kind,
     pub samples: Vec<Sample>,
+    /// The sample each per-level maximum of a judged edge was taken from (the refined one when refining raised it).
+    pub max_samples: [Option<Sample>; 4],
 }
 
 struct Side<'a> {
@@ -614,7 +616,7 @@ fn sides(body: &Body, e: EdgeId) -> Option<[Side<'_>; 2]> {
 pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
     let edge = body.edge(e);
     let Some([a, b]) = sides(body, e) else {
-        return EdgeReport { edge: e, sides: None, length: body.edge_length(e), kind: Kind::Open, samples: vec![] };
+        return EdgeReport { edge: e, sides: None, length: body.edge_length(e), kind: Kind::Open, samples: vec![], max_samples: [None; 4] };
     };
     let face_ids = [body.coedge_face(a.coedge), body.coedge_face(b.coedge)];
     let (t0, t1) = (edge.t0, edge.t1);
@@ -636,7 +638,7 @@ pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
     let tol = &set.tol;
     let judged = samples.iter().any(|r| !(tol[1] * 100.0 < r.angle));
     if !judged {
-        return EdgeReport { edge: e, sides: Some(face_ids), length, kind: Kind::Corner, samples };
+        return EdgeReport { edge: e, sides: Some(face_ids), length, kind: Kind::Corner, samples, max_samples: [None; 4] };
     }
     // worst sample
     let sev: Vec<f64> = samples.iter().map(|r| severity(r, set)).collect();
@@ -665,6 +667,7 @@ pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
     let level = worst_level(&worst, set);
     // per-level maxima
     let mut max = [None; 4];
+    let mut max_samples = [None; 4];
     for k in 0..4 {
         let mut best: Option<(usize, f64)> = None;
         for (i, r) in samples.iter().enumerate() {
@@ -677,15 +680,16 @@ pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
         if let Some((i, v)) = best {
             let lo_i = i - (i != 0) as usize;
             let hi_i = (i + 1).min(n);
-            let mv = match cx.refine(cx.ts[lo_i], cx.ts[hi_i], &|r| level_value(r, k, tol)) {
-                Some((_, rv)) => rv.max(v),
-                None => v,
+            let (mv, ms) = match cx.refine(cx.ts[lo_i], cx.ts[hi_i], &|r| level_value(r, k, tol)) {
+                Some((rs, rv)) => (rv.max(v), if rv > v { rs } else { samples[i] }),
+                None => (v, samples[i]),
             };
             max[k] = Some(mv);
+            max_samples[k] = Some(ms);
         }
     }
     let status = samples.iter().map(|r| r.status).max().unwrap_or(0);
-    EdgeReport { edge: e, sides: Some(face_ids), length, kind: Kind::Judged { status, max, worst, level }, samples }
+    EdgeReport { edge: e, sides: Some(face_ids), length, kind: Kind::Judged { status, max, worst, level }, samples, max_samples }
 }
 
 // ------------------------------------------------------------- the request
@@ -694,6 +698,25 @@ pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
 /// `refs` select edges (face: its edges; edge: `faces` pair, `at` picks
 /// among several); with no refs `whole` selects every judged edge.
 pub fn reply(body: &Body, msg: &Json) -> Json {
+    let (set, tolj) = settings(msg);
+    let edges = edges_of(body, msg, &set, None);
+    Obj::new().put("required", format!("G{}", set.required)).put("tol", tolj).put("edges", Json::Arr(edges)).build()
+}
+
+/// [`reply`] over the solid and the surface bodies `(id, body)` (sheets, open shells): the solid's edges come first and
+/// exactly as [`reply`] gives them, then the selected edges of each surface body, judged within that body (an edge
+/// is shared by two faces of the same sheet) and checked independently ([`sheet_edge_json`]).
+pub fn reply_with_surfaces(solid: &Body, surfaces: &[(String, Body)], msg: &Json) -> Json {
+    let (set, tolj) = settings(msg);
+    let mut edges = edges_of(solid, msg, &set, None);
+    for (id, b) in surfaces {
+        edges.extend(edges_of(b, msg, &set, Some(id)));
+    }
+    Obj::new().put("required", format!("G{}", set.required)).put("tol", tolj).put("edges", Json::Arr(edges)).build()
+}
+
+/// `required` and `tol` of a request: the settings and the echoed `tol` object.
+fn settings(msg: &Json) -> (Settings, Json) {
     let required = match msg.get("required").and_then(Json::as_str).map(|s| s.to_ascii_uppercase()) {
         Some(s) if s == "G0" => 0,
         Some(s) if s == "G1" => 1,
@@ -713,6 +736,11 @@ pub fn reply(body: &Body, msg: &Json) -> Json {
     for (i, k) in names.iter().enumerate() {
         tolj = tolj.put(k, tol[i]);
     }
+    (set, tolj.build())
+}
+
+/// The selected edges of one body as reply entries; `sheet`: the id of a surface body (checked entries).
+fn edges_of(body: &Body, msg: &Json, set: &Settings, sheet: Option<&str>) -> Vec<Json> {
     // wire edges (one per chain) with their keys
     let mut wire: Vec<(EdgeId, String, Vec<String>)> = vec![];
     for (seq, chain) in body.wire_chains().into_iter().enumerate() {
@@ -780,13 +808,16 @@ pub fn reply(body: &Body, msg: &Json) -> Json {
     let mut edges = vec![];
     for i in sel {
         let (e, key, fs) = &wire[i];
-        let rep = judge_edge(body, *e, &set);
+        let rep = judge_edge(body, *e, set);
         if !explicit && !matches!(rep.kind, Kind::Judged { .. }) {
             continue;
         }
-        edges.push(edge_json(body, key, fs, &rep));
+        edges.push(match sheet {
+            None => edge_json(body, key, fs, &rep),
+            Some(id) => sheet_edge_json(body, key, fs, &rep, set, id),
+        });
     }
-    Obj::new().put("required", format!("G{required}")).put("tol", tolj.build()).put("edges", Json::Arr(edges)).build()
+    edges
 }
 
 fn arr3(v: V) -> Json {
@@ -859,4 +890,141 @@ fn edge_json(body: &Body, key: &str, faces: &[String], rep: &EdgeReport) -> Json
         }
     }
     o.put("samples", Json::Arr(rep.samples.iter().map(|r| sample_json(r, None)).collect())).build()
+}
+
+// ------------------------------------------------------ surface bodies (checked)
+
+/// A reply entry for an edge of the surface body `id`, given only when an independent check confirms it. The entry is
+/// [`edge_json`]'s plus `body: id`, with these differences:
+/// - a free boundary edge (one face) is `kind: "open"` with `free: true` and a `detail`; an edge where three or more
+///   faces meet is `kind: "open"` with a `detail` (no neighbour is invented in either case);
+/// - G3 is not confirmed independently: `required: "G3"` refuses the edge, and below it `rate`, `g3` and `max[3]`
+///   are `null`;
+/// - every sample, the worst one and the sample of each per-level maximum are measured again from both sides
+///   independently ([`confirm_sample`]); when one cannot be confirmed the edge is `kind: "refused"` with
+///   `error: "continuityUnconfirmed"`, a `detail`, and no measurements.
+pub fn sheet_edge_json(body: &Body, key: &str, faces: &[String], rep: &EdgeReport, set: &Settings, id: &str) -> Json {
+    let add = |j: Json, extra: Vec<(&str, Json)>| -> Json {
+        let mut kv = match j {
+            Json::Obj(kv) => kv,
+            other => return other,
+        };
+        let at = kv.iter().position(|(k, _)| k == "samples").unwrap_or(kv.len());
+        for (i, (k, v)) in extra.into_iter().enumerate() {
+            kv.insert(at + i, (k.to_string(), v));
+        }
+        Json::Obj(kv)
+    };
+    let refuse = |detail: String| -> Json {
+        let mut o = Obj::new().put("key", key).put("faces", Json::Arr(faces.iter().map(|s| Json::from(s.as_str())).collect()));
+        if let Some(s) = rep.sides {
+            o = o.put("sides", Json::Arr(s.iter().map(|&f| Json::from(body.face_id_str(f))).collect()));
+        }
+        o.put("body", id)
+            .put("kind", "refused")
+            .put("error", "continuityUnconfirmed")
+            .put("detail", detail)
+            .put("status", Json::Null)
+            .put("length", rep.length)
+            .put("max", Json::Arr(vec![Json::Null; 4]))
+            .put("worst", Json::Null)
+            .put("samples", Json::Arr(vec![]))
+            .build()
+    };
+    let Some(sides) = rep.sides else {
+        let n = body.edge_coedges(rep.edge).len();
+        let mut extra = vec![("body", Json::from(id))];
+        if n == 1 {
+            extra.push(("free", Json::Bool(true)));
+            extra.push(("detail", Json::from("free boundary edge of the sheet: only one face meets it, so there is no neighbouring face to compare")));
+        } else {
+            extra.push(("detail", Json::from(format!("{n} faces meet at this edge: continuity is defined between exactly two"))));
+        }
+        return add(edge_json(body, key, faces, rep), extra);
+    };
+    if set.required == 3 {
+        return refuse("G3 (the rate of curvature across the edge) is not confirmed independently on surface bodies; ask for G2 or lower".into());
+    }
+    let mut checks: Vec<&Sample> = rep.samples.iter().collect();
+    if let Kind::Judged { worst, .. } = &rep.kind {
+        checks.push(worst);
+    }
+    checks.extend(rep.max_samples.iter().take(3).flatten());
+    for r in checks {
+        if let Err(e) = confirm_sample(body, sides, rep.edge, r, &set.tol) {
+            return refuse(format!("the sample at {:?} (t = {}) could not be confirmed: {e}", r.at, r.t));
+        }
+    }
+    // rate and g3 are left out (not confirmed); the levels judged here never read them
+    let mut r2 = rep.clone();
+    for s in r2.samples.iter_mut() {
+        s.rate_ok = false;
+    }
+    if let Kind::Judged { max, worst, .. } = &mut r2.kind {
+        max[3] = None;
+        worst.rate_ok = false;
+    }
+    add(edge_json(body, key, faces, &r2), vec![("body", Json::from(id))])
+}
+
+/// Measure one continuity sample again without the coedge parameter curves or the analytic partials: the sample's
+/// point on the edge is projected onto each side's surface, the normals and the normal curvatures across the edge
+/// come from finite differences of point evaluations ([`ck_geom::curvature_check::fd_partials`]), and the gap, angle,
+/// both curvatures, g2 and the mid normal must agree with the sample.
+pub fn confirm_sample(body: &Body, sides: [FaceId; 2], e: EdgeId, r: &Sample, tol: &[f64; 4]) -> Result<(), String> {
+    let edge = body.edge(e);
+    let at = Vec3::new(r.at[0], r.at[1], r.at[2]);
+    let tg = edge.curve.tangent(r.t);
+    if !(tg.len() > 0.0) {
+        return Err("the edge has no tangent there".into());
+    }
+    let tg = tg.normalize();
+    let mut p = [Vec3::ZERO; 2];
+    let mut n = [Vec3::ZERO; 2];
+    let mut k = [0.0; 2];
+    for i in 0..2 {
+        let face = body.face(sides[i]);
+        let s = &face.surface;
+        let (u, v, q) = s.closest_point(at);
+        let d = ck_geom::curvature_check::fd_partials(s, u, v).ok_or("a side's surface cannot be sampled there")?;
+        let ni = d.normal(!face.sense).ok_or("a side's tangent plane degenerates there (a singular point)")?;
+        let w = ni.cross(tg);
+        if !(w.len() > 1e-12) {
+            return Err("the edge runs along a side's normal".into());
+        }
+        let kk = d.normal_curvature(ni, w.normalize()).ok_or("a side's tangent plane degenerates there")?;
+        let c = tg.dot(ni);
+        // the continuity query's sign: positive toward the normal (the opposite of curvatureAt), over sqrt(1 - c^2)
+        k[i] = -kk / (1.0 - c * c).max(1e-300).sqrt();
+        p[i] = q;
+        n[i] = ni;
+    }
+    let agree = |a: f64, b: f64, abs: f64, rel: f64| (a - b).abs() <= abs + rel * a.abs().max(b.abs());
+    let gap = p[0].dist(p[1]);
+    if !agree(r.gap, gap, 0.25 * tol[0], 0.05) {
+        return Err(format!("gap {:.3e} mm, {gap:.3e} mm by projecting the edge point on both sides", r.gap));
+    }
+    let ang = n[0].cross(n[1]).len().atan2(n[0].dot(n[1])).to_degrees();
+    if !agree(r.angle, ang, 0.05 * tol[1], 0.01) {
+        return Err(format!("angle {:.4} deg, {ang:.4} deg between the finite-difference normals", r.angle));
+    }
+    for i in 0..2 {
+        if !agree(r.curv[i], k[i], 1e-5, 5e-3) {
+            return Err(format!("curvature across the edge {:.6e} on side {}, {:.6e} by finite differences", r.curv[i], i, k[i]));
+        }
+    }
+    let den = k[0].abs().max(k[1].abs()).max(0.001);
+    let g2 = (k[0] - k[1]).abs() / den;
+    if !agree(r.g2, g2, 0.1 * tol[2], 0.02) {
+        return Err(format!("g2 {:.4e}, {g2:.4e} from the finite-difference curvatures", r.g2));
+    }
+    let mid = n[0] + n[1];
+    if mid.len() > 1e-9 {
+        let rn = Vec3::new(r.normal[0], r.normal[1], r.normal[2]);
+        let a = rn.cross(mid.normalize()).len().atan2(rn.dot(mid.normalize()));
+        if !(a <= 1e-4) {
+            return Err(format!("the mid normal is {a:.3e} rad off its check"));
+        }
+    }
+    Ok(())
 }

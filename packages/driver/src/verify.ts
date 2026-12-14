@@ -136,6 +136,8 @@ const AGENT_HINT: Record<string, (feature: string, params: Record<string, unknow
   knitNearMiss: (f) => `${f}: sheet edges near-miss — move the boundary or relax the tolerance`,
   fillNotClosed: (f) => `${f}: fill boundary is not closed — close the edge loop`,
   fillContinuity: (f) => `${f}: continuity cannot be met on this loop — drop to G0 or change the loop`,
+  fillContinuityNotReached: (f, p) =>
+    `${f}: ${typeof p.detail === 'string' ? p.detail : 'the patch does not reach the asked continuity'} — ${typeof p.hint === 'string' && p.hint ? p.hint : 'use patch nSided or matchSurface, or ask for G0'}`,
   draftTooLarge: (f, p) => `${f}: draft angle too large for these faces — ${typeof p.hint === 'string' ? p.hint : 'reduce angle'}`,
   draftParallelFace: (f) => `${f}: neutral plane is parallel to a drafted face — pick another neutral`,
   filletChamfer: (f) => `${f}: blend failed — reduce radius/distance or reorder before other blends`,

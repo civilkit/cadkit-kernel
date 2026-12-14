@@ -34,7 +34,7 @@ use crate::{Feature, Part};
 use ck_core::linalg::{Frame, Mat3, Vec3};
 use ck_core::xform::Xform;
 use ck_json::{Json, Obj};
-use ck_topo::body::Body;
+use ck_topo::body::{Body, FaceIndex};
 
 /// Kernel error codes (kernel.strings).
 pub const INSERT_PART_ERRORS: &str = "insertPartErrors";
@@ -43,6 +43,9 @@ pub const MATE_GEOMETRY: &str = "mateGeometry";
 /// Motion studies: a solve given up because the caller's deadline ([`Assembly::deadline`]) passed; says nothing of the pose.
 /// Internal to the sweep (it never reaches a reply), so not a wire code.
 pub(crate) const MOTION_DEADLINE: &str = "motionDeadline";
+/// Motion studies: a pose given up because its work budget ran out (more solver work than [`Assembly::pose_work`], or the
+/// host clock past [`Assembly::pose_ms`]) before the mates settled; the pose is refused, never returned half-solved.
+pub const MOTION_SOLVE_BUDGET_EXCEEDED: &str = "motionSolveBudgetExceeded";
 pub const MATE_SAME_BODY: &str = "mateSameBody";
 pub const MATE_FIXED: &str = "mateFixed";
 pub const MATE_CENTER_NOT_PLANAR: &str = "mateCenterNotPlanar";
@@ -202,9 +205,25 @@ impl regen::FeatureExec for NestedExec {
     }
 }
 
-/// Regenerate a nested part: `(trace span "regenerate N features", result)`.
+thread_local! {
+    static NESTED_TEST_HOOKS: std::cell::Cell<(bool, Option<fn(&mut Body)>)> = const { std::cell::Cell::new((false, None)) };
+}
+
+/// Test switches (this thread) for nested part regens: `every_check` judges every feature result, as a document's own regen
+/// does, instead of only the results whose check can change the outcome ([`Brep::only_deciding_checks`]), so a test can
+/// compare the two; `corrupt` is the nested [`Brep::corrupt_for_test`].
+pub fn set_nested_test_hooks(every_check: bool, corrupt: Option<fn(&mut Body)>) {
+    NESTED_TEST_HOOKS.with(|c| c.set((every_check, corrupt)));
+}
+
+/// Regenerate a nested part: `(trace span "regenerate N features", result)`. Only its body, errors and connectors are
+/// kept (no warning, no verdict), so its results are judged only where the check decides something
+/// ([`Brep::only_deciding_checks`]); the insert's own check then judges the part as placed.
 pub fn regen_nested(part: &Part) -> (super::Span, Nested) {
     let mut ex = NestedExec { brep: Brep::new(), sink: SpanSink::default() };
+    let (every_check, corrupt) = NESTED_TEST_HOOKS.with(|c| c.get());
+    ex.brep.only_deciding_checks = !every_check;
+    ex.brep.corrupt_for_test = corrupt;
     // pinned: the nested `rollback` is ignored
     let opts = RegenOpts { ignore_rollback: true, ..RegenOpts::default() };
     let r = regen::regen(part, &opts, &mut ex);
@@ -219,7 +238,95 @@ pub fn regen_nested(part: &Part) -> (super::Span, Nested) {
 /// split index `~k` equals it (GUESS: the stepper mates name
 /// `F3.S.e41@F2.1` while the oracle body only has `F3.S.e41~1@F2.1`..
 /// `~48`, and the mate resolves).
+///
+/// Inside a [`FaceIndexScope`] for `b` the answer comes from the scope's [`FaceIndex`] (the same face, see
+/// [`find_ref_scan`]); anywhere else, and for any other body, from the scan.
 pub fn find_ref(b: &Body, id: &str) -> Option<ck_topo::body::FaceId> {
+    let mode = INDEX_MODE.with(|m| m.get());
+    let hit = (mode != FaceIndexMode::Off)
+        .then(|| {
+            FACE_INDEX.with(|s| {
+                let s = s.borrow();
+                let (body, ix) = s.as_ref()?;
+                (std::ptr::eq(*body, b) && ix.faces() == b.faces.len()).then(|| ix.find_face(id).or_else(|| ix.find_split(id)))
+            })
+        })
+        .flatten();
+    match hit {
+        Some(f) => {
+            if mode == FaceIndexMode::Checked || cfg!(debug_assertions) {
+                assert_eq!(f, scan(b, id), "face index disagrees with the scan for {id}");
+            }
+            f
+        }
+        None => find_ref_scan(b, id),
+    }
+}
+
+/// How [`find_ref`] answers inside a [`FaceIndexScope`] (this thread): from the index (`On`, the default), by the scan
+/// regardless (`Off`), or from the index with every answer compared to the scan, panicking on a difference (`Checked`).
+/// `Off` and `Checked` are for tests and measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceIndexMode {
+    On,
+    Off,
+    Checked,
+}
+
+/// Set [`FaceIndexMode`] for this thread; returns the previous mode.
+pub fn set_face_index_mode(m: FaceIndexMode) -> FaceIndexMode {
+    INDEX_MODE.with(|c| c.replace(m))
+}
+
+thread_local! {
+    /// The body (by address, never dereferenced) whose face names [`find_ref`] answers from an index, and that index.
+    static FACE_INDEX: std::cell::RefCell<Option<(*const Body, std::sync::Arc<FaceIndex>)>> = const { std::cell::RefCell::new(None) };
+    static INDEX_MODE: std::cell::Cell<FaceIndexMode> = const { std::cell::Cell::new(FaceIndexMode::On) };
+    /// Count of [`find_ref`] calls answered by the scan (this thread); for tests.
+    static SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many [`find_ref`] calls on this thread were answered by a pass over the faces (not by an index).
+pub fn find_ref_scans() -> u64 {
+    SCANS.with(|c| c.get())
+}
+
+/// While alive, [`find_ref`] on the body it was opened for answers from an index of its face names. Open it only over code
+/// that keeps that body's faces, names and `absorbed` lists as they are, and keeps the body where it is: rigid moves of
+/// components (the mate solve) do; replacing the body, a regen, a boolean or a rename do not. (A body whose face arena changed
+/// length is answered by the scan, a cheap second guard.) Dropping it puts back the scope it replaced.
+pub struct FaceIndexScope {
+    prev: Option<(*const Body, std::sync::Arc<FaceIndex>)>,
+}
+
+impl FaceIndexScope {
+    /// A scope over `b`: with `ix` (built from `b` as it is now) when given; else the index already open for `b`, or a new one.
+    pub fn open(b: &Body, ix: Option<std::sync::Arc<FaceIndex>>) -> FaceIndexScope {
+        FACE_INDEX.with(|s| {
+            let mut s = s.borrow_mut();
+            let ix = ix
+                .filter(|ix| ix.faces() == b.faces.len())
+                .or_else(|| s.as_ref().filter(|(p, ix)| std::ptr::eq(*p, b) && ix.faces() == b.faces.len()).map(|(_, ix)| ix.clone()))
+                .unwrap_or_else(|| std::sync::Arc::new(FaceIndex::new(b)));
+            FaceIndexScope { prev: s.replace((b as *const Body, ix)) }
+        })
+    }
+}
+
+impl Drop for FaceIndexScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        FACE_INDEX.with(|s| *s.borrow_mut() = prev);
+    }
+}
+
+/// [`find_ref`] by a pass over the faces (the definition the index must reproduce).
+pub fn find_ref_scan(b: &Body, id: &str) -> Option<ck_topo::body::FaceId> {
+    SCANS.with(|c| c.set(c.get() + 1));
+    scan(b, id)
+}
+
+fn scan(b: &Body, id: &str) -> Option<ck_topo::body::FaceId> {
     b.find_face(id).or_else(|| {
         b.face_ids().find(|&f| {
             let mut n = b.face(f).name.clone();
@@ -269,6 +376,8 @@ impl CoupleRec {
 pub struct Assembly {
     /// `couple` relations, in feature order.
     pub couples: Vec<CoupleRec>,
+    /// `stretch` mates (display-only axial scales of parts in motion studies), in feature order.
+    pub stretches: Vec<super::motion_stretch::StretchRec>,
     pub components: Vec<Component>,
     /// Face index ranges of every appended assembly body (components and
     /// their pattern copies).
@@ -295,6 +404,18 @@ pub struct Assembly {
     /// Motion studies: host clock reading (ms, [`ck_core::budget::mark`]) past which a solve gives up (`motionDeadline`, internal)
     /// (checked once per component move; `None`, the default, or no host clock: never).
     pub deadline: Option<f64>,
+    /// Motion studies: most work one solve may do, whatever the number of components, in units of one component solve plus one
+    /// per least-squares iteration it takes (0, the default: no cap but the per-component [`Assembly::move_budget`]). Past it the
+    /// solve stops with [`MOTION_SOLVE_BUDGET_EXCEEDED`].
+    pub pose_work: usize,
+    /// Motion studies: wall-clock budget (ms, host clock) of one solve; past it the solve stops with
+    /// [`MOTION_SOLVE_BUDGET_EXCEEDED`] (0, the default, or no host clock: never). The clock is read only every
+    /// [`POSE_CLOCK_STRIDE`] units of work (see [`Assembly::pose_work`]) or 8 joint loop iterations, from the first such reading
+    /// on, so a solve that settles within that much work never reads it.
+    pub pose_ms: f64,
+    /// Motion studies: the last solve moved a frozen part with the loop part it rides on ([`super::motion_loop`]: a joint driven
+    /// inside a closed loop), so the loop may have turned a driver the pose does not set (set by [`solve_all`]).
+    pub loop_riders: bool,
     /// Motion studies: the components on closed loops are solved together ([`super::motion_loop`]) and every pose is checked at
     /// the tight tolerance before it is returned (off, the default: the Gauss-Seidel pass alone, as at regen).
     pub joint_loops: bool,
@@ -754,21 +875,29 @@ impl Assembly {
 /// first, then the others in insertion order), each solved against its
 /// own mates with everything else frozen, until a pass moves nothing.
 pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError> {
+    // the solve only moves components rigidly: face names stay, so they are looked up in one index
+    let _ix = br.body.as_ref().map(|b| FaceIndexScope::open(b, None));
     let n = br.asm.components.len();
     let order: Vec<usize> = std::iter::once(first).chain((0..n).filter(|&k| k != first)).collect();
     // closed loops are solved jointly first (motion studies); the pass below then places the rest and finds the loops closed
     let joint = br.asm.soft && br.asm.joint_loops;
+    POSE_T0.with(|c| c.set(None));
+    br.asm.loop_riders = false;
     if joint {
         super::motion_loop::solve_loops(br, &order)?;
     }
     let mut moves = 0usize;
+    // the work budget (see `Assembly::pose_work`) and the next point at which the pose's clock is read
+    let mut work = 0usize;
+    let mut clock_at = POSE_CLOCK_STRIDE;
     loop {
         let mut changed = false;
         for &k in &order {
             if br.asm.components[k].fixed {
                 continue;
             }
-            let mut moved = if br.asm.frozen.contains(&k) { false } else { solve_one(br, k)? };
+            let (mut moved, w) = if br.asm.frozen.contains(&k) { (false, 0) } else { solve_one(br, k)? };
+            work += w;
             if br.asm.mates.iter().any(|m| m.mover == k && m.ext.is_some()) {
                 moved |= super::mate_kinds::apply_posts(br, k)?;
             }
@@ -782,6 +911,15 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
                     if ck_core::budget::mark().is_some_and(|t| t > d) {
                         return Err(FeatureError::new(MOTION_DEADLINE));
                     }
+                }
+            }
+            if br.asm.pose_work > 0 && work > br.asm.pose_work {
+                return Err(budget_exceeded(br, Some(k), &format!("after {moves} part moves ({work} units of work, budget {})", br.asm.pose_work)));
+            }
+            if work >= clock_at {
+                clock_at = work + POSE_CLOCK_STRIDE;
+                if pose_out_of_time(br) {
+                    return Err(budget_exceeded(br, Some(k), &format!("after {moves} part moves, out of time ({} ms budget)", br.asm.pose_ms)));
                 }
             }
         }
@@ -816,13 +954,63 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
     }
 }
 
+/// Units of solver work ([`Assembly::pose_work`]) between two readings of the host clock for [`Assembly::pose_ms`] (a few
+/// hundredths of a second on a large assembly).
+pub(crate) const POSE_CLOCK_STRIDE: usize = 1000;
+
+thread_local! {
+    /// The first clock reading of the running solve's time budget ([`Assembly::pose_ms`]); cleared when a solve starts.
+    static POSE_T0: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the running solve has used up [`Assembly::pose_ms`] (reads the host clock: call it once per [`POSE_CLOCK_STRIDE`] units
+/// of work). The budget counts from the first reading, so the first call never says yes. While the sweep's own deadline
+/// ([`Assembly::deadline`], tighter) runs, it is left to that one.
+pub(crate) fn pose_out_of_time(br: &Brep) -> bool {
+    if br.asm.pose_ms <= 0.0 || br.asm.deadline.is_some() {
+        return false;
+    }
+    let Some(now) = ck_core::budget::mark() else { return false };
+    match POSE_T0.with(|c| c.get()) {
+        None => {
+            POSE_T0.with(|c| c.set(Some(now)));
+            false
+        }
+        Some(t0) => now - t0 > br.asm.pose_ms,
+    }
+}
+
+/// [`MOTION_SOLVE_BUDGET_EXCEEDED`] for a solve that ran out of work budget while moving component `k` (`None`: the joint loop
+/// solve): `mates` = the mates of what was moving, `detail` = one sentence naming it and the budget (`when`).
+pub(crate) fn budget_exceeded(br: &Brep, k: Option<usize>, when: &str) -> FeatureError {
+    let (what, mates): (String, Vec<String>) = match k {
+        Some(k) => {
+            let id = br.asm.components.get(k).map_or(String::new(), |c| c.id.clone());
+            let tc = |m: &MateRec| m.ext.as_deref().map(|e| e.tc).or_else(|| br.component_of(&m.target));
+            let ms = br.asm.mates.iter().filter(|m| m.mover == k || tc(m) == Some(k)).map(|m| m.id.clone()).take(6).collect();
+            (format!("part {id}"), ms)
+        }
+        None => ("the parts of a closed loop".to_string(), vec![]),
+    };
+    let names = if mates.is_empty() { String::new() } else { format!(" (mates {})", mates.join(", ")) };
+    let detail = format!(
+        "The solve of this pose was stopped {when} while it was still moving {what}{names}: the drives ask for a pose the mates do not settle on. Drive another mate, or change the value by a smaller step."
+    );
+    let e = FeatureError::new(MOTION_SOLVE_BUDGET_EXCEEDED).with("detail", Json::Str(detail));
+    if mates.is_empty() {
+        e
+    } else {
+        e.with("mates", Json::Arr(mates.into_iter().map(Json::Str).collect()))
+    }
+}
+
 /// One component against its own mates (everything else frozen); `true`
-/// when it moved.
-fn solve_one(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
+/// when it moved, and the work done (one, plus the iterations of the least squares).
+fn solve_one(br: &mut Brep, k: usize) -> Result<(bool, usize), FeatureError> {
     let body = br.body.as_ref().unwrap();
     let recs = if br.asm.soft { br.asm.recs_for_loop(body, k)? } else { br.asm.recs_for(body, k)? };
     if recs.is_empty() {
-        return Ok(false);
+        return Ok((false, 1));
     }
     let range = br.asm.components[k].range.clone();
     let bx = comp_box(body, &range);
@@ -844,13 +1032,14 @@ fn solve_one(br: &mut Brep, k: usize) -> Result<bool, FeatureError> {
     if trace {
         DEBUG.with(|d| d.borrow_mut().push(format!("  -> iters {} delta {:?}", sv.iterations, sv.x)));
     }
+    let w = 1 + sv.iterations as usize;
     if sv.iterations == 0 {
-        return Ok(false);
+        return Ok((false, w));
     }
     sv.x.range(br.body.as_mut().unwrap(), &range);
     let comp = &mut br.asm.components[k];
     comp.place = sv.x.compose(&comp.place);
-    Ok(true)
+    Ok((true, w))
 }
 
 /// Numeric rank of the rows (rotation columns scaled like the solver).
@@ -916,6 +1105,9 @@ pub fn exec_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     if *kind == super::MateKind::Couple {
         return super::mate_kinds::exec_couple(br, state, f);
     }
+    if *kind == super::MateKind::Stretch {
+        return super::motion_stretch::exec_stretch(br, state, f);
+    }
     if kind.is_extended() {
         return super::mate_kinds::exec_ext(br, state, f);
     }
@@ -949,6 +1141,8 @@ pub fn exec_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     let m = MateRec { id: f.id.clone(), kind: *kind, mover, moving, target, distance, flip: *flip, range, ext: None };
     // validate the geometry before keeping it
     mate_recs(br.body.as_ref().unwrap(), &m)?;
+    // (the solve and the DOF count below move components only: one index of the face names serves both)
+    let _ix = FaceIndexScope::open(br.body.as_ref().unwrap(), None);
     br.asm.mates.push(m);
     let r = solve_all(br, mover);
     if r.is_err() {

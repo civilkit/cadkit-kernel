@@ -73,6 +73,7 @@
 
 pub mod blend_options;
 pub mod blends;
+pub mod boundary_surface;
 pub mod box_full_round;
 pub mod bodies;
 pub mod central_validate;
@@ -106,6 +107,7 @@ pub mod mate;
 pub mod mate_kinds;
 pub mod motion;
 pub mod motion_contact;
+pub mod motion_stretch;
 pub(crate) mod motion_loop;
 pub mod move_body;
 pub mod move_face;
@@ -381,6 +383,9 @@ pub enum MateKind {
     /// A relation between two drivers (no geometry): the follower's value is `ratio` x the leader's + `offset`, or read off a
     /// `table` (see `mate_kinds::CoupleTable`).
     Couple,
+    /// A display-only axial scale of one part between two parallel planar faces on other parts, computed after each motion pose
+    /// (see `motion_stretch`); no geometry is solved.
+    Stretch,
     Unknown,
 }
 
@@ -420,6 +425,7 @@ impl MateKind {
             MateKind::Cylindrical => "cylindrical",
             MateKind::Planar => "planar",
             MateKind::Couple => "couple",
+            MateKind::Stretch => "stretch",
             MateKind::Unknown => "unknown",
         }
     }
@@ -686,6 +692,7 @@ impl FeatureKind {
                     "cylindrical" => MateKind::Cylindrical,
                     "planar" => MateKind::Planar,
                     "couple" => MateKind::Couple,
+                    "stretch" => MateKind::Stretch,
                     _ => MateKind::Unknown,
                 },
                 a: r_opt(j, "a"),
@@ -805,6 +812,14 @@ pub struct Brep {
     pub sheet: sheet_features::SheetState,
     /// What the central result check found in the body the last feature left (see `central_validate.rs`); the baseline of the next one.
     pub validated: Option<central_validate::Verdict>,
+    /// The result of a feature whose check was skipped ([`Brep::only_deciding_checks`]) by its key: the verdict the check
+    /// would have left is that of the body with this key, judged when a later check needs it (`validated` is then `None`).
+    pub owed: Option<central_validate::Key>,
+    /// A nested part's regen (`mate::regen_nested`), whose warnings and verdicts nobody reads: in warn mode only the results
+    /// whose check can change the outcome are judged, a blend's (refused when invalid) and an appending feature's (see
+    /// `central_validate.rs`). The parts come out the same as when every result is judged, where no time limit decides: when a
+    /// feature's or the document's time limit decides, the two can differ, because the check runs at a different moment.
+    pub only_deciding_checks: bool,
     /// Test hook: damages the body of every feature that ran, before the central result check judges it.
     pub corrupt_for_test: Option<fn(&mut ck_topo::body::Body)>,
     /// Test switch: judge every result with the whole-body check, never by its appended part alone (see
@@ -833,6 +848,7 @@ pub struct BrepSnap {
     pub surfs: std::rc::Rc<Vec<(String, ck_topo::body::Body)>>,
     pub sheet: std::rc::Rc<sheet_features::SheetState>,
     pub validated: Option<central_validate::Verdict>,
+    pub owed: Option<central_validate::Key>,
     pub absorbed: std::rc::Rc<Vec<(String, String)>>,
 }
 
@@ -930,6 +946,7 @@ impl Brep {
             surfs: share(prev.map(|p| &p.surfs), &self.surfs),
             sheet: share(prev.map(|p| &p.sheet), &self.sheet),
             validated: self.validated,
+            owed: self.owed,
             absorbed: share(prev.map(|p| &p.absorbed), &self.absorbed),
         }
     }
@@ -953,6 +970,7 @@ impl Brep {
         self.surfs = (*s.surfs).clone();
         self.sheet = (*s.sheet).clone();
         self.validated = s.validated;
+        self.owed = s.owed;
         self.absorbed = (*s.absorbed).clone();
         self.spans.clear();
     }
@@ -2503,6 +2521,7 @@ impl Brep {
             _ if f.type_name == "compositeCurve" => return proc_curve::exec_composite_curve(self, state, f),
             _ if f.type_name == "sweepSurface" => return proc_surface::exec_sweep_surface(self, state, f),
             _ if f.type_name == "blendSurface" => return proc_surface::exec_blend_surface(self, state, f),
+            _ if f.type_name == "boundarySurface" => return boundary_surface::exec_boundary_surface(self, state, f),
             _ => return Err(crate::regen::FeatureError::new(&extrude::todo(&f.type_name))),
         };
         if let Some(extrude::Recipe::Extrude { profile, opts }) = &tool.recipe {

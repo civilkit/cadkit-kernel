@@ -8,6 +8,9 @@
 //! faces, and stops at [`LIMIT_MS`] (host clock) so it can only degrade, never time a regen out. When even tier 1 could
 //! not finish on the clock, the body is "not judged": no count is recorded (so the next feature is not blamed for it)
 //! and one `resultUnchecked` warning says so.
+//! A feature that succeeded only after a time limit of the regen had passed is not judged either (the checks would read a
+//! cut-short volume as an inside-out solid), and its check is not owed; a blend is still judged. Every check, an owed one
+//! included, runs on a clean budget of its own.
 //!
 //! A blend (`fillet`, `chamfer`) is held to more, in every mode but `off`: a tier-1 fault it added, or an edge it left
 //! off its faces (a vertex off its edge) by more than the blend's weld accuracy (`ck_ops::blend::guard::WELD_OFF`),
@@ -75,11 +78,61 @@ fn is_blend(f: &crate::Feature) -> bool {
 }
 
 /// What a feature left behind before the check: whether there was a body and its key, and (error mode) the body and tool
-/// count to go back to.
+/// count to go back to. `skip`: the result is not judged ([`Brep::only_deciding_checks`]).
 pub struct Before {
     had_body: bool,
     key: Option<Key>,
     keep: Option<(Option<Body>, usize)>,
+    skip: bool,
+}
+
+/// The whole-body check as the central check runs it: tiers 1 and 2 under [`LIMIT_MS`] below [`DEEP_FACES`] faces (tier 1
+/// alone under [`TIER1_LIMIT_MS`] above), and tier 1 alone again under its own limit when the deeper pass used up its short
+/// limit first. `Ok((issues, local, deep))`, `deep`: tier 2 ran to the end; `Err`: the tier-1 checks that did not finish.
+fn whole_check(b: &Body) -> Result<(Vec<ck_check::Issue>, bool, bool), Vec<&'static str>> {
+    let deep = b.num_faces() < DEEP_FACES;
+    let mut ctl = ck_check::Ctl::new(Some(if deep { LIMIT_MS } else { TIER1_LIMIT_MS }));
+    let (mut issues, mut local) = ck_check::validate_tier_local(b, super::TOL, deep, &ctl);
+    let mut deep = deep && !ctl.exceeded();
+    if !tier1_unfinished(&ctl).is_empty() {
+        // the deeper pass used up its short limit before tier 1 was done: run tier 1 alone under its own limit
+        ctl = ck_check::Ctl::new(Some(TIER1_LIMIT_MS));
+        (issues, local) = ck_check::validate_tier_local(b, super::TOL, false, &ctl);
+        deep = false;
+    }
+    let unfinished = tier1_unfinished(&ctl);
+    if !unfinished.is_empty() {
+        return Err(unfinished);
+    }
+    Ok((issues, local, deep))
+}
+
+/// Has a time limit of the regen (the feature's or the document's) passed? Reads the clock (without counting work), so a
+/// limit that passed with no poll since counts. Checks run on such a budget read cut-short volumes as 0.
+fn limit_passed() -> bool {
+    ck_core::budget::ran_out() || ck_core::budget::remaining_ms() == Some(0.0)
+}
+
+/// A clean budget for one check: no regen or feature limit while it lives (the check's own limits, [`LIMIT_MS`] and
+/// [`TIER1_LIMIT_MS`], bound it); the limits and what had run out come back when it is dropped.
+fn clean_budget() -> (ck_core::budget::Scope, ck_core::budget::Scope) {
+    use ck_core::budget::{Scope, Which};
+    (Scope::start(Which::Feature, None), Scope::start(Which::Regen, None))
+}
+
+/// The verdict the central check leaves for a body `b` (key `k`) it judges whole: `None` when tier 1 did not finish.
+fn whole_verdict(b: &Body, k: Key) -> Option<Verdict> {
+    let (issues, local, deep) = whole_check(b).ok()?;
+    let n1 = issues.iter().filter(|i| ck_check::is_tier1(i.code)).count();
+    Some(Verdict { key: k, n1, n2: deep.then_some(issues.len() - n1), local })
+}
+
+/// Under [`Brep::only_deciding_checks`] in warn mode: a result the check does not judge. In warn mode the check can change
+/// the outcome of a blend only (`blendResultInvalid`: refused, its body put back); any other feature only gets a warning
+/// and leaves a verdict, the baseline of the next feature. An appending feature (`insertPart`) is still judged so that its
+/// shortcut ([`appended_verdict`]) sees the same previous verdict as when every result is judged.
+fn skips_check(only_deciding: bool, mode: ValidateMode, f: &crate::Feature) -> bool {
+    only_deciding && mode == ValidateMode::Warn && !is_blend(f) && !appends_only(f)
 }
 
 /// A feature whose result is the body before it with new lumps appended after all its entities, nothing else touched
@@ -315,14 +368,33 @@ fn appended_verdict(b: &Body, before: Option<Key>, split: Option<(u64, u64)>, pr
 
 impl Brep {
     /// Called before the feature runs.
-    pub(super) fn central_before(&self, mode: ValidateMode, f: &crate::Feature) -> Before {
+    pub(super) fn central_before(&mut self, mode: ValidateMode, f: &crate::Feature) -> Before {
         if mode == ValidateMode::Off {
-            return Before { had_body: false, key: None, keep: None };
+            return Before { had_body: false, key: None, keep: None, skip: false };
+        }
+        let k = self.body.as_ref().and_then(key);
+        let skip = skips_check(self.only_deciding_checks, mode, f);
+        if let (false, Some(owed), Some(b)) = (skip, self.owed, self.body.as_ref()) {
+            // a skipped feature left this body: the verdict judging it would have left (the same whole-body check that
+            // feature's check would have run) is this feature's baseline. A body changed since (by a feature that failed) is
+            // not the one owed: the owed verdict would not be linked to it, which is the same as none, so it stays owed.
+            // Settled on a clean budget (a limit passing while it runs cannot cut it short), never on one that has run out
+            // (a regen limit that passed): then it is not judged, so it can be no baseline.
+            if k == Some(owed) {
+                self.validated = if limit_passed() {
+                    None
+                } else {
+                    let _clean = clean_budget();
+                    whole_verdict(b, owed)
+                };
+                self.owed = None;
+            }
         }
         Before {
             had_body: self.body.is_some(),
-            key: self.body.as_ref().and_then(key),
+            key: k,
             keep: (mode == ValidateMode::Error || is_blend(f)).then(|| (self.body.clone(), self.tools.len())),
+            skip,
         }
     }
 
@@ -343,6 +415,30 @@ impl Brep {
         if before.key.is_some() && before.key == key {
             return Ok(()); // the feature left the body as it was
         }
+        // A time limit of the regen (the feature's, the document's) that has passed by now cuts the checks short where they
+        // poll it: a volume reads 0, so an exhausted budget would report a false `VOLUME_NONPOSITIVE` and give it as a verdict
+        // (a false `resultInvalid`, a refusal in error mode, and a false baseline that lets a later inside-out blend through).
+        // A feature that succeeded past its limit is therefore not judged, as when tier 1 runs out of its own time: no count
+        // and nothing owed (the next feature is not blamed against it, a blend after it is judged against its input), and one
+        // note; the same whether or not the result would have been skipped ([`Brep::only_deciding_checks`]). A blend is held
+        // to a valid result, so it is still judged, on the clean budget below.
+        if limit_passed() && !is_blend(f) {
+            self.validated = None;
+            self.owed = None;
+            let e = FeatureError::new("resultUnchecked").with("detail", Json::Str("the feature ran past its time limit, so its result was not checked".into()));
+            state.result.warnings.push(RegenError { feature: f.id.clone(), error: e });
+            return Ok(());
+        }
+        if before.skip {
+            // not judged: the verdict judging it would leave is owed (judged by the next feature that is judged, if it is still
+            // this body); a body with no key would leave none
+            self.validated = None;
+            self.owed = key;
+            return Ok(());
+        }
+        // every path below leaves its own verdict
+        self.owed = None;
+        let _clean = clean_budget();
         let deep = b.num_faces() < DEEP_FACES;
         if let Some(v) = key.and_then(|k| appended_verdict(b, before.key, split, prev, k, deep)) {
             // lumps appended to a judged, valid body, and the appended part is valid: the counts stand (no new fault)
@@ -350,23 +446,16 @@ impl Brep {
             self.appended_checks += 1;
             return Ok(());
         }
-        let mut ctl = ck_check::Ctl::new(Some(if deep { LIMIT_MS } else { TIER1_LIMIT_MS }));
-        let (mut issues, mut local) = ck_check::validate_tier_local(b, super::TOL, deep, &ctl);
-        let mut deep = deep && !ctl.exceeded();
-        if !tier1_unfinished(&ctl).is_empty() {
-            // the deeper pass used up its short limit before tier 1 was done: run tier 1 alone under its own limit
-            ctl = ck_check::Ctl::new(Some(TIER1_LIMIT_MS));
-            (issues, local) = ck_check::validate_tier_local(b, super::TOL, false, &ctl);
-            deep = false;
-        }
-        let unfinished = tier1_unfinished(&ctl);
-        if !unfinished.is_empty() {
-            // not judged: no count to blame the next feature with, and one note instead of a verdict
-            self.validated = None;
-            let e = FeatureError::new("resultUnchecked").with("detail", Json::Str(format!("the checks {} did not finish in time", unfinished.join(", "))));
-            state.result.warnings.push(RegenError { feature: f.id.clone(), error: e });
-            return Ok(());
-        }
+        let (issues, local, deep) = match whole_check(b) {
+            Ok(x) => x,
+            Err(unfinished) => {
+                // not judged: no count to blame the next feature with, and one note instead of a verdict
+                self.validated = None;
+                let e = FeatureError::new("resultUnchecked").with("detail", Json::Str(format!("the checks {} did not finish in time", unfinished.join(", "))));
+                state.result.warnings.push(RegenError { feature: f.id.clone(), error: e });
+                return Ok(());
+            }
+        };
         let (t1, t2): (Vec<_>, Vec<_>) = issues.iter().partition(|i| ck_check::is_tier1(i.code));
         // a body that refers to an entity it does not have has no key: its verdict is not kept for the next feature
         let verdict = key.map(|key| Verdict { key, n1: t1.len(), n2: deep.then_some(t2.len()), local });

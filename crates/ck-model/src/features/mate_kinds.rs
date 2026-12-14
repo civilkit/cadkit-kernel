@@ -1828,8 +1828,9 @@ fn table_err(id: &str, why: &str) -> FeatureError {
 
 /// `couple`: a relation between two existing drivers, `{leader, follower, ratio, offset}` or `{leader, follower, table, period?}`.
 /// It places nothing itself; motion studies (`solvePoses`, `sweepDriver`) set the follower to `ratio` x leader + `offset` (or the
-/// table's curve at the leader, [`super::couple_table`]) whenever the leader is driven. A table couple also works the other way:
-/// a driven follower sets the leader through the inverse of the curve, where it has one (see `motion::Runner::solve`).
+/// table's curve at the leader, [`super::couple_table`]) whenever the leader is driven. A couple also works the other way: a
+/// driven follower sets the leader, `(follower - offset) / ratio` or through the inverse of the curve where it has one (see
+/// `motion::Runner::solve`).
 pub fn exec_couple(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let name = |key: &str| f.raw.get(key).and_then(Json::as_str).map(str::to_string);
     let (Some(leader), Some(follower)) = (name("leader"), name("follower")) else {

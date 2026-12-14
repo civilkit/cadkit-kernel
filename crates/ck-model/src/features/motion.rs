@@ -14,7 +14,7 @@
 //! the first blocked step to a tolerance; the stop is a mate `limit`, a `contact`, the `solver` failing, a `branchJump` of a closed
 //! loop, or the end of the `range`.
 
-use super::mate::{comp_box, solve_all, Assembly, Xf, MOTION_DEADLINE};
+use super::mate::{comp_box, solve_all, Assembly, FaceIndexScope, Xf, MOTION_DEADLINE, MOTION_SOLVE_BUDGET_EXCEEDED};
 use super::motion_loop::{ANG_TOL, POS_TOL};
 use super::mate_kinds::{coupled_drivers, coupling_gap, drive_value, driver_hold, limit_violation, pinion_drive_for_slide, range_hit, restore_places, DriverHold, LimitHit, PIN_TOL};
 use super::motion_contact::{Contact, Kind, Scene};
@@ -30,7 +30,7 @@ pub const UNKNOWN_DRIVER: &str = "unknownDriver";
 /// A driver value beyond the `min` / `max` of its mate.
 pub const OUT_OF_RANGE: &str = "outOfRange";
 
-/// Two values of one driver that a table couple sets from both sides agree within this, relative (`1 + |value|`).
+/// Two values of one driver that the couples set from both sides agree within this, relative (`1 + |value|`).
 const COUPLE_VALUE_TOL: f64 = 1e-9;
 
 /// What a mate can be driven by: `("angle", "deg")` or `("distance", "mm")`;
@@ -123,7 +123,12 @@ pub struct Pose {
     /// coupling's own drive) to values the coupling cannot join.
     pub conflict: Option<CouplingConflict>,
     /// A refused pose of a closed loop: the mates that miss the most (largest first; `mates` on the wire, left out when empty).
+    /// A refused stretch: the stretch mate, then the mates involved.
     pub mates: Vec<String>,
+    /// The display-only stretches of this pose (`stretch` mates; `places[k].stretch` on the wire). Empty without stretch mates.
+    pub stretch: Vec<super::motion_stretch::Stretched>,
+    /// Why a stretch refused the pose (`detail` on the wire; only with a stretch refusal).
+    pub detail: Option<String>,
 }
 
 /// A pose refused because it holds both sides of a coupling (gear, rackPinion, screw) at values the coupling cannot join: the
@@ -173,7 +178,14 @@ impl Pose {
         let places = self
             .places
             .iter()
-            .map(|(id, p)| Obj::new().put("id", id.as_str()).put("place", regen::frame_json(&p.to_xform().to_frame())).build())
+            .enumerate()
+            .map(|(k, (id, p))| {
+                let o = Obj::new().put("id", id.as_str()).put("place", regen::frame_json(&p.to_xform().to_frame()));
+                match self.stretch.iter().find(|s| s.part == k) {
+                    Some(s) => o.put("stretch", s.to_json()).build(),
+                    None => o.build(),
+                }
+            })
             .collect();
         let mut o = Obj::new().put("ok", self.error.is_none()).put("places", Json::Arr(places));
         if let Some((code, mate)) = &self.error {
@@ -183,6 +195,9 @@ impl Pose {
             }
             if !self.mates.is_empty() && self.conflict.is_none() {
                 o = o.put("mates", Json::Arr(self.mates.iter().map(|m| Json::Str(m.clone())).collect()));
+            }
+            if let (Some(d), None) = (&self.detail, &self.conflict) {
+                o = o.put("detail", d.as_str());
             }
         }
         if let Some(c) = &self.contact {
@@ -197,7 +212,7 @@ impl Pose {
 
 /// Which mates lie on a closed loop of components (the fixed ones count as one ground). Mates between the same two components
 /// are one connection, so a hinge with its own stop or limit mate is not a loop.
-fn loop_mates(br: &Brep) -> Vec<bool> {
+pub(super) fn loop_mates(br: &Brep) -> Vec<bool> {
     let asm = &br.asm;
     let ground = asm.components.iter().position(|c| c.fixed);
     let node = |k: usize| if asm.components[k].fixed { ground.unwrap() } else { k };
@@ -249,7 +264,56 @@ pub struct Runner {
     pub conflict: Option<CouplingConflict>,
     /// The mates the last refused pose misses most (a closed loop that does not close), largest first.
     pub loop_conflict: Vec<String>,
+    /// The face names of `br.body`, indexed once: the poses only move components, so the names never change.
+    faces: Option<std::sync::Arc<ck_topo::body::FaceIndex>>,
+    /// Why the last [`Runner::solve`] ran out of its work budget ([`MOTION_SOLVE_BUDGET_EXCEEDED`]): one sentence naming what was
+    /// still moving (`detail` on the wire).
+    pub budget_detail: Option<String>,
+    /// Host clock reading (ms) past which no further pose of this request is solved (the request's budget, [`Budgets::request_ms`]);
+    /// `None`: no limit or no host clock.
+    request_deadline: Option<f64>,
+    request_ms: f64,
 }
+
+/// Work budgets of a motion request (`solvePoses`, `sweepDriver`), so a pose the solver cannot settle is refused with
+/// [`MOTION_SOLVE_BUDGET_EXCEEDED`] instead of running on. Defaults: [`POSE_WORK`] units of solver work and [`DEFAULT_POSE_MS`] per
+/// pose, [`DEFAULT_REQUEST_MS`] for the whole request (wire `poseTimeMs`, `requestTimeMs`; `0` = unlimited). The time budgets
+/// need a host clock (the wasm worker has one; native callers that install none are bounded by the move count alone).
+#[derive(Debug, Clone, Copy)]
+pub struct Budgets {
+    pub pose_work: usize,
+    pub pose_ms: f64,
+    pub request_ms: f64,
+}
+impl Default for Budgets {
+    fn default() -> Self {
+        Budgets { pose_work: POSE_WORK, pose_ms: DEFAULT_POSE_MS, request_ms: DEFAULT_REQUEST_MS }
+    }
+}
+impl Budgets {
+    fn from_json(msg: &Json) -> Self {
+        let mut b = Budgets::default();
+        if let Some(ms) = msg.get_f64("poseTimeMs").filter(|v| v.is_finite()) {
+            b.pose_ms = ms.max(0.0);
+        }
+        if let Some(ms) = msg.get_f64("requestTimeMs").filter(|v| v.is_finite()) {
+            b.request_ms = ms.max(0.0);
+        }
+        b
+    }
+}
+
+/// Most solver work one pose may take ([`Assembly::pose_work`]: one unit per component solve plus one per least-squares iteration
+/// in it; about 10 s of a large assembly natively). The per-component move budget (1000 moves per component) alone grows with
+/// the assembly: on a 162-part engine whose pose did not settle it allowed 162,000 moves, each a pass over every part (half an
+/// hour natively, longer in the browser). A pose that settles needs far less (that engine's 361-pose crank study: at most 12,706
+/// units in one pose, 20 times under this).
+pub const POSE_WORK: usize = 250_000;
+/// Default wall-clock budget of one pose's solve, ms (`poseTimeMs`).
+pub const DEFAULT_POSE_MS: f64 = 10_000.0;
+/// Default wall-clock budget of a whole `solvePoses` or `sweepDriver` request, ms (`requestTimeMs`): the poses after it runs out
+/// are refused without being solved.
+pub const DEFAULT_REQUEST_MS: f64 = 600_000.0;
 
 /// Natural (undriven) values of the mates, restored when a pose does not list them.
 struct Natural {
@@ -266,10 +330,29 @@ impl Runner {
         br.asm.soft = true;
         // closed loops are solved jointly, and every pose is checked before it is returned (see `motion_loop`)
         br.asm.joint_loops = true;
+        // every pose is bounded (the default budgets; a request sets its own with `set_budgets`)
+        br.asm.pose_work = POSE_WORK;
+        br.asm.pose_ms = DEFAULT_POSE_MS;
         let natural = asm.mates.iter().map(|m| Natural { angle: m.ext.as_ref().and_then(|e| e.angle) }).collect();
         let mates = asm.mates.iter().map(|m| (m.id.clone(), m.kind, m.mover)).collect();
-        let on_loop = loop_mates(&br);
-        Runner { br, natural, mates, on_loop, conflict: None, loop_conflict: vec![] }
+        let faces = br.body.as_ref().map(|b| std::sync::Arc::new(ck_topo::body::FaceIndex::new(b)));
+        let on_loop = {
+            let _ix = br.body.as_ref().map(|b| FaceIndexScope::open(b, faces.clone()));
+            loop_mates(&br)
+        };
+        Runner { br, natural, mates, on_loop, conflict: None, loop_conflict: vec![], faces, budget_detail: None, request_deadline: None, request_ms: 0.0 }
+    }
+    /// Apply the work budgets of a request (see [`Budgets`]); the request's clock starts now.
+    pub fn set_budgets(&mut self, b: &Budgets) {
+        self.br.asm.pose_work = b.pose_work;
+        self.br.asm.pose_ms = b.pose_ms;
+        self.request_ms = b.request_ms;
+        self.request_deadline = if b.request_ms > 0.0 { ck_core::budget::mark().map(|t| t + b.request_ms) } else { None };
+    }
+    /// Run `f` with the face names of the working body answered from the runner's index (see [`FaceIndexScope`]).
+    fn indexed<R>(&mut self, f: impl FnOnce(&mut Runner) -> R) -> R {
+        let _ix = self.br.body.as_ref().map(|b| FaceIndexScope::open(b, self.faces.clone()));
+        f(self)
     }
     /// The drivable mate `id`, as an index, or `(code, id)` for an unknown or undrivable one.
     pub fn driver(&self, id: &str) -> Result<usize, (String, String)> {
@@ -301,9 +384,25 @@ impl Runner {
     }
     /// Solve one pose from the current state. The error is `(code, driver last set)`.
     pub fn solve(&mut self, pose: &[(String, f64)]) -> Result<(), (String, Option<String>)> {
+        self.budget_detail = None;
+        // the request's budget (one clock reading per pose, only when the request has a limit and the host a clock)
+        if let Some(d) = self.request_deadline {
+            if ck_core::budget::mark().is_some_and(|t| t > d) {
+                self.conflict = None;
+                self.loop_conflict.clear();
+                self.budget_detail = Some(format!(
+                    "This request's time budget ({} ms) ran out before this pose was solved: an earlier pose took too long. Ask for fewer poses, or drive another mate.",
+                    self.request_ms
+                ));
+                return Err((MOTION_SOLVE_BUDGET_EXCEEDED.to_string(), None));
+            }
+        }
+        self.indexed(|run| run.solve_pose(pose))
+    }
+    fn solve_pose(&mut self, pose: &[(String, f64)]) -> Result<(), (String, Option<String>)> {
         self.conflict = None;
         // `couple` relations: a follower takes ratio x leader + offset (or its table's value) from a driven leader, and the leader
-        // of a table couple is found from a driven follower (chains settle in a few passes)
+        // is found from a driven follower (chains settle in a few passes)
         let pose = self.couple_pose(pose)?;
         let pose = &pose[..];
         let mut first = None;
@@ -374,10 +473,24 @@ impl Runner {
                 }
             }
         }
+        // `couple` leaders the pose leaves free (a crank on a closed loop turned by a joint inside the loop): their value before the
+        // solve, to catch a leader the parts turn while its followers stay (`drifted_leader`)
+        let free_leaders: Vec<(usize, f64)> = self
+            .br
+            .asm
+            .couples
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !pose.iter().any(|(id, _)| *id == c.leader))
+            .filter_map(|(ci, c)| self.measure(&c.leader).map(|(v, _)| (ci, v)))
+            .collect();
         let r: Result<(), FeatureError> = solve_all(&mut self.br, first.unwrap_or(0));
         if let Err(e) = &r {
             if let Some((_, Json::Arr(a))) = e.params.iter().find(|(k, _)| k == "mates") {
                 self.loop_conflict = a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect();
+            }
+            if e.code == MOTION_SOLVE_BUDGET_EXCEEDED {
+                self.budget_detail = e.params.iter().find(|(k, _)| k == "detail").and_then(|(_, d)| d.as_str().map(str::to_string));
             }
         }
         r.map_err(|e| (e.code.to_string(), last))?;
@@ -391,41 +504,90 @@ impl Runner {
             self.conflict = Some(c);
             return Err(("mateConflict".to_string(), Some(id)));
         }
+        // (only after a loop driven from a joint inside it: elsewhere a couple whose leader another mate turns keeps the replies it
+        // always had)
+        if let Some(c) = self.br.asm.loop_riders.then(|| self.drifted_leader(&free_leaders)).flatten() {
+            let id = c.coupling.clone();
+            self.conflict = Some(c);
+            return Err(("mateConflict".to_string(), Some(id)));
+        }
         Ok(())
     }
+    /// The measured value of drivable mate `id` in its pose unit (degrees for a hinge or revolute, mm otherwise) and that unit's
+    /// tolerance; `None` for a mate that is not placed by a drive of its own.
+    fn measure(&self, id: &str) -> Option<(f64, f64)> {
+        let i = self.mates.iter().position(|m| m.0 == id)?;
+        let m = &self.br.asm.mates[i];
+        let v = drive_value(&self.br, m)?;
+        Some(match m.kind {
+            K::Hinge | K::Revolute => (v.to_degrees(), ANG_TOL.to_degrees()),
+            _ => (v, POS_TOL),
+        })
+    }
+    /// A `couple` whose leader the pose does not set but the solve moved (`free`: couple index, leader value before), while its
+    /// follower stayed off the couple's value for where the leader now is: a couple only carries a leader the pose drives, so the
+    /// pose would break it. Refused, naming the leader to drive instead.
+    fn drifted_leader(&self, free: &[(usize, f64)]) -> Option<CouplingConflict> {
+        let diff = |a: f64, b: f64, hinge: bool| if hinge { let d = (a - b).rem_euclid(360.0); d.min(360.0 - d) } else { (a - b).abs() };
+        for &(ci, before) in free {
+            let c = &self.br.asm.couples[ci];
+            let hinge = |id: &str| self.mates.iter().find(|m| m.0 == id).is_some_and(|m| matches!(m.1, K::Hinge | K::Revolute));
+            let Some((after, tol)) = self.measure(&c.leader) else { continue };
+            if diff(after, before, hinge(&c.leader)) <= tol {
+                continue;
+            }
+            let (Some(fw), Some((got, ftol))) = (c.follow(after), self.measure(&c.follower)) else { continue };
+            if diff(got, fw, hinge(&c.follower)) > ftol {
+                return Some(CouplingConflict {
+                    coupling: c.id.clone(),
+                    mates: vec![c.leader.clone(), c.follower.clone()],
+                    detail: format!(
+                        "the parts turn {} from {before:.4} to {after:.4}, but this pose does not drive it, so {} does not carry {} with it: drive {} instead",
+                        c.leader, c.id, c.follower, c.leader
+                    ),
+                });
+            }
+        }
+        None
+    }
     /// The pose with the values its `couple` relations give: a follower not in the pose takes its leader's value through the
-    /// couple, and, when the assembly has a table couple, a leader not in the pose is found from its follower: through the
-    /// inverse of a table, or `(follower - offset) / ratio` for a linear couple. (An assembly without a table couple keeps the
-    /// forward pass it always had: there a follower listed alone moves alone and its leader stays.) Refused: a
-    /// follower listed with its leader in the pose (`mateConflict`), a leader outside the rows of a table without a period
-    /// (`outOfRange`), a follower whose table has no single leader for it (`coupleNotInvertible`), a value set from two sides
-    /// that disagree (`mateConflict`); the last three with `coupling`, `mates` [leader, follower] and `detail`.
+    /// couple, and a leader not in the pose is found from its follower, through the inverse of a table or as
+    /// `(follower - offset) / ratio` for a linear couple. This holds in every assembly, with or without a table couple: a follower
+    /// listed alone never moves alone while its leader stays (that pose would not meet the couple). Chains settle in a few passes.
+    /// Refused: a follower listed while its leader is set too, by the pose or from another listed value (`mateConflict`, naming
+    /// the follower: drive one side only); with `coupling`, `mates` [leader, follower] and
+    /// `detail`: a leader outside the rows of a table without a period (`outOfRange`), a follower with no single leader value for it
+    /// (`coupleNotInvertible`: a periodic or up-and-down table, a value outside the follower rows, a linear couple with ratio 0),
+    /// a value set from two sides that disagree (`mateConflict`).
     fn couple_pose(&mut self, pose: &[(String, f64)]) -> Result<Vec<(String, f64)>, (String, Option<String>)> {
         let mut pose: Vec<(String, f64)> = pose.to_vec();
         let listed = pose.len();
         let couples = &self.br.asm.couples;
-        let tables = couples.iter().any(|c| c.table.is_some());
-        if !tables {
-            // (no table: exactly the forward pass this always was)
+        // a listed follower whose leader the listed values set going forward (directly or down a chain) is driven from both
+        // sides: refused at once, naming the follower (as it always was; checked before any leader is found from a follower, so
+        // the answer does not depend on the order of the couples)
+        {
+            let mut fwd: Vec<(&str, f64)> = pose.iter().map(|(id, v)| (id.as_str(), *v)).collect();
             for _ in 0..=couples.len() {
                 let mut grew = false;
                 for c in couples {
-                    let Some(lv) = pose.iter().find(|(id, _)| *id == c.leader).map(|(_, v)| *v) else { continue };
-                    if pose.iter().take(listed).any(|(id, _)| *id == c.follower) {
+                    let Some(lv) = fwd.iter().find(|(id, _)| *id == c.leader).map(|p| p.1) else { continue };
+                    if pose.iter().any(|(id, _)| *id == c.follower) {
                         return Err(("mateConflict".to_string(), Some(c.follower.clone())));
                     }
-                    if !pose.iter().any(|(id, _)| *id == c.follower) {
-                        pose.push((c.follower.clone(), c.ratio * lv + c.offset));
-                        grew = true;
+                    if !fwd.iter().any(|(id, _)| *id == c.follower) {
+                        if let Some(v) = c.follow(lv) {
+                            fwd.push((c.follower.as_str(), v));
+                            grew = true;
+                        }
                     }
                 }
                 if !grew {
                     break;
                 }
             }
-            return Ok(pose);
         }
-        let refuse = |code: &str, c: &super::mate::CoupleRec, detail: String| -> (String, Option<String>, CouplingConflict) {
+        let refuse =|code: &str, c: &super::mate::CoupleRec, detail: String| -> (String, Option<String>, CouplingConflict) {
             (code.to_string(), Some(c.id.clone()), CouplingConflict { coupling: c.id.clone(), mates: vec![c.leader.clone(), c.follower.clone()], detail })
         };
         // per entry: the couple whose inverse set it (a leader found from its follower)
@@ -508,15 +670,12 @@ impl Runner {
         }
         Ok(pose)
     }
-    /// The check of the `couple` relations in a solved pose (only in an assembly with a table couple): every couple whose two
+    /// The check of the `couple` relations in a solved pose (every assembly with a couple): every couple whose two
     /// drivers the pose sets, measured afresh from the placed parts. The leader must sit at its value (a hinge or revolute within
     /// [`ANG_TOL`] radians, modulo a turn; a slot, slide or slider within [`POS_TOL`] mm) and the follower at the couple's value
     /// for that leader value, re-evaluated here. Drivers that are not placed by a drive of their own (a distance or angle mate, a
     /// gear's angle) are not measured here: the mate check of the pose covers them.
     fn couple_check(&self, pose: &[(String, f64)]) -> Option<CouplingConflict> {
-        if !self.br.asm.couples.iter().any(|c| c.table.is_some()) {
-            return None;
-        }
         let at = |id: &str| pose.iter().find(|(p, _)| p == id).map(|p| p.1);
         // (measured, commanded) gap in the driver's unit, and that unit's tolerance; `None` for a driver that is not measured
         let gap = |id: &str, want: f64| -> Option<(f64, f64, f64)> {
@@ -586,6 +745,23 @@ impl Runner {
     pub fn restore(&mut self, places: &[Xf]) {
         restore_places(&mut self.br, places);
     }
+    /// A structural refusal of a `stretch` mate over all the mates of the document (two stretches of one part, a face on a
+    /// stretched part, a driver moves a stretched part, or one of its mates lies on a closed loop); it refuses every pose.
+    fn stretch_structure(&mut self) -> Option<super::motion_stretch::StretchRefusal> {
+        self.indexed(|run| {
+            let st = &run.br.asm.stretches;
+            // (two stretches of one part, or a face on a stretched part: refused when the later one is made, checked again here)
+            (0..st.len()).find_map(|j| super::motion_stretch::pairs(&run.br, &st[..j], (&st[j].id, st[j].part, st[j].ca, st[j].cb)))
+                .or_else(|| st.iter().find_map(|rec| super::motion_stretch::structure(&run.br, &run.on_loop, &rec.id, rec.part)))
+        })
+    }
+    /// The stretches of the current pose, each checked ([`super::motion_stretch::evaluate`]), or the first refusal.
+    fn stretches(&mut self) -> Result<Vec<super::motion_stretch::Stretched>, super::motion_stretch::StretchRefusal> {
+        self.indexed(|run| {
+            let body = run.br.body.as_ref().expect("motion body");
+            run.br.asm.stretches.iter().map(|rec| super::motion_stretch::evaluate(body, &run.br.asm, rec)).collect()
+        })
+    }
     fn named(&self) -> Vec<(String, Xf)> {
         self.br.asm.components.iter().map(|c| (c.id.clone(), c.place)).collect()
     }
@@ -601,7 +777,13 @@ pub fn solve_poses(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64)>]) ->
 
 /// [`solve_poses`] with the contact options: each solved pose carries the first contact (or near miss) it has.
 pub fn solve_poses_with(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64)>], opts: &ContactOpts) -> Result<Vec<Pose>, (String, String)> {
+    solve_poses_budget(body, asm, poses, opts, &Budgets::default())
+}
+
+/// [`solve_poses_with`] with the work budgets `b` (see [`Budgets`]).
+pub fn solve_poses_budget(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64)>], opts: &ContactOpts, b: &Budgets) -> Result<Vec<Pose>, (String, String)> {
     let mut run = Runner::new(body, asm);
+    run.set_budgets(b);
     for p in poses {
         for (id, _) in p {
             run.driver(id)?;
@@ -610,14 +792,40 @@ pub fn solve_poses_with(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64)>
     let scene = opts.check.then(|| Scene::build(body, asm, opts.chord.unwrap_or_else(|| default_chord(body))));
     let exempt = scene.as_ref().map(|s| s.baseline(&run.places())).unwrap_or_default();
     let mut out = Vec::with_capacity(poses.len());
+    let stretching = !run.br.asm.stretches.is_empty();
+    // (a stretched part that a driver or a closed loop moves: every pose is refused, nothing is solved)
+    let structural = if stretching { run.stretch_structure() } else { None };
     for p in poses {
-        let r = run.solve(p);
+        // `stretch` mates: a display-only scale per stretched part, computed and checked after the solve (the contact check below
+        // keeps the rigid parts)
+        let (mut stretch, mut detail, mut refused) = (vec![], None, None);
+        let mut r = match &structural {
+            Some(_) => Ok(()),
+            None => run.solve(p),
+        };
+        if stretching && r.is_ok() {
+            match structural.clone().map_or_else(|| run.stretches(), Err) {
+                Ok(v) => stretch = v,
+                Err(e) => {
+                    r = Err((e.code.to_string(), Some(e.mate.clone())));
+                    detail = Some(e.detail);
+                    refused = Some(e.mates);
+                }
+            }
+        }
         let contact = match (&scene, &r) {
-            (Some(s), Ok(())) => s.contacts(&run.places(), opts.clearance, &exempt, false).first().map(|c| contact_info(s, c)),
+            (Some(s), Ok(())) => s.first_contact(&run.places(), opts.clearance, &exempt).map(|c| contact_info(s, &c)),
             _ => None,
         };
-        let mates = if r.is_err() { std::mem::take(&mut run.loop_conflict) } else { vec![] };
-        out.push(Pose { error: r.err(), places: run.named(), contact, conflict: run.conflict.clone(), mates });
+        let mates = match refused {
+            Some(m) => m,
+            None if r.is_err() => std::mem::take(&mut run.loop_conflict),
+            None => vec![],
+        };
+        if detail.is_none() && r.is_err() {
+            detail = run.budget_detail.take();
+        }
+        out.push(Pose { error: r.err(), places: run.named(), contact, conflict: run.conflict.clone(), mates, stretch, detail });
     }
     Ok(out)
 }
@@ -641,10 +849,13 @@ pub struct SweepOpts {
     /// runs out, the sweep ends at the last value that solved and says so ([`SweepResult::bisect_capped`]). Without a host clock
     /// (native callers that install none) it never runs out.
     pub bisect_ms: f64,
+    /// Work budgets of every pose the sweep solves and of the whole sweep ([`Budgets`]); a pose out of budget is a `solver` stop with
+    /// [`MOTION_SOLVE_BUDGET_EXCEEDED`].
+    pub budgets: Budgets,
 }
 impl Default for SweepOpts {
     fn default() -> Self {
-        SweepOpts { contact: ContactOpts::default(), steps: 200, tol: 0.01, hold: vec![], branch_jump: None, bisect_ms: DEFAULT_BISECT_MS }
+        SweepOpts { contact: ContactOpts::default(), steps: 200, tol: 0.01, hold: vec![], branch_jump: None, bisect_ms: DEFAULT_BISECT_MS, budgets: Budgets::default() }
     }
 }
 
@@ -678,6 +889,9 @@ pub struct SweepResult {
     /// A `solver` stop that is a coupling held from both sides ([`CouplingConflict`]): its `mates`, `coupling` and `detail` go
     /// into `stop`. `None` for every other stop.
     pub conflict: Option<CouplingConflict>,
+    /// A `solver` stop that ran out of its work budget ([`MOTION_SOLVE_BUDGET_EXCEEDED`]): `(mates, detail)` of what was still
+    /// moving, as `mates` and `detail` in `stop`. `None` for every other stop.
+    pub budget: Option<(Vec<String>, String)>,
 }
 
 /// Most bisection steps one blocked interval gets (2^-64 of the interval: past float resolution). Never the binding limit: the
@@ -693,6 +907,7 @@ fn has_limits(asm: &Assembly) -> bool {
 /// Walk `driver` from `from` toward `to` and find where it stops.
 pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &SweepOpts) -> Result<SweepResult, (String, String)> {
     let mut run = Runner::new(body, asm);
+    run.set_budgets(&o.budgets);
     run.driver(driver)?;
     for (id, _) in &o.hold {
         run.driver(id)?;
@@ -723,9 +938,10 @@ pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &
     if let Some(stop) = start_blocked(&mut run) {
         // classify a failing start like any other stop
         let conflict = run.conflict.clone();
+        let budget = budget_of(&mut run, &stop);
         let stop = classify_failure(&mut run, &pose_at(from), stop);
         let conflict = conflict.filter(|_| matches!(stop, StopReason::Solver { .. }));
-        return Ok(SweepResult { driver: driver.into(), from, to, reached: from, stop, start_contacts: vec![], poses_solved: solved, bisect_capped: false, conflict });
+        return Ok(SweepResult { driver: driver.into(), from, to, reached: from, stop, start_contacts: vec![], poses_solved: solved, bisect_capped: false, conflict, budget });
     }
     let start_places = run.places();
     let exempt = scene.as_ref().map(|s| s.baseline(&start_places)).unwrap_or_default();
@@ -739,11 +955,11 @@ pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &
         .collect();
     let contact_at = |run: &Runner| -> Option<ContactInfo> {
         let s = scene.as_ref()?;
-        s.contacts(&run.places(), o.contact.clearance, &exempt, false).first().map(|c| contact_info(s, c))
+        s.first_contact(&run.places(), o.contact.clearance, &exempt).map(|c| contact_info(s, &c))
     };
     // contact already at the start: nothing can be reached
     if let Some(c) = contact_at(&run) {
-        return Ok(SweepResult { driver: driver.into(), from, to, reached: from, stop: StopReason::Contact(c), start_contacts, poses_solved: solved, bisect_capped: false, conflict: None });
+        return Ok(SweepResult { driver: driver.into(), from, to, reached: from, stop: StopReason::Contact(c), start_contacts, poses_solved: solved, bisect_capped: false, conflict: None, budget: None });
     }
     let steps = o.steps.max(1);
     let mut free = from;
@@ -777,7 +993,7 @@ pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &
             Some(Err(comp)) => {
                 // the pose before the jump is the last free one
                 run.restore(&free_places);
-                return Ok(SweepResult { driver: driver.into(), from, to, reached: free, stop: StopReason::BranchJump { component: scene_name(&run, comp) }, start_contacts, poses_solved: solved, bisect_capped: false, conflict: None });
+                return Ok(SweepResult { driver: driver.into(), from, to, reached: free, stop: StopReason::BranchJump { component: scene_name(&run, comp) }, start_contacts, poses_solved: solved, bisect_capped: false, conflict: None, budget: None });
             }
             None => {
                 // bisect between the last free value and this blocked one
@@ -805,7 +1021,7 @@ pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &
                     }
                     run.restore(&free_places);
                     match probe(&mut run, &pose_at(mid), &contact_at, &mut solved) {
-                        Some(Blocked::Solver(code, _)) if code == MOTION_DEADLINE => {
+                        Some(Blocked::Solver(code, _, _)) if code == MOTION_DEADLINE => {
                             capped = true;
                             break;
                         }
@@ -819,37 +1035,50 @@ pub fn sweep(body: &Body, asm: &Assembly, driver: &str, from: f64, to: f64, o: &
                 run.br.asm.deadline = None;
                 run.restore(&free_places);
                 let mut conflict = None;
+                let mut budget = None;
                 let stop = match hi_stop {
                     Blocked::Contact(c) => StopReason::Contact(c),
                     // out of time: the solver's own word, not classified further (that is one more failing solve)
-                    Blocked::Solver(code, c) if capped => {
+                    Blocked::Solver(code, c, b) if capped => {
                         conflict = c;
+                        budget = b;
                         StopReason::Solver { code }
                     }
-                    Blocked::Solver(code, c) => {
+                    Blocked::Solver(code, c, b) => {
                         // a limits mate that would be violated, or the solver failing for another reason
                         run.restore(&free_places);
                         let stop = classify_failure(&mut run, &pose_at(hi), StopReason::Solver { code });
                         conflict = c.filter(|_| matches!(stop, StopReason::Solver { .. }));
+                        budget = b;
                         stop
                     }
                 };
-                return Ok(SweepResult { driver: driver.into(), from, to, reached: lo, stop, start_contacts, poses_solved: solved, bisect_capped: capped, conflict });
+                return Ok(SweepResult { driver: driver.into(), from, to, reached: lo, stop, start_contacts, poses_solved: solved, bisect_capped: capped, conflict, budget });
             }
         }
     }
-    Ok(SweepResult { driver: driver.into(), from, to, reached: to, stop: StopReason::Range, start_contacts, poses_solved: solved, bisect_capped: false, conflict: None })
+    Ok(SweepResult { driver: driver.into(), from, to, reached: to, stop: StopReason::Range, start_contacts, poses_solved: solved, bisect_capped: false, conflict: None, budget: None })
 }
 
 enum Blocked {
     Contact(ContactInfo),
-    Solver(String, Option<CouplingConflict>),
+    /// (code, coupling held from both sides, work budget run out: mates and detail)
+    Solver(String, Option<CouplingConflict>, Option<(Vec<String>, String)>),
+}
+
+/// The mates and detail of a solve that just ran out of its work budget (`stop` is its solver stop); `None` for any other stop.
+fn budget_of(run: &mut Runner, stop: &StopReason) -> Option<(Vec<String>, String)> {
+    match stop {
+        StopReason::Solver { code } if code == MOTION_SOLVE_BUDGET_EXCEEDED => Some((std::mem::take(&mut run.loop_conflict), run.budget_detail.take().unwrap_or_default())),
+        _ => None,
+    }
 }
 
 fn probe(run: &mut Runner, pose: &[(String, f64)], contact: &dyn Fn(&Runner) -> Option<ContactInfo>, solved: &mut usize) -> Option<Blocked> {
     *solved += 1;
     if let Err((code, _)) = run.solve(pose) {
-        return Some(Blocked::Solver(code, run.conflict.clone()));
+        let b = budget_of(run, &StopReason::Solver { code: code.clone() });
+        return Some(Blocked::Solver(code, run.conflict.clone(), b));
     }
     contact(run).map(Blocked::Contact)
 }
@@ -857,14 +1086,15 @@ fn probe(run: &mut Runner, pose: &[(String, f64)], contact: &dyn Fn(&Runner) -> 
 /// A pose that failed to solve: when the same pose solves with the `limits` mates ignored and one of them is beyond its bound,
 /// the stop is that limit; otherwise the solver.
 fn classify_failure(run: &mut Runner, pose: &[(String, f64)], dflt: StopReason) -> StopReason {
-    // with nothing that can be a limit the answer is `dflt` whatever the solve does: skip it (a failing solve is the costly kind)
-    if !has_limits(&run.br.asm) {
+    // with nothing that can be a limit the answer is `dflt` whatever the solve does: skip it (a failing solve is the costly kind);
+    // a solve that ran out of its budget is not tried again either (it would only run out again)
+    if !has_limits(&run.br.asm) || matches!(&dflt, StopReason::Solver { code } if code == MOTION_SOLVE_BUDGET_EXCEEDED) {
         return dflt;
     }
     let saved = run.places();
     run.br.asm.skip_limits = true;
     let ok = run.solve(pose).is_ok();
-    let hit = if ok { limit_violation(&run.br) } else { None };
+    let hit = if ok { run.indexed(|r| limit_violation(&r.br)) } else { None };
     run.br.asm.skip_limits = false;
     run.restore(&saved);
     match hit {
@@ -916,9 +1146,14 @@ impl SweepResult {
             }
             StopReason::Solver { code } => {
                 let stop = stop.put("reason", "solver").put("error", code.as_str());
-                match &self.conflict {
-                    Some(c) => c.put(stop),
-                    None => stop,
+                match (&self.conflict, &self.budget) {
+                    (Some(c), _) => c.put(stop),
+                    // (only on a stop out of budget)
+                    (None, Some((mates, detail))) => {
+                        let stop = if mates.is_empty() { stop } else { stop.put("mates", Json::Arr(mates.iter().map(|m| Json::Str(m.clone())).collect())) };
+                        stop.put("detail", detail.as_str())
+                    }
+                    (None, None) => stop,
                 }
             }
             StopReason::BranchJump { component } => stop.put("reason", "branchJump").put("component", component.as_str()),
@@ -958,10 +1193,10 @@ fn err_json(code: &str, mate: &str) -> Json {
     Obj::new().put("error", code).put("mate", mate).build()
 }
 
-/// The `solvePoses` reply: `{drivers, poses:[{ok, places, contact?, error?, mate?}]}`, or
+/// The `solvePoses` reply: `{drivers, poses:[{ok, places:[{id, place, stretch?}], contact?, error?, mate?, mates?, detail?}]}`, or
 /// `{error, mate}` for an unknown / undrivable driver. `contact` (default true), `clearance` and `chord` in the request.
 pub fn reply(body: &Body, asm: &Assembly, msg: &Json) -> Json {
-    match solve_poses_with(body, asm, &parse_poses(msg), &ContactOpts::from_json(msg)) {
+    match solve_poses_budget(body, asm, &parse_poses(msg), &ContactOpts::from_json(msg), &Budgets::from_json(msg)) {
         Ok(ps) => Obj::new().put("drivers", drivers_json(body, asm)).put("poses", Json::Arr(ps.iter().map(Pose::to_json).collect())).build(),
         Err((code, mate)) => err_json(&code, &mate),
     }
@@ -976,7 +1211,7 @@ pub fn sweep_reply(body: &Body, asm: &Assembly, msg: &Json) -> Json {
         return err_json("missingDriver", "");
     };
     let from = msg.get_f64("from").filter(|v| v.is_finite()).unwrap_or(0.0);
-    let mut o = SweepOpts { contact: ContactOpts::from_json(msg), ..SweepOpts::default() };
+    let mut o = SweepOpts { contact: ContactOpts::from_json(msg), budgets: Budgets::from_json(msg), ..SweepOpts::default() };
     if let Some(s) = msg.get_f64("steps").filter(|s| *s >= 1.0) {
         o.steps = (s as usize).min(5000);
     }

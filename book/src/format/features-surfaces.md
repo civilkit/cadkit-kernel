@@ -207,15 +207,17 @@ Patches a hole bounded by a chain of edges.
 |---|---|---|---|
 | `edges` | list of edge picks | required | `{"faces": [face], "at": [x, y, z]}`: with one face, the open boundary edge of that face nearest `at`; with two faces, the edge they share. All edges must be in one body and form a closed chain. |
 | `merge` | boolean | `false` | Add the patch to the body it borders. A result that closes a shell becomes the solid body. Without it the patch is a sheet of its own. |
-| `continuity` | string | `"G0"` | `G0`, `G1`, `G2` or `G3`. On a planar boundary the patch is a plane whatever the value. |
+| `continuity` | string | `"G0"` | `G0`, `G1`, `G2` or `G3`: how smoothly the patch must join the faces round it. The join is measured on the result before it is returned (see below). A single-face patch is a plane on a planar boundary and a ruled surface elsewhere, so it reaches `G1` or above only beside faces in its own plane; asked for more, it is refused. |
 | `fairing` | string | `"meowNURBS"` | `meowNURBS`, `plate`, `curvature` or `variation`. |
-| `guideStrength` | number | `0.5` | Strength of the fairing guide. |
+| `guideStrength` | number | `0.5` | Strength of the fairing guide (0 to 1). Read, but it does not change the shape today. |
 | `patch` | string | `"single"` | `single` or `nSided`. `nSided` fills a closed ring of at least 3 edges with N bicubic faces round a centre vertex instead of one planar or ruled face (`continuity` is then `G0` or `G1`; `fairing` and `guideStrength` are not used). |
 | `patchTolerance` | number | `1e-4` | `nSided` only: the largest distance of a patch side from the edge it stands for, in mm. |
 
 The patch is one face, `F`. Errors: `missingReference`, `fillNotClosed {detail}` (the chain is open), `fillInvalid` (the edges do not form one chain), `fillFailed {detail}`.
 
-With `patch: "nSided"` each ring edge is split at its parameter midpoint, N inner seam edges run from those midpoints to a new centre vertex, and the faces are `F5.N0` to `F5.N<N-1>`, numbered along the ring in the order of the picks. With `G1` each edge that borders a face leaves tangent to it. Extra errors: `fillContinuity` (`G2` and `G3` are refused), `fillInvalid` for a tolerance that is not positive, a ring of fewer than 3 edges or an unknown `patch`, `fillFailed {detail}` when the patches cannot meet the boundary within `patchTolerance`.
+**The join is checked.** Every edge the patch shares with an older face is measured on the result at samples at most a quarter millimetre apart on an edge up to 100 mm long (length / 400 beyond; a defect narrower than that between two samples is not seen) (gap 0.01 mm, normal angle 0.1 degrees; curvature 5 % and curvature rate 10 % by the `continuity` query's analysis when `G2` / `G3` are asked for). For `patch: "nSided"` the gap allowed is 0.01 mm or twice `patchTolerance`, whichever is larger. Picked edges that already bound two faces are refused. A fill that meets the asked `continuity` everywhere comes back exactly as before. Otherwise it is refused with `fillContinuityNotReached {detail, hint, requested, reached, measured: {gap, angle, curvature, rate}, at, tol}`: a single-face patch asked for `G1` to `G3` beside faces it only touches (the hint points to `patch: "nSided"` for `G1` and to `matchSurface` for `G1` to `G3`), or any patch that does not even touch its neighbours within the gap tolerance. It is never returned at a lower continuity without saying so.
+
+With `patch: "nSided"` each ring edge is split at its parameter midpoint, N inner seam edges run from those midpoints to a new centre vertex, and the faces are `F5.N0` to `F5.N<N-1>`, numbered along the ring in the order of the picks. With `G1` each edge that borders a face leaves tangent to it at its middle; at a ring corner where two neighbouring faces meet at an angle no surface can be tangent to both, so the patch turns away there. Such a patch is returned with what it reached in the markers, `[id, {fill: {patch: "nSided", continuity: "G1", reached: "G0", measured, cornerAngle, tangentShare, at, tol}}]` (`tangentShare`: the share of the joined length that is tangent, reported, not required; `measured.angle`: the largest angle found along the edges away from their end points; `cornerAngle`: the largest at the end points, where the patch's normal at a ring corner can be degenerate). It is accepted when it touches everywhere and is tangent at one sample at least on every joined edge; otherwise it is refused (`fillContinuityNotReached`). Extra errors: `fillContinuity` (`G2` and `G3` are refused), `fillInvalid` for a tolerance that is not positive, a ring of fewer than 3 edges or an unknown `patch`, `fillFailed {detail}` when the patches cannot meet the boundary within `patchTolerance`.
 
 An open box (walls and floor knitted into a sheet `F4`), then the four rim edges filled:
 
@@ -831,6 +833,57 @@ The round of the top front edge of the plate of [the overview](overview.md) (top
 ```
 
 Run result: no errors. Surfaces: `B1`: `B1.R`, a quarter cylinder about the line y = 3, z = 7. The marker of `B1`: area 188.496 (π · 3 · 40 / 2), sides `[-1, -1]`, span `edge`. A radius of 12 is `blendSurfaceRadius` with `maxRadius` 10 (the front face is 10 high).
+
+
+## boundarySurface
+
+A sheet on ONE four-sided Coons patch through four boundary curves: a bicubically blended Coons patch (the blending of the `fill` n-sided patches, here on the four curves themselves), sampled and interpolated by a bicubic B-spline. Each boundary is sampled by arc length, so a curve whose speed changes sharply (crowded knots, the clamped end spans of a spline on many points) is followed without its samples sliding along it. A boundary without a tangency condition takes the cross derivative of the bilinearly blended Coons patch, so a surface ruled between two opposite sides comes out exactly: four straight sides give the plane or the bilinear (saddle) patch, two parallel arcs and two lines the cylinder.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `boundaries` | `[input, input, input, input]` | required | Four curve inputs in order round the loop, each as `sweepSurface` reads `profile` (a curve or sketch id, one curve reference, or a list of references joined into one side). Each is turned to start where the one before ends. |
+| `continuity` | `"G0"` \| `"G1"` or an array of four | `"G0"` | Per boundary. `G1`: the patch is tangent to the boundary's neighbouring face. `G2`/`G3` are refused. |
+| `neighbours` | array of four (face name or `null`) | | The face a `G1` boundary is tangent to. Without it, a `G1` boundary given as an edge reference with one face (`{"kind": "edge", "faces": [face]}`, a sheet's free edge) uses that face. |
+| `tolerance` | number | `0.001` | Largest distance (mm) of the patch's sides from the boundary curves. |
+| `gapTolerance` | number | `1e-5` | Largest gap (mm) between the ends of two boundaries at a corner, and between the pieces of one boundary. |
+| `angleTolerance` | number | `0.1` | Largest angle (degrees) between the patch and a `G1` neighbour along their boundary. |
+
+The sheet is one face `<id>.P` on the B-spline over `[0, 1]²`: boundary 0 is the side v = 0 (u running along it), boundary 1 is u = 1, boundary 2 is v = 1 and boundary 3 is u = 0; the edges are the patch's iso lines. The normal follows the boundaries in the order given by the right-hand rule. A `G1` boundary's cross derivative is `normal × tangent` of the neighbour (pointing into the loop); at its two corners the adjacent boundaries must leave in the neighbour's tangent plane.
+
+**What the check guarantees.** Nothing is returned unless checks independent of the construction pass on the built patch: every side lies within `tolerance` of its boundary curve, measured both ways: from the curve to the patch at 65 even points and at every break of the curve's own structure (each knot of a B-spline, each piece end of a chain) with three points inside each span between them, so a feature of the curve however narrow is seen; and from the patch to the curve at four points per span of the patch's own grid; the patch corners lie on the loop's corners; the patch does not fold (on a grid at least as fine as the patch, 4 samples per span of its own grid and at least 33 × 33, the area element never vanishes but at a corner and the normal never turns over between neighbouring samples: this also catches a fold that stays in one plane); the patch does not pass through itself (a 24 × 24 mesh of it does not cross itself); every `G1` side is within `angleTolerance` of its neighbour at 41 points and, at every one of them but the corners, leaves on the side of the edge away from the face (the face's outward normal crossed with the direction its loop runs along that edge points into the face); a `G1` side that runs along no edge of the face is refused where it lies inside the face, or where a step of 1e-3 of the face's size along the patch's way out lands on the face; the sheet's edges and loop are valid. A side further than `tolerance` from its curve, or a `G1` side above `angleTolerance`, is first built again on a finer grid (up to 129 samples) and refused only if that does not help.
+
+**Inputs refused because the check cannot see them.** The side check needs to know where a boundary curve may change its shape. It knows this for lines, circles, ellipses, conics, sinusoids (their quarter waves), B-splines (their knots), chains (their pieces), offset curves in a plane or along a plane, cylinder, cone, sphere or torus face, curves projected onto such faces (the base curve's breaks: they share its parameter) and edges that are iso lines of such faces or of B-spline faces (the face's knots). Any other boundary (a curve projected onto or offset along a free-form face, an edge of a sweep or blend sheet, any other procedural curve) is refused with `boundarySurfaceCurveType`: convert it to a spline first. A boundary with more than 5000 spans is refused with `boundarySurfaceTooDetailed`, so the whole check stays well under a second.
+
+The marker is `{kind: "boundary", faces, area, continuity: [4], boundaryDeviation, angles: [4], cornerAngles: [4], samples, degree, count, deviation}`: `boundaryDeviation` is the measured largest distance of the sides from the curves, `angles` the measured largest angle (degrees) to each `G1` neighbour (`null` for `G0`), `cornerAngles` the angle between the two boundaries at each corner (at the start of boundary k), `samples` the grid the patch interpolates (17 to 129 per direction).
+
+Refusals, each with `detail` and `hint`:
+
+- `boundarySurfaceNoInput {field, index?}`: no `boundaries`, or a boundary with no curve.
+- `boundarySurfaceSides {count}`: not four boundaries.
+- `boundarySurfaceGap {gap, gapTolerance, boundaries, at}`: two boundaries do not quite meet at a corner (the gap is above `gapTolerance` but below 5% of the shorter one); the same code with `index` and no `boundaries` is a gap inside one boundary's chain. With `tolerance` instead of `gapTolerance`: a corner gap that `gapTolerance` accepts but that is wider than `tolerance` (the patch's side cannot lie within `tolerance` of both curves there; raise `tolerance` to at least the gap). A gap up to `tolerance` is built.
+- `boundarySurfaceNotClosed {gap, boundaries, at}`: the boundaries do not close a loop (an open loop, or the boundaries listed out of loop order).
+- `boundarySurfaceCorner {boundaries | boundary, angle, at}`: a boundary of no length, or a corner where the two boundaries are within 2 degrees of tangent: a cusp (they leave in the same direction) or a smooth run-on (no corner; fill a smooth outline with `fill` and `patch: "nSided"`).
+- `boundarySurfaceCrossing {boundaries, at}`: a boundary crosses itself, or two boundaries cross or touch (within `tolerance`) away from their shared corner (a bow tie).
+- `boundarySurfaceContinuity {boundary, face, angle, angleTolerance, at}`: `G2`/`G3` asked; a `G1` boundary with no neighbouring face, not on its face, or whose adjacent boundary leaves a corner out of the face's tangent plane; the measured angle above `angleTolerance`; or the patch turning back over the face.
+- `boundarySurfaceDeviation {deviation, tolerance, boundary | boundaries, at}`: a side or a corner of the patch further than `tolerance` from the curves.
+- `boundarySurfaceFolds {at}`: the patch folds over itself (its normal turns over, or its area element vanishes inside it: a non-convex quad with straight sides, for example) or passes through itself.
+- `boundarySurfaceCurveType {boundary}`: a boundary whose structure the side check cannot know (see above); convert it to a spline first.
+- `boundarySurfaceTooDetailed {boundary, spans}`: a boundary with more than 5000 spans between its control points or pieces; split it or refit it with fewer points.
+- `boundarySurfaceFailed {detail}`: no patch could be built, or the sheet is not valid.
+
+Errors, in order: `boundarySurfaceNoInput`, `invalidValue` (`boundaries`), `boundarySurfaceSides`, `invalidValue` (`gapTolerance`, `tolerance`, `angleTolerance`, `continuity`, `neighbours`), `boundarySurfaceContinuity` (G2/G3), `missingReference`, `missingSketch`, `boundarySurfaceGap` and `boundarySurfaceNotChain` (a boundary's own chain), `boundarySurfaceGap` (a corner), `boundarySurfaceNotClosed`, `boundarySurfaceGap` (wider than `tolerance`), `boundarySurfaceCorner`, `boundarySurfaceCrossing`, `boundarySurfaceContinuity` (neighbours), `boundarySurfaceDeviation` or `boundarySurfaceFailed` (build), `boundarySurfaceCurveType`, `boundarySurfaceTooDetailed`, then the checks: `boundarySurfaceDeviation`, `boundarySurfaceFolds`, `boundarySurfaceContinuity`, `boundarySurfaceFailed`. Not covered: two- and three-sided loops (use `fill` with `patch: "nSided"`), curvature (G2) continuity, a loop that closes on itself in one direction (a tube).
+
+Known limits (refused, not built wrong): a side whose speed is zero at an end (x = t⁵) is `boundarySurfaceCorner` (no direction there); the default tolerances are absolute, so a loop about 1e-3 mm across needs a smaller `tolerance` (else `boundarySurfaceCrossing`, whose detail then says so) and one about 1e6 mm across a larger one (else `boundarySurfaceDeviation`); a side with detail finer than 129 samples can carry (a wiggle every 1.7 mm on 100 mm) is `boundarySurfaceDeviation`.
+
+The four top edges of the plate of [the overview](overview.md) (top `F2.C1` at z = 10, sides `F2.S.e1` to `F2.S.e4`, 40 × 20), appended to it:
+
+```json
+{"type": "boundarySurface", "id": "B1", "boundaries": [
+  {"kind": "edge", "faces": ["F2.C1", "F2.S.e1"]}, {"kind": "edge", "faces": ["F2.C1", "F2.S.e2"]},
+  {"kind": "edge", "faces": ["F2.C1", "F2.S.e3"]}, {"kind": "edge", "faces": ["F2.C1", "F2.S.e4"]}]}
+```
+
+Run result: no errors. Surfaces: `B1`: `B1.P`, the plane z = 10 over the top. The marker of `B1`: area 800. The same with `"continuity": ["G1", "G0", "G0", "G0"], "neighbours": ["F2.S.e1", null, null, null]` is `boundarySurfaceContinuity`: the adjacent top edges leave the corners at 90 degrees to the front face's plane.
 
 
 ## editCurve

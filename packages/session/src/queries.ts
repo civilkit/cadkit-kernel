@@ -341,9 +341,13 @@ export interface MotionDriver {
 }
 /** The first thing a pose touches: `contact` when two components' surfaces cross, `near` when closer than the clearance. */
 export interface MotionContact { a: string; b: string; kind: 'contact' | 'near'; distance: number; at: number[] }
+/** The display-only stretch of a part at a pose (`stretch` mate): draw the part as `place * T(about) * S(axis, s) * T(-about)`, a scale
+ *  by `s` along `axis` about the point `about`, both in the part's own frame. Contact, mass, measurements, sweeps and exports keep the
+ *  rigid part. `freeLength` is the part's length along the axis when the mate was made (mm). */
+export interface MotionStretch { axis: [number, number, number]; about: [number, number, number]; s: number; freeLength: number; displayOnly: true }
 export interface MotionPose {
   ok: boolean;
-  places: Array<{ id: string; place: { o: number[]; x: number[]; y: number[]; z: number[] } }>;
+  places: Array<{ id: string; place: { o: number[]; x: number[]; y: number[]; z: number[] }; stretch?: MotionStretch }>;
   contact?: MotionContact;
   /** Why the mates could not hold at this pose (`mateConflict`, `outOfRange`, `coupleNotInvertible`, ...) and the driver last set
    *  (the couple for a couple refusal). */
@@ -353,7 +357,11 @@ export interface MotionPose {
    *  side the coupling leads from first; the coupling itself when its own drive or a fixed part holds that side), the coupling, a reason.
    *  With `mateConflict` on a closed loop that cannot close at this pose (no `coupling`): up to three mates that miss most, worst first.
    *  With a `couple` refusal (`coupleNotInvertible`, `outOfRange` of a table, `mateConflict` of a couple): `[leader, follower]`,
-   *  `coupling` the couple. */
+   *  `coupling` the couple.
+   *  With a `stretch` refusal (`mateStretchScaleOutOfBand`, `mateStretchCheckFailed`, `mateStretchPartMoved`, `mateStretchInLoop`,
+   *  `mateStretchTargetsNotParallel`, `mateStretchOffFace`, `mateStretchTwice`, `mateStretchStacked`): the stretch mate first, then the mates involved; `mate` is the stretch mate, `detail` the reason.
+   *  With `motionSolveBudgetExceeded` (the pose's work budget ran out before its mates settled; the pose is refused): the mates of
+   *  the part that was still moving (or the worst mates of the loop), `detail` naming it and the budget. */
   mates?: string[];
   coupling?: string;
   detail?: string;
@@ -378,8 +386,9 @@ export interface SweepReport {
     at?: number[];
     error?: string;
     component?: string;
-    /** A `solver` stop that is a coupling held from both sides, or a `couple` refusal: as `MotionPose.mates` / `coupling` / `detail`. */
-    mates?: [string, string];
+    /** A `solver` stop that is a coupling held from both sides, or a `couple` refusal: as `MotionPose.mates` / `coupling` / `detail`.
+     *  A `solver` stop with `error: 'motionSolveBudgetExceeded'`: the mates of what was still moving and `detail`, as in `MotionPose`. */
+    mates?: string[];
     coupling?: string;
     detail?: string;
   };
@@ -391,10 +400,12 @@ export interface SweepReport {
   bisectCapped?: true;
 }
 
-/** Solve poses of the tag's assembly (`[{mateId: value}]`, degrees / mm; a driver a pose does not list keeps its value); read only. Contact is checked unless `contact: false`. */
+/** Solve poses of the tag's assembly (`[{mateId: value}]`, degrees / mm; a driver a pose does not list keeps its value); read only. Contact is checked unless `contact: false`.
+ *  `poseTimeMs` (default 10000) and `requestTimeMs` (default 600000) bound the wall-clock time of one pose and of the request (0 = unlimited);
+ *  a pose past them is refused with `motionSolveBudgetExceeded`, as is a pose whose solve takes more than its work budget (250000 units). */
 export async function solvePoses(
   kernel: KernelTransport,
-  req: { poses: Array<Record<string, number>>; contact?: boolean; clearance?: number; chord?: number },
+  req: { poses: Array<Record<string, number>>; contact?: boolean; clearance?: number; chord?: number; poseTimeMs?: number; requestTimeMs?: number },
   opts: QueryOpts = {},
 ): Promise<SolvePosesReport> {
   const r = await call<SolvePosesReport & { error?: string; mate?: string }>(kernel, { type: 'solvePoses', tag: opts.tag ?? 'main', ...req });
@@ -406,7 +417,7 @@ export async function solvePoses(
  *  `bisectTimeMs` (default 5000, 0 = unlimited) bounds the wall-clock time spent bisecting near the stop; see `SweepReport.bisectCapped`. */
 export async function sweepDriver(
   kernel: KernelTransport,
-  req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number; bisectTimeMs?: number },
+  req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number; bisectTimeMs?: number; poseTimeMs?: number; requestTimeMs?: number },
   opts: QueryOpts = {},
 ): Promise<SweepReport> {
   const r = await call<SweepReport & { error?: string; mate?: string }>(kernel, { type: 'sweepDriver', tag: opts.tag ?? 'main', ...req });

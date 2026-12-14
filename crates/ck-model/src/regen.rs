@@ -191,7 +191,7 @@ pub const KNOWN_TYPES: &[&str] = &[
     "fillpattern", "curvepattern", "moveBody", "sweepBody", "mate", "insertPart", "scale", "surfaceExtrude", "surfaceRevolve",
     "surfacePlanar", "surfaceOffset", "deleteFace", "fill", "knit", "extend", "freeform", "matchSurface", "trimSurface", "thicken",
     "cutWithSurface", "pipeCut", "deleteBody", "editCurve", "projectCurve", "offsetCurve", "compositeCurve", "sweepSurface", "blendSurface", "helix", "thread", "combine", "bodyBoolean", "split", "lipJoint", "knurlBand", "cellGrid", "wrap", "importStep",
-    "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "hingeLine", "foldCheck", "subd", "surfacePatch",
+    "repairPart", "importBody", "meshToSolid", "torus", "pipe", "coil", "boundingSolid", "frame", "sheetRules", "baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "hingeLine", "foldCheck", "subd", "surfacePatch", "boundarySurface",
 ];
 
 /// The error the oracle reports for each known type when the payload is
@@ -277,6 +277,7 @@ pub const EMPTY_FEATURE_ERRORS: &[(&str, &str)] = &[
     // not oracle types: the procedural surface features (features/proc_surface.rs)
     ("sweepSurface", "sweepSurfaceNoInput"),
     ("blendSurface", "blendSurfaceNoInput"),
+    ("boundarySurface", "boundarySurfaceNoInput"),
     ("helix", "missingSketch"),
     ("torus", "invalidValue"),
     ("subd", "subdInvalid"),

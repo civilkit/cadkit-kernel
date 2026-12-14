@@ -58,6 +58,7 @@ The kernel knows 71 type names. Five of them (`box`, `knurlBand`, `wrap`, `repai
 | `compositeCurve` | Joins curves and edges end to end into one curve. | [surfaces](features-surfaces.md#compositecurve) |
 | `sweepSurface` | A sheet on a profile swept along a path, kept as a procedural sweep surface. | [surfaces](features-surfaces.md#sweepsurface) |
 | `blendSurface` | A sheet on the rolling-ball blend of two faces, kept as a procedural blend surface. | [surfaces](features-surfaces.md#blendsurface) |
+| `boundarySurface` | A sheet on one four-sided Coons patch through four boundary curves, G0 or G1 to neighbouring faces. | [surfaces](features-surfaces.md#boundarysurface) |
 | `insertPart` | Inserts another part as a component. | [assemblies](features-assemblies.md#insertpart) |
 | `importStep` | Holds a STEP body and brings its solids into the history. | [assemblies](features-assemblies.md#importstep) |
 | `meshToSolid` | Holds a triangle mesh and converts it to a solid on every regeneration. | [mesh to solid](../io/mesh-to-solid.md#as-a-feature-meshtosolid) |

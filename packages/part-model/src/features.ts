@@ -184,6 +184,14 @@ export interface SweepFeature {
   path?: GeomRef | null;
   twist?: Expr;
   surface?: boolean;
+  /**
+   * Guide curves the profile follows along the path: curve references `{kind: 'sketchCurve', sketch, entity}`,
+   * `{kind: 'edge', faces, at}` or `{kind: 'curve', id}`. A reference that does not resolve is sweepGuideMissing; a
+   * non-zero `twist` with guides is sweepGuidesTwist. The reply's markers carry `[id, {guides: [contact points]}]`.
+   */
+  guides?: GeomRef[];
+  /** With `guides`: how the profile follows them, 'scale' (default), 'turn' or 'stretch'. */
+  guideMode?: 'scale' | 'turn' | 'stretch';
   [key: string]: unknown;
 }
 
@@ -590,14 +598,45 @@ export interface KnitFeature {
   [key: string]: unknown;
 }
 
+/**
+ * Patch a surface across a chain of boundary edges. `patch: 'single'` (default) adds one face `<id>.F`: the plane of a
+ * planar boundary, else a ruled surface (an open chain is closed by a straight chord). `patch: 'nSided'` fills a closed
+ * ring of at least 3 edges with N faces `<id>.N0..` meeting at a new centre point, G0 or G1 to the neighbouring faces.
+ *
+ * Every result is measured against its neighbouring faces (gap and normal angle at samples at most 0.25 mm apart on an
+ * edge up to 100 mm, length / 400 beyond, so a narrower defect between two samples is not seen; curvature by the
+ * `continuity` query's analysis; tolerances gap 0.01 mm, angle 0.1 degrees, curvature 5 %, rate 10 %) before it is
+ * returned; nothing is returned at a
+ * lower continuity than asked without saying so. Refusals: fillNotClosed, fillInvalid, fillFailed, fillContinuity
+ * (n-sided G2 / G3), fillContinuityNotReached {detail, hint, requested, reached, measured: {gap, angle, curvature,
+ * rate}, at, tol} (a single-face patch asked for G1 to G3 that only touches its neighbours, or a patch whose join cannot
+ * be confirmed, or picked edges that already bound two faces). An n-sided G1 patch is built tangent at the middle of
+ * each ring edge; at a ring corner where two neighbouring faces meet at an angle no surface can be tangent to both, so
+ * it turns away there. It is returned when it touches everywhere and is tangent at one sample at least on every joined
+ * edge (no minimum tangent share is required), with what it reached in the regen reply's markers:
+ * `[id, {fill: {patch, continuity, reached, measured, cornerAngle, tangentShare, at, tol}}]` (`measured.angle`: the
+ * largest angle found along the edges away from their end points, a lower bound; `cornerAngle`: the largest at the end
+ * points, where a ring corner's normal can be degenerate; `tol.gap`: 0.01 mm or twice `patchTolerance`, whichever is larger). See docs/kernel-interface.md (fill).
+ */
 export interface FillFeature {
   type: 'fill';
   id: string;
   name?: string;
   edges: EdgeRef[];
+  /** true: the patch joins the picked edges' body (a closed shell becomes a solid); false (default): its own surface body */
   merge?: boolean;
+  /** Continuity to the neighbouring faces (default G0). A single-face patch reaches G1 to G3 only where its neighbours are
+   *  coplanar with it; elsewhere such a request is refused (fillContinuityNotReached). N-sided: G0 or G1 (G2 / G3: fillContinuity). */
   continuity?: 'G0' | 'G1' | 'G2' | 'G3' | string;
-  fairing?: string;
+  /** Single-face patch only: 'meowNURBS' (default), 'plate', 'curvature', 'variation'. All give the plane on a planar
+   *  boundary and the ruled surface elsewhere today. */
+  fairing?: 'meowNURBS' | 'plate' | 'curvature' | 'variation' | string;
+  /** 'single' (default): one face; 'nSided': N faces round a centre point (a closed ring of at least 3 edges). */
+  patch?: 'single' | 'nSided' | null;
+  /** N-sided only: largest distance of the patches' sides from the picked edges, mm (default 1e-4, above 0). */
+  patchTolerance?: Expr | null;
+  /** Single-face only: 0..1 (default 0.5, clamped). Read but has no effect on the shape today. */
+  guideStrength?: number;
   [key: string]: unknown;
 }
 
@@ -660,7 +699,7 @@ export interface MateFeature {
     | 'perpendicular' | 'tangent' | 'lock' | 'symmetric' | 'width' | 'center'
     | 'hinge' | 'slide' | 'slot' | 'screw' | 'gear' | 'rackPinion' | 'limits'
     | 'fastened' | 'revolute' | 'slider' | 'cylindrical' | 'planar'
-    | 'couple'
+    | 'couple' | 'stretch'
     | string;
   a?: string | ConnectorRef | null;
   b?: string | ConnectorRef | null;
@@ -697,6 +736,22 @@ export interface MateFeature {
   table?: Array<[number, number]>;
   /** `couple` with `table`: the curve repeats every `period` of the leader (rows within one period). */
   period?: Expr;
+  /** `stretch`: the part (insertPart id, or a face of it) scaled along an axis in motion studies, display only. Its ends are its
+   *  extremes along the axis; faces `a` / `b` on it are refused. */
+  part?: string;
+  /** `stretch`: planar faces on other parts that the part's seat end (`toA`) and retainer end (`toB`) follow; they must be
+   *  parallel. Their shared normal is the stretch axis. */
+  toA?: string;
+  toB?: string;
+  /** `stretch`: the band of the scale (default 0.2 and 5); a pose that needs a scale outside it is refused. */
+  minScale?: Expr;
+  maxScale?: Expr;
+  /** `stretch`: how far (mm) each end extreme may lie from its face, a plain number (default `max(10 x chord, 1e-3 x free length)`);
+   *  the gaps when the mate is made must be within it, so an intended air gap needs `tol`. At most the free length. Along the
+   *  axis only: the ends must still lie over their faces. */
+  tol?: number;
+  /** `stretch`: the stretch direction in the part's own frame; must agree with the faces' normal within 1e-6 rad. */
+  axis?: [Expr, Expr, Expr];
   flip?: boolean;
   [key: string]: unknown;
 }
@@ -1003,12 +1058,57 @@ export interface BlendSurfaceFeature {
   [key: string]: unknown;
 }
 
+/** Continuity of one boundary of a `boundarySurface` with its neighbouring face. */
+export type BoundaryContinuity = 'G0' | 'G1';
+
+/**
+ * A sheet on ONE four-sided Coons patch (a bicubically blended B-spline) through four boundary curves. `boundaries`:
+ * four curve inputs in order round the loop (each as `sweepSurface` reads a profile; each turned to start where the one
+ * before ends). `continuity`: one value for all boundaries or four; a `'G1'` boundary is made tangent to
+ * `neighbours[k]`, else to the one face of an edge reference `{kind: 'edge', faces: [face]}`. The face normal follows
+ * the boundaries in the order given (right-hand rule). Face `<id>.P`. Marker `{kind: 'boundary', faces, area,
+ * continuity, boundaryDeviation, angles (per boundary, degrees, null for G0), cornerAngles, samples, degree, count,
+ * deviation}`. Refused: `boundarySurfaceNoInput`, `boundarySurfaceSides {count}`, `boundarySurfaceGap {gap,
+ * gapTolerance, boundaries, at}`, `boundarySurfaceNotClosed {gap, boundaries, at}`, `boundarySurfaceCrossing
+ * {boundaries, at}`, `boundarySurfaceCorner {boundaries | boundary, angle?, at}`, `boundarySurfaceContinuity {boundary,
+ * face?, angle?, at?}` (G2/G3 asked, no neighbour, boundary off its face, corner out of the face's tangent plane, or
+ * the measured angle above `angleTolerance`), `boundarySurfaceDeviation {deviation, tolerance, at?}`,
+ * `boundarySurfaceFolds {at}` (folded or self-intersecting patch), `boundarySurfaceCurveType {boundary}` (a boundary
+ * whose shape the side check cannot see, e.g. a curve projected onto a free-form face: convert it to a spline first),
+ * `boundarySurfaceTooDetailed {boundary, spans}` (more than 5000 spans), `boundarySurfaceFailed`.
+ */
+export interface BoundarySurfaceFeature {
+  type: 'boundarySurface';
+  id: string;
+  name?: string;
+  boundaries: [CurveInput, CurveInput, CurveInput, CurveInput];
+  /** Default 'G0'. G2 and G3 are refused (`boundarySurfaceContinuity`). */
+  continuity?: BoundaryContinuity | [BoundaryContinuity, BoundaryContinuity, BoundaryContinuity, BoundaryContinuity];
+  /** Per boundary: the face a G1 boundary is tangent to, or null. */
+  neighbours?: [string | null, string | null, string | null, string | null];
+  /** Largest distance of the patch's sides from the boundary curves, mm (default 0.001). */
+  tolerance?: Expr;
+  /** Largest gap between the ends of two boundaries at a corner, and between pieces of one chain, mm (default 1e-5). */
+  gapTolerance?: Expr;
+  /** Largest angle between the patch and a G1 neighbour along their boundary, degrees (default 0.1). */
+  angleTolerance?: Expr;
+  [key: string]: unknown;
+}
+
+/** Extend a surface body across one or more of its free edges (plane sheet edges, cylinder sheet rims). */
 export interface ExtendFeature {
   type: 'extend';
   id: string;
   name?: string;
   edges: EdgeRef[];
+  /** With `end: 'distance'` (the default): how far, mm (the kernel uses 5 when it is missing). */
   distance: Expr;
+  /** 'distance' (default): by `distance`; 'surface': up to the first face of the surface body `target`. */
+  end?: 'distance' | 'surface';
+  /** With `end: 'surface'`: the surface body to extend up to (`{id}` = its feature id). */
+  target?: { id: string; [key: string]: unknown } | null;
+  /** Only 'same' (the default, the natural continuation of the face) is built; 'linear', 'soft' and 'reflective' are refused. */
+  shape?: 'same' | 'linear' | 'soft' | 'reflective';
   [key: string]: unknown;
 }
 
@@ -1649,7 +1749,7 @@ export type KnownFeature =
   | SurfaceExtrudeFeature | SurfaceOffsetFeature | KnitFeature | FillFeature
   | InsertPartFeature | MateFeature | PlaneFeature | DeleteBodyFeature
   | DeleteFaceFeature | ThickenFeature | CutWithSurfaceFeature | PipeCutFeature
-  | FreeformFeature | EditCurveFeature | ProjectCurveFeature | OffsetCurveFeature | CompositeCurveFeature | SweepSurfaceFeature | BlendSurfaceFeature | ExtendFeature
+  | FreeformFeature | EditCurveFeature | ProjectCurveFeature | OffsetCurveFeature | CompositeCurveFeature | SweepSurfaceFeature | BlendSurfaceFeature | BoundarySurfaceFeature | ExtendFeature
   | DomeFeature | SplitLineFeature | MoveFaceFeature | PressPullFeature | MoveBodyFeature
   | SweepBodyFeature | OffsetBodyFeature | ScaleFeature | AxisFeature | ConnectorFeature | ThreadFeature | CombineFeature | SplitFeature | LipJointFeature | SphereFeature | KnurlBandFeature | SubdFeature | CellGridFeature | WrapFeature | ImportStepFeature | RepairPartFeature | FrameFeature
   | BoxFeature | TorusFeature | SurfacePatchFeature | MatchSurfaceFeature | PipeFeature | CoilFeature | BoundingSolidFeature
@@ -1664,7 +1764,7 @@ export const FEATURE_TYPES = [
   'trimSurface', 'surfacePlanar', 'surfaceRevolve', 'surfaceExtrude',
   'surfaceOffset', 'knit', 'fill', 'insertPart', 'mate', 'plane',
   'deleteBody', 'deleteFace', 'thicken', 'cutWithSurface', 'pipeCut',
-  'freeform', 'editCurve', 'projectCurve', 'offsetCurve', 'compositeCurve', 'sweepSurface', 'blendSurface', 'extend', 'dome', 'splitLine',
+  'freeform', 'editCurve', 'projectCurve', 'offsetCurve', 'compositeCurve', 'sweepSurface', 'blendSurface', 'boundarySurface', 'extend', 'dome', 'splitLine',
   'moveFace', 'pressPull', 'moveBody', 'sweepBody', 'offsetBody', 'scale', 'axis', 'connector', 'thread', 'combine', 'split', 'lipJoint', 'sphere', 'knurlBand', 'cellGrid', 'wrap', 'importStep', 'repairPart', 'frame',
   'box', 'torus', 'pipe', 'coil', 'boundingSolid', 'subd', 'surfacePatch', 'matchSurface',
   'sheetRules', 'baseFlange', 'edgeFlange', 'hem', 'fold', 'contourFlange', 'unfold', 'refold', 'sheetConvert', 'sheetCut', 'sheetCorner', 'hingeLine', 'foldCheck',

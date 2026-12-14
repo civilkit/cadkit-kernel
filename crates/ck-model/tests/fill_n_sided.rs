@@ -146,8 +146,13 @@ fn n_sided_fill_regen_is_deterministic() {
     let ids = |b: &ck_topo::body::Body| b.face_ids().map(|f| b.face_id_str(f)).collect::<Vec<_>>();
     assert_eq!(ids(b1), ids(b2));
     assert_eq!(ck_topo::mass::mass_props(b1).volume, ck_topo::mass::mass_props(b2).volume);
-    // an edit that does not touch the fill leaves its result alone; dropping the fill's `patch` returns the default
-    let (r3, e3) = run(&src.replace(r#""patch":"nSided","#, ""));
+    // an edit that does not touch the fill leaves its result alone; dropping the fill's `patch` returns the default.
+    // Updated deliberately (fill strictness): this used to keep `continuity: G1`, and the single flat face that came back
+    // only touches the vertical walls (G0). That request is refused now (`fillContinuityNotReached`, tests/fill_strict.rs),
+    // so the default is asked for at G0 here, and the G1 request is checked to be refused.
+    let (r3, e3) = run(&src.replace(r#""patch":"nSided","continuity":"G1""#, r#""continuity":"G0""#));
     assert!(r3.errors.is_empty());
     assert!(e3.0.body.as_ref().unwrap().find_face("F5.F").is_some());
+    let (r4, _) = run(&src.replace(r#""patch":"nSided","#, ""));
+    assert_eq!(codes(&r4), vec!["fillContinuityNotReached".to_string()]);
 }

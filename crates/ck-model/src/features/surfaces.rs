@@ -13,7 +13,7 @@ use super::{Brep, FeatureKind};
 use crate::regen::{codes, FeatureError, RegenState};
 use crate::Feature;
 use ck_geom::Vec3;
-use ck_json::Json;
+use ck_json::{Json, Obj};
 use ck_ops::surfacing as sf;
 use ck_topo::body::{Body, EdgeId, FaceId};
 
@@ -370,8 +370,11 @@ pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         Some("nSided") => true,
         Some(other) => return Err(coded("fillInvalid", &format!("patch must be \"single\" or \"nSided\", not \"{other}\""))),
     };
+    let mut join_tol = ck_ops::continuity::Settings::default().tol;
     let out = if n_sided {
         let tol = state.num(f, "patchTolerance", 1e-4)?;
+        // the patches' sides may lie up to `patchTolerance` off the edges: the gap check allows twice that
+        join_tol[0] = join_tol[0].max(2.0 * tol);
         sf::n_sided::fill_n_sided_body(&body, &chain, cont, &f.id, tol).map_err(|e| coded(e.code, &e.detail))?
     } else {
         sf::fill::fill(&body, &chain, cont, mode, strength, &f.id, super::TOL).map_err(|e| {
@@ -380,6 +383,14 @@ pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             coded(code, &e.detail)
         })?
     };
+    // nothing comes back at a lower continuity than asked without saying so: the join is measured on the result
+    // (the continuity analysis on every edge the patch shares with an older face), never taken from the construction
+    let level = cont.as_bytes()[1] - b'0';
+    let join = sf::fill_check::measure(&out, &|x: FaceId| out.face(x).name.feature == f.id, level, join_tol);
+    if let Some(info) = judge_fill_join(n_sided, level, &join, &join_tol)? {
+        state.result.markers.retain(|m| m.as_arr().and_then(|a| a.first()).and_then(|x| x.as_str()) != Some(f.id.as_str()));
+        state.result.markers.push(Json::Arr(vec![Json::Str(f.id.clone()), Obj::new().put("fill", info).build()]));
+    }
     if *merge {
         br.replace_slot(slot, &f.id, out);
     } else {
@@ -389,6 +400,105 @@ pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         br.set_surface(&f.id, sheet);
     }
     Ok(())
+}
+
+fn p3(p: Vec3) -> Json {
+    Json::Arr(vec![Json::Num(p.x), Json::Num(p.y), Json::Num(p.z)])
+}
+
+fn level_name(l: Option<u8>) -> Json {
+    l.map_or(Json::Null, |l| Json::Str(format!("G{l}")))
+}
+
+fn join_measured(j: &sf::fill_check::Join) -> Json {
+    Obj::new().put("gap", j.gap).put("angle", j.angle).put("curvature", j.curvature).put("rate", j.rate.map_or(Json::Null, Json::Num)).build()
+}
+
+fn join_tol_json(t: &[f64; 4]) -> Json {
+    Obj::new().put("gap", t[0]).put("angle", t[1]).put("curvature", t[2]).put("rate", t[3]).build()
+}
+
+/// The decision on a measured fill join (`level` = the requested 0..=3). `Ok(None)`: the request is met everywhere and
+/// the reply is left as it was. `Ok(Some(info))`: an n-sided G1 patch that touches everywhere and is tangent at one
+/// sample at least on every joined edge, but not along all of them (a ring corner where two neighbours meet at an angle
+/// allows no surface tangent to both), returned with what it reached for the `fill` marker (its `measured.angle` is the
+/// largest angle away from the ring-edge end points, `cornerAngle` the largest at them). `Err`: `fillContinuityNotReached` with the measured numbers.
+fn judge_fill_join(n_sided: bool, level: u8, j: &sf::fill_check::Join, tol: &[f64; 4]) -> Result<Option<Json>, FeatureError> {
+    let rank = |l: Option<u8>| l.map_or(-1, |x| x as i32);
+    if rank(j.reached) >= level as i32 {
+        return Ok(None);
+    }
+    let at = format!("({:.4}, {:.4}, {:.4})", j.at.x, j.at.y, j.at.z);
+    let refuse = |detail: String, hint: &str| {
+        FeatureError::new("fillContinuityNotReached")
+            .with("detail", Json::Str(detail))
+            .with("hint", Json::Str(hint.into()))
+            .with("requested", Json::Str(format!("G{level}")))
+            .with("reached", level_name(j.reached))
+            .with("measured", join_measured(j))
+            .with("at", p3(j.at))
+            .with("tol", join_tol_json(tol))
+    };
+    if j.crowded > 0 {
+        return Err(refuse(
+            format!("{} picked edge(s) already bound two faces, so the patch would be a third face on them; the join is not confirmed", j.crowded),
+            "Pick the free edges round an opening (each bounding exactly one face), or delete a face first to open the hole.",
+        ));
+    }
+    if j.open > 0 {
+        return Err(refuse(
+            format!("{} edge(s) of the patch have no neighbouring face to measure the join against; the join is not confirmed", j.open),
+            "Pick edges that each bound exactly one face.",
+        ));
+    }
+    if j.reached.is_none() {
+        return Err(refuse(
+            format!(
+                "the patch is {:.4} mm off the neighbouring faces at {at} (more than the {} mm the join allows{}), so it does not even touch them there",
+                j.gap,
+                tol[0],
+                if n_sided { ": 0.01 mm, or twice patchTolerance when that is larger" } else { "" }
+            ),
+            if n_sided { "Lower patchTolerance, or pick a smaller opening." } else { "Use patch nSided, or pick edges that lie in one plane." },
+        ));
+    }
+    let reached = j.reached.unwrap_or(0);
+    let why = match reached {
+        0 => format!("the faces meet at up to {:.3} degrees (at {at}; tangent allows {} degrees)", j.angle, tol[1]),
+        1 => format!("the curvature differs by up to {:.1} % across the join (at {at}; {} % allowed)", 100.0 * j.curvature, 100.0 * tol[2]),
+        _ => match j.rate {
+            Some(r) => format!("the change of curvature differs by up to {:.1} % across the join (at {at}; {} % allowed)", 100.0 * r, 100.0 * tol[3]),
+            None => format!("the change of curvature could not be measured across the join (at {at})"),
+        },
+    };
+    if !n_sided {
+        return Err(refuse(
+            format!("a single face patch reaches only G{reached} here, not the G{level} asked: {why}"),
+            "Use patch nSided for a G1 fill, or matchSurface to make a sheet meet its neighbour at G1 to G3, or ask for G0.",
+        ));
+    }
+    // n-sided G1 (G2 / G3 are refused before the patch is built): accept a patch that touches everywhere and is
+    // tangent (within the angle tolerance) at one sample at least on each of its joined edges, which the n-sided patch
+    // is by construction at the middle of each ring edge. Nothing more is enforced: how much of the ring is tangent is
+    // reported (`tangentShare`), not required.
+    let untangent = j.edges.iter().filter(|(_, _, min_angle)| !(*min_angle <= tol[1] * (1.0 + 1e-9) + 1e-15)).count();
+    if level == 1 && reached == 0 && untangent == 0 {
+        let info = Obj::new()
+            .put("patch", "nSided")
+            .put("continuity", format!("G{level}"))
+            .put("reached", level_name(j.reached))
+            .put("measured", Obj::new().put("gap", j.gap).put("angle", j.edge_angle).put("curvature", j.curvature).put("rate", j.rate.map_or(Json::Null, Json::Num)).build())
+            .put("cornerAngle", j.corner_angle)
+            .put("tangentShare", j.tangent_share)
+            .put("at", p3(j.at))
+            .put("tol", join_tol_json(tol))
+            .build();
+        return Ok(Some(info));
+    }
+    Err(refuse(
+        format!("the n-sided patch reaches only G{reached}, not the G{level} asked, and is not tangent anywhere along {untangent} of its edges: {why}"),
+        "Use matchSurface to make the patch meet its neighbour, or ask for G0.",
+    ))
 }
 
 // --------------------------------------------------------------- thicken

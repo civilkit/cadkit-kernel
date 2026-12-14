@@ -390,6 +390,8 @@ Each edge is sampled 49 times along its length. At every sample the two faces ar
 | `worst` | The worst sample, with the `level` it concerns; `null` unless judged. |
 | `samples` | All samples: `{ t, s, at, normal, gap, angle, curvature: [kA, kB], g2, rate, g3, fails, status }`; `fails` is the first level that failed (`"G1"`) or `null`. |
 
+**Surface bodies.** The edges of the document's surface bodies (sheets and open shells made by `deleteFace`, `loft`, `sweepSurface`, `fill`, `patch`, `trimSurface`, an import and so on) are selected the same way, after the solid's edges; each entry carries `body` (the surface body's id). An edge is judged within its own surface body, between the two faces of that sheet that share it. Free boundary edges of a sheet (one face) are `"kind": "open"` with `"free": true` and a `detail`; an edge where three or more faces meet is `"open"` with a `detail`; no neighbour is invented for either, and they carry no measurements. Every number of a sheet edge is checked before it is returned: each sample, the worst one and the sample behind each `max` are measured again by projecting the edge point onto both faces' surfaces and taking the normals and the curvatures across the edge from finite differences of surface points (no parameter curves, no analytic derivatives); gap, angle, both curvatures, `g2` and the mid normal must agree. When one does not, the edge is `"kind": "refused"` with `"error": "continuityUnconfirmed"`, a `detail` and no measurements (`status`, `worst` null, `max` all null, `samples` empty). G3 is not confirmed this way: on a sheet edge `required: "G3"` is refused the same way, and below G3 `rate`, `g3` and `max[3]` are `null`. Replies for documents without surface bodies are unchanged byte for byte.
+
 On the rounded plate, the edge between the cap `F2.C1` and the fillet `F3.B0` meets G1 (angle 0, gap 3.5e-9) and its curvature jumps from 0 to the fillet's 0.2: with `"required": "G1"` it is `"kind": "judged", "status": "ok"`; with the default `G2` it is reported as failing at G2. The edge of the plain plate between `F2.C1` and `F2.S.e1` is `"kind": "corner", "status": null` with `angle: 90` in every sample. With no body: `{ required, tol, edges: [] }`.
 
 ### curvatureAt
@@ -402,6 +404,17 @@ Principal curvatures of a face at the point of its surface closest to a probe po
 
 The result is an array, one entry per point. An entry is `{ p, n, k1, k2, d1, d2, gaussian, mean }`: the projected point on the (untrimmed) surface, the outward normal, the principal curvatures `k1 >= k2` (positive where the surface bends away from the normal) with their directions `d1`, `d2`, and the Gaussian and mean curvature; `singular: true` is added at a singular point of the surface, such as the pole of a sphere. An unknown face, or an entry without `face` and `p`, is `{ "error": "notFound" }`. On the fillet of radius 5: `{ "p": [50,1,8], "n": [0,-0.8,0.6], "k1": 0.2, "k2": 0, "d1": [0,-0.6,-0.8], "d2": [1,0,0], "gaussian": 0, "mean": 0.1 }`. On the planar top: all curvatures 0. If `points` is not an array the result is `[]`. No body: one `{ "error": "notFound" }` per element.
 
+**Surface bodies.** A face that is not on the solid is looked up on the surface bodies (sheets and open shells). Its entry is the same record plus `body` (the surface body's id), and `singular: true` when the point is a singular point of the surface (a sphere's pole) and the values are those a hair inside the parameter range. Each record is checked before it is returned: the normal, `k1`, `k2`, `gaussian`, `mean` against the closed form of planes, spheres, cylinders and tori, and otherwise against principal curvatures rebuilt from finite differences of surface points; `d1` by the finite-difference normal curvature along it. A point that cannot be answered is refused with `{ "error", "detail", "body" }` and no numbers:
+
+| `error` | When |
+|---|---|
+| `outsideFace` | The closest point of the (untrimmed) surface lies outside the face's trimmed region, for example over a hole. |
+| `singularPoint` | The tangent plane degenerates there and a hair inside the range (an apex, a collapsed edge). |
+| `curvatureUnconfirmed` | The exact values disagree with their independent check, for example on a knot line where the curvature jumps. |
+| `degenerateFace` | The surface does not evaluate to a finite point there. |
+
+A face id found on the solid answers exactly as before (the solid wins when an id is on both).
+
 ### curvatureMap
 
 A mesh of every face with per-vertex principal curvatures, for a false-colour display. No parameters.
@@ -413,6 +426,8 @@ A mesh of every face with per-vertex principal curvatures, for a false-colour di
 ```
 
 `faces` are the face ids; `triFace` indexes into that list. `positions` and `normals` have 9 numbers per triangle, `k` has 6 (k1, k2 at each vertex), and the four buffers follow each other in the binary area ([Replies and buffers](reply.md)). Planar faces use the display triangulation and curved faces are subdivided; curvature values are exact. `failed` lists faces that could not be meshed. No body: `{ "bodies": [], "failed": [] }`.
+
+**Surface bodies.** After the solid's entry (`id: null`, which has no faces when the document has only surface bodies) comes one entry per surface body, `id` being its feature id, with its own four buffers. On a surface body the values at up to 256 vertices of every face are checked (closed form of planes, spheres, cylinders and tori, otherwise finite differences of surface points), and a singular vertex takes the values a hair inside the range as `curvatureAt` does. A face whose values cannot be confirmed is left out of the mesh, listed in `failed`, and named with the reason in the entry's `refused: [{ face, detail }]` (present only when not empty). Documents without surface bodies answer exactly as before.
 
 ### comb
 
@@ -570,19 +585,41 @@ side), `coupling` the gear, rackPinion or screw, `detail` a sentence naming them
 `F6 = -F5 / 1.5`) are not a conflict.
 
 `couple` relations (see the mate kinds in the part format): a pose that sets a leader sets its follower, through `ratio` / `offset`
-or a `table`. In an assembly with a table couple a pose that sets a follower alone sets its leader through the inverse, and each
+or a `table`. A pose that sets a follower alone sets its leader through the inverse (`(follower - offset) / ratio` for a linear
+couple, in every assembly), and each
 couple both of whose drivers the pose sets is measured from the placed parts after the solve. Refusals: `outOfRange` (a leader
 outside the rows of a table without a period, or a driver beyond its `min` / `max`), `coupleNotInvertible` (a follower driven whose
-table repeats, rises and falls, or does not reach the value), `mateConflict` (both sides of a couple listed, a driver set from two
+table repeats, rises and falls, or does not reach the value, or whose linear couple has ratio 0), `mateConflict` (both sides of a couple listed, a driver set from two
 sides to different values, or a couple that misses in the placed parts). The couple refusals carry `coupling` (the couple id),
-`mates` (`[leader, follower]`) and `detail`; `mate` is the couple id, except for `mateConflict` when both sides are listed (`mate` is
-then the follower, as before).
+`mates` (`[leader, follower]`) and `detail`; `mate` is the couple id, except for `mateConflict` when both sides are listed, or a
+follower is listed whose leader another listed value sets (`mate` is then the follower, as before, with no `coupling`).
+A couple carries its follower only from a leader the pose sets: when a joint driven inside a closed loop turns a couple leader the
+pose does not set (a rod hinge nudged, the crank that leads the camshaft turning with it) and the follower stays off the couple's
+value, the pose is refused with `mateConflict`, `coupling`, `mates` `[leader, follower]` and a `detail` that names the leader to drive
+instead.
 
 Closed loops (a slider-crank: crank, rod and piston back to the ground) are solved jointly: the parts on a loop move together to
-the placement where every mate holds, from the pose before. Every pose is checked before it is returned: each mate within 1e-6 mm
+the placement where every mate holds, from the pose before. A part held by one drive of its own on a loop part (a rod's hinge on
+the piston pin driven, the crank left free) is solved as that part, so the loop closes around the driven joint or the pose is
+refused at once. Every pose is checked before it is returned: each mate within 1e-6 mm
 and 1e-8 rad, measured afresh from the placed parts, and no `limits` mate or joint range passed. A pose where a loop cannot close
 (a rod too short for its crank past the angle it reaches) is refused: `{ ok: false, error: "mateConflict", mate, mates }`, `mates`
 up to three mates that miss most, worst first (no `coupling`).
+
+Work budgets: every pose is bounded, so a pose the mates do not settle on is refused instead of running on. A solve stops after
+250000 units of work (one per part solved in a pass of the part-by-part solver, plus one per least-squares iteration it takes; about
+10 s on a 160-part engine natively), or when it has run longer than `poseTimeMs` (default 10000 ms, host clock; read only every 1000
+units of work or 8 joint loop iterations, so a pose that settles quickly never reads it); after `requestTimeMs` (default 600000 ms,
+one clock reading per pose) the remaining poses of the request are refused without being solved. `0` means
+unlimited for either time. Without a host clock (native callers that install none) only the move count applies. A pose out of budget
+is `{ ok: false, error: "motionSolveBudgetExceeded", mates?, detail }`: `mates` the mates of the part that was still moving (or the
+worst mates of a closed loop), `detail` a sentence naming it and the budget. It is never returned half-solved.
+
+`stretch` mates (display only): the stretched part's entry in `places` carries `stretch: { axis, about, s, freeLength, displayOnly: true }`,
+`axis` and `about` in the part's own frame; draw the part as `place * T(about) * S(axis, s) * T(-about)`. A pose the stretch cannot
+follow is refused with `mateStretchScaleOutOfBand`, `mateStretchCheckFailed`, `mateStretchOffFace`, `mateStretchPartMoved`,
+`mateStretchInLoop`, `mateStretchTwice`, `mateStretchStacked` or `mateStretchTargetsNotParallel`, `mate` the stretch mate, `mates` (the stretch first) and `detail`. Contact keeps the rigid part;
+`sweepDriver` ignores stretches. See `docs/kernel-interface.md`.
 
 ### sweepDriver
 
@@ -591,6 +628,7 @@ Walks one driver from `from` (default 0) toward `to` in `steps` coarse steps (de
 | Parameter | Default | Meaning |
 |---|---|---|
 | `bisectTimeMs` | 5000 | Wall-clock budget of the bisection near the stop, in ms (host clock). `0` means unlimited. A failing pose costs the solver its whole move budget, so on a closed loop one bisection step can take seconds. |
+| `poseTimeMs`, `requestTimeMs` | 10000, 600000 | The work budgets of each pose and of the whole sweep, as in `solvePoses`. A pose out of budget is a `solver` stop with `error: "motionSolveBudgetExceeded"`, `mates` and `detail`; it is not checked further for a `limit`. |
 
 Result: `{ driver, from, to, reached, stop, startContacts, posesSolved, bisectCapped? }`. `reached` is the farthest value that solved freely; `stop` is `{ reason, value, ... }` (`value` equals `reached`) with `reason` one of `range`, `limit` (`mate`, `bound`, `bound_value`), `contact` (`a`, `b`, `near`, `distance`, `at`), `solver` (`error`) or `branchJump` (`component`); a `solver` stop that is a coupling held from both sides also carries `mates`, `coupling` and `detail` as in `solvePoses`. `posesSolved` counts the solves tried, failed ones included.
 

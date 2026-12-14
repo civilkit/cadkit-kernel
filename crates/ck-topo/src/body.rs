@@ -537,6 +537,59 @@ impl Body {
     pub fn face_id_str(&self, f: FaceId) -> String {
         self.faces[f.idx()].name.id()
     }
+}
+
+/// The face names of one body, indexed once: answers [`Body::find_face`] (and the split-name fallback of a mate
+/// reference, [`FaceIndex::find_split`]) without a pass over every face and a new string per face. Every map keeps the
+/// FIRST live face in arena order for a key, which is the face the linear `find` of [`Body::find_face`] stops at, so a
+/// lookup gives exactly the face the scan gives. Valid only while the body's faces, their names and their `absorbed`
+/// lists stay as they were when it was built (a rigid move of faces keeps it valid; a regen, a boolean, a face added or
+/// killed, a rename does not): the caller owns that, see [`FaceIndex::faces`].
+#[derive(Debug, Clone, Default)]
+pub struct FaceIndex {
+    exact: std::collections::HashMap<String, FaceId>,
+    absorbed: std::collections::HashMap<String, FaceId>,
+    split: std::collections::HashMap<String, FaceId>,
+    faces: usize,
+}
+
+impl FaceIndex {
+    pub fn new(b: &Body) -> FaceIndex {
+        let mut ix = FaceIndex { faces: b.faces.len(), ..FaceIndex::default() };
+        for f in b.face_ids() {
+            let face = &b.faces[f.idx()];
+            ix.exact.entry(face.name.id()).or_insert(f);
+            for a in &face.absorbed {
+                if !ix.absorbed.contains_key(a.as_str()) {
+                    ix.absorbed.insert(a.clone(), f);
+                }
+            }
+            if face.name.region.is_some() {
+                let mut n = face.name.clone();
+                n.region = None;
+                ix.split.entry(n.id()).or_insert(f);
+            }
+        }
+        ix
+    }
+    /// Length of the face arena of the body it was built from (a body whose arena has another length has gained or
+    /// lost faces since, and must not be looked up here).
+    pub fn faces(&self) -> usize {
+        self.faces
+    }
+    /// [`Body::find_face`]: the exact name, else a name the face absorbed (each the first face in arena order), else the
+    /// same two for the root-panel alias of `id`.
+    pub fn find_face(&self, id: &str) -> Option<FaceId> {
+        let exact = |id: &str| self.exact.get(id).or_else(|| self.absorbed.get(id)).copied();
+        exact(id).or_else(|| root_panel_alias(id).and_then(|alt| exact(&alt)))
+    }
+    /// The first live face (arena order) that has a split index `~k` and whose id without it is `id`.
+    pub fn find_split(&self, id: &str) -> Option<FaceId> {
+        self.split.get(id).copied()
+    }
+}
+
+impl Body {
 
     // ---- geometry queries
     /// Outward unit normal of face `f` at (u, v).

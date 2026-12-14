@@ -340,6 +340,18 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `blendSurfaceSides` | The default sides are undefined. `params`: `face`, `detail`, `hint`. |
 | `blendSurfaceNoContact` | No ball touches both faces along the span. `params`: `at`, `u`, `detail`, `hint`. |
 | `blendSurfaceRadius` | The ball does not fit, a smaller one does. `params`: `radius`, `maxRadius`, `at`, `detail`, `hint`. |
+| `boundarySurfaceNoInput` | No `boundaries`, or a boundary with no curve. `params`: `field`, `index`, `hint`. |
+| `boundarySurfaceSides` | Not four boundaries. `params`: `count`, `detail`, `hint`. |
+| `boundarySurfaceGap`, `boundarySurfaceNotChain` | Two boundaries do not quite meet at a corner (`gap`, `gapTolerance`, `boundaries`, `at`), a corner gap wider than `tolerance` (`gap`, `tolerance`), or a boundary's own chain has a gap / is not one chain (as `compositeCurveGap`, `compositeCurveNotChain`). |
+| `boundarySurfaceNotClosed` | The boundaries do not close a loop (open, or out of loop order). `params`: `gap`, `boundaries`, `at`, `detail`, `hint`. |
+| `boundarySurfaceCorner` | A boundary of no length, or two boundaries tangent at a corner (a cusp or a smooth run-on). `params`: `boundaries` or `boundary`, `angle`, `at`, `detail`, `hint`. |
+| `boundarySurfaceCrossing` | A boundary crosses itself, or two cross or touch away from their corner. `params`: `boundaries`, `at`, `detail`, `hint`. |
+| `boundarySurfaceContinuity` | G2/G3 asked, a G1 boundary without a neighbouring face or off it, an adjacent boundary out of the face's tangent plane, or the measured angle above `angleTolerance`. `params`: `boundary`, `face`, `angle`, `angleTolerance`, `at`, `detail`, `hint`. |
+| `boundarySurfaceDeviation` | The patch's sides or corners are further than `tolerance` from the curves (measured on the built patch). `params`: `deviation`, `tolerance`, `at`, `detail`, `hint`. |
+| `boundarySurfaceFolds` | The patch folds over itself or passes through itself. `params`: `at`, `detail`, `hint`. |
+| `boundarySurfaceCurveType` | A boundary is a curve whose shape structure the side check cannot know (a projection onto or offset along a free-form face, an edge of a sweep or blend sheet, another procedural curve). `params`: `boundary`, `detail`, `hint`. |
+| `boundarySurfaceTooDetailed` | A boundary has more than 5000 spans between its control points or pieces. `params`: `boundary`, `spans`, `detail`, `hint`. |
+| `boundarySurfaceFailed` | No patch could be built, or the sheet is not valid. `params`: `detail`, `hint`. |
 
 ### Surfaces
 

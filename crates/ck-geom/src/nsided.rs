@@ -389,34 +389,300 @@ impl<'a> Geo<'a> {
         let rdv: Vec<Vec3> = ts.iter().map(|&v| rd(v)).collect();
 
         // corner data: position, S_u, S_v, S_uv for (a, b) = (0,0), (1,0), (0,1), (1,1)
-        let pos = [bb[0], bb[ns - 1], tt[0], tt[ns - 1]];
-        let su = [lp0, lp1, ip0, ip1];
-        let sv = [rp0, ik0, rp1, ik1];
-        let suv = [w00, w10, w01, w11];
+        let corners = Corners { pos: [bb[0], bb[ns - 1], tt[0], tt[ns - 1]], su: [lp0, lp1, ip0, ip1], sv: [rp0, ik0, rp1, ik1], suv: [w00, w10, w01, w11] };
+        hermite_coons(&ts, [&bb[..], &tt[..], &lf[..], &rt[..]], [&bdv[..], &tdv[..], &ldv[..], &rdv[..]], &corners)
+    }
+}
 
-        let mut grid = vec![vec![Vec3::ZERO; ns]; ns];
-        for (i, &u) in ts.iter().enumerate() {
-            let hu = [h00(u), h01(u), h10(u), h11(u)];
-            for (j, &v) in ts.iter().enumerate() {
-                let hv = [h00(v), h01(v), h10(v), h11(v)];
-                let pv = bb[i] * hv[0] + tt[i] * hv[1] + bdv[i] * hv[2] + tdv[i] * hv[3];
-                let pu = lf[j] * hu[0] + rt[j] * hu[1] + ldv[j] * hu[2] + rdv[j] * hu[3];
-                let mut pt = Vec3::ZERO;
-                for c in 0..4 {
-                    let (ca, cb) = (c & 1, c >> 1);
-                    let (hpa, hda) = (hu[ca], hu[2 + ca]);
-                    let (hpb, hdb) = (hv[cb], hv[2 + cb]);
-                    pt = pt + pos[c] * (hpa * hpb) + su[c] * (hda * hpb) + sv[c] * (hpa * hdb) + suv[c] * (hda * hdb);
-                }
-                let s = pu + pv - pt;
-                if !s.is_finite() {
-                    return Err(geom("the patch is not finite"));
-                }
-                grid[i][j] = s;
+/// Corner data of a bicubically blended Coons patch, for the corners `(u, v)` = (0,0), (1,0), (0,1), (1,1): the
+/// position, `S_u`, `S_v` and the twist `S_uv`.
+struct Corners {
+    pos: [Vec3; 4],
+    su: [Vec3; 4],
+    sv: [Vec3; 4],
+    suv: [Vec3; 4],
+}
+
+/// The bicubically blended (Hermite) Coons patch on `[0, 1]^2` from sampled boundary data at the parameters `ts`:
+/// `sides` = the sides v = 0, v = 1 (both along u), u = 0, u = 1 (both along v); `cross` = `S_v` along v = 0 and
+/// v = 1, `S_u` along u = 0 and u = 1. The patch is sampled at `ts x ts` and interpolated by a bicubic B-spline.
+fn hermite_coons(ts: &[f64], sides: [&[Vec3]; 4], cross: [&[Vec3]; 4], c: &Corners) -> Result<BSplineSurface, NSidedError> {
+    let ns = ts.len();
+    let [bb, tt, lf, rt] = sides;
+    let [bdv, tdv, ldv, rdv] = cross;
+    let (pos, su, sv, suv) = (&c.pos, &c.su, &c.sv, &c.suv);
+    let mut grid = vec![vec![Vec3::ZERO; ns]; ns];
+    for (i, &u) in ts.iter().enumerate() {
+        let hu = [h00(u), h01(u), h10(u), h11(u)];
+        for (j, &v) in ts.iter().enumerate() {
+            let hv = [h00(v), h01(v), h10(v), h11(v)];
+            let pv = bb[i] * hv[0] + tt[i] * hv[1] + bdv[i] * hv[2] + tdv[i] * hv[3];
+            let pu = lf[j] * hu[0] + rt[j] * hu[1] + ldv[j] * hu[2] + rdv[j] * hu[3];
+            let mut pt = Vec3::ZERO;
+            for c in 0..4 {
+                let (ca, cb) = (c & 1, c >> 1);
+                let (hpa, hda) = (hu[ca], hu[2 + ca]);
+                let (hpb, hdb) = (hv[cb], hv[2 + cb]);
+                pt = pt + pos[c] * (hpa * hpb) + su[c] * (hda * hpb) + sv[c] * (hpa * hdb) + suv[c] * (hda * hdb);
+            }
+            let s = pu + pv - pt;
+            if !s.is_finite() {
+                return Err(geom("the patch is not finite"));
+            }
+            grid[i][j] = s;
+        }
+    }
+    grid_surface(&grid, ts, ts, 3, 3).map_err(|e| geom(format!("patch fit failed: {e}")))
+}
+
+// ---- one four-sided Coons patch ----
+
+/// A single four-sided Coons patch and what was measured on it.
+#[derive(Debug, Clone)]
+pub struct CoonsPatch {
+    /// The patch over `[0, 1]^2`: side 0 is `v = 0` (u running 0 to 1), side 1 is `u = 1` (v 0 to 1), side 2 is
+    /// `v = 1` (u 1 to 0), side 3 is `u = 0` (v 1 to 0).
+    pub surface: BSplineSurface,
+    /// The largest distance of a side curve from the patch side that stands for it (at the sample midpoints).
+    pub boundary_dev: f64,
+    /// Samples per direction of the grid the patch interpolates.
+    pub samples: usize,
+}
+
+/// One bicubically blended Coons patch on the closed loop of four `sides` (the blending of [`n_sided_patch`]'s
+/// patches, on the four curves themselves instead of a central split).
+///
+/// The sides run end to start round the loop; side `k`'s `cross`, when given, is the derivative across it pointing
+/// into the patch (per unit of the patch parameter across, as in [`NSidedSide`]), so the patch leaves that side
+/// along it (G1 to a neighbour whose tangent plane holds it). A side without one gets the cross derivative of the
+/// bilinearly blended Coons patch on the same curves, so a surface ruled between two opposite sides (four straight
+/// sides: the bilinear patch; two parallel arcs and two lines: the cylinder) is reproduced exactly.
+/// At a corner the cross derivatives are made to agree with the neighbouring sides' tangents and the twists are made
+/// compatible: where one of the two sides has a given cross derivative, its own twist is kept (so its tangency is
+/// not disturbed); otherwise the two are averaged.
+///
+/// The grid is doubled (17 to 129 samples per direction) until the sides are interpolated within `tol`.
+///
+/// # Errors
+///
+/// `tol` not finite and positive, a non-finite or empty curve, curves that do not meet end to start (within `tol`),
+/// a non-finite patch, or the deviation still above `tol` at the finest grid.
+pub fn coons_patch(sides: &[NSidedSide; 4], tol: f64) -> Result<CoonsPatch, NSidedError> {
+    coons_patch_from(sides, tol, 0.0, 17)
+}
+
+/// [`coons_patch`] starting at a grid of at least `min_samples` per direction (17, 33, 65 or 129; the sampled
+/// cross derivatives are interpolated, not matched, so a finer grid holds a G1 side's tangency more closely), with
+/// corner gaps up to `max(tol, gap)` accepted (a caller that has already accepted the loop's gaps).
+///
+/// # Errors
+///
+/// As [`coons_patch`]; also `min_samples` above 129.
+pub fn coons_patch_from(sides: &[NSidedSide; 4], tol: f64, gap: f64, min_samples: usize) -> Result<CoonsPatch, NSidedError> {
+    if min_samples > 129 {
+        return Err(input("the grid has at most 129 samples per direction"));
+    }
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(input("the tolerance must be finite and positive"));
+    }
+    let mut a = [0.0; 4];
+    let mut b = [0.0; 4];
+    for (k, s) in sides.iter().enumerate() {
+        let (t0, t1) = s.curve.domain();
+        if !(t1 > t0) || !t0.is_finite() || !t1.is_finite() {
+            return Err(input("a boundary curve has an empty or non-finite parameter range"));
+        }
+        if s.curve.ctrl.iter().any(|p| !p.is_finite()) {
+            return Err(input("a boundary curve has a non-finite control point"));
+        }
+        if let Some(d) = &s.cross {
+            if d.ctrl.iter().any(|p| !p.is_finite()) || !(d.domain().1 > d.domain().0) {
+                return Err(input("a cross-boundary curve is not finite or has an empty parameter range"));
             }
         }
-        grid_surface(&grid, &ts, &ts, 3, 3).map_err(|e| geom(format!("patch fit failed: {e}")))
+        a[k] = t0;
+        b[k] = t1;
     }
+    for k in 0..4 {
+        let g = sides[k].curve.end().dist(sides[(k + 1) % 4].curve.start());
+        if !(g <= tol.max(gap)) {
+            return Err(input(format!("side {k} does not end where side {} starts (gap {g:.3e})", (k + 1) % 4)));
+        }
+    }
+    // each side is run by arc length, so a curve whose speed changes sharply (crowded knots, clamped end spans) is
+    // sampled evenly along its length and the interpolant's points do not slide along it or past each other
+    let mut maps = Vec::with_capacity(4);
+    for k in 0..4 {
+        let m = ArcMap::new(&sides[k].curve, a[k], b[k]);
+        if !(m.len > 0.0 && m.len.is_finite()) {
+            return Err(input(format!("side {k} has no length")));
+        }
+        maps.push(m);
+    }
+    // side `k` at the fraction `f` of its length, and its derivative per unit fraction
+    let at = |k: usize, f: f64| -> (Vec3, Vec3) {
+        let t = maps[k].param(f);
+        let d = sides[k].curve.derivs(t, 1);
+        let sp = d[1].len();
+        let dtdf = if sp > 0.0 { maps[k].len / sp } else { b[k] - a[k] };
+        (d[0], d[1] * dtdf)
+    };
+    // the cross derivative given for side `k` at the fraction `f` of its length (the cross curve runs over the side's
+    // parameter range), pointing into the patch
+    let given = |k: usize, f: f64| -> Option<Vec3> {
+        let d = sides[k].cross.as_ref()?;
+        let (d0, d1) = d.domain();
+        let fp = (maps[k].param(f) - a[k]) / (b[k] - a[k]);
+        Some(d.eval(d0 + fp * (d1 - d0)))
+    };
+    // the four sides in patch terms: bottom B(u), top T(u), left L(v), right R(v) (value, derivative)
+    let bot = |u: f64| at(0, u);
+    let rgt = |v: f64| at(1, v);
+    let top = |u: f64| {
+        let (p, d) = at(2, 1.0 - u);
+        (p, -d)
+    };
+    let lft = |v: f64| {
+        let (p, d) = at(3, 1.0 - v);
+        (p, -d)
+    };
+    let (b0, b1, t0, t1) = (bot(0.0).1, bot(1.0).1, top(0.0).1, top(1.0).1);
+    let (l0, l1, r0, r1) = (lft(0.0).1, lft(1.0).1, rgt(0.0).1, rgt(1.0).1);
+    // cross fields (S_v along the bottom and top, S_u along the left and right) before the corner fixes
+    // a side without a given cross derivative takes that of the bilinearly blended (linear) Coons patch on the same
+    // four curves: it reproduces a surface ruled between two opposite sides (a plane, a bilinear patch, a cylinder
+    // between two arcs) and gives compatible twists at the corners
+    let (p00, p10, p01, p11) = (bot(0.0).0, bot(1.0).0, top(0.0).0, top(1.0).0);
+    let lin_v = |u: f64, l: Vec3, r: Vec3| l * (1.0 - u) + r * u + (top(u).0 - bot(u).0) - ((p01 - p00) * (1.0 - u) + (p11 - p10) * u);
+    let lin_u = |v: f64, b: Vec3, t: Vec3| b * (1.0 - v) + t * v + (rgt(v).0 - lft(v).0) - ((p10 - p00) * (1.0 - v) + (p11 - p01) * v);
+    let bd_base = |u: f64| given(0, u).unwrap_or_else(|| lin_v(u, l0, r0));
+    let td_base = |u: f64| given(2, 1.0 - u).map(|d| -d).unwrap_or_else(|| lin_v(u, l1, r1));
+    let ld_base = |v: f64| given(3, 1.0 - v).unwrap_or_else(|| lin_u(v, b0, t0));
+    let rd_base = |v: f64| given(1, v).map(|d| -d).unwrap_or_else(|| lin_u(v, b1, t1));
+    let bd_f = |u: f64| forced(&bd_base, l0, r0, u);
+    let td_f = |u: f64| forced(&td_base, l1, r1, u);
+    let ld_f = |v: f64| forced(&ld_base, b0, t0, v);
+    let rd_f = |v: f64| forced(&rd_base, b1, t1, v);
+    let (bd_d0, bd_d1) = (d0(&bd_f), d1(&bd_f));
+    let (td_d0, td_d1) = (d0(&td_f), d1(&td_f));
+    let (ld_d0, ld_d1) = (d0(&ld_f), d1(&ld_f));
+    let (rd_d0, rd_d1) = (d0(&rd_f), d1(&rd_f));
+    // the twist at a corner shared by the u-side `p` (its slope wp) and the v-side `q` (its slope wq)
+    let g = |k: usize| sides[k].cross.is_some();
+    let twist = |p: usize, wp: Vec3, q: usize, wq: Vec3| match (g(p), g(q)) {
+        (true, false) => wp,
+        (false, true) => wq,
+        _ => (wp + wq) * 0.5,
+    };
+    let w00 = twist(0, bd_d0, 3, ld_d0);
+    let w10 = twist(0, bd_d1, 1, rd_d0);
+    let w01 = twist(2, td_d0, 3, ld_d1);
+    let w11 = twist(2, td_d1, 1, rd_d1);
+    let bd = |u: f64| twisted(&bd_f, bd_d0, bd_d1, w00, w10, u);
+    let td = |u: f64| twisted(&td_f, td_d0, td_d1, w01, w11, u);
+    let ld = |v: f64| twisted(&ld_f, ld_d0, ld_d1, w00, w01, v);
+    let rd = |v: f64| twisted(&rd_f, rd_d0, rd_d1, w10, w11, v);
+
+    let mut worst = f64::INFINITY;
+    for &ns in [17usize, 33, 65, 129].iter().filter(|&&n| n >= min_samples) {
+        let ts: Vec<f64> = (0..ns).map(|j| j as f64 / (ns - 1) as f64).collect();
+        let bb: Vec<Vec3> = ts.iter().map(|&u| bot(u).0).collect();
+        let tt: Vec<Vec3> = ts.iter().map(|&u| top(u).0).collect();
+        let lf: Vec<Vec3> = ts.iter().map(|&v| lft(v).0).collect();
+        let rt: Vec<Vec3> = ts.iter().map(|&v| rgt(v).0).collect();
+        let bdv: Vec<Vec3> = ts.iter().map(|&u| bd(u)).collect();
+        let tdv: Vec<Vec3> = ts.iter().map(|&u| td(u)).collect();
+        let ldv: Vec<Vec3> = ts.iter().map(|&v| ld(v)).collect();
+        let rdv: Vec<Vec3> = ts.iter().map(|&v| rd(v)).collect();
+        let corners = Corners { pos: [bb[0], bb[ns - 1], tt[0], tt[ns - 1]], su: [b0, b1, t0, t1], sv: [l0, r0, l1, r1], suv: [w00, w10, w01, w11] };
+        let s = hermite_coons(&ts, [&bb[..], &tt[..], &lf[..], &rt[..]], [&bdv[..], &tdv[..], &ldv[..], &rdv[..]], &corners)?;
+        // the distance of the patch's sides from the curves (not from the curve point at the same parameter: where a
+        // curve changes speed sharply the interpolant's points slide along it, which is no deviation)
+        let mut dev: f64 = 0.0;
+        for j in 0..ns - 1 {
+            let t = (j as f64 + 0.5) / (ns - 1) as f64;
+            dev = dev.max(near(&sides[0].curve, maps[0].param(t), s.eval(t, 0.0)));
+            dev = dev.max(near(&sides[2].curve, maps[2].param(1.0 - t), s.eval(t, 1.0)));
+            dev = dev.max(near(&sides[3].curve, maps[3].param(1.0 - t), s.eval(0.0, t)));
+            dev = dev.max(near(&sides[1].curve, maps[1].param(t), s.eval(1.0, t)));
+        }
+        worst = dev;
+        if dev <= tol {
+            return Ok(CoonsPatch { surface: s, boundary_dev: dev, samples: ns });
+        }
+    }
+    Err(NSidedError::Tolerance { deviation: worst, tol })
+}
+
+/// A curve's parameter by the fraction of its length over `[a, b]` (chord lengths of a dense sampling at even
+/// parameters and at every knot; linear in between, so exact for a curve of constant speed).
+struct ArcMap {
+    ts: Vec<f64>,
+    s: Vec<f64>,
+    len: f64,
+}
+
+impl ArcMap {
+    fn new(c: &BSplineCurve, a: f64, b: f64) -> ArcMap {
+        let n = 4096;
+        let mut ts: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
+        ts.extend(c.knots.iter().copied().filter(|&t| t > a && t < b));
+        ts.sort_by(f64::total_cmp);
+        ts.dedup();
+        let mut s = Vec::with_capacity(ts.len());
+        let mut acc = 0.0;
+        let mut prev = c.eval(ts[0]);
+        for &t in &ts {
+            let p = c.eval(t);
+            acc += p.dist(prev);
+            prev = p;
+            s.push(acc);
+        }
+        let len = acc;
+        if len > 0.0 {
+            for x in &mut s {
+                *x /= len;
+            }
+        }
+        ArcMap { ts, s, len }
+    }
+    /// The parameter at the fraction `f` of the length.
+    fn param(&self, f: f64) -> f64 {
+        let f = f.clamp(0.0, 1.0);
+        if f <= 0.0 {
+            return self.ts[0];
+        }
+        if f >= 1.0 {
+            return *self.ts.last().unwrap();
+        }
+        let i = self.s.partition_point(|&x| x < f).clamp(1, self.s.len() - 1);
+        let (s0, s1) = (self.s[i - 1], self.s[i]);
+        let w = if s1 > s0 { (f - s0) / (s1 - s0) } else { 0.0 };
+        self.ts[i - 1] + w * (self.ts[i] - self.ts[i - 1])
+    }
+}
+
+/// Distance from `p` to `c`, searched from the parameter `guess` (Newton on the foot condition, within the domain):
+/// the distance to a real point of the curve, at most the distance to `c(guess)`.
+fn near(c: &BSplineCurve, guess: f64, p: Vec3) -> f64 {
+    let (d0, d1) = c.domain();
+    let g = guess.clamp(d0, d1);
+    let mut t = g;
+    for _ in 0..16 {
+        let d = c.derivs(t, 2);
+        let f = (d[0] - p).dot(d[1]);
+        let fp = d[1].dot(d[1]) + (d[0] - p).dot(d[2]);
+        if !(fp > 0.0) {
+            break;
+        }
+        let nt = (t - f / fp).clamp(d0, d1);
+        let done = (nt - t).abs() <= 1e-15 * (1.0 + t.abs());
+        t = nt;
+        if done {
+            break;
+        }
+    }
+    c.eval(t).dist(p).min(c.eval(g).dist(p))
 }
 
 fn angle(a: Vec3, b: Vec3) -> f64 {
@@ -724,5 +990,65 @@ mod tests {
         // a bow tie (self crossing) loop must not panic
         let bow = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
         let _ = n_sided_patch(&line_sides(&bow), 1e-6);
+    }
+
+    fn four(pts: &[Vec3]) -> [NSidedSide; 4] {
+        let s = line_sides(pts);
+        [s[0].clone(), s[1].clone(), s[2].clone(), s[3].clone()]
+    }
+
+    #[test]
+    fn coons_on_four_lines_is_the_bilinear_patch() {
+        // a twisted quad: the hyperbolic paraboloid through the four corners, exactly (up to the fit)
+        let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 8.0, 3.0), Vec3::new(0.0, 8.0, -2.0)];
+        let c = coons_patch(&four(&p), 1e-9).unwrap();
+        assert_eq!(c.samples, 17);
+        let bil = |u: f64, v: f64| p[0] * ((1.0 - u) * (1.0 - v)) + p[1] * (u * (1.0 - v)) + p[2] * (u * v) + p[3] * ((1.0 - u) * v);
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let (u, v) = (i as f64 / 10.0, j as f64 / 10.0);
+                assert!(c.surface.eval(u, v).dist(bil(u, v)) < 1e-9, "{u} {v}");
+            }
+        }
+        // the normal follows the loop by the right-hand rule
+        assert!(c.surface.normal(0.5, 0.5).z > 0.0);
+    }
+
+    #[test]
+    fn coons_g1_side_leaves_along_its_cross_derivative() {
+        // bottom side on z = 0, left and right sides leave it along +y and rise; with a cross derivative along +y the
+        // patch is tangent to the plane z = 0 all along the bottom
+        let side = |x: f64| BSplineCurve::bezier(vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 4.0, 0.0), Vec3::new(x, 8.0, 6.0), Vec3::new(x, 10.0, 10.0)]);
+        let bottom = segment(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), 0.0, 1.0);
+        let right = side(10.0);
+        // the far side bulges, so the default (linear Coons) cross derivative leaves the bottom tilted
+        let top = BSplineCurve::bezier(vec![Vec3::new(10.0, 10.0, 10.0), Vec3::new(7.0, 10.0, 16.0), Vec3::new(3.0, 10.0, 16.0), Vec3::new(0.0, 10.0, 10.0)]);
+        let left = side(0.0).reversed();
+        let g0 = coons_patch(&[NSidedSide::new(bottom.clone()), NSidedSide::new(right.clone()), NSidedSide::new(top.clone()), NSidedSide::new(left.clone())], 1e-6).unwrap();
+        let cross = segment(Vec3::new(0.0, 12.0, 0.0), Vec3::new(0.0, 12.0, 0.0), 0.0, 1.0);
+        let (bottom2, cross2, right2, top2, left2) = (bottom.clone(), cross.clone(), right.clone(), top.clone(), left.clone());
+        let g1 = coons_patch(&[NSidedSide::with_cross(bottom, cross), NSidedSide::new(right), NSidedSide::new(top), NSidedSide::new(left)], 1e-6).unwrap();
+        let tilt = |s: &BSplineSurface, u: f64| {
+            let n = s.normal(u, 0.0);
+            n.cross(Vec3::Z).len().asin()
+        };
+        assert!(tilt(&g0.surface, 0.5) > 0.2, "{}", tilt(&g0.surface, 0.5));
+        // the sampled cross derivatives are interpolated, not matched: close on the coarse grid, closer on a finer one
+        let worst = |s: &BSplineSurface| (0..=40).map(|i| tilt(s, i as f64 / 40.0)).fold(0.0, f64::max);
+        let coarse = worst(&g1.surface);
+        assert!(coarse < 5e-3, "{coarse}");
+        let fine = coons_patch_from(&[NSidedSide::with_cross(bottom2, cross2), NSidedSide::new(right2), NSidedSide::new(top2), NSidedSide::new(left2)], 1e-6, 0.0, 129).unwrap();
+        assert_eq!(fine.samples, 129);
+        let fine = worst(&fine.surface);
+        assert!(fine < 1e-3 && fine <= coarse, "{fine} vs {coarse}");
+    }
+
+    #[test]
+    fn coons_bad_input_is_an_error() {
+        let p = polygon(4, 1.0, |_| 0.0);
+        assert!(coons_patch(&four(&p), 0.0).is_err());
+        let mut gap = four(&p);
+        gap[2] = NSidedSide::new(segment(p[2] + Vec3::new(0.1, 0.0, 0.0), p[3], 0.0, 1.0));
+        assert!(matches!(coons_patch(&gap, 1e-6), Err(NSidedError::Input(_))));
     }
 }

@@ -167,6 +167,7 @@ Kinds. "Leaves" is the freedom a free component keeps when mated once to a fixed
 | `gear` | cylinders | The follower turns by `-angle / ratio` about its axis for a drive `angle` of `a`, measured from the pose at the time of the mate. | one coupling |
 | `rackPinion` | pinion cylinder, rack cylinder or plane with `dir` | Rack travel = `radius` x pinion angle. | one coupling |
 | `limits` | two planes, or two directions with `of: "angle"` | The measured value is clamped into `[min, max]`; inside the range the mate removes no freedom. | 6 inside the range |
+| `stretch` | `part`, and `toA`, `toB` parallel planes on other parts (no `a`, `b`) | Nothing in the solve: a display-only axial scale of `part` per motion pose (see stretch below and `docs/kernel-interface.md`). | unchanged |
 
 Couplings (`gear`, `rackPinion`, `screw`) are measured from the placements the components have when the mate is made (after earlier mates were solved), so a later mate that moves the driver drags the follower. The follower is the component of `b`; if that one is fixed, `gear` and `screw` swap the roles, and `rackPinion` is refused with `mateFixed`. Not supported (`mateGeometry`): `symmetric` with `c` on a moving component, `tangent` with a cylinder in `a` and a sphere in `b`, a rack that is neither a cylinder nor a plane with `dir`. An unknown `kind` is `mateGeometry`.
 
@@ -280,6 +281,15 @@ about the axis) and makes the slide along the axis a driver, as `hinge` does for
 {"type": "mate", "id": "F13", "kind": "slide", "a": "F2.S.e1@F8.1", "b": "F2.S.e1@F4.1", "min": -1, "max": 8}
 ```
 
+### stretch
+
+A display-only axial scale of one part (a spring) per motion pose, between a seat face `toA` and a retainer face `toB` on other parts.
+Fields: `part` (insertPart id), `toA`, `toB` (parallel planar faces), `minScale` (0.2), `maxScale` (5), `axis` (part frame,
+optional), `tol` (mm, a plain number of at most the free length, default `max(10 x chord, 1e-3 x L0)`; the creation gaps must be within it; it is an axial allowance only). The part's ends are its extremes along the axis; it needs no face of its own. The scale per pose
+is `s = (D - gapA - gapB) / freeLength`, about the seat-end extreme, and each stretched pose is checked against the posed faces before
+it is returned. Contact, mass, measurements, sweeps and exports keep the rigid part. Full description, checks and refusals:
+`docs/kernel-interface.md` (section "`stretch` mate").
+
 ### couple
 
 A `couple` relates two drivers (mates a motion study can drive: hinge, slide, slot, distance, angle, revolute, slider, gear, screw,
@@ -308,15 +318,17 @@ closes from the last row to the first row + P with the slopes taken across the w
 `[first, first + P)`. A cam that turns once per two crank turns is a table on the cam's hinge with `period: 360`, its hinge led by
 the crank with `ratio: 0.5`.
 
-**Driving the follower.** In an assembly with a table couple, a pose that sets a follower and not its leader sets the leader from
-it: through the inverse of the table, or (follower - offset) / ratio for a linear couple, and further up a chain. A table has an
-inverse only when it has no `period` and its follower values strictly rise (or strictly fall) row to row; the leader is then found by
-bisection between the bracketing rows and accepted only when the curve gives the value back. Otherwise the pose is refused with
-`coupleNotInvertible` (a periodic table, a table that rises and falls, a value outside the follower's rows, a ratio of 0). In an
-assembly without a table couple a follower listed alone moves alone, as before. A pose that lists both sides of a couple, or sets a
-driver from two sides to values that disagree, is `mateConflict`.
+**Driving the follower.** A pose that sets a follower and not its leader sets the leader from it, in every assembly: through the
+inverse of the table, or (follower - offset) / ratio for a linear couple, and further up a chain (a follower is never moved alone
+while its leader stays, which would return a pose that does not meet the couple). A table has an inverse only when it has no
+`period` and its follower values strictly rise (or strictly fall) row to row; the leader is then found by bisection between the
+bracketing rows and accepted only when the curve gives the value back. Otherwise the pose is refused with `coupleNotInvertible` (a
+periodic table, a table that rises and falls, a value outside the follower's rows, a linear couple with a ratio of 0). A pose that
+lists both sides of a couple, lists a follower whose leader another listed value sets (down a chain, or a second follower of the
+same leader), or sets a driver from two sides to values that disagree, is `mateConflict`: drive one side only. A leader found from
+its follower that something else holds (a gear from a driven hinge, for example) is refused the same way when the two disagree.
 
-**Checked.** In an assembly with a table couple every couple whose two drivers a pose sets is measured from the placed parts after
+**Checked.** In every assembly with a couple, every couple whose two drivers a pose sets is measured from the placed parts after
 the solve: the leader at its value (hinge and revolute within 1e-8 rad, modulo a turn; slide, slot and slider within 1e-6 mm) and
 the follower at the couple's value for it; a miss is `mateConflict`. Couples are relations between drivers, not mates between parts,
 so they take no part in the closed-loop solve: their drivers are placed by their drives, and the loop solver then closes the loops.
@@ -390,6 +402,16 @@ Run result: no errors; 6 faces, volume 3141.5927 mm³. `F2` sits on top of `F1` 
 | `mateConflict` | The solver cannot satisfy this mate together with the earlier ones. |
 | `mateSlideNotCoaxial {detail}` | A `slide` whose two axes do not lie on one line where the mates leave the parts. |
 | `coupleTableInvalid {detail}` | A `couple` table or period that cannot be used (see couple). |
+| `mateStretchTargetsNotParallel {detail, mates}` | A `stretch` whose `toA` and `toB` are not parallel within 1e-6 rad (also per motion pose). |
+| `mateStretchAxisMismatch {detail, mates}` | A `stretch` `axis` not along the normal of `toA` and `toB`. |
+| `mateStretchScaleOutOfBand {detail, mates}` | Scale 1 (creation) or a pose's scale outside `[minScale, maxScale]`, or `toB` reaching `toA`. |
+| `mateStretchCheckFailed {detail, mates}` | The stretched part's ends do not land on `toA` / `toB` (independent check, or a gap above `tol`). |
+| `mateStretchPartMoved {detail, mates}` | A driver moves the stretched part, or (per pose) it moved relative to the part of `toA`. |
+| `mateStretchInLoop {detail, mates}` | A mate of the stretched part lies on a closed loop of mates. |
+| `mateStretchTwice {detail, mates}` | A second `stretch` on a part that already has one. |
+| `mateStretchStacked {detail, mates}` | A `stretch` face on a stretched part, or a stretched part carrying another stretch's face. |
+| `mateStretchGapTooLarge {detail, mates}` | At creation an end is farther from its face than `tol` (default `max(10 x chord, 1e-3 x L0)`); make the stretch after the mates that place the faces, or set `tol` for an air gap. |
+| `mateStretchOffFace {detail, mates}` | An end of the stretched part does not lie over its face's outline within the mesh error, whatever `tol` is (creation or pose). |
 | `nothingToCut` | The document has no body yet. |
 
 A rejected mate leaves every component where the earlier mates put it, and the other mates still run.

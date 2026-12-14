@@ -154,19 +154,24 @@ fn golden_cases() -> Vec<(&'static str, String)> {
     out
 }
 
-/// FNV-1a 64 of each reply, from the code before table couples and slides (same order as [`golden_cases`]), taken on the CI
+/// FNV-1a 64 of each reply, from the code before table couples and slides (same order as [`golden_cases`]; the two cases that
+/// list a follower alone were retaken after linear couples were inverted, see their notes), taken on the CI
 /// box (glibc libm; a libm that rounds trig differently in the last bit would change the printed floats, not the poses).
 const GOLDEN: &[u64] = &[
     0x31901ded04458916,
     0xd7dba0fc933da87f,
-    0x80cdc5e73fc0ce62,
+    // "couple follower alone" IS the unmet case: before, F6 listed alone moved alone and F5 stayed (the couple was not met);
+    // now F5 turns to (F6 - 10) / -0.5 (the leader is found from its follower). Was 0x80cdc5e73fc0ce62.
+    0x5c0f5e4fd64b2074,
     0xb3c526ee1e22a658,
     0x1c40e3870fc4a062,
     0xb909067bacf128ec,
     0xe5957d93d66823d4,
     0xb0e921fb5d596471,
     0x0b71d1ec2166779a,
-    0x1e912e128187405e,
+    // "slot listed alone" IS the unmet case too: the slot moved alone and the hinge stayed; now the hinge turns to
+    // (slot + 1) / 0.05. Was 0x1e912e128187405e.
+    0x879bc1a56c4120a2,
     0x220687392c65671b,
     0x1ee9c438b8bc572c,
 ];

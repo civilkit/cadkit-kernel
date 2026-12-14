@@ -13,6 +13,7 @@
 //!   can emit them 1:1.
 
 pub mod analysis;
+pub mod curvature_check;
 pub mod approx;
 pub mod convert;
 pub mod curve;

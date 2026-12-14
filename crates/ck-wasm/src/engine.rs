@@ -1376,7 +1376,11 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             ck_model::threads::reply(get("standard")?, get("size")?)
         }
         "inspect" => inspect(cx),
-        "continuity" => Ok(ck_ops::continuity::reply(&snapshot(cx)?.body, &cx.msg)),
+        "continuity" => {
+            // the solid's edges exactly as before, then those of the surface bodies (checked, `body: id`)
+            let s = snapshot(cx)?;
+            Ok(ck_ops::continuity::reply_with_surfaces(&s.body, &s.surfaces, &cx.msg))
+        }
         "measure" => Ok(ck_ops::measure::reply(&snapshot(cx)?.body, &cx.msg)),
         "blendOptions" => ck_model::features::blend_options::reply(&snapshot(cx)?.body, cx.msg),
         "faceRun" => {
@@ -1441,7 +1445,35 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
                 .put("triFace", cx.bufs.i32(&m.tri_face))
                 .build();
             let b = Obj::new().put("id", Json::Null).put("faces", Json::Arr(ids)).put("mesh", mesh).build();
-            Ok(Obj::new().put("bodies", Json::Arr(vec![b])).put("failed", Json::Arr(failed)).build())
+            let mut bodies = vec![b];
+            let mut failed = failed;
+            // one entry per surface body (sheet, open shell), its id the feature's; every face's values are confirmed
+            // independently, and a face that is not is left out and listed under `refused` with the reason
+            let mut sheets = vec![];
+            for (sid, sb) in &snapshot(cx)?.surfaces {
+                let tess = ck_tess::mesh::tessellate(sb);
+                let (m, refused) = ck_tess::curvmap::curvature_map_checked(sb, &tess);
+                let fids: Vec<_> = sb.face_ids().collect();
+                let ids: Vec<Json> = m.faces.iter().map(|&f| Json::Str(sb.face_id_str(f))).collect();
+                failed.extend(m.failed.iter().filter_map(|&i| fids.get(i)).map(|&f| Json::Str(sb.face_id_str(f))));
+                failed.extend(refused.iter().filter_map(|(i, _)| fids.get(*i)).map(|&f| Json::Str(sb.face_id_str(f))));
+                let r: Vec<Json> = refused.iter().filter_map(|(i, why)| fids.get(*i).map(|&f| Obj::new().put("face", sb.face_id_str(f)).put("detail", why.as_str()).build())).collect();
+                sheets.push((sid.clone(), ids, m, r));
+            }
+            for (sid, ids, m, r) in sheets {
+                let mesh = Obj::new()
+                    .put("positions", cx.bufs.f32(&m.positions))
+                    .put("normals", cx.bufs.f32(&m.normals))
+                    .put("k", cx.bufs.f32(&m.k))
+                    .put("triFace", cx.bufs.i32(&m.tri_face))
+                    .build();
+                let mut o = Obj::new().put("id", sid).put("faces", Json::Arr(ids)).put("mesh", mesh);
+                if !r.is_empty() {
+                    o = o.put("refused", Json::Arr(r));
+                }
+                bodies.push(o.build());
+            }
+            Ok(Obj::new().put("bodies", Json::Arr(bodies)).put("failed", Json::Arr(failed)).build())
         }
         "convert" => {
             let s = snapshot(cx)?;
@@ -1459,7 +1491,11 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
                 _ => ck_ops::ref_curve::missing_reference(),
             })
         }
-        "curvatureAt" => Ok(ck_ops::curvature_at::reply(&snapshot(cx)?.body, &cx.msg)),
+        "curvatureAt" => {
+            // a face of the solid answers as before; a face of a surface body is checked and carries `body`
+            let s = snapshot(cx)?;
+            Ok(ck_ops::curvature_at::reply_with_surfaces(&s.body, &s.surfaces, &cx.msg))
+        }
         "drawing" => {
             let s = snapshot(cx)?;
             Ok(ck_ops::drawing::reply(&s.body, &cx.msg))

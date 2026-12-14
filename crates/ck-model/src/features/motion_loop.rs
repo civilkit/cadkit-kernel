@@ -33,6 +33,8 @@ pub const ANG_TOL: f64 = 1e-8;
 
 /// Iterations of the joint solve.
 const MAX_IT: usize = 80;
+/// Joint solve iterations between two readings of the host clock for the pose's time budget ([`super::mate::Assembly::pose_ms`]).
+const LOOP_CLOCK_STRIDE: usize = 8;
 
 /// The component at the far end (target side) of mate `mi`; `usize::MAX` for the world (a connector on no component).
 fn far_end(br: &Brep, mi: usize) -> Option<usize> {
@@ -51,11 +53,59 @@ struct Loops {
     mates: Vec<usize>,
 }
 
-fn loops(br: &Brep, ends: &[Option<usize>]) -> Loops {
+/// The part a frozen component rides on: a component held by exactly one drive of its own (a driven or held hinge, slot or slide)
+/// is placed by that drive relative to the drive's target ([`super::mate_kinds::apply_posts`]), so it moves rigidly with that
+/// target. `None`: not frozen, fixed, or held some other way (two drives, a connector drive).
+fn rides_on(br: &Brep, k: usize, ends: &[Option<usize>]) -> Option<usize> {
+    let asm = &br.asm;
+    if !asm.frozen.contains(&k) || asm.components[k].fixed {
+        return None;
+    }
+    let mut on = None;
+    for (mi, m) in asm.mates.iter().enumerate() {
+        if m.mover != k || !matches!(m.kind, K::Hinge | K::Slot | K::Slide) {
+            continue;
+        }
+        let Some(e) = m.ext.as_deref() else { continue };
+        if e.drive.is_none() || e.creation.is_none() {
+            continue;
+        }
+        if on.is_some() {
+            return None;
+        }
+        on = Some(ends[mi]?);
+    }
+    on.filter(|&t| t < asm.components.len() && t != k)
+}
+
+/// Per component, the node it moves as in the joint solve: itself (a free part), `n` (ground: fixed, or frozen where nothing
+/// moves it), or for a frozen part that rides on a free part ([`rides_on`]) the free part at the end of the chain. `None`: the
+/// rides form a cycle.
+fn carriers(br: &Brep, ends: &[Option<usize>]) -> Option<Vec<usize>> {
+    let asm = &br.asm;
+    let n = asm.components.len();
+    let rides: Vec<Option<usize>> = (0..n).map(|k| rides_on(br, k, ends)).collect();
+    let mut out = vec![n; n];
+    for k in 0..n {
+        let mut c = k;
+        let mut steps = 0;
+        while let Some(t) = rides[c] {
+            c = t;
+            steps += 1;
+            if steps > n {
+                return None;
+            }
+        }
+        out[k] = if asm.components[c].fixed || asm.frozen.contains(&c) { n } else { c };
+    }
+    Some(out)
+}
+
+fn loops(br: &Brep, ends: &[Option<usize>], carrier: &[usize]) -> Loops {
     let asm = &br.asm;
     let n = asm.components.len();
     let ground = n;
-    let node = |k: usize| if k >= n || asm.components[k].fixed || asm.frozen.contains(&k) { ground } else { k };
+    let node = |k: usize| if k >= n { ground } else { carrier[k] };
     // connections between nodes (several mates between the same two count as one)
     let mut pairs: Vec<(usize, usize)> = vec![];
     for (mi, m) in asm.mates.iter().enumerate() {
@@ -218,8 +268,10 @@ fn worst(mut v: Vec<(f64, usize)>, br: &Brep, tol: f64) -> Vec<String> {
     out
 }
 
-/// Joint solve of the components on closed loops (motion studies, see the module doc). `Ok(false)`: no loop, or one this solver
-/// does not take (a gear, screw or rack-and-pinion coupling, a symmetric mate, a frozen part riding on a loop part): the caller's
+/// Joint solve of the components on closed loops (motion studies, see the module doc). A frozen part held by one drive of its own
+/// on a loop part ([`rides_on`]: a driven or held hinge, slot or slide) is solved as that part (the drive fixes it to it), so a
+/// loop driven from a joint inside it closes here too. `Ok(false)`: no loop, or one this solver does not take (a gear, screw or
+/// rack-and-pinion coupling, a symmetric mate, a frozen part held some other way on a loop part): the caller's
 /// Gauss-Seidel pass does everything as before. `Ok(true)`: the loops are closed (the parts moved there). `Err(mateConflict)`:
 /// no placement closes them, with the worst mates in `mates`.
 pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, FeatureError> {
@@ -228,18 +280,22 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
     }
     let n = br.asm.components.len();
     let ends: Vec<Option<usize>> = (0..br.asm.mates.len()).map(|mi| far_end(br, mi)).collect();
-    let lp = loops(br, &ends);
+    let Some(carrier) = carriers(br, &ends) else { return Ok(false) };
+    let lp = loops(br, &ends, &carrier);
     if lp.vars.is_empty() {
         return Ok(false);
     }
-    let grounded = |k: usize| k >= n || br.asm.components[k].fixed || br.asm.frozen.contains(&k);
+    // (a frozen part carried by a loop part: the loop is driven from a joint inside it)
+    let riders = (0..n).any(|k| carrier[k] != k && carrier[k] < n && lp.vars.contains(&carrier[k]));
+    let grounded = |k: usize| k >= n || carrier[k] == n;
     for (mi, m) in br.asm.mates.iter().enumerate() {
         let on = lp.mates.contains(&mi);
         if on && matches!(m.kind, K::Gear | K::RackPinion | K::Screw | K::Symmetric) {
             return Ok(false);
         }
         // a frozen part is ground here only when it rides on ground: one driven on a loop part moves with it
-        if br.asm.frozen.contains(&m.mover) && m.ext.is_some() && ends[mi].is_some_and(|t| !grounded(t)) {
+        // (one that rides on a loop part through its single drive moves with that part: it is solved as that part)
+        if br.asm.frozen.contains(&m.mover) && carrier[m.mover] == n && m.ext.is_some() && ends[mi].is_some_and(|t| !grounded(t)) {
             return Ok(false);
         }
     }
@@ -250,7 +306,7 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
         }
     }
     let body = br.body.as_ref().unwrap();
-    let slot = |k: usize| lp.vars.iter().position(|&v| v == k);
+    let slot = |k: usize| if k < n { lp.vars.iter().position(|&v| v == carrier[k]) } else { None };
     let mut terms: Vec<Term> = vec![];
     for &mi in &lp.mates {
         let m = &br.asm.mates[mi];
@@ -307,6 +363,19 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
     let h = 1e-5;
     let mut it = 0;
     while !converged && it < MAX_IT {
+        // the pose's time budget (read every few iterations: one iteration of a large loop can take a while)
+        if it > 0 && it % LOOP_CLOCK_STRIDE == 0 && super::mate::pose_out_of_time(br) {
+            let mut v = vec![];
+            for (i, t) in terms.iter().enumerate() {
+                v.push((maxabs(&r[offs[i]..offs[i + 1]]), t.mate));
+            }
+            let names = worst(v, br, eps);
+            let mut e = super::mate::budget_exceeded(br, None, &format!("after {it} joint loop iterations, out of time ({} ms budget)", br.asm.pose_ms));
+            if !names.is_empty() {
+                e = e.with("mates", Json::Arr(names.into_iter().map(Json::Str).collect()));
+            }
+            return Err(e);
+        }
         it += 1;
         // Jacobian by central differences of a small twist of each unknown (rotation columns scaled by l)
         let mut jac = vec![vec![0.0f64; nc]; nr];
@@ -397,15 +466,19 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
         }
         return Err(conflict(worst(v, br, eps)));
     }
+    br.asm.loop_riders = riders;
     for (v, &k) in lp.vars.iter().enumerate() {
         let x = d[v];
         if x == Xf::IDENTITY {
             continue;
         }
-        let range = br.asm.components[k].range.clone();
-        x.range(br.body.as_mut().unwrap(), &range);
-        let c = &mut br.asm.components[k];
-        c.place = x.compose(&c.place);
+        // the part, then the frozen parts that ride on it (their drives hold them to it, so they move as it does)
+        for c in std::iter::once(k).chain((0..n).filter(|&c| c != k && carrier[c] == k)) {
+            let range = br.asm.components[c].range.clone();
+            x.range(br.body.as_mut().unwrap(), &range);
+            let comp = &mut br.asm.components[c];
+            comp.place = x.compose(&comp.place);
+        }
     }
     Ok(true)
 }

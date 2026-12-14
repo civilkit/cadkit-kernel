@@ -122,7 +122,11 @@ warnings and the body is kept. In `error` a `resultInvalid` fails the feature (t
 stays a warning. The deeper checks stop after 300 ms, so they can only be skipped, never time out a regen. The topology checks
 have their own larger limit (1500 ms). If even they could not finish on the clock, the feature is "not judged": one
 `resultUnchecked` info warning is given (`detail` names the checks that did not finish), no fault count is recorded, `error`
-mode does not refuse the feature, and the next feature is not blamed for what the unchecked one left.
+mode does not refuse the feature, and the next feature is not blamed for what the unchecked one left. A feature that
+succeeds only after its own time limit (`featureTimeMs`) or the regen's has passed is not judged either (`detail` says
+so): the checks would read a cut-short volume as an inside-out solid. A fillet or chamfer is still judged, on a clean
+time budget of its own. Every check (including one owed by a skipped result in a nested part) runs on such a clean budget, so a limit passing
+while it runs cannot cut it short.
 
 Verdicts are keyed by the body's arena lengths and a digest of every entity: topology, alive flags, tolerances, vertex
 positions, edge curves, pcurves, face surfaces and senses. A feature that flips a face or raises a tolerance is
@@ -150,6 +154,17 @@ Tests:
   measured about the centre, a thin plate far away);
 - `inserted_parts_are_judged_the_same_by_their_part_alone_as_by_the_whole_body` in
   `crates/ck-model/tests/central_validate.rs`.
+
+Inside an inserted part's own regen (always `warn`), only the results whose check can change the outcome are judged: a
+fillet's or chamfer's (refused with `blendResultInvalid` when invalid) and an `insertPart`'s. The other results' warnings
+and verdicts were never read (the nested regen keeps only the part's body, errors and connectors), so they are not
+judged. Their verdict is still owed by the body's key: when a judged feature follows on that same body, the body is
+judged whole then, exactly as the skipped feature's check would have judged it, and that is the baseline the blend is
+held to. The inserted part comes out the same where no time limit decides (when a feature's or the document's time limit
+decides, the two can differ, because the check runs at a different moment), and the insert's own check still judges it as
+placed. Tests:
+`only_the_deciding_checks_give_the_same_errors_blend_verdicts_and_bodies` (`crates/ck-model/tests/central_validate.rs`) and
+`crates/ck-wasm/tests/nested_checks.rs` (whole regen replies against hashes saved from the code before).
 
 ### Exact bounds and `boundsPartial`
 
@@ -238,6 +253,239 @@ answer `blendUnsupported` with the reason), edges that meet at a vertex must agr
 Refusals: `invalidValue {field: "radiusLaw", detail, hint}` (any other law), `invalidValue {field: "points", detail,
 hint}` (a point off `(0, 1)`, out of order, a radius not above 0, not a list), `blendTooLarge` (a radius, also at an inner
 point, wider than a face of the edge).
+
+## `boundarySurface`: one Coons patch on four boundary curves
+
+A sheet (a surface body under the feature id, like `sweepSurface`) on ONE four-sided, bicubically blended Coons patch
+through four boundary curves, optionally tangent (G1) to neighbouring faces. It reuses the Coons blending of the n-sided
+`fill` (`ck_geom::nsided::coons_patch`) and its cross-tangent builder (`cross_from_normals`).
+
+```json
+{"type": "boundarySurface", "id": "B1",
+ "boundaries": [{"kind": "edge", "faces": ["F2.C1", "F2.S.e1"]}, "S2", "S3", "S4"],
+ "continuity": ["G1", "G0", "G0", "G0"], "neighbours": ["F2.C1", null, null, null]}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `boundaries` | required | Four curve inputs in loop order (each a curve or sketch id, one curve reference `{kind: sketchCurve \| edge \| curve}`, or a list of references making one side). Each is turned to start where the previous one ends. |
+| `continuity` | `"G0"` | `"G0"` \| `"G1"`, or an array of four. `G2`/`G3` are refused (`boundarySurfaceContinuity`). |
+| `neighbours` | | Array of four: the face a `G1` boundary is tangent to, or `null`. A `G1` boundary given as an edge reference with one face uses that face. |
+| `tolerance` | `0.001` | Largest distance (mm) of the patch's sides from the curves. |
+| `gapTolerance` | `1e-5` | Largest gap (mm) between boundary ends at a corner (and inside one boundary's chain). |
+| `angleTolerance` | `0.1` | Largest angle (degrees) to a `G1` neighbour along the boundary. |
+
+Result: surfaces `[[id, sheet]]` with one face `<id>.P` (boundary 0 is v = 0, 1 is u = 1, 2 is v = 1, 3 is u = 0; the
+normal follows the boundaries by the right-hand rule). Marker `[id, {kind: "boundary", faces, area, continuity,
+boundaryDeviation, angles, cornerAngles, samples, degree, count, deviation}]`: `boundaryDeviation` and `angles` (per
+boundary, degrees; `null` for G0) are measured on the built patch.
+
+**What the check guarantees.** The sheet is returned only when checks independent of the construction pass: each side
+within `tolerance` of its curve both ways (curve to patch at 65 even points and at every knot / piece end of the curve
+with three points inside each span, so a narrow feature of the curve cannot fall between samples; patch to curve at 4
+points per span of the patch's grid), the patch corners on the loop corners, no fold (area element and normal on a grid
+at least as fine as the patch; this also catches a fold in one plane), no self-intersection (24 × 24 mesh), the G1
+angle at 41 points per G1 side, the patch leaving each G1 side away from the face (outward normal × loop direction of
+the face's own edge; a G1 side along no edge is refused where it lies inside the face or where a step of 1e-3 of the
+face's size lands on it), and edge/loop validity. Before the build the loop itself is checked (four sides, closed,
+gaps, a corner gap wider than `tolerance` refused as `boundarySurfaceGap`, crossings, corner angles away from 0 and 180
+degrees, a G1 boundary on its face and the adjacent boundaries in the face's tangent plane at its corners).
+
+**Refused because the check cannot see them:** a boundary whose shape structure is not known: anything but lines,
+circles, ellipses, conics, sinusoids, B-splines, chains of these, offsets in a plane or along a plane / cylinder / cone /
+sphere / torus face, projections onto such faces, and iso-line edges of such faces or of B-spline faces
+(`boundarySurfaceCurveType`; convert the curve to a spline first), and a boundary with more than 5000 spans
+(`boundarySurfaceTooDetailed`; the whole check then stays under a second).
+
+Refusals (each with `detail` and `hint`; registered in `messages_table.rs` and `docs/error_codes.json`):
+`boundarySurfaceNoInput`, `boundarySurfaceSides {count}`, `boundarySurfaceGap {gap, gapTolerance, boundaries, at}`,
+`boundarySurfaceNotChain`, `boundarySurfaceNotClosed {gap, boundaries, at}`, `boundarySurfaceCorner {angle, at}`,
+`boundarySurfaceCrossing {boundaries, at}`, `boundarySurfaceContinuity {boundary, face, angle, angleTolerance, at}`,
+`boundarySurfaceDeviation {deviation, tolerance, at}`, `boundarySurfaceFolds {at}`, `boundarySurfaceCurveType {boundary}`, `boundarySurfaceTooDetailed {boundary, spans}`, `boundarySurfaceFailed`. Two- and
+three-sided loops are not offered (use `fill` with `patch: "nSided"`); there is no G2. The new type adds a feature kind
+only: existing documents reply byte for byte as before. TypeScript: `BoundarySurfaceFeature` in
+`packages/part-model/src/features.ts`. Book: `book/src/format/features-surfaces.md#boundarysurface`.
+
+## `stretch` mate: a spring that compresses and extends in motion studies
+
+Motion places parts rigidly. A `stretch` mate adds an optional, display-only axial scale of one part per motion pose, so a spring
+between a seat and a moving retainer is drawn compressed or extended. It adds no unknown to the solve: the scale is computed from
+the solved pose. Code: `crates/ck-model/src/features/motion_stretch.rs`; tests `crates/ck-model/tests/motion_stretch.rs`.
+
+```jsonc
+{"type":"mate","id":"F20","kind":"stretch",
+ "part":"F7",                  // the part to stretch: its insertPart id (or a face of it)
+ "toA":"F2.C1@F1.1",           // planar face on another part: the seat (stays put relative to the part)
+ "toB":"F2.C0@F5.1",           // planar face on another part: the retainer (usually on a part that moves)
+ "minScale":0.2, "maxScale":5, // optional band of the scale (defaults shown)
+ "axis":[0,0,1],               // optional: the stretch direction in the part's own frame
+ "tol":0.5}                    // optional, a plain number: how far (mm) each end may lie from its face
+```
+
+- **No faces on the part.** A real spring (a wire swept along a helix) has no face square to its axis: its ends are small discs cut
+  square to the wire, and the coil touches the seat and the retainer only tangentially. The part's ends are therefore its
+  extremes along the axis. A mate with `a` or `b` is refused (`mateGeometry`, detail "faces a and b on the part are not supported;
+  its ends are its extremes along the axis").
+- **Axis.** The shared normal of `toA` and `toB`, which must be parallel or anti-parallel within 1e-6 rad
+  (`mateStretchTargetsNotParallel`, detail with the angle). With `axis` (part frame) the extremes are taken along it; it must agree
+  with that normal within the same angle (`mateStretchAxisMismatch`); either sign.
+- **At creation** (the pose the earlier mates leave): the part is meshed (chord 1e-4 of its diagonal, between 0.001 and 0.05 mm);
+  the mesh vertices and the part's vertices give the seat-end and retainer-end extremes. `freeLength` L0 = their distance along
+  the axis; `gapA` = seat extreme to `toA`, `gapB` = `toB` to retainer extreme (signed, usually near zero for a tangent coil). The
+  true extremes lie at most one chord beyond the mesh's. Refused: a part with no length along the axis, `toA` and `toB` in one
+  plane, a face of the part that does not mesh (`mateGeometry`); scale 1 outside the band (`mateStretchScaleOutOfBand`); the
+  creation pose failing the check below (`mateStretchCheckFailed`, `mateStretchOffFace`); `minScale`/`maxScale` not finite,
+  `minScale` <= 0 or above `maxScale`, `tol` not a plain number of 0 or more (an expression string such as "0/0" is refused)
+  or larger than the free length L0 (`tol: 1e308` would switch the landing test off), `axis` not three numbers or zero
+  (`invalidValue`).
+- **The ends must touch the faces when the mate is made.** `tol` defaults to `max(10 x chord, 1e-3 x L0)` (about 0.03 mm for a
+  40 mm spring). A creation gap or overlap larger than `tol` at either end is refused (`mateStretchGapTooLarge`, detail with both
+  gaps: "place the stretch mate after the mates that put the part and the faces in place, or set tol if an air gap is
+  intended"). The gaps are measured at the regen state where the stretch mate stands, so **make the stretch mate after the mates
+  that put the seat, the retainer and the part in place**: a retainer brought onto the spring by a later mate leaves a large gap
+  at creation and is refused. An intended air gap (a spring that sits loose) needs an explicit `tol` at least that large. This
+  rule is new in the fix of the first version (`stretch-fix`); a document whose spring was made with a gap and no `tol` used to
+  be accepted and is now refused. Each end must also sit over its face: every point of the end (the part's points within the
+  sideways allowance below of its extreme along the axis), projected onto the face's plane, must lie inside the face's own
+  outline (its trimming, not the infinite plane) within the mesh and rounding error, `chord x max(1, s) + t`
+  (`mateStretchOffFace`). That allowance does not grow with `tol`: an air gap's `tol` never lets an end hang off the side of
+  its face. Known limit (a conservative refusal): only the end's own points are tested, so a wire end that straddles the edge
+  of a hole in the seat (part of it over the hole) is refused although a real wire would rest on the edge.
+- **One stretch per part, no stacking.** A second stretch mate on a part that already has one is refused (`mateStretchTwice`). A
+  stretch whose `toA` or `toB` lies on a stretched part, or whose part carries `toA` / `toB` of another stretch, is refused
+  (`mateStretchStacked`): a stretched part's faces are drawn somewhere other than where its mates hold them. Both are refused
+  when the later mate is made (either order) and checked again for every motion request.
+- **Per pose**, after the solve: D = distance between the posed `toA` and `toB` planes along the axis; s = (D - gapA - gapB) / L0;
+  the part is scaled by s along the axis about the seat-end extreme (which stays put), so the retainer-end extreme keeps its gap
+  to `toB`.
+- **The stretched part must hang off the part of `toA`.** Refused for every pose (and at creation for the mates made before it):
+  a driver (hinge, slide, slot, distance, ...) moves the part (`mateStretchPartMoved`), or one of its mates lies on a closed loop
+  (`mateStretchInLoop`). Refused at a pose: the part moved more than 1e-6 mm (plus 1e-9 of its size) relative to the part of `toA`
+  since creation (`mateStretchPartMoved`, e.g. it is locked to the retainer).
+
+**Independent check (every pose and the creation pose).** Nothing is returned unless a check that does not use the formula
+confirms it: the part's mesh points are moved exactly as the viewer will draw them, `place * T(about) * S(axis, s) * T(-about)`,
+and measured against the posed faces. The seat-end extreme must keep `gapA` to `toA` and the retainer-end extreme `gapB` to `toB`
+within `t = 1e-9 x (|toA point| + reach) + 2e-6 x reach` mm (rounding and the 1e-6 rad parallel tolerance; reach = the farthest
+point from either face point); each end must lie on its face within `tol` plus the chord x max(1, s) plus t; s must lie in
+`[minScale, maxScale]` and the axis must be a unit vector (`mateStretchCheckFailed`); and every drawn point of each end, projected
+onto the posed face, must lie inside that face's outline within `chord x max(1, s) + t`, whatever `tol` is
+(`mateStretchOffFace`). A pose whose faces have
+turned out of parallel is `mateStretchTargetsNotParallel`; s outside the band, or `toB` reaching `toA`, is
+`mateStretchScaleOutOfBand`.
+
+**Reply.** In `solvePoses`, the stretched part's entry in `places` carries
+
+```jsonc
+{"id":"F7","place":{...},"stretch":{"axis":[0,0,1],"about":[0,0,-0.993],"s":0.84,"freeLength":25.99,"displayOnly":true}}
+```
+
+`axis` (unit) and `about` (a point on the seat-end extreme) are in the part's own frame; the viewer draws the part as
+`place * T(about) * S(axis, s) * T(-about)`, with `S` a scale by `s` along `axis` only. `freeLength` is L0 in mm. Nothing else is
+sent (no matrices). A refused pose is `{ok:false, places, error, mate, mates, detail}`: `mate` the stretch mate, `mates` the stretch
+first, then the mates involved (the driver, the loop's mates, the mates that move the part), `detail` the reason with the numbers.
+
+**Display only.** Contact (the scene keeps the rigid part), mass, measurements, `sweepDriver` (its stops) and the MJCF/URDF export
+keep using the rigid part; `sweepDriver` does not compute stretches. A uniform axial scale spaces the coils evenly but also thins or
+thickens the wire along the axis by the same factor.
+
+**Unchanged replies.** A document without a `stretch` mate replies byte for byte as before (no `stretch` or new `detail` keys): the
+whole-reply FNV-1a goldens of the existing motion tests (`motion_face_index`, `motion_contact_tree`, `motion_couple_same`,
+`motion_couple_dir`, `motion_couple_refuse`) pass unchanged, and `motion_stretch` checks that the reply of the same document with
+the mate, its `stretch` entries removed, is the reply without the mate, byte for byte.
+
+## `fill`: the continuity asked for is measured, never assumed
+
+`fill {edges, merge, continuity, patch, patchTolerance, fairing, guideStrength}` (book: `format/features-surfaces.md`). Before a
+fill result is returned, every edge the patch shares with an older face is measured on the result
+(`ck_ops::surfacing::fill_check::measure`). The construction's own claim is not used.
+
+- Samples: `clamp(ceil(length / 0.25 mm), 48, 400)` per edge, uniform in the edge parameter, end points included; then the worst
+  gap and the worst angle are refined by a golden-section search between their neighbouring samples. **The guarantee is
+  sampled:** the spacing is at most 0.25 mm on an edge up to 100 mm long and length / 400 beyond that (5 mm on a 2000 mm
+  edge). A defect narrower than the spacing that lies between two samples is not seen: on a 48 mm edge (spacing 0.25 mm) a
+  kink 0.10 to 0.20 mm wide reads G1 and a gap bump 0.15 mm wide reads G0. Only the worst sample's neighbourhood is refined.
+- Gap: the edge point's distance to each face's surface, summed. Each foot is the nearest of the global closest point and the
+  feet a bounded descent (damped Gauss-Newton inside the domain) reaches from it and from the neighbouring samples' feet (walked
+  both ways), so a global search that falls to a domain corner of a spline patch cannot report a gap that is not there; every
+  foot is a surface point, so the gap is never under-reported.
+- Angle: between the two faces' outward normals at those feet. Curvature and its rate (G2, G3) only when asked for and the angle
+  is met: the continuity analysis (`continuity::judge_edge`, the `continuity` query's measure) at the same sample count, its
+  refined per-level maxima included; G3 needs both rates measured.
+- Tolerances: gap 0.01 mm (for an n-sided patch 0.01 mm or twice `patchTolerance`, whichever is larger, so a large
+  `patchTolerance` widens what counts as touching; the value is in the marker's and the error's `tol`), normal angle 0.1 degrees,
+  relative curvature difference 5 %, relative curvature-rate difference 10 %. A value equal to its tolerance (within 1e-9
+  relative) meets it. Each sample gets the highest level it meets; the result's level is the lowest sample's.
+
+| Request | Measured | Reply |
+|---|---|---|
+| any | at or above the request everywhere | unchanged (no new key; the reply is byte for byte the old one) |
+| single face, G1 to G3 | lower (the patch is the plane or the ruled surface, so it is G1 or better only beside coplanar faces) | refused: `fillContinuityNotReached` |
+| any, G0 not met (a gap over the tolerance) | | refused: `fillContinuityNotReached` |
+| n-sided G1 | G0 everywhere, and tangent (within 0.1 degrees) at one sample at least on every joined edge, but not everywhere | returned, with a marker `[id, {fill: {patch: "nSided", continuity: "G1", reached: "G0", measured: {gap, angle, curvature, rate}, cornerAngle, tangentShare, at, tol}}]` |
+| n-sided G1 | not tangent at any sample of one of its joined edges | refused: `fillContinuityNotReached` |
+| any | a picked edge already bounds two faces (the patch would be a third face on it), or a joined edge has no second face | refused: `fillContinuityNotReached` (detail says which) |
+| n-sided G2 / G3 | (not built) | refused: `fillContinuity`, as before |
+
+An n-sided G1 patch is usually returned with the marker: at a ring corner where two neighbouring faces meet at an angle no
+surface can be tangent to both, so the patch is built tangent at the middle of each ring edge and turns away towards the corners.
+That is all the acceptance checks: no minimum share of the ring has to be tangent (on the test dishes of
+`crates/ck-model/tests/fill_strict.rs` the share runs from 0.03 on saddle rings to 0.27 on drafted walls). `tangentShare` is the share of the joined length whose samples
+are within the gap and angle tolerances. In the marker `measured.angle` is the largest angle (degrees) found along the joined
+edges away from their end points (samples, and a refinement about the worst of them), so a lower bound of the true largest
+angle there; `cornerAngle` is the largest angle at the end points themselves (the ring corners and the ring-edge midpoints),
+reported apart because the patch's normal at a ring corner can be degenerate (up to 180 degrees on a saddle ring) without the
+patch facing the other way along the join. In `fillContinuityNotReached` `measured.angle` is the largest of both. `at` is the
+worst point (it can be a corner). The patch's own inner seams (between its N faces)
+are not part of the join and are not checked.
+
+`fillContinuityNotReached {detail, hint, requested, reached, measured: {gap, angle, curvature, rate}, at, tol: {gap, angle,
+curvature, rate}}`: `reached` is `"G0".."G3"` or null (not even touching). For a single-face patch the detail starts "a single face
+patch reaches only G<n> here" and the hint names the n-sided patch (`patch: "nSided"`, G1) and `matchSurface` (G1 to G3), as owner
+decision D1 settled: such a fill is refused, never returned silently at G0, and is not switched to the n-sided patch on its own.
+
+**Unchanged replies.** Fills that met their request (the gate's G0 fills `fillTop`, `fillTopLoose`, `fillBoth`, the large sample's
+parting face, the n-sided G0 dishes, a single-face fill between coplanar faces) reply byte for byte as before;
+`crates/ck-model/tests/fill_strict.rs` pins FNV-1a hashes of the whole regen reply and the bodies for them, taken before the change.
+Code: `crates/ck-model/src/features/surfaces.rs` (`exec_fill`, `judge_fill_join`), `crates/ck-ops/src/surfacing/fill_check.rs`.
+
+## Exact analysis on surface bodies: `curvatureAt`, `curvatureMap`, `continuity`
+
+The three exact analysis queries used to read only the solid. They now also read the document's surface bodies (sheets and
+open shells: `deleteFace`, `loft`, `sweepSurface`, `fill`, `patch`, `trimSurface`, imported surfaces), so the GUI can run exact
+curvature and continuity on surfaces. The reply shapes are unchanged; the additions are optional fields that are absent for
+solids. Replies for documents without surface bodies are byte-identical to before: `crates/ck-wasm/tests/analysis_reply_hashes.rs`
+holds FNV-1a hashes of every whole reply of the three queries on the 68 solid parts of the query golden file, recorded on the
+code before the change.
+
+- `curvatureAt`: a face id not on the solid is looked up on the surface bodies; the record gains `body: "<surface id>"` (and
+  `singular: true` when the values are those a hair inside a pole). Refusals `{error, detail, body}`: `outsideFace` (the
+  closest point of the untrimmed surface is outside the trimmed face, e.g. over a hole), `singularPoint` (apex, collapsed
+  edge), `curvatureUnconfirmed` (the check below disagrees, e.g. on a knot line where the curvature jumps), `degenerateFace`
+  (no finite point). `notFound` is unchanged.
+- `curvatureMap`: after the solid's `{id: null}` entry, one entry per surface body `{id: "<surface id>", faces, mesh}` with its
+  own four buffers; a face whose values are not confirmed is left out, listed in `failed`, and named in the entry's
+  `refused: [{face, detail}]`.
+- `continuity`: after the solid's edges, the selected edges of each surface body, judged between the two faces of that body
+  that share them, with `body: "<surface id>"`. A free boundary edge is `kind: "open"` with `free: true` and a `detail`; an edge
+  of three or more faces is `open` with a `detail`; no neighbour is invented. A sheet edge that cannot be confirmed is
+  `kind: "refused"`, `error: "continuityUnconfirmed"`, `detail`, no measurements. G3 is not confirmed independently: on a sheet
+  edge `required: "G3"` is refused and below it `rate`, `g3` and `max[3]` are `null`.
+
+Strictness: nothing on a surface body is returned unless an independent check confirms it
+(`crates/ck-geom/src/curvature_check.rs`). Curvature: normal, `k1`, `k2`, `gaussian`, `mean` against the closed form of planes,
+spheres, cylinders and tori, otherwise against principal curvatures from finite differences of point evaluations on a 3 x 3
+stencil (one-sided at the end of a bounded range; no analytic derivatives), and `d1` by the finite-difference normal curvature
+along it; tolerance 1e-6 / mm plus 2e-3 of the largest curvature, normals within 1e-5 rad. `curvatureMap` checks up to 256
+vertices per face. Continuity: every sample, the worst one and the sample behind each `max` are measured again by projecting the
+edge point onto both surfaces (no parameter curves) with finite-difference normals and curvatures across the edge; gap, angle,
+both curvatures, `g2` and the mid normal must agree. Code: `crates/ck-ops/src/curvature_at.rs` (`reply_with_surfaces`,
+`probe_sheet`), `crates/ck-ops/src/continuity.rs` (`reply_with_surfaces`, `sheet_edge_json`, `confirm_sample`),
+`crates/ck-tess/src/curvmap.rs` (`curvature_map_checked`), wired in `crates/ck-wasm/src/engine.rs`. Tests:
+`crates/ck-model/tests/surface_analysis.rs`, `crates/ck-wasm/tests/surface_analysis_queries.rs`.
+
+Not covered: `checkIntersection` and the other measurement queries still read only the solid; an edge between a sheet and the
+solid (two bodies) is not judged; a face id present on both the solid and a surface body answers for the solid.
 
 ## Local service
 

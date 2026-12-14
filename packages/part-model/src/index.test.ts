@@ -32,7 +32,7 @@ describe('feature inventory', () => {
     const { FEATURE_TYPES } = await import('./features.js');
     const dispatch = ['sphere', 'sketch', 'sketch3d', 'extrude', 'revolve', 'sweep', 'loft', 'fillet', 'chamfer', 'draft', 'shell', 'hole', 'helix', 'rib', 'lip', 'lpattern', 'cpattern', 'mirror', 'trimSurface', 'surfacePlanar', 'surfaceRevolve', 'knit', 'fill', 'insertPart', 'mate', 'plane', 'deleteBody', 'combine', 'importStep', 'repairPart', 'cellGrid', 'sweepBody', 'offsetBody', 'box', 'matchSurface', 'hingeLine', 'foldCheck'];
     for (const t of dispatch) assert.ok((FEATURE_TYPES as readonly string[]).includes(t), t);
-    assert.equal(FEATURE_TYPES.length, 85);
+    assert.equal(FEATURE_TYPES.length, 86);
   });
 });
 

@@ -1102,11 +1102,11 @@ export class Session {
   }
 
   /** Motion studies: solve poses of the assembly (`[{mateId: value}]`, degrees / mm), contact checked by default. Read only. */
-  solvePoses(poses: Array<Record<string, number>>, opts?: { contact?: boolean; clearance?: number; chord?: number }): Promise<SolvePosesReport> {
+  solvePoses(poses: Array<Record<string, number>>, opts?: { contact?: boolean; clearance?: number; chord?: number; poseTimeMs?: number; requestTimeMs?: number }): Promise<SolvePosesReport> {
     return solvePoses(this.kernel, { poses, ...opts }, { tag: this.tag });
   }
   /** Motion studies: walk a driver and find where and why it stops. Read only. */
-  sweepDriver(req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number; bisectTimeMs?: number }): Promise<SweepReport> {
+  sweepDriver(req: { driver: string; from?: number; to: number; clearance?: number; contact?: boolean; steps?: number; tol?: number; hold?: Record<string, number>; chord?: number; bisectTimeMs?: number; poseTimeMs?: number; requestTimeMs?: number }): Promise<SweepReport> {
     return sweepDriver(this.kernel, req, { tag: this.tag });
   }
   /** Exact cross-section loops at a plane. */

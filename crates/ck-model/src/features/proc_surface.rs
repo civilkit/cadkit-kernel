@@ -83,7 +83,7 @@ struct Offer {
 /// The sides of the patch over `[u0, u1] x [v0, v1]`, in loop order: v = v0 (along u), u = u1 (along v), v = v1
 /// (along u), u = u0 (along v).
 #[derive(Default)]
-struct Offers {
+pub(super) struct Offers {
     bottom: Option<Offer>,
     right: Option<Offer>,
     top: Option<Offer>,
@@ -91,9 +91,9 @@ struct Offers {
 }
 
 /// The patch as built: the body and its edges (`None` where a side is the seam of a closed direction).
-struct Patch {
-    body: Body,
-    face: FaceId,
+pub(super) struct Patch {
+    pub(super) body: Body,
+    pub(super) face: FaceId,
     left: EdgeId,
     right: EdgeId,
 }
@@ -149,7 +149,7 @@ fn side_edge(b: &mut Body, s: &Surface, offer: Option<Offer>, fixed_u: bool, at:
 
 /// One face on `s` over its whole domain, named `<feature>.<role>`, its sense the natural normal; a direction in
 /// which the surface closes on itself gets a seam edge (two coedges of the face) instead of two sides.
-fn patch(feature: &str, role: &str, s: &Surface, mut offers: Offers) -> Patch {
+pub(super) fn patch(feature: &str, role: &str, s: &Surface, mut offers: Offers) -> Patch {
     let ((u0, u1), (v0, v1)) = s.domain();
     let tol = 1e-9 * size_of(s);
     let (cu, cv) = (closes(s, true, 1e-7 * size_of(s)), closes(s, false, 1e-7 * size_of(s)));
@@ -208,7 +208,7 @@ fn face_area(b: &Body, f: FaceId) -> f64 {
 }
 
 /// Certify the definition and publish the sheet and its marker.
-fn publish(br: &mut Brep, state: &mut RegenState, f: &Feature, body: Body, main: FaceId, prefix: &str, tol: f64, mut extra: Vec<(String, Json)>) -> Result<(), FeatureError> {
+pub(super) fn publish(br: &mut Brep, state: &mut RegenState, f: &Feature, body: Body, main: FaceId, prefix: &str, tol: f64, mut extra: Vec<(String, Json)>) -> Result<(), FeatureError> {
     let s = body.face(main).surface.clone();
     let (ur, vr) = s.domain();
     let (bs, bound) = s.to_nurbs_within(ur, vr, tol).map_err(|e| {
@@ -219,7 +219,7 @@ fn publish(br: &mut Brep, state: &mut RegenState, f: &Feature, body: Body, main:
     })?;
     let faces: Vec<Json> = body.face_ids().map(|x| Json::Str(body.face_id_str(x))).collect();
     let mut m = vec![
-        ("kind".to_string(), Json::Str(if prefix == "sweepSurface" { "sweep" } else { "blend" }.into())),
+        ("kind".to_string(), Json::Str(match prefix { "sweepSurface" => "sweep", "boundarySurface" => "boundary", _ => "blend" }.into())),
         ("faces".into(), Json::Arr(faces)),
         ("area".into(), Json::Num(face_area(&body, main))),
     ];

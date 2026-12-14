@@ -17,8 +17,10 @@
 //!   area 0.000e0" (probe: the same edge twice in the chain).
 //! - Edges that don't connect head-to-tail → `fillInvalid` ("the edges do
 //!   not form one chain"); a single open edge → `fillNotClosed` ("the
-//!   chain is open", GUESS — unprobed); continuity above G0 on a
-//!   non-planar boundary → `fillContinuity` (GUESS).
+//!   chain is open", GUESS — unprobed). This function does not judge
+//!   `continuity`: the feature layer measures the finished join
+//!   (`fill_check`) and refuses G1+ that the patch does not reach
+//!   (`fillContinuityNotReached`; docs/kernel-interface.md, fill).
 //!
 //! HOW TO WIRE (ck-model, Gate B): feature `fill {edges:[{faces,at}…],
 //! merge, continuity, fairing}` → resolve the refs to a chain of boundary

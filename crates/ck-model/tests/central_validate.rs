@@ -363,3 +363,81 @@ fn inserted_parts_are_judged_the_same_by_their_part_alone_as_by_the_whole_body()
         }
     }
 }
+
+/// `run` with only the deciding checks (as a nested part's regen) or every check: (errors in full, warnings of the blends
+/// and inserts, the body's key).
+fn run_deciding(features: &str, corrupt: Option<fn(&mut Body)>, only_deciding: bool) -> (String, Vec<String>, String) {
+    let src = format!(r#"{{"format":"ck-part","version":1,"features":[{features}]}}"#);
+    let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
+    let mut brep = Brep::new();
+    brep.corrupt_for_test = corrupt;
+    brep.only_deciding_checks = only_deciding;
+    let mut ex = Exec(brep);
+    let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
+    let deciding: Vec<&str> = part.features.iter().filter(|f| matches!(f.type_name.as_str(), "fillet" | "chamfer" | "insertPart")).map(|f| f.id.as_str()).collect();
+    let warnings = res.warnings.iter().filter(|w| deciding.contains(&w.feature.as_str())).map(|w| format!("{w:?}")).collect();
+    let key = format!("{:?}", ex.0.body.as_ref().map(ck_model::features::central_validate::key));
+    (format!("{:?}", res.errors), warnings, key)
+}
+
+/// Only the deciding checks (a nested part's regen, `Brep::only_deciding_checks`): a blend after unjudged features is held
+/// to exactly what it is held to when every result is judged (its baseline is the verdict the skipped feature would have
+/// left), whether the blend's own result is damaged (refused), slightly off (kept with the warning) or valid, the body
+/// before it is invalid (an open cut, a block inside out), or a feature before it failed; the errors and the body are the same both ways.
+#[test]
+fn only_the_deciding_checks_give_the_same_errors_blend_verdicts_and_bodies() {
+    fn open_at_7(b: &mut Body) {
+        if b.num_faces() == 7 {
+            drop_last_face(b)
+        }
+    }
+    fn vertex_off_at_7(b: &mut Body) {
+        if b.num_faces() == 7 {
+            let v = b.edges.iter().find(|e| e.t1 > e.t0).map(|e| e.v0).unwrap();
+            b.vertices[v.idx()].p.z += 0.05;
+        }
+    }
+    fn vertex_slightly_off_at_7(b: &mut Body) {
+        if b.num_faces() == 7 {
+            let v = b.edges.iter().find(|e| e.t1 > e.t0).map(|e| e.v0).unwrap();
+            b.vertices[v.idx()].p.z += 0.002;
+        }
+    }
+    let fillet = r#"{"type":"fillet","id":"FI","radius":2,"edges":[{"faces":["F1.S.e0","F1.S.e1"]}]}"#;
+    let chamfer = r#"{"type":"chamfer","id":"CH","distance":1,"edges":[{"faces":["F1.C1","F1.S.e2"],"at":[20,30,10]}]}"#;
+    let hole = r#"{"type":"sketch","id":"S2","plane":{"kind":"std","id":"top"},"points":[{"id":"o","x":30,"y":15}],"entities":[{"type":"circle","id":"e1","c":"o","r":3}],"constraints":[]},
+         {"type":"extrude","id":"F2","op":"cut","sketch":"S2","end":"throughBoth"}"#;
+    let failing = r#"{"type":"extrude","id":"F3","op":"add","sketch":"S9","end":"blind","depth":5}"#;
+    // a separate block as a new body: 12 faces with the plate (the hook turns it inside out there), then the fillet (13)
+    let block = r#"{"type":"sketch","id":"S3","plane":{"kind":"std","id":"top"},"points":[{"id":"a","x":60,"y":0},{"id":"b","x":70,"y":0},{"id":"c","x":70,"y":10},{"id":"d","x":60,"y":10}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}],"constraints":[]},
+         {"type":"extrude","id":"F4","op":"newBody","sketch":"S3","end":"blind","depth":10}"#;
+    fn block_inside_out_at_12(b: &mut Body) {
+        if b.num_faces() == 12 {
+            last_lump_inside_out(b)
+        }
+    }
+    let docs = [
+        format!("{},{fillet},{chamfer}", prism(4)),
+        format!("{},{hole},{chamfer}", prism(4)),
+        format!("{},{failing},{fillet}", prism(4)),
+        format!("{},{chamfer},{hole},{fillet}", prism(4)),
+        inserts(&[0.0, 30.0]),
+        format!("{},{block},{fillet}", prism(4)),
+    ];
+    let hooks: [(&str, Option<fn(&mut Body)>); 5] =
+        [("none", None), ("open", Some(open_at_7)), ("vertex off", Some(vertex_off_at_7)), ("vertex slightly off", Some(vertex_slightly_off_at_7)), ("block inside out", Some(block_inside_out_at_12))];
+    let mut refused = 0;
+    for (i, doc) in docs.iter().enumerate() {
+        for (what, hook) in hooks {
+            let every = run_deciding(doc, hook, false);
+            let deciding = run_deciding(doc, hook, true);
+            assert_eq!(every, deciding, "doc {i}, {what}");
+            refused += every.0.matches("blendResultInvalid").count();
+            if i == 5 && what == "block inside out" {
+                // the fillet's result keeps the block's fault, which it did not add: kept, not refused
+                assert_eq!(every.0, "[]", "{:?}", every);
+            }
+        }
+    }
+    assert!(refused >= 2, "the damaged blends must be refused ({refused})");
+}

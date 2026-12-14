@@ -101,3 +101,91 @@ fn emit(out: &mut CurvMap, fi: i32, uvs: &[Vec2; 3], levels: u32, eval: &dyn Fn(
         emit(out, fi, &t, levels - 1, eval, _fm);
     }
 }
+
+/// Checks per face of [`curvature_map_checked`] (vertices spread evenly over the face's mesh).
+const CHECKS_PER_FACE: usize = 256;
+
+/// The curvature map of a surface body (sheet, open shell), each face's values confirmed independently: at most
+/// [`CHECKS_PER_FACE`] vertices per face are checked by [`ck_geom::curvature_check::confirm`] (closed form of planes,
+/// spheres, cylinders and tori, else finite differences of point evaluations). A face with a vertex that cannot be
+/// confirmed is left out of the mesh and reported with the reason (wire face index, reason), as is a singular vertex
+/// (pole, apex, collapsed edge) that stays singular a hair inside the parameter range (the `curvatureAt` nudge).
+/// Faces that fail to triangulate are in `failed` as in [`curvature_map`]. Solids keep [`curvature_map`] unchanged.
+pub fn curvature_map_checked(body: &Body, tess: &Tess) -> (CurvMap, Vec<(usize, String)>) {
+    let mut out = CurvMap::default();
+    let mut refused = vec![];
+    let fids: Vec<FaceId> = body.face_ids().collect();
+    for (wi, fm) in tess.faces.iter().enumerate() {
+        let Some(fm) = fm else {
+            out.failed.push(wi);
+            continue;
+        };
+        let face = body.face(fids[wi]);
+        let s = &face.surface;
+        let planar = matches!(s, Surface::Plane { .. });
+        let (pu, pv) = s.periods();
+        let wrap = |uv: Vec2| -> Vec2 {
+            let mut e = uv;
+            if let (Some(p), true) = (pu, e.x.is_finite()) {
+                e.x = e.x.rem_euclid(p);
+            }
+            if let (Some(p), true) = (pv, e.y.is_finite()) {
+                e.y = e.y.rem_euclid(p);
+            }
+            e
+        };
+        let levels = if planar { 0 } else { 2 };
+        let nverts = fm.tris.len() * 3 * 4usize.pow(levels);
+        let stride = nverts.div_ceil(CHECKS_PER_FACE).max(1);
+        let count = std::cell::Cell::new(0usize);
+        let why: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+        let eval = |uv: Vec2| -> V {
+            let uv = wrap(uv);
+            let (u, mut v) = (uv.x, uv.y);
+            let mut d = s.derivs2(u, v);
+            let mut c = surface_curvature(&d, !face.sense);
+            if c.singular {
+                // as `curvatureAt`: a hair inside the v range at a pole
+                let (_, (v0, v1)) = s.domain();
+                if v0.is_finite() && v1.is_finite() {
+                    let eps = (v1 - v0) * 1e-7;
+                    let nv = if (v - v0).abs() < 1e-9 { v + eps } else if (v - v1).abs() < 1e-9 { v - eps } else { v };
+                    if nv != v {
+                        v = nv;
+                        d = s.derivs2(u, v);
+                        c = surface_curvature(&d, !face.sense);
+                    }
+                }
+            }
+            let i = count.get();
+            count.set(i + 1);
+            if why.borrow().is_none() {
+                if c.singular {
+                    *why.borrow_mut() = Some(format!("singular point of the surface at (u, v) = ({u:.6}, {v:.6}) (a pole, apex or collapsed edge): the curvature is not defined there"));
+                } else if i % stride == 0 || i + 1 == nverts {
+                    if let Err(e) = ck_geom::curvature_check::confirm(s, !face.sense, u, v, &c, d.p) {
+                        *why.borrow_mut() = Some(format!("curvature not confirmed at {:?}: {e}", [d.p.x, d.p.y, d.p.z]));
+                    }
+                }
+            }
+            let n = if face.sense { d.normal() } else { -d.normal() };
+            V { p: d.p, n, k: [c.k1, c.k2] }
+        };
+        let fi = out.faces.len() as i32;
+        let mut part = CurvMap::default();
+        for t in &fm.tris {
+            let uvs = [fm.uv[t[0] as usize], fm.uv[t[1] as usize], fm.uv[t[2] as usize]];
+            emit(&mut part, fi, &uvs, levels, &eval, fm);
+        }
+        if let Some(e) = why.into_inner() {
+            refused.push((wi, e));
+            continue;
+        }
+        out.faces.push(fids[wi]);
+        out.positions.extend(part.positions);
+        out.normals.extend(part.normals);
+        out.k.extend(part.k);
+        out.tri_face.extend(part.tri_face);
+    }
+    (out, refused)
+}

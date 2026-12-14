@@ -142,6 +142,57 @@
     "booleanVolumeMismatch": {"severity": "error", "rows": [
       {"cause":"The combined body came out a different size than its parts allow.","action":"Move one body by about 0.01 mm and try again."}
     ]},
+    "boundarySurfaceContinuity": {"severity": "error", "rows": [
+      {"when":"was asked","cause":"A boundary surface can be tangent to its neighbours, but not curvature-continuous.","action":"Choose tangent or no continuity."},
+      {"when":"no neighbouring face","cause":"A tangent boundary has no face to be tangent to.","action":"Name the neighbouring face for that boundary."},
+      {"when":"mm off face","cause":"A tangent boundary is not on the face it should be tangent to.","action":"Pick a boundary on the edge of that face."},
+      {"when":"out of the tangent plane","cause":"A side next to a tangent boundary leaves its corner at an angle to the face.","action":"Make that side leave the corner along the face, or drop tangency."},
+      {"when":"turns back","cause":"The surface folds back over the neighbouring face.","action":"Use tangency only where the surface continues the face."},
+      {"cause":"The surface isn't tangent to the neighbouring face along the boundary.","action":"Make the sides leave the corners along the face, or allow a larger angle."}
+    ]},
+    "boundarySurfaceCorner": {"severity": "error", "rows": [
+      {"when":"no length","cause":"One boundary has no length.","action":"Pick four boundaries of real length."},
+      {"when":"no direction","cause":"A boundary has no direction where it meets the next one.","action":"Remove the very short piece at the end of that boundary."},
+      {"when":"same direction","cause":"Two boundaries leave a corner in the same direction.","action":"Make the boundaries meet at an angle."},
+      {"cause":"Two boundaries run on smoothly at a corner, so there is no corner there.","action":"Split the loop at real corners, or fill a smooth outline with a fill patch."}
+    ]},
+    "boundarySurfaceCrossing": {"severity": "error", "rows": [
+      {"when":"itself","cause":"A boundary crosses itself.","action":"Pick a boundary that doesn't loop back on itself."},
+      {"cause":"Two boundaries cross or touch away from their corners.","action":"Move the curves so they meet only at the four corners."}
+    ]},
+    "boundarySurfaceCurveType": {"severity": "error", "rows": [
+      {"cause":"A boundary is a kind of curve whose shape can't be checked against the surface.","action":"Convert that curve to a spline first, or pick a sketch curve or an edge."}
+    ]},
+    "boundarySurfaceDeviation": {"severity": "error", "rows": [
+      {"cause":"The surface can't follow the boundary curves closely enough.","action":"Allow a larger tolerance, or smooth the boundary curves."}
+    ]},
+    "boundarySurfaceFailed": {"severity": "error", "rows": [
+      {"cause":"The boundary surface can't be built on these curves.","action":"Check that the four boundaries form a simple loop with real corners."}
+    ]},
+    "boundarySurfaceFolds": {"severity": "error", "rows": [
+      {"when":"passes through itself","cause":"The surface would pass through itself.","action":"Move the boundaries so opposite sides don't bend past each other."},
+      {"cause":"The surface would fold over itself.","action":"Move the boundaries so opposite sides don't bend past each other."}
+    ]},
+    "boundarySurfaceGap": {"severity": "error", "rows": [
+      {"when":"wider than tolerance","cause":"A corner gap is wider than the surface's tolerance.","action":"Join the ends there, or allow a larger tolerance."},
+      {"when":"from the start of boundary","cause":"Two boundaries don't quite meet at a corner.","action":"Join their ends, or allow a larger gap."},
+      {"cause":"Two curves of one boundary don't quite meet.","action":"Join their ends, or allow a larger gap."}
+    ]},
+    "boundarySurfaceNoInput": {"severity": "error", "rows": [
+      {"cause":"A boundary surface needs four boundary curves.","action":"Pick four curves or edges that form a loop."}
+    ]},
+    "boundarySurfaceNotChain": {"severity": "error", "rows": [
+      {"cause":"The curves of one boundary don't join end to end.","action":"Connect their ends, or list only the curves of that side."}
+    ]},
+    "boundarySurfaceNotClosed": {"severity": "error", "rows": [
+      {"cause":"The boundaries don't form a closed loop.","action":"Pick the boundaries in order round the loop."}
+    ]},
+    "boundarySurfaceSides": {"severity": "error", "rows": [
+      {"cause":"A boundary surface has exactly four sides.","action":"Pick four boundaries, joining the curves that make up one side."}
+    ]},
+    "boundarySurfaceTooDetailed": {"severity": "error", "rows": [
+      {"cause":"A boundary curve has too many control points to check.","action":"Split the boundary into simpler curves, or refit it with fewer points."}
+    ]},
     "cellGridCellsOverlap": {"severity": "error", "rows": [
       {"cause":"The cells are larger than the spacing between them, so they overlap.","action":"Increase the spacing or the wall width, or make the cells smaller.","fields":["size","web","pitch"]}
     ]},
@@ -329,6 +380,11 @@
     ]},
     "fillContinuity": {"severity": "error", "rows": [
       {"cause":"The patch can't match the neighbouring faces' curvature.","action":"Use a tangent patch, or a smaller opening."}
+    ]},
+    "fillContinuityNotReached": {"severity": "error", "rows": [
+      {"when":"single face patch","cause":"A single-face patch only touches the faces around it here, so it can't join them as smoothly as asked.","action":"Set the patch to N-sided or use Match surface for a smooth join, or ask for a touching join."},
+      {"when":"already bound two faces","cause":"Some picked edges already have a face on each side, so a patch can't be added there.","action":"Pick the free edges around an opening, or delete a face first."},
+      {"cause":"The patch doesn't join the faces around it as smoothly as asked.","action":"Ask for a lower level, or pick a smaller or smoother opening."}
     ]},
     "fillFailed": {"severity": "error", "rows": [
       {"cause":"The patch can't be built within the tolerance.","action":"Pick a smaller opening, or raise the tolerance."}
@@ -606,6 +662,36 @@
     "mateSlideNotCoaxial": {"severity": "error", "rows": [
       {"cause":"The two faces of the slide don't share an axis where the other mates hold the parts.","action":"Pick two round faces that can line up, or remove the mate that holds them apart."}
     ]},
+    "mateStretchAxisMismatch": {"severity": "error", "rows": [
+      {"cause":"The axis given for the stretch is not square to the two faces.","action":"Give the part's axis along the normal of the seat and retainer faces, or leave it out."}
+    ]},
+    "mateStretchCheckFailed": {"severity": "error", "rows": [
+      {"cause":"The stretched part's ends don't land on the two faces.","action":"Check that the part sits between the faces, or raise the stretch tolerance."}
+    ]},
+    "mateStretchGapTooLarge": {"severity": "error", "rows": [
+      {"cause":"An end of the stretched part doesn't touch its face.","action":"Move the part onto the faces, or set a tolerance for an intended gap."}
+    ]},
+    "mateStretchInLoop": {"severity": "error", "rows": [
+      {"cause":"The stretched part is part of a closed loop of mates.","action":"Mate the stretched part to the seat's part only."}
+    ]},
+    "mateStretchOffFace": {"severity": "error", "rows": [
+      {"cause":"An end of the stretched part isn't over its face.","action":"Put the part between the seat and the retainer faces."}
+    ]},
+    "mateStretchPartMoved": {"severity": "error", "rows": [
+      {"cause":"The stretched part moves relative to the part it sits on.","action":"Remove the mate that moves it, so it stays fixed on the seat's part."}
+    ]},
+    "mateStretchScaleOutOfBand": {"severity": "error", "rows": [
+      {"cause":"The faces are too close or too far apart to stretch the part between them.","action":"Keep the motion within the stretch range, or widen the minimum and maximum scale."}
+    ]},
+    "mateStretchStacked": {"severity": "error", "rows": [
+      {"cause":"A face of this stretch is on a part that is stretched itself.","action":"Pick seat and retainer faces on parts that are not stretched."}
+    ]},
+    "mateStretchTargetsNotParallel": {"severity": "error", "rows": [
+      {"cause":"The two faces the part stretches between are not parallel.","action":"Pick a seat face and a retainer face square to one axis."}
+    ]},
+    "mateStretchTwice": {"severity": "error", "rows": [
+      {"cause":"This part already has a stretch mate.","action":"Remove one of the two stretch mates on the part."}
+    ]},
     "mergeSkipped": {"severity": "warning", "rows": [
       {"cause":"Some bodies were not merged.","action":"Check the bodies."}
     ]},
@@ -635,6 +721,9 @@
     ]},
     "missingSketch": {"severity": "error", "rows": [
       {"cause":"The sketch this feature uses is gone.","action":"Pick another sketch.","fields":["sketch"]}
+    ]},
+    "motionSolveBudgetExceeded": {"severity": "error", "rows": [
+      {"cause":"The parts did not settle on this pose within the work allowed, so the pose was refused.","action":"Drive another mate, or change the value in smaller steps."}
     ]},
     "moveFaceFailed": {"severity": "error", "rows": [
       {"cause":"The face can't move that far.","action":"Use a smaller distance."}
