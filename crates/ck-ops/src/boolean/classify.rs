@@ -1150,6 +1150,32 @@ impl<'a> Solid<'a> {
         })
     }
 
+    /// Each face and its box (the one the ray tree holds: padded to cover the face's bulge).
+    pub(crate) fn face_boxes(&self) -> impl Iterator<Item = (FaceId, crate::bvh::Aabb)> + '_ {
+        self.faces.iter().enumerate().map(|(i, &f)| (f, self.bvh.item_box(i)))
+    }
+
+    /// Ray parity of `q` along each of the fixed ray directions: (rays that say inside, rays that say outside); an
+    /// ambiguous ray (grazing, through an edge, a surface without a closed-form line intersection) counts for neither.
+    pub(crate) fn ray_votes(&self, q: Vec3) -> (usize, usize) {
+        let (mut ins, mut outs) = (0, 0);
+        for d in RAYS {
+            match self.ray_parity(q, Vec3::new(d[0], d[1], d[2])) {
+                Some(true) => ins += 1,
+                Some(false) => outs += 1,
+                None => {}
+            }
+        }
+        (ins, outs)
+    }
+
+    /// The first of the [`Solid::ray_votes`] rays alone: `Some(false)` when it says outside (then `ray_votes` has an
+    /// outside vote), a cheap way to drop points that can never be confirmed inside.
+    pub(crate) fn first_ray_vote(&self, q: Vec3) -> Option<bool> {
+        let d = RAYS[0];
+        self.ray_parity(q, Vec3::new(d[0], d[1], d[2]))
+    }
+
     /// Parity of the crossings of the ray `q + t d` (t > 0); None when the
     /// ray grazes a face, passes through an edge, or meets a surface
     /// without a closed-form line intersection.

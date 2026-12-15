@@ -33,6 +33,12 @@ fn nodes(x: f64, lo: f64, hi: f64, periodic: bool) -> Option<([f64; 3], f64)> {
     // a step of 5e-5 of the range: round-off (eps |S| / step^2) and the one-sided truncation both stay far below
     // the tolerances on parts of a few metres
     let h = if span.is_finite() { span * 5e-5 } else { 1e-3 };
+    nodes_with_step(x, lo, hi, periodic, h)
+}
+
+/// [`nodes`] with the step `h` given (the stencil stays inside `[lo, hi]` unless `periodic`).
+fn nodes_with_step(x: f64, lo: f64, hi: f64, periodic: bool, h: f64) -> Option<([f64; 3], f64)> {
+    let span = hi - lo;
     if !(h > 0.0 && h.is_finite() && x.is_finite()) {
         return None;
     }
@@ -68,6 +74,27 @@ pub fn fd_partials(s: &Surface, u: f64, v: f64) -> Option<FdPartials> {
     let (pu, pv) = s.periods();
     let (nu, hu) = nodes(u, u0, u1, pu.is_some())?;
     let (nv, hv) = nodes(v, v0, v1, pv.is_some())?;
+    stencil(s, u, v, (nu, hu), (nv, hv))
+}
+
+/// Partials of `s` at `(u, v)` from point evaluations only, with each stencil kept inside the given piece of the
+/// parameter range (`(lo, hi)` per direction, such as the knot span of a spline that holds the point, so the stencil
+/// never straddles a knot where the second derivative may jump). The step is 5e-5 of the surface's whole range, as
+/// [`fd_partials`]; `None` where the piece is shorter than four steps or the surface cannot be sampled.
+pub fn fd_partials_within(s: &Surface, u: f64, v: f64, (ua, ub): (f64, f64), (va, vb): (f64, f64)) -> Option<FdPartials> {
+    let ((u0, u1), (v0, v1)) = s.domain();
+    let step = |lo: f64, hi: f64| if (hi - lo).is_finite() { (hi - lo) * 5e-5 } else { 1e-3 };
+    let (hu, hv) = (step(u0, u1), step(v0, v1));
+    if !(ub - ua >= 4.0 * hu && vb - va >= 4.0 * hv) {
+        return None;
+    }
+    let nu = nodes_with_step(u, ua, ub, false, hu)?;
+    let nv = nodes_with_step(v, va, vb, false, hv)?;
+    stencil(s, u, v, nu, nv)
+}
+
+/// The 3 x 3 stencil of point evaluations at the nodes `nu` / `nv` (in steps `hu` / `hv`) and the partials it gives.
+fn stencil(s: &Surface, u: f64, v: f64, (nu, hu): ([f64; 3], f64), (nv, hv): ([f64; 3], f64)) -> Option<FdPartials> {
     let mut g = [[Vec3::ZERO; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -240,6 +267,24 @@ pub fn confirm(s: &Surface, flip: bool, u: f64, v: f64, c: &SurfCurvature, p: Ve
             (n, k1, k2, "finite differences")
         }
     };
+    compare(c, ne, k1e, k2e, how, fd)
+}
+
+/// Confirm the curvature record `c` (natural normal reversed with `flip`) against finite-difference partials `fd`
+/// taken by the caller (for example [`fd_partials_within`] inside one knot span of a spline): the same comparison as
+/// [`confirm`] makes on a surface without a closed form.
+pub fn confirm_with(c: &SurfCurvature, fd: FdPartials, flip: bool) -> Result<(), String> {
+    let finite = |x: f64| x.is_finite();
+    if !(finite(c.k1) && finite(c.k2) && finite(c.n.x) && finite(c.n.y) && finite(c.n.z)) {
+        return Err("the exact evaluation gave a value that is not a number".into());
+    }
+    let (n, k1, k2) = fd.curvature(flip).ok_or("the tangent plane degenerates in the finite-difference check (a singular point)")?;
+    compare(c, n, k1, k2, "finite differences", Some(fd))
+}
+
+/// The comparison of [`confirm`]: the record `c` against the check's normal `ne` and principal curvatures `k1e >= k2e`
+/// (named `how` in the reasons), with `fd` for the principal-direction check.
+fn compare(c: &SurfCurvature, ne: Vec3, k1e: f64, k2e: f64, how: &str, fd: Option<FdPartials>) -> Result<(), String> {
     let a = angle(c.n, ne);
     if !(a <= N_ANG) {
         return Err(format!("the normal is {a:.3e} rad off its {how} check"));

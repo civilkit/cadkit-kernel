@@ -124,6 +124,7 @@
       {"cause":"Joining these bodies took too long and was stopped.","action":"Unite the bodies that touch first, or move one by about 0.01 mm."}
     ]},
     "booleanFailed": {"severity": "error", "rows": [
+      {"when":"no intersection between their faces survived","cause":"The bodies overlap, but where their faces meet could not be worked out, so nothing was changed.","action":"Move or resize the tool by about 0.01 mm, or split it into simpler pieces."},
       {"when":"nearly coincident","cause":"Two faces nearly coincide, so the bodies can't be joined cleanly.","action":"Make the faces exactly coincide, or move one body by about 0.01 mm."},
       {"cause":"These bodies can't be joined cleanly: their faces touch or nearly coincide.","action":"Overlap them by a small amount, or move one by about 0.01 mm."}
     ]},
@@ -247,6 +248,9 @@
     ]},
     "coupleTableInvalid": {"severity": "error", "rows": [
       {"cause":"The table of values for this couple can't be used.","action":"Give at least 4 rows with rising leader values and finite numbers."}
+    ]},
+    "curvatureUnconfirmed": {"severity": "error", "rows": [
+      {"cause":"The curvature at this point could not be confirmed by an independent check, so no value is shown.","action":"Move the point off the crease or edge, or ask again nearby."}
     ]},
     "curvesNotPlanar": {"severity": "error", "rows": [
       {"cause":"The curves don't lie in one plane.","action":"Pick curves that lie in a plane."}
@@ -731,6 +735,24 @@
     "moveFaceUnsupported": {"severity": "error", "rows": [
       {"cause":"These faces can't be moved.","action":"Pick flat or cylindrical faces."}
     ]},
+    "netInvalid": {"severity": "error", "rows": [
+      {"cause":"The control net is incomplete, or one of its values has the wrong form.","action":"Give the degrees, the spacing values and the points of the net."}
+    ]},
+    "netKnotsInvalid": {"severity": "error", "rows": [
+      {"cause":"The spacing values of the net are out of order or repeated too often.","action":"List them in order, and repeat an inner value at most as often as the degree."}
+    ]},
+    "netNotFinite": {"severity": "error", "rows": [
+      {"cause":"A point, weight or spacing value of the net is not a finite number.","action":"Give every value as a finite number."}
+    ]},
+    "netSizeMismatch": {"severity": "error", "rows": [
+      {"cause":"The number of points or spacing values does not fit the net's size and degree.","action":"Give as many points and values as the size and degree need."}
+    ]},
+    "netTooLarge": {"severity": "error", "rows": [
+      {"cause":"The net has more than 64 x 64 points, or the grid more than 256 samples a side.","action":"Use a smaller net or a coarser grid."}
+    ]},
+    "netWeightInvalid": {"severity": "error", "rows": [
+      {"cause":"A weight of the net is 0 or below.","action":"Make every weight greater than 0."}
+    ]},
     "noBodies": {"severity": "error", "rows": [
       {"cause":"There is no body to work on.","action":"Create a solid first."}
     ]},
@@ -1003,6 +1025,23 @@
     ]},
     "surfaceModel": {"severity": "warning", "rows": [
       {"cause":"The result is a surface model, not a solid.","action":null}
+    ]},
+    "surfaceNetFailed": {"severity": "error", "rows": [
+      {"cause":"No control net could be made for this face.","action":"Pick another face, or repair the part first."}
+    ]},
+    "surfaceNetMismatch": {"severity": "error", "rows": [
+      {"when":"fitted","cause":"The fitted control net strays from the face by more than the tolerance.","action":"Ask with a larger tolerance, or rebuild the face first."},
+      {"cause":"The control net does not match the face closely enough, so it was not returned.","action":"Report the part so the face can be looked at."}
+    ]},
+    "surfaceNetNotExact": {"severity": "error", "rows": [
+      {"cause":"This kind of face has no exact control net, only an approximate one.","action":"Ask for a fitted net, or rebuild the face as a control-point surface first."}
+    ]},
+    "surfaceNetPeriodic": {"severity": "error", "rows": [
+      {"when":"wraps","cause":"The face goes more than once round its surface, so one control net would cover parts of it twice.","action":"Split the face so each piece goes round at most once."},
+      {"cause":"The control net of this face repeats, so its outer rows are not on the face's edges.","action":"Rebuild the face as a control-point surface first."}
+    ]},
+    "surfaceNetUnbounded": {"severity": "error", "rows": [
+      {"cause":"The face has no edges round it, so its control net has no size.","action":"Pick a face that has edges round it."}
     ]},
     "sweepBodyFailed": {"severity": "error", "rows": [
       {"cause":"The swept solid could not be built.","action":"Nudge the motion slightly, use a shorter one, or split the turn into two sweeps."}

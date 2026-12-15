@@ -19,6 +19,8 @@ pub mod convert;
 pub mod curve;
 pub mod curve2;
 pub mod fit;
+pub mod net_curvature;
+pub mod net_ties;
 pub mod nsided;
 pub mod nurbs;
 pub mod offset;

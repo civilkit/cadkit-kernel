@@ -57,7 +57,7 @@ if (isMainThread) {
     sketchOffset: { sketch: { type: 'sketch', points: [], entities: [] }, ids: [], distance: 1 }, refCurve: { ref: { kind: 'edge' } },
     measure: { a: { kind: 'face', id: 'F2.C1' }, b: { kind: 'face', id: 'F2.C0' } }, massProps: {}, interference: {}, step: { name: 't' },
     validate: {}, inspect: { ref: { kind: 'sketch', id: 'F1' } }, continuity: { refs: [] }, curvatureAt: { ref: { kind: 'face', id: 'F2.C1' }, u: 0.5, v: 0.5 },
-    curvatureMap: {}, exportMesh: {}, comb: { refs: [{ kind: 'face', id: 'F2.C1' }] }, drawing: {},
+    curvatureMap: {}, surfaceNet: { face: 'F2.C1' }, netCurvature: { degree: [1, 1], knots: [[0, 0, 1, 1], [0, 0, 1, 1]], points: [[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0]] }, exportMesh: {}, comb: { refs: [{ kind: 'face', id: 'F2.C1' }] }, drawing: {},
     check: { expect: [{ kind: 'volume', min: 0 }] }, resolve: { descriptions: [{ kind: 'face', surface: 'plane' }] }, describe: { names: ['F2.C1'] },
     refDiff: { base: parts.box, part: parts.box },
     section: { plane: { origin: [0, 0, 0], normal: [0, 0, 1] } }, sections: { n: 3 }, bodyBoolean: { op: 'cut', target: 'F2.C1', tools: ['F2.C0'] }, probe: { points: [[0, 0, 0]], rays: [{ origin: [0, 0, 0], dir: [0, 0, 1] }] },

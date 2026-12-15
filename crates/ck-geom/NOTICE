@@ -1,0 +1,11 @@
+ck-geom: attribution
+
+src/net_ties.rs is adapted from solidcore, part of the SolidCraft repository
+(https://github.com/tangency-labs/solidcraft, commit 23e6bdd8), file
+solidcore/crates/solidcore/src/nurbs/b_spline_surface/net_ties.rs
+(not an upstream SMLib port unit; Copyright (c) 2026 The solidcore contributors),
+licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+
+Modified: re-typed onto ck-geom's BSplineSurface, errors dropped, the seam test
+extended with equal weights (the rule of the same crate's closure.rs), and the
+closed and pole flags added for the surfaceNet query.

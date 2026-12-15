@@ -130,6 +130,8 @@ pub struct Nested {
     pub errors: Vec<RegenError>,
     pub n_features: usize,
     pub connectors: Vec<(String, String, Frame)>,
+    /// What building it took: the sum of its features' times (host clock, ms; 0 without a clock).
+    pub build_ms: f64,
 }
 
 /// Collects a nested regen's trace spans into a [`super::Span`] tree.
@@ -231,7 +233,8 @@ pub fn regen_nested(part: &Part) -> (super::Span, Nested) {
     let span = super::Span { label: format!("regenerate {n} features"), children: ex.sink.roots };
     let mut errors = r.errors;
     errors.sort_by(|a, b| a.feature.cmp(&b.feature));
-    (span, Nested { body: ex.brep.body, errors, n_features: n, connectors: r.connectors })
+    let build_ms = r.feature_times.iter().map(|t| t.ms).sum();
+    (span, Nested { body: ex.brep.body, errors, n_features: n, connectors: r.connectors, build_ms })
 }
 
 /// A face reference: the exact id, else the first face whose id minus its
@@ -361,12 +364,29 @@ pub struct CoupleRec {
     pub table: Option<super::couple_table::CoupleTable>,
 }
 
+/// Relative tolerance at the end rows of a `couple` table without a period (see [`CoupleRec::follow`]).
+pub const TABLE_END_TOL: f64 = 1e-9;
+
 impl CoupleRec {
     /// The follower's value for the leader value `v`: `ratio` x `v` + `offset`, or the table's curve at `v` (`None` outside the
-    /// rows of a table without a period).
+    /// rows of a table without a period; a value within [`TABLE_END_TOL`] of its first or last row, as a sum of turns can leave
+    /// it, takes that row's value).
     pub fn follow(&self, v: f64) -> Option<f64> {
         match &self.table {
-            Some(t) => t.eval(v),
+            Some(t) => t.eval(v).or_else(|| {
+                if t.period.is_some() || !v.is_finite() {
+                    return None;
+                }
+                let (a, b) = (t.x[0], t.x[t.x.len() - 1]);
+                let near = |e: f64| (v - e).abs() <= TABLE_END_TOL * e.abs().max(1.0);
+                if near(a) {
+                    t.eval(a)
+                } else if near(b) {
+                    t.eval(b)
+                } else {
+                    None
+                }
+            }),
             None => Some(self.ratio * v + self.offset),
         }
     }
@@ -388,6 +408,9 @@ pub struct Assembly {
     pub mates: Vec<MateRec>,
     /// Nested regen results by part text (filled by the pre-pass or lazily).
     pub cache: Vec<(String, Nested)>,
+    /// Parts the pre-pass built before the feature loop whose build time no feature has taken yet, by part text: the
+    /// first insert of each adds it to its own entry of `featureTimes` (otherwise that time is outside every feature).
+    pub prepass_ms: Vec<(String, f64)>,
     /// Mates rejected by the solver (conflicting), `(mate id, mates it
     /// conflicted with)`, in feature order (the `assembly.conflicts` report).
     /// The flag: the rejected mate was of an extended kind (oracle kinds
@@ -404,6 +427,9 @@ pub struct Assembly {
     /// Motion studies: host clock reading (ms, [`ck_core::budget::mark`]) past which a solve gives up (`motionDeadline`, internal)
     /// (checked once per component move; `None`, the default, or no host clock: never).
     pub deadline: Option<f64>,
+    /// Motion studies: while `Some`, the state of every component before its first move ([`journal`]), so a refused pose is undone
+    /// exactly ([`undo`]); `None` (the default): nothing is kept.
+    pub undo: Option<Vec<CompSave>>,
     /// Motion studies: most work one solve may do, whatever the number of components, in units of one component solve plus one
     /// per least-squares iteration it takes (0, the default: no cap but the per-component [`Assembly::move_budget`]). Past it the
     /// solve stops with [`MOTION_SOLVE_BUDGET_EXCEEDED`].
@@ -413,9 +439,6 @@ pub struct Assembly {
     /// [`POSE_CLOCK_STRIDE`] units of work (see [`Assembly::pose_work`]) or 8 joint loop iterations, from the first such reading
     /// on, so a solve that settles within that much work never reads it.
     pub pose_ms: f64,
-    /// Motion studies: the last solve moved a frozen part with the loop part it rides on ([`super::motion_loop`]: a joint driven
-    /// inside a closed loop), so the loop may have turned a driver the pose does not set (set by [`solve_all`]).
-    pub loop_riders: bool,
     /// Motion studies: the components on closed loops are solved together ([`super::motion_loop`]) and every pose is checked at
     /// the tight tolerance before it is returned (off, the default: the Gauss-Seidel pass alone, as at regen).
     pub joint_loops: bool,
@@ -437,6 +460,9 @@ impl Brep {
     /// Pre-pass (oracle trace): >= 2 distinct inserted parts are regenerated
     /// up front under `"<n> inserted parts"`.
     pub fn prepare(&mut self, _state: &RegenState, features: &[&Feature]) {
+        // pre-pass times are this run's only: a state restored from the regen cache may still hold a part built by the
+        // run that stored it, which this run's insert must not be charged for
+        self.asm.prepass_ms.clear();
         let mut keys: Vec<(String, &Part)> = vec![];
         for f in features {
             if let FeatureKind::InsertPart { part: Some(p), .. } = &f.kind {
@@ -453,6 +479,7 @@ impl Brep {
         for (k, p) in keys {
             let (s, n) = regen_nested(p);
             sp.children.push(s);
+            self.asm.prepass_ms.push((k.clone(), n.build_ms));
             self.asm.cache.push((k, n));
         }
         self.spans.push(sp);
@@ -463,7 +490,16 @@ impl Brep {
         let FeatureKind::InsertPart { part: Some(p), place, fixed, .. } = &f.kind else { unreachable!() };
         let k = part_key(p);
         let nested = match self.asm.cache.iter().find(|(x, _)| *x == k) {
-            Some((_, n)) => n.clone(),
+            Some((_, n)) => {
+                // built by the pre-pass: the first insert of the part counts that build as its own time
+                if let Some(i) = self.asm.prepass_ms.iter().position(|(x, _)| *x == k) {
+                    let (_, ms) = self.asm.prepass_ms.remove(i);
+                    if let Some(t) = state.result.feature_times.last_mut().filter(|t| t.id == f.id) {
+                        t.ms += ms;
+                    }
+                }
+                n.clone()
+            }
             None => {
                 if p.features.is_empty() {
                     // pinned: no nested span, no error, no component
@@ -882,7 +918,6 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
     // closed loops are solved jointly first (motion studies); the pass below then places the rest and finds the loops closed
     let joint = br.asm.soft && br.asm.joint_loops;
     POSE_T0.with(|c| c.set(None));
-    br.asm.loop_riders = false;
     if joint {
         super::motion_loop::solve_loops(br, &order)?;
     }
@@ -898,8 +933,10 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
             }
             let (mut moved, w) = if br.asm.frozen.contains(&k) { (false, 0) } else { solve_one(br, k)? };
             work += w;
-            if br.asm.mates.iter().any(|m| m.mover == k && m.ext.is_some()) {
-                moved |= super::mate_kinds::apply_posts(br, k)?;
+            if br.asm.mates.iter().any(|m| m.mover == k && m.ext.is_some()) && super::mate_kinds::apply_posts(br, k)? {
+                // (a drive or coupling placing its part moves its geometry too)
+                moved = true;
+                work += MOVE_WORK;
             }
             if moved {
                 changed = true;
@@ -954,6 +991,59 @@ pub(super) fn solve_all(br: &mut Brep, first: usize) -> Result<(), FeatureError>
     }
 }
 
+/// A component's state before a move: its geometry (vertex points, edge curves, face surfaces) and its placement (see
+/// [`Assembly::undo`]).
+#[derive(Clone)]
+pub struct CompSave {
+    k: usize,
+    place: Xf,
+    points: Vec<Vec3>,
+    curves: Vec<ck_geom::curve::Curve>,
+    surfaces: Vec<ck_geom::surface::Surface>,
+}
+
+/// Before component `k` moves: keep its state, once per [`Assembly::undo`] journal (nothing when no journal is open).
+pub(crate) fn journal(br: &mut Brep, k: usize) {
+    let Some(j) = br.asm.undo.as_mut() else { return };
+    if j.iter().any(|s| s.k == k) {
+        return;
+    }
+    let (Some(b), Some(c)) = (br.body.as_ref(), br.asm.components.get(k)) else { return };
+    let r = &c.range;
+    j.push(CompSave {
+        k,
+        place: c.place,
+        points: b.vertices[r.vertices.0..r.vertices.1].iter().map(|v| v.p).collect(),
+        curves: b.edges[r.edges.0..r.edges.1].iter().map(|e| e.curve.clone()).collect(),
+        surfaces: b.faces[r.faces.0..r.faces.1].iter().map(|f| f.surface.clone()).collect(),
+    });
+}
+
+/// Put every component the open journal kept back exactly as it was (geometry and placement, bit for bit) and start the journal
+/// afresh; nothing when no journal is open.
+pub(crate) fn undo(br: &mut Brep) {
+    let Some(j) = br.asm.undo.as_mut() else { return };
+    let saved = std::mem::take(j);
+    let Some(b) = br.body.as_mut() else { return };
+    for s in saved {
+        let r = br.asm.components[s.k].range.clone();
+        for (v, p) in b.vertices[r.vertices.0..r.vertices.1].iter_mut().zip(s.points) {
+            v.p = p;
+        }
+        for (e, c) in b.edges[r.edges.0..r.edges.1].iter_mut().zip(s.curves) {
+            e.curve = c;
+        }
+        for (f, x) in b.faces[r.faces.0..r.faces.1].iter_mut().zip(s.surfaces) {
+            f.surface = x;
+        }
+        br.asm.components[s.k].place = s.place;
+    }
+}
+
+/// Extra units of solver work ([`Assembly::pose_work`]) for a component solve, drive or coupling that moves its part (moving the
+/// part's geometry costs about as much as ten solves that find it in place).
+pub(crate) const MOVE_WORK: usize = 10;
+
 /// Units of solver work ([`Assembly::pose_work`]) between two readings of the host clock for [`Assembly::pose_ms`] (a few
 /// hundredths of a second on a large assembly).
 pub(crate) const POSE_CLOCK_STRIDE: usize = 1000;
@@ -1005,7 +1095,7 @@ pub(crate) fn budget_exceeded(br: &Brep, k: Option<usize>, when: &str) -> Featur
 }
 
 /// One component against its own mates (everything else frozen); `true`
-/// when it moved, and the work done (one, plus the iterations of the least squares).
+/// when it moved, and the work done (one, plus the iterations of the least squares, plus [`MOVE_WORK`] when it moved).
 fn solve_one(br: &mut Brep, k: usize) -> Result<(bool, usize), FeatureError> {
     let body = br.body.as_ref().unwrap();
     let recs = if br.asm.soft { br.asm.recs_for_loop(body, k)? } else { br.asm.recs_for(body, k)? };
@@ -1036,10 +1126,11 @@ fn solve_one(br: &mut Brep, k: usize) -> Result<(bool, usize), FeatureError> {
     if sv.iterations == 0 {
         return Ok((false, w));
     }
+    journal(br, k);
     sv.x.range(br.body.as_mut().unwrap(), &range);
     let comp = &mut br.asm.components[k];
     comp.place = sv.x.compose(&comp.place);
-    Ok((true, w))
+    Ok((true, w + MOVE_WORK))
 }
 
 /// Numeric rank of the rows (rotation columns scaled like the solver).

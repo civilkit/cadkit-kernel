@@ -52,6 +52,34 @@ pub fn unit_arc(t0: f64, t1: f64) -> (Vec<Vec2>, Vec<f64>, Vec<f64>) {
     (pts, ws, knots)
 }
 
+/// The pieces of [`unit_arc`] over the angle range `[t0, t1]` (`t1 > t0`): their count and their equal angle.
+fn arc_pieces(t0: f64, t1: f64) -> (usize, f64) {
+    let theta = (t1 - t0).min(TAU);
+    let narcs = ((theta / FRAC_PI_2) - 1e-12).ceil().max(1.0) as usize;
+    (narcs, theta / narcs as f64)
+}
+
+/// The parameter at which the rational arc of [`unit_arc`] over `[t0, t1]` (`t1 > t0`, reparametrised onto
+/// `[t0, t1]` as [`conic_arc`] and [`revolve`] do) passes the angle `theta`. Exact: within one piece of angle `d`,
+/// the rational quadratic with middle weight `cos(d / 2)` reaches the angle `phi` from the piece's middle at the
+/// local parameter `s` with `2 s - 1 = tan(phi / 2) / tan(d / 4)`. Angles outside `[t0, t1]` extend the end pieces.
+pub fn arc_param(t0: f64, t1: f64, theta: f64) -> f64 {
+    let (n, d) = arc_pieces(t0, t1);
+    let k = (((theta - t0) / d).floor().max(0.0) as usize).min(n - 1);
+    let phi = theta - (t0 + (k as f64 + 0.5) * d);
+    let s = 0.5 * (1.0 + (0.5 * phi).tan() / (0.25 * d).tan());
+    t0 + (t1 - t0) * (k as f64 + s) / n as f64
+}
+
+/// The inverse of [`arc_param`]: the angle the arc over `[t0, t1]` reaches at its parameter `t`.
+pub fn arc_angle(t0: f64, t1: f64, t: f64) -> f64 {
+    let (n, d) = arc_pieces(t0, t1);
+    let g = (t - t0) / (t1 - t0) * n as f64;
+    let k = (g.floor().max(0.0) as usize).min(n - 1);
+    let s = g - k as f64;
+    t0 + (k as f64 + 0.5) * d + 2.0 * ((2.0 * s - 1.0) * (0.25 * d).tan()).atan()
+}
+
 /// Rational quadratic arc of p = o + a cos t·x + b sin t·y, t ∈ [t0,t1],
 /// with domain [t0,t1].
 pub fn conic_arc(frame: &Frame, a: f64, b: f64, t0: f64, t1: f64) -> BSplineCurve {

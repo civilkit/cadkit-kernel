@@ -868,7 +868,11 @@ pub(crate) fn fuzzy_boolean(
     retry_perturb: bool,
 ) -> (Result<ck_ops::boolean::BoolOut, String>, Option<f64>, Option<ck_ops::boolean::perturb::Perturbation>) {
     use ck_ops::boolean::fuzzy::{boolean_fuzzy, last_snapped};
-    use ck_ops::boolean::perturb::{is_retryable_error, retry_perturbed};
+    use ck_ops::boolean::perturb::{is_overlap_refusal, is_retryable_error, retry_perturbed};
+    // One deterministic effort bound for the boolean and all its retries below: once a failing boolean has spent it
+    // (its own robust retries included), no further fuzzy or perturbed attempt starts and the failure is reported.
+    let _budget = ck_ops::boolean::apply::CallBudget::open(a, b);
+    let spent = ck_ops::boolean::apply::CallBudget::spent;
     let mut r = boolean_fuzzy(a, b, op, tol, fuzz);
     let mut used = (fuzz > 0.0 && last_snapped() > 0).then_some(fuzz);
     if !auto && !retry_perturb {
@@ -880,13 +884,17 @@ pub(crate) fn fuzzy_boolean(
         !o.no_effect && ck_topo::check::check(&o.body, TOL).len() > base
     };
     let bad = |r: &Result<ck_ops::boolean::BoolOut, String>| match r {
-        Err(e) => e.starts_with("booleanFailed"),
+        // (a refused no-op comes back the same at every fuzzy value: not retried)
+        Err(e) => e.starts_with("booleanFailed") && !is_overlap_refusal(e),
         Ok(o) => o.mismatch.is_some() || invalid(o),
     };
     if auto && bad(&r) {
         for z in [1e-7, 1e-5, 1e-3] {
             if z <= fuzz {
                 continue;
+            }
+            if spent() {
+                break;
             }
             let r2 = boolean_fuzzy(a, b, op, tol, z);
             if !bad(&r2) {
@@ -910,7 +918,7 @@ pub(crate) fn fuzzy_boolean(
                 }
             }
         };
-        if needs_perturb {
+        if needs_perturb && !spent() {
             if let Some((out, p)) = retry_perturbed(a, b, op, tol, fuzz) {
                 return (Ok(out), used, Some(p));
             }
@@ -1210,6 +1218,13 @@ impl Brep {
                 }
                 // an empty common (the tool misses the lump, or only touches it along a face, an edge or a point): not met
                 let empty = o.body.num_faces() == 0 || ck_topo::mass::mass_props(&o.body).volume.abs() <= 1e-9 * v0;
+                // (a result with faces but next to no volume did not pass the boolean's own overlap check, which judges
+                // only a result without faces: it is judged here, the same way, before it counts as empty)
+                if empty && o.body.num_faces() > 0 {
+                    if let Some((p, depth)) = ck_ops::boolean::overlap::witness(&sub, tool, tol) {
+                        return Err(FeatureError::new(&format!("booleanFailed;overlapMissed={:.4}|{:.4}|{:.4}|{depth:.4e}", p.x, p.y, p.z)));
+                    }
+                }
                 if !empty {
                     met = true;
                     sub = o.body;

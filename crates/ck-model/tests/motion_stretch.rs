@@ -536,8 +536,8 @@ fn a_wrong_stretch_is_refused_by_the_check_never_returned() {
 
 #[test]
 fn a_stretch_pose_settles_far_under_the_work_budget() {
-    // the stretch adds no solver work: the same replies with no budget, the default one and a budget of 1000 units (250 times
-    // under the default)
+    // the stretch adds no solver work: the same replies with no budget, the default one and a budget of 1000 units (a third of
+    // the smallest default)
     let poses: Vec<_> = [0.0, 3.0, -5.0, 7.5].iter().map(|v| pose(&[("F4", *v)])).collect();
     let r = run(&Doc::coil().features());
     let reply = |b: motion::Budgets| -> String {
@@ -545,7 +545,7 @@ fn a_stretch_pose_settles_far_under_the_work_budget() {
         assert!(ps.iter().all(|p| p.error.is_none() && p.stretch.len() == 1), "{:?}", ps.iter().map(|p| &p.error).collect::<Vec<_>>());
         ps.iter().map(|p| ck_json::to_string(&p.to_json())).collect::<Vec<_>>().join("\n")
     };
-    let unlimited = reply(motion::Budgets { pose_work: 0, pose_ms: 0.0, request_ms: 0.0 });
+    let unlimited = reply(motion::Budgets { pose_work: Some(0), pose_ms: 0.0, request_ms: 0.0 });
     assert_eq!(reply(motion::Budgets::default()), unlimited);
-    assert_eq!(reply(motion::Budgets { pose_work: 1000, ..motion::Budgets::default() }), unlimited);
+    assert_eq!(reply(motion::Budgets { pose_work: Some(1000), ..motion::Budgets::default() }), unlimited);
 }

@@ -354,6 +354,7 @@ impl Curve {
     }
 
     pub fn eval(&self, t: f64) -> Vec3 {
+        ck_core::budget::count_eval();
         match self {
             Curve::Line { o, d } => *o + *d * t,
             Curve::Circle { frame, r } => frame.o + (frame.x * t.cos() + frame.y * t.sin()) * *r,
@@ -398,6 +399,7 @@ impl Curve {
 
     /// `[C, C', ..., C^(n)]` at t.
     pub fn derivs(&self, t: f64, n: usize) -> Vec<Vec3> {
+        ck_core::budget::count_eval();
         match self {
             Curve::Line { o, d } => {
                 let mut v = vec![Vec3::ZERO; n + 1];
@@ -420,6 +422,7 @@ impl Curve {
     /// the surface evaluators of revolution, screw and extrusion patches call this per point.
     #[inline]
     pub fn derivs2_arr(&self, t: f64) -> [Vec3; 3] {
+        ck_core::budget::count_eval();
         match self {
             Curve::Line { o, d } => [*o + *d * t, *d, Vec3::ZERO],
             Curve::BSpline(c) if c.degree < 12 => c.derivs_arr(t, 2),
@@ -438,6 +441,7 @@ impl Curve {
     /// `[C, C']` at t without allocating (same arithmetic as [`Self::derivs`]`(t, 1)`).
     #[inline]
     pub fn derivs1_arr(&self, t: f64) -> [Vec3; 2] {
+        ck_core::budget::count_eval();
         match self {
             Curve::Line { o, d } => [*o + *d * t, *d],
             Curve::BSpline(c) if c.degree < 12 => {
@@ -460,6 +464,7 @@ impl Curve {
     }
 
     pub fn deriv(&self, t: f64) -> Vec3 {
+        ck_core::budget::count_eval();
         self.derivs1_arr(t)[1]
     }
 

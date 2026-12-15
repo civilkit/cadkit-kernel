@@ -42,8 +42,15 @@ pub struct Perturbation {
 
 /// Whether a boolean error string represents a geometric degeneracy eligible for perturbation retry.
 pub fn is_retryable_error(err: &str) -> bool {
-    (err.starts_with("booleanFailed") && !err.starts_with("booleanFailed;thinFeature="))
+    (err.starts_with("booleanFailed") && !err.starts_with("booleanFailed;thinFeature=") && !is_overlap_refusal(err))
         || err.starts_with("booleanTangent")
+}
+
+/// A refused no-op (`booleanFailed;overlapMissed=`): the boolean assembled, but answered "no shared volume" where the
+/// independent overlap check found one. Retrying it (fuzzy or perturbed) only costs time: the retries come back with the
+/// same refusal, so it is not retried.
+pub fn is_overlap_refusal(err: &str) -> bool {
+    err.starts_with("booleanFailed;overlapMissed=")
 }
 
 /// Deterministic list of `(translation, axis, angle_rad)` candidates, ordered from smallest
@@ -101,7 +108,12 @@ pub fn retry_perturbed(a: &Body, b: &Body, op: Op, tol: f64, fuzz: f64) -> Optio
     let base_topo = ck_topo::check::check(a, tol).len() + ck_topo::check::check(b, tol).len();
     let base_valid = ck_check::validate(a, tol).len() + ck_check::validate(b, tol).len();
 
+    // one effort bound for the whole sequence (and for the caller's attempts before it, when the caller opened it)
+    let _budget = super::apply::CallBudget::open(a, b);
     for (idx, (t, axis, angle)) in schedule(max_rot).into_iter().enumerate() {
+        if super::apply::CallBudget::spent() {
+            break;
+        }
         let dist = t.len();
         debug_assert!(dist <= MAX_TRANSLATION_MM * (1.0 + 1e-12));
         debug_assert!(angle.abs() <= MAX_ROTATION_RAD * (1.0 + 1e-12));
@@ -166,7 +178,10 @@ mod tests {
         assert!(is_retryable_error("booleanFailed;edgeFaces=F1|F2;issue=openEdge;at=0|0|0"));
         assert!(is_retryable_error("booleanTangent;euler=1;hint=test"));
         assert!(!is_retryable_error("booleanFailed;thinFeature=1e-6"));
-        assert!(!is_retryable_error("booleanBudgetExceeded;elapsedMs=5000;budgetMs=5000"));
+        assert!(!is_retryable_error("booleanBudgetExceeded"));
+        assert!(!is_retryable_error("booleanFailed;overlapMissed=1.0000|2.0000|3.0000|1.0000e-2"));
+        assert!(is_overlap_refusal("booleanFailed;overlapMissed=1.0000|2.0000|3.0000|1.0000e-2"));
+        assert!(!is_overlap_refusal("booleanFailed;edgeFaces=F1|F2;issue=openEdge;at=0|0|0"));
         assert!(!is_retryable_error("cutNoEffect"));
     }
 }

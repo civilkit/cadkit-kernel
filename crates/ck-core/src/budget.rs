@@ -35,6 +35,8 @@ thread_local! {
     /// Deterministic work done on this thread: one unit per [`poll`], [`STRIDE`] per [`expired`] (the loops that call
     /// them), whether or not a clock is installed.
     static WORK: Cell<u64> = const { Cell::new(0) };
+    /// Geometry evaluations on this thread (see [`evals`]).
+    static EVALS: Cell<u64> = const { Cell::new(0) };
     /// The work count past which the running work limit ([`WorkScope`]) has run out, and its latched expiry.
     static WORK_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
     static EXP_WORK: Cell<bool> = const { Cell::new(false) };
@@ -175,6 +177,21 @@ pub fn tick(n: u64) {
 /// every machine and with or without a host clock (for comparing the cost of two builds, see [`WorkScope`]).
 pub fn work() -> u64 {
     WORK.with(|w| w.get())
+}
+
+/// Count one evaluation of a curve or surface (its point or derivatives). Called by the geometry evaluators; nothing
+/// polls or limits on it here.
+#[inline]
+pub fn count_eval() {
+    EVALS.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
+/// The number of curve and surface evaluations on this thread so far. Unlike [`work`], which counts the polled loops and
+/// closest-point searches, this also follows the marched intersections, where most of a slow boolean's time goes; it is
+/// as deterministic (the same input does the same evaluations on every machine) and is read only by callers that want
+/// a measure of effort independent of the host clock, so it changes no [`WorkScope`] or clock limit.
+pub fn evals() -> u64 {
+    EVALS.with(|e| e.get())
 }
 
 /// A deterministic limit: once `units` more of work ([`work`]) have been done inside it, [`poll`] and [`expired`] report it

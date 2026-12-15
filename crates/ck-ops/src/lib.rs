@@ -34,6 +34,7 @@ mod shell_turned;
 pub mod fit_quadrics;
 pub mod simplify;
 pub mod spline_path;
+pub mod surface_net;
 pub mod surfacing;
 pub mod sweep;
 pub mod sweep_solid;

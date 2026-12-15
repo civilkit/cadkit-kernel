@@ -122,6 +122,32 @@ fn boolean_untoleranced(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut,
         }
         None => boolean_inner(a, b, op, tol),
     };
+    // A cut that removes nothing, or an intersect that leaves nothing, says the operands share no volume. That answer
+    // came from the intersection curves and their trimming; confirm it independently before returning it, and refuse
+    // when a point on one operand lies clearly inside the other (a wrong no-op ranks below a refusal).
+    if let Ok(o) = &out {
+        let says_apart = match op {
+            Op::Cut => o.no_effect,
+            Op::Intersect => o.body.num_faces() == 0,
+            Op::Union => false,
+        };
+        if says_apart {
+            let tm = ck_core::budget::mark();
+            let w = super::overlap::witness(a, b, tol);
+            super::bool_dbg!(
+                "stage overlap witness ({op:?}, tol {tol:e}, volumes {:.6} / {:.6}, faces {} / {}): {:.0} ms -> {:?}",
+                ck_topo::mass::mass_props(a).volume,
+                ck_topo::mass::mass_props(b).volume,
+                a.num_faces(),
+                b.num_faces(),
+                ck_core::budget::since(tm),
+                w
+            );
+            if let Some((p, depth)) = w {
+                return Err(format!("booleanFailed;overlapMissed={:.4}|{:.4}|{:.4}|{depth:.4e}", p.x, p.y, p.z));
+            }
+        }
+    }
     out.map_err(|e| {
         // a failure after the time budget ran out is the budget's, not the geometry's
         if ck_core::budget::expired() {
@@ -316,7 +342,7 @@ fn near_coincident_within(a: &Body, b: &Body, min_gap: f64, limit: impl Fn(f64) 
 /// sliver-tolerant machinery of [`super::robust`] switched on. Results of operations that already succeed are
 /// therefore untouched (same bits, same speed); the robust mode only ever turns a `booleanFailed` into a result.
 fn boolean_inner(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String> {
-    let started = ck_core::budget::mark();
+    let (e0, limit) = CALL.with(|c| c.get()).unwrap_or_else(|| (effort(), retry_effort(a, b)));
     let r = boolean_plain(a, b, op, tol);
     if !matches!(&r, Err(e) if e == "booleanFailed") {
         return r;
@@ -326,12 +352,16 @@ fn boolean_inner(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String
         if ck_core::budget::expired() {
             return Err(BUDGET_EXCEEDED.into());
         }
-        // A boolean that has already ground on for ROBUST_RETRY_MS without assembling is not going to be rescued
-        // by three more full attempts (a failing fuse of two large bodies took minutes to report): say so.
-        let spent = ck_core::budget::since(started);
-        super::bool_dbg!("{spent:.0} ms spent before the robust retry at tolerance {t:e}");
-        if spent > ROBUST_RETRY_MS {
-            return Err(format!("{BUDGET_EXCEEDED};elapsedMs={spent:.0};budgetMs={ROBUST_RETRY_MS:.0}"));
+        // A boolean that has already ground on for its effort bound without assembling is not going to be rescued
+        // by three more full attempts (a failing fuse of two large bodies took minutes to report): it fails here, as
+        // the geometry's failure (`booleanFailed` with the diagnosis of the last attempt), not as a budget error. The
+        // measure is deterministic, so the same input takes the same course on every machine, under any load and with
+        // or without a host clock; it is shared with the caller's own retries of the same boolean ([`CallBudget`]).
+        let spent = effort().wrapping_sub(e0);
+        super::bool_dbg!("{spent} effort units spent before the robust retry at tolerance {t:e} (bound {limit})");
+        if spent > limit {
+            super::bool_dbg!("robust retries skipped: {spent} effort units > {limit}");
+            return r;
         }
         super::bool_dbg!("robust retry at tolerance {:e}", t);
         if let Ok(out) = boolean_at(a, b, op, t) {
@@ -512,8 +542,74 @@ fn unpole(a: Body, other: &Body) -> Body {
     a
 }
 
-/// Wall-clock ms after which the robust retries of a failed boolean are not started (only measurable with a host clock).
-const ROBUST_RETRY_MS: f64 = 12_000.0;
+/// The deterministic effort measure of the robust-retry bound: the polled work ([`ck_core::budget::work`]) plus the curve
+/// and surface evaluations ([`ck_core::budget::evals`]), which follow the marched intersections the work count misses.
+fn effort() -> u64 {
+    ck_core::budget::work().wrapping_add(ck_core::budget::evals())
+}
+
+/// Effort a failed boolean may have spent, its plain ladder and the robust retries so far (and, under a [`CallBudget`],
+/// the caller's earlier retries of it), after which no further retry is started: a base plus a share per face of the
+/// two operands, since the plain ladder's effort grows with their size. Deterministic, unlike the 12 s of host clock it
+/// replaces (which made the same boolean succeed on a quiet machine and fail under load, and a slow failing loft add
+/// report `booleanFailed` or `booleanBudgetExceeded` depending on the load).
+///
+/// Calibrated natively over the quick test tier (plain ladder, robust retries and outcome of every failing boolean): the
+/// 69 rescued booleans spent at most 63% of this bound in all (plain ladder and the retry that built them; the gate is
+/// read before each retry, so the margin is larger), the largest per face 160,000 effort units on 12 faces (1.9 M) and
+/// the largest overall 11 M on 134 faces (a row of 128 tori against a slab, rescued in 2 s, which a flat 4 M bound
+/// refused). Effort does not follow time everywhere: a failing loft add of 24 s spent 3.2 M (most of it in work this
+/// count does not see), so time stays bounded by the feature's host-clock limit (`featureTimeMs`), the outer safety net.
+pub const RETRY_EFFORT_BASE: u64 = 4_000_000;
+pub const RETRY_EFFORT_PER_FACE: u64 = 100_000;
+
+thread_local! {
+    static RETRY_EFFORT_HERE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The running [`CallBudget`]: the effort at its start and its bound.
+    static CALL: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set (`Some`) or clear a fixed robust-retry effort bound on this thread (tests: to stop the retries of a small boolean).
+pub fn set_robust_retry_work(units: Option<u64>) {
+    RETRY_EFFORT_HERE.with(|w| w.set(units));
+}
+
+/// The effort bound for a boolean of `a` and `b`.
+pub fn retry_effort(a: &Body, b: &Body) -> u64 {
+    RETRY_EFFORT_HERE.with(|w| w.get()).unwrap_or_else(|| {
+        let faces = (a.face_ids().count() + b.face_ids().count()) as u64;
+        RETRY_EFFORT_BASE.saturating_add(RETRY_EFFORT_PER_FACE.saturating_mul(faces))
+    })
+}
+
+/// One effort bound for a boolean and every retry of it a caller makes (the fuzzy tolerances, the perturbed attempts):
+/// while it is open the robust retries inside each attempt count from its start, and the caller asks [`CallBudget::spent`]
+/// before starting another attempt. So the whole retry chain of one boolean stops at one deterministic bound, as a
+/// `booleanFailed` with the diagnosis, instead of each attempt starting afresh. Nested opens keep the outermost.
+pub struct CallBudget {
+    prev: Option<(u64, u64)>,
+}
+
+impl CallBudget {
+    pub fn open(a: &Body, b: &Body) -> CallBudget {
+        let prev = CALL.with(|c| c.get());
+        if prev.is_none() {
+            CALL.with(|c| c.set(Some((effort(), retry_effort(a, b)))));
+        }
+        CallBudget { prev }
+    }
+
+    /// Whether the open budget has run out (false when none is open).
+    pub fn spent() -> bool {
+        CALL.with(|c| c.get()).is_some_and(|(e0, limit)| effort().wrapping_sub(e0) > limit)
+    }
+}
+
+impl Drop for CallBudget {
+    fn drop(&mut self) {
+        CALL.with(|c| c.set(self.prev));
+    }
+}
 
 /// Error code of a boolean stopped by the time budget (`ck_core::budget`).
 pub const BUDGET_EXCEEDED: &str = "booleanBudgetExceeded";

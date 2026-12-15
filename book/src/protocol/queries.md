@@ -429,6 +429,70 @@ A mesh of every face with per-vertex principal curvatures, for a false-colour di
 
 **Surface bodies.** After the solid's entry (`id: null`, which has no faces when the document has only surface bodies) comes one entry per surface body, `id` being its feature id, with its own four buffers. On a surface body the values at up to 256 vertices of every face are checked (closed form of planes, spheres, cylinders and tori, otherwise finite differences of surface points), and a singular vertex takes the values a hair inside the range as `curvatureAt` does. A face whose values cannot be confirmed is left out of the mesh, listed in `failed`, and named with the reason in the entry's `refused: [{ face, detail }]` (present only when not empty). Documents without surface bodies answer exactly as before.
 
+### surfaceNet
+
+The B-spline control net of any face: the degrees, knots, control points and weights of its surface over the face's uv window, checked against the face before it is returned. The face is looked up on the solid, then on the surface bodies (as `curvatureAt`).
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `face` | string | | The face's name. |
+| `fit` | boolean | `false` | Answer a fitted net for faces that have no exact one (screw, offset, sweep, blend, and revolutions or extrusions of other profiles). |
+| `tol` | number | 1e-6 mm (a fit: 1e-6 of the net's size when larger) | Largest distance allowed between net and face, mm; above 0 and at most 1. |
+
+The result is `{ face, body?, kind, exact, reparametrised, cut, periodic, closed, seam, poles, ties, degree, knots, size, points, weights, domain, window, reversed, trimmed, loops, maxDeviation, samples, tol }`. `points` are row by row: point `[i, j]` (i along u) is `points[i * size[1] + j]`; `weights` is `null` for a polynomial net. What each kind of face gives:
+
+| Face | Net |
+|---|---|
+| B-spline | The stored net, byte for byte. When the face covers only part of its surface, the net is cut to the face's window by knot insertion (`cut: true`, still exact). |
+| Plane | A bilinear net over the window (`degree [1, 1]`). |
+| Cylinder, cone | Rational quadratic arcs round (at most 90 degrees per arc, middle weight cos of half the arc), linear along: `reparametrised: true`. |
+| Sphere, torus | Rational quadratic arcs both ways. A sphere's pole is a collapsed row (`poles`). |
+| Revolution, extrusion of a line, circle, ellipse or spline profile | The exact rational form, arcs where the profile or the sweep is circular. |
+| Screw, offset, sweep, blend, other profiles | Refused `surfaceNetNotExact` unless `fit: true`; then the fitted net with `exact: false` and its measured `maxDeviation`. |
+
+`window` is the face's uv window in its surface's own parameters and `domain` the net's; corners match, but inside an arc the net's parameter is not the angle (the map is exact and closed-form), so `loops` (the face's boundary loops as uv polylines) are given in the net's parameters. `trimmed` is true when the boundary is not the window's rectangle (a hole, a curved edge). `reversed` is true when the face's outward normal is the opposite of the net's Su x Sv.
+
+Flags: `periodic: [u, v]` (the face's surface repeats), `closed: [u, v]` (the net's first and last lines in a clamped direction are one curve, with equal weights), `seam: [{ dir, at }]` (where a closed direction of a face that goes all the way round joins), `poles` (`"u0"`, `"u1"`, `"v0"`, `"v1"`: boundary lines that collapse to one point) and `ties` (groups of control points `[i, j]` that are one point: seam pairs and pole lines, the rule adapted from solidcore's `net_ties`).
+
+**What `exact: true` means.** The returned net reproduces the face's surface over the stated `window` (to `tol`, measured as below), and the window holds the whole face: every point of the face lies on the net. The second part is checked separately from how the window was found: the vertices of the face's mesh, projected onto the surface, is shifted by whole periods into the window, and a face point that the window leaves out by more than `tol` refuses the query `surfaceNetMismatch` (`part of the face lies outside the net's window`). The window's extent comes from the face's edges; which part of a period it covers on a periodic surface is taken from the face itself (its edge samples and mesh): a face that goes through a pole (a sphere cap, a hemisphere from a partial revolve, a cone with its apex) gets the range it covers, and a face that goes all the way round gets a whole turn starting at the surface's seam.
+
+**Checked before it is returned.** The net is evaluated against the face's own surface: a 9 x 9 grid over the window and dense samples of every edge (each mapped to the net's parameters), a 9 x 9 grid over the net's domain (mapped back to the face's), and for planes, cylinders, cones, spheres and tori the closed-form distance of the net's points to the surface. `maxDeviation` is the largest distance found over `samples` comparisons. When it is above `tol`, or a boundary point falls outside the net, the query refuses `surfaceNetMismatch` with `maxDeviation`, `at` and `tol`, and returns no points.
+
+Refusals are `{ error, detail, hint, face, cause, action, severity, ... }` with no net:
+
+| `error` | When |
+|---|---|
+| `notFound` | No body has a face of that name (or no `face` was given). |
+| `surfaceNetNotExact` | The face has no exact net and `fit` was not asked for; `kind` names the surface. |
+| `surfaceNetPeriodic` | The face goes more than once round its surface, or its spline has unclamped (periodic) knots. |
+| `surfaceNetMismatch` | The net is farther from the face than `tol` (`maxDeviation`, `at`, `tol`). |
+| `surfaceNetUnbounded` | The face has no edges and its surface is unbounded (a bare plane). |
+| `surfaceNetFailed` | The surface could not be converted (a degenerate offset). |
+| `invalidValue` | `tol` is not a number above 0 and at most 1. |
+
+Cost and limits: `surfaceNet` is a query, not for every frame of a drag: it meshes the face and checks the net against it, a few ms to some hundreds of ms per face (a rational spline sheet is the slowest). The containment check sees the face's mesh vertices, so a whole-turn window short by less than one mesh spacing would not be caught by it; whole-turn windows are always exactly one period, and partial windows are covered by the dense boundary samples.
+
+Known refusals (conservative, by design): an offset of a plane, cylinder, sphere or torus is refused `surfaceNetNotExact` unless `fit: true`, although its exact form exists; a spline face with unclamped (periodic) knots, as some STEP imports have, is refused `surfaceNetPeriodic`; a face whose mesh cannot be made, or whose mesh does not lie on its periodic surface, is refused `surfaceNetFailed` because its window cannot be checked.
+
+On the 40 x 20 x 10 box, `{ "type": "surfaceNet", "face": "F2.C1" }` gives `kind: "plane"`, `degree: [1, 1]`, four points at the corners of the top, `weights: null`, `exact: true`, `trimmed: false`. On a fillet of radius 2 the net is `degree [2, 1]`, `size [3, 2]` with weights `[1, 1, 0.7071, 0.7071, 1, 1]`.
+
+### netCurvature
+
+Exact curvature of a bare control net on a grid. Stateless: no document, no tag; cheap enough to call on every drag frame of a net edit.
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `degree` | `[du, dv]` | | Degrees, 1 to 11. |
+| `knots` | `[[..], [..]]` | | Knots in u and v: `size + degree + 1` each, non-decreasing, an inner knot repeated at most `degree` times. |
+| `points` | `[[x, y, z], ..]` | | Control points row by row (`i * nv + j`), at most 64 x 64. |
+| `weights` | array | none | One per point, each above 0. |
+| `size` | `[nu, nv]` | from the knots | Must agree with the knots and points when given. |
+| `grid` | `[gu, gv]` | `[17, 17]` | Samples per direction over the net's domain, ends included, 2 to 256 each. |
+
+The result is `{ size, domain, u, v, points, normals, k1, k2, gaussian, mean, d1, d2, singular, knot, refused, confirmed }`; the per-sample arrays are row by row (sample `[i, j]` at `i * gv + j`). The normal is the net's Su x Sv; `k1 >= k2` are positive where the surface bends away from it (the sign convention of `curvatureAt`). Each value is computed exactly from the net's second partials and confirmed by finite differences of point evaluations, with the stencil kept inside the knot span that holds the sample (so on a knot line where the curvature jumps the check is made on the side the value is taken from: the span to the right or above). Samples on such a knot line are listed in `knot`. A sample where the tangent plane degenerates (a pole, an apex, a collapsed edge) is listed in `singular`; one whose values are not confirmed is listed in `refused` as `{ i, j, error: "curvatureUnconfirmed", detail }`; both have `null` values. A sphere's rational net gives `k1 = k2 = 1/R` everywhere but its pole rows; a cylinder's gives `1/r` and 0.
+
+A malformed net is refused as a whole, `{ error, detail, hint, cause, action, severity }`: `netInvalid` (a field missing or of the wrong form, a degree outside 1 to 11, a bad grid), `netKnotsInvalid` (knots out of order, an empty domain, a knot repeated too often), `netSizeMismatch` (counts that do not match the degrees, knots and size), `netNotFinite`, `netWeightInvalid` (a weight at or below 0) and `netTooLarge` (over 64 x 64 points).
+
 ### comb
 
 Curvature combs of curves and faces.
@@ -593,27 +657,78 @@ table repeats, rises and falls, or does not reach the value, or whose linear cou
 sides to different values, or a couple that misses in the placed parts). The couple refusals carry `coupling` (the couple id),
 `mates` (`[leader, follower]`) and `detail`; `mate` is the couple id, except for `mateConflict` when both sides are listed, or a
 follower is listed whose leader another listed value sets (`mate` is then the follower, as before, with no `coupling`).
-A couple carries its follower only from a leader the pose sets: when a joint driven inside a closed loop turns a couple leader the
-pose does not set (a rod hinge nudged, the crank that leads the camshaft turning with it) and the follower stays off the couple's
-value, the pose is refused with `mateConflict`, `coupling`, `mates` `[leader, follower]` and a `detail` that names the leader to drive
-instead.
+A couple also carries its follower from a leader the pose does not set (a gear's follower that leads a couple, a hinge on a closed
+loop, a crank turned by a rod hinge driven inside the loop, or a leader that does not move while its follower is off): the
+follower is set to the couple's value for where the leader now is and the pose solved again, the leader left free, until every
+such follower sits on its couple (at most three rounds). A chain whose links are all off is carried in its order: a carried
+follower that leads the next couple sets that couple's follower from its new value. A hinge leader's value counts its whole turns
+(the value the last pose set or carried it to, plus the turn it made since), so a couple whose ratio is not a whole number (a 2:1
+camshaft) gives the same follower whether the crank was driven there or turned there. The turn a leader made in one pose is
+measured within half a turn, so its whole turns must come from what turned it. They are known only for: a hinge the pose sets, or
+that a couple or a carry sets; a pinion with a hinge of its own turned by the slide of its rack; either wheel of a gear driven by
+its own drive (from how far the drive moved since the last pose that solved, or the gear's own value, or its driver's hinge on a
+fixed part); a hinge on a fixed part turned through gears (chains of gears, every wheel on a fixed part) from any of these; a
+hinge off every closed loop that the pose does not set (it holds its value); and a hinge whose swing the mechanism bounds inside
+a half turn, which is only this case: the hinge joins a part that can only slide along a fixed axis square to it (concentric with
+a fixed part's cylinder) to a link whose other hinge, parallel to it, is on a part turning about a fixed parallel axis (a crank),
+and the crank's reach across the slide (its radius plus how far its axis is off the slide's line) is shorter than the link (a
+piston's pin in a crank and slider). So a gear train or a rack that turns a couple leader past half a turn in one pose carries the
+follower as small steps would. The pose is refused with `mateConflict` naming the couple when the parts put a couple's leader
+where its known turn does not (within a degree, modulo a turn), in a small step as in a large one, whatever the couple: a gear
+that turns a wheel from one it knows only within a turn, such as a second gear whose inverse ratio is not a whole number (it
+jumps where the middle wheel passes half a turn), or a gear driven from its follower side by whole turns in one pose. Every other
+leader's whole turns are unknown: a hinge on a closed loop the pose does not set (a crank turned from its rod, a rod's hinge on
+the crank pin, a rocker), a hinge on a part that itself moves, a wheel turned through a screw, through a pinion with no hinge of
+its own, through a wheel on a moving part, or by a gear's own drive whose earlier value is not known. On a couple whose follower
+depends on whole turns (a ratio that is not a whole number, a table, a follower that slides), such a leader is refused with
+`mateConflict` naming the couple whenever the pose moves the leader or any drive, however little (drive the leader
+itself); on a whole-number couple it is carried by its measured turn. Without a couple on it, such a wheel is placed as the gear
+places it. A bounded hinge the pose sets half a turn or more from where it is (on a
+couple that depends on whole turns) is refused with `mateConflict` naming the couple before anything moves: no motion of the
+parts turns it that far. Known limits: a pose that sets a hinge inside a closed loop a long way in one go (the rod's hinge on the
+crank pin to 170 or 190 from rest) can land the parts on the mechanism's other branch, which no continuous motion reaches (the
+pose solver picks the branch so with or without a couple; the piston pin's hinge is then outside the swing the bound relies
+on, and there is no stepped motion to compare the couple with); a bounded hinge set by less than half a turn to a value its
+swing cannot reach is placed or refused by the solve as any unreachable pose is; and the test for a hinge that holds its value
+(off every closed loop) does not see a `symmetric` mate's mirror face, so a hinge on any part a `symmetric` mate touches is never
+taken as holding its value. A free leader whose value (whole turns counted) is outside the rows of its couple's table without a
+period is refused with `outOfRange` naming the couple, as driving the leader there is; a value within 1e-9 (relative) of the
+first or last row, as a sum of turns can leave it, takes that row's value, on both paths. No pose is returned with a couple's follower off its value. A follower that cannot be carried (the pose cannot take its
+value, or it turns the leader again) is refused with `mateConflict`, `coupling`, `mates` `[leader, follower]` and a `detail` that
+names the leader to drive instead.
 
 Closed loops (a slider-crank: crank, rod and piston back to the ground) are solved jointly: the parts on a loop move together to
 the placement where every mate holds, from the pose before. A part held by one drive of its own on a loop part (a rod's hinge on
 the piston pin driven, the crank left free) is solved as that part, so the loop closes around the driven joint or the pose is
 refused at once. Every pose is checked before it is returned: each mate within 1e-6 mm
-and 1e-8 rad, measured afresh from the placed parts, and no `limits` mate or joint range passed. A pose where a loop cannot close
+and 1e-8 rad, measured afresh from the placed parts, and no `limits` mate or joint range passed (gear, rackPinion and screw are
+checked by their own coupling test, couples as above).
+Accuracy: those tolerances are per mate row, not per part. Near a singular configuration (a rod as long as its crank at 90
+degrees, a loop close to a dead centre) a part's position moves as the square root of the joint error, so rows within 1e-9 mm
+have left a piston 2.9e-4 mm off the closed form, and rows at the full 1e-6 mm tolerance could leave it about 6e-3 mm off. Away
+from such configurations the parts sit within the row tolerances. A pose where a loop cannot close
 (a rod too short for its crank past the angle it reaches) is refused: `{ ok: false, error: "mateConflict", mate, mates }`, `mates`
 up to three mates that miss most, worst first (no `coupling`).
 
 Work budgets: every pose is bounded, so a pose the mates do not settle on is refused instead of running on. A solve stops after
-250000 units of work (one per part solved in a pass of the part-by-part solver, plus one per least-squares iteration it takes; about
-10 s on a 160-part engine natively), or when it has run longer than `poseTimeMs` (default 10000 ms, host clock; read only every 1000
-units of work or 8 joint loop iterations, so a pose that settles quickly never reads it); after `requestTimeMs` (default 600000 ms,
-one clock reading per pose) the remaining poses of the request are refused without being solved. `0` means
-unlimited for either time. Without a host clock (native callers that install none) only the move count applies. A pose out of budget
-is `{ ok: false, error: "motionSolveBudgetExceeded", mates?, detail }`: `mates` the mates of the part that was still moving (or the
-worst mates of a closed loop), `detail` a sentence naming it and the budget. It is never returned half-solved.
+600 units of work per part of the assembly, at least 10000 (one unit per part solved in a pass of the part-by-part solver, plus
+one per least-squares iteration it takes; a pose that settles takes far less: at most 78 per part over a 361-pose study of a
+162-part engine; a small assembly that does not settle stops within a fraction of a second), or when it has run longer than
+`poseTimeMs` (default 10000 ms, host clock; read only every 1000 units of work or 8 joint loop iterations, so a pose that settles
+quickly never reads it); after `requestTimeMs` (default 600000 ms, one clock reading per pose) the remaining poses of the request
+are refused without being solved. `0` means unlimited for either time. Without a host clock (native callers that install none, or
+one that always reads 0) only the work count applies. A pose out of budget is `{ ok: false, error: "motionSolveBudgetExceeded",
+mates?, detail }`: `mates` the mates of the part that was still moving (or the worst mates of a closed loop), `detail` a sentence
+naming it and the budget. A pose that drives a part past a `limits` mate (a door turned beyond its stop) is not out of budget but
+a conflict: `{ ok: false, error: "mateConflict", mate, mates: [the limits mate], detail }`, `mate` the driver, `detail` naming the
+bound (found by solving the pose again with the limits off, for every pose its solve refuses in an assembly with limits); it does not count towards the stop below. After 3 poses in a row out of budget, or once the request's time has run out, every later pose of a
+`solvePoses` request is refused the same way without being solved, its `detail` starting `Not solved:` and naming the first cause,
+so a study of a pose the parts cannot reach ends in seconds.
+
+A refused pose is never returned half-solved: its `places` are those of the last pose that solved (the assembly's own before the
+first), and every part it moved is put back exactly (geometry and placement, bit for bit), so the poses after it are the same as
+in a request without it. A driver value that is not a finite
+number is refused before anything moves: `invalidValue`, `mate` the driver, `detail`.
 
 `stretch` mates (display only): the stretched part's entry in `places` carries `stretch: { axis, about, s, freeLength, displayOnly: true }`,
 `axis` and `about` in the part's own frame; draw the part as `place * T(about) * S(axis, s) * T(-about)`. A pose the stretch cannot

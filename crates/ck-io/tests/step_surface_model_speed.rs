@@ -97,36 +97,116 @@ fn lumps_text(b: &Body) -> String {
     format!("{:?}", b)
 }
 
+/// What one read and two lump rebuilds of the synthetic part cost: wall-clock seconds (for the by-hand timing only) and
+/// counts that do not depend on the machine or its load: the polling loops' work units (`ck_core::budget::work`), the curve
+/// and surface evaluations (`ck_core::budget::evals`), the face shares `signed_volume` integrated, and the third partials
+/// evaluated. Run on a fresh thread: the kept face shares are
+/// per thread, so a second run on the same thread would start warm.
+#[derive(Debug, Clone)]
+struct Cost {
+    secs: [f64; 3],
+    work: [u64; 3],
+    evals: [u64; 3],
+    integrations: [u64; 3],
+    thirds: [u64; 3],
+}
+
+fn read_and_rebuild_twice() -> Cost {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let text = offset_surface_model(160, 12);
+            assert!(text.contains("OFFSET_SURFACE") && text.contains("SHELL_BASED_SURFACE_MODEL"), "the writer no longer writes the case");
+            let counts = || (ck_core::budget::work(), ck_core::budget::evals(), ck_topo::mass::face_volume_integrations(), ck_geom::surface::thirds_evaluations());
+            let mut c = Cost { secs: [0.0; 3], work: [0; 3], evals: [0; 3], integrations: [0; 3], thirds: [0; 3] };
+            let mut stage = |k: usize, f: &mut dyn FnMut()| {
+                let (w0, e0, i0, t0) = counts();
+                let t = Instant::now();
+                f();
+                c.secs[k] = t.elapsed().as_secs_f64();
+                let (w1, e1, i1, t1) = counts();
+                (c.work[k], c.evals[k], c.integrations[k], c.thirds[k]) = (w1 - w0, e1 - e0, i1 - i0, t1 - t0);
+            };
+            let mut read = None;
+            stage(0, &mut || read = Some(read_step(&text).unwrap()));
+            let r = read.unwrap();
+            assert_eq!(r.parts.len(), 2);
+            assert_eq!(r.body.num_faces(), 13);
+            assert!(r.parts.iter().all(|p| p.refused.is_empty() && p.surface_model));
+            let (mut a, mut b) = (r.body.clone(), r.body.clone());
+            stage(1, &mut || ck_topo::region::rebuild_lumps(&mut a));
+            stage(2, &mut || ck_topo::region::rebuild_lumps(&mut b));
+            assert_eq!(lumps_text(&a), lumps_text(&b), "the kept volumes changed the lumps");
+            c
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
 /// The synthetic part reads as its two surface parts, the second `rebuild_lumps` of it is answered from the kept face
-/// volumes (far cheaper than the first, which integrates every face), and the whole read stays well inside its bound.
+/// volumes, the volume integrand of its offset faces asks for no third partials, and the read and rebuild stay inside a
+/// fixed amount of work.
 ///
-/// Measured natively (`--profile fast`) on the dev machine at load 11-12: read 0.9 s, first rebuild 1.4 s, second 0.001
-/// s. Before the two fixes: read 1.1 s, first rebuild 4.8 s, second 4.7 s. Bounds: read + first rebuild under 20 s (a busy
-/// build machine runs several jobs at once); the second rebuild under a quarter of the first (fails at once when every pass
-/// integrates every face again); the first rebuild under 3 times the read (1.5 now, 4.4 with the offsets' third
-/// partials). The ratios compare runs under the same load.
+/// The bounds are counts, not times, so a loaded machine cannot fail the test (the wall-clock bounds it had failed beside
+/// the full test tier). Each guards one regression:
+/// - the first rebuild integrates each face's share at most once, the second none (every pass integrating every face
+///   again: 13 more);
+/// - the first rebuild evaluates no third partials (an integrand on `derivs2` asks for the base's third partials at
+///   every quadrature point of every offset face);
+/// - read and first rebuild stay under about twice the work units and 1.5 times the curve and surface evaluations they
+///   take now (a search that loops, a pass that grows quadratically, or an integrand that evaluates more). Seconds are printed only; `step_surface_model_timing` (by hand)
+///   keeps the old wall-clock measurement.
 #[test]
 fn offset_surface_model_reads_and_rebuilds_in_bounded_time() {
-    let text = offset_surface_model(160, 12);
-    assert!(text.contains("OFFSET_SURFACE") && text.contains("SHELL_BASED_SURFACE_MODEL"), "the writer no longer writes the case");
-    let t = Instant::now();
-    let r = read_step(&text).unwrap();
-    let t_read = t.elapsed().as_secs_f64();
-    assert_eq!(r.parts.len(), 2);
-    assert_eq!(r.body.num_faces(), 13);
-    assert!(r.parts.iter().all(|p| p.refused.is_empty() && p.surface_model));
-    let (mut a, mut b) = (r.body.clone(), r.body.clone());
-    let t = Instant::now();
-    ck_topo::region::rebuild_lumps(&mut a);
-    let t_first = t.elapsed().as_secs_f64();
-    let t = Instant::now();
-    ck_topo::region::rebuild_lumps(&mut b);
-    let t_second = t.elapsed().as_secs_f64();
-    assert_eq!(lumps_text(&a), lumps_text(&b), "the kept volumes changed the lumps");
-    eprintln!("read {t_read:.3} s, first rebuild {t_first:.3} s, second {t_second:.3} s");
-    assert!(t_read + t_first < 20.0, "read {t_read:.3} s + rebuild {t_first:.3} s: over the 20 s bound");
-    assert!(t_second < 0.25 * t_first, "second rebuild {t_second:.4} s against the first {t_first:.4} s: the face volumes are integrated again");
-    assert!(t_first < 3.0 * t_read, "first rebuild {t_first:.3} s against the read {t_read:.3} s: the offset faces' volume integrand is slow again (third partials?)");
+    let c = read_and_rebuild_twice();
+    eprintln!("read/first/second rebuild: {:.3?} s, work {:?}, evals {:?}, face integrations {:?}, third partials {:?}", c.secs, c.work, c.evals, c.integrations, c.thirds);
+    let mut bad = vec![];
+    if c.integrations[2] != 0 {
+        bad.push(format!("the second rebuild integrated {} face shares again (the kept face volumes are not used)", c.integrations[2]));
+    }
+    if c.integrations[1] == 0 || c.integrations[1] > 13 {
+        bad.push(format!("the first rebuild integrated {} face shares, not 1 to 13 (each of the 13 faces at most once)", c.integrations[1]));
+    }
+    if c.thirds[1] > THIRDS_FIRST_MAX {
+        bad.push(format!("the first rebuild evaluated {} third partials (bound {THIRDS_FIRST_MAX}): the offset faces' volume integrand asks for them again", c.thirds[1]));
+    }
+    if c.work[0] + c.work[1] > WORK_MAX {
+        bad.push(format!("read + first rebuild took {} work units (bound {WORK_MAX})", c.work[0] + c.work[1]));
+    }
+    if c.evals[0] + c.evals[1] > EVALS_MAX {
+        bad.push(format!("read + first rebuild made {} curve and surface evaluations (bound {EVALS_MAX})", c.evals[0] + c.evals[1]));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("; "));
+}
+
+/// Third partials the first rebuild may evaluate: none (the read evaluates 10880, its healing's own; an integrand on
+/// `derivs2` asks for one per quadrature point).
+const THIRDS_FIRST_MAX: u64 = 0;
+/// Work units of the read and the first rebuild: 851248 now (851040 + 208), the same on every run; about twice that.
+const WORK_MAX: u64 = 1_700_000;
+/// Curve and surface evaluations of the read and the first rebuild: 4362118 now (107897 + 4254221), the same on every
+/// run; about 1.5 times that (an integrand on `derivs2` makes about three evaluations where it makes one now).
+const EVALS_MAX: u64 = 6_500_000;
+
+/// By hand (`CK_STEP_SPEED_RUNS=n`): the old wall-clock measurement, `n` times, each on a fresh thread, with the bounds the
+/// test used to assert (read + first rebuild under 20 s, the second rebuild under a quarter of the first, the first under
+/// 3 times the read). Measured natively (`--profile fast`) on the dev machine at load 11-12: read 0.9 s, first rebuild 1.4
+/// s, second 0.001 s; before the two fixes: read 1.1 s, first rebuild 4.8 s, second 4.7 s. Fails only past a generous
+/// 120 s for read + first rebuild.
+#[test]
+fn step_surface_model_timing() {
+    let Some(n) = std::env::var("CK_STEP_SPEED_RUNS").ok().and_then(|s| s.parse::<usize>().ok()) else { return };
+    for k in 0..n {
+        let c = read_and_rebuild_twice();
+        let [read, first, second] = c.secs;
+        let old = [read + first < 20.0, second < 0.25 * first, first < 3.0 * read];
+        eprintln!(
+            "TIMING run {k}: read {read:.3} s, first rebuild {first:.3} s, second {second:.4} s; old bounds (sum<20, second<first/4, first<3 read) {old:?}; work {:?}, evals {:?}, integrations {:?}, thirds {:?}",
+            c.work, c.evals, c.integrations, c.thirds
+        );
+        assert!(read + first < 120.0, "read {read:.1} s + rebuild {first:.1} s");
+    }
 }
 
 /// `signed_volume` (with its kept face shares) gives, bit for bit, the plain sum of the faces' integrals, on the first call

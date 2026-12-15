@@ -1491,6 +1491,12 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
                 _ => ck_ops::ref_curve::missing_reference(),
             })
         }
+        "surfaceNet" => {
+            // the control net of a face of the solid or of a surface body, checked against the face before it is returned
+            let s = snapshot(cx)?;
+            Ok(with_registry_text(ck_ops::surface_net::reply(&s.body, &s.surfaces, &cx.msg)))
+        }
+        "netCurvature" => Ok(with_registry_text(ck_ops::surface_net::net_curvature_reply(&cx.msg))),
         "curvatureAt" => {
             // a face of the solid answers as before; a face of a surface body is checked and carries `body`
             let s = snapshot(cx)?;
@@ -1571,6 +1577,24 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         }
         _ => Err(ck_server::session::todo(ty)),
     }
+}
+
+/// A refusal record `{error: code, detail, ..}` of a query gains the registry's `cause`, `action` and `severity` for its
+/// code (the first row whose `when` the detail contains and that needs no number); any other reply is returned as it is.
+fn with_registry_text(j: Json) -> Json {
+    let Json::Obj(mut kv) = j else { return j };
+    let code = kv.iter().find(|(k, _)| k == "error").and_then(|(_, v)| v.as_str()).map(str::to_string);
+    if let Some(code) = code {
+        let detail = kv.iter().find(|(k, _)| k == "detail").and_then(|(_, v)| v.as_str()).unwrap_or("").to_lowercase();
+        if let Some(r) = ck_model::messages::rows(&code).find(|r| r.needs.is_empty() && (r.when.is_empty() || detail.contains(r.when))) {
+            kv.push(("cause".into(), Json::Str(r.cause.to_string())));
+            if !r.action.is_empty() {
+                kv.push(("action".into(), Json::Str(r.action.to_string())));
+            }
+            kv.push(("severity".into(), Json::Str(r.sev.as_str().to_string())));
+        }
+    }
+    Json::Obj(kv)
 }
 
 /// What the STEP text `text` gets back as, against the body it was written from (`faces`, `volume`): `None` when it

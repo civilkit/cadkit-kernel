@@ -16,7 +16,7 @@
 
 use super::mate::{comp_box, solve_all, Assembly, FaceIndexScope, Xf, MOTION_DEADLINE, MOTION_SOLVE_BUDGET_EXCEEDED};
 use super::motion_loop::{ANG_TOL, POS_TOL};
-use super::mate_kinds::{coupled_drivers, coupling_gap, drive_value, driver_hold, limit_violation, pinion_drive_for_slide, range_hit, restore_places, DriverHold, LimitHit, PIN_TOL};
+use super::mate_kinds::{geo, G, coupled_drivers, coupling_gap, drive_value, driver_hold, limit_violation, pinion_drive_for_slide, range_hit, restore_places, DriverHold, LimitHit, PIN_TOL};
 use super::motion_contact::{Contact, Kind, Scene};
 use super::{Brep, MateKind as K};
 use crate::regen::{self, FeatureError};
@@ -273,21 +273,40 @@ pub struct Runner {
     /// `None`: no limit or no host clock.
     request_deadline: Option<f64>,
     request_ms: f64,
+    /// Per mate: a hinge's (or revolute's) value in degrees counted in whole turns, as last set or turned (`None`: not a hinge,
+    /// or not measured); its measured value only knows half a turn either way. A `couple` follower is computed from its leader's.
+    turn: Vec<Option<f64>>,
+    /// The values the last pose set, its couples' and carried followers' included.
+    last_set: Vec<(String, f64)>,
+    /// The values the last pose that solved set (to measure how far a pose moves the drives).
+    prev_set: Vec<(String, f64)>,
+    /// The components a `symmetric` mate touches (its mover, its target, its mirror face's part): a hinge on one of them is
+    /// never taken as holding its value (see [`Runner::turn_of`]; `on_loop` does not see the mirror face).
+    sym_parts: Vec<usize>,
+}
+
+/// `x` (degrees) brought into (-180, 180].
+fn wrap180(x: f64) -> f64 {
+    let y = x.rem_euclid(360.0);
+    if y > 180.0 { y - 360.0 } else { y }
 }
 
 /// Work budgets of a motion request (`solvePoses`, `sweepDriver`), so a pose the solver cannot settle is refused with
-/// [`MOTION_SOLVE_BUDGET_EXCEEDED`] instead of running on. Defaults: [`POSE_WORK`] units of solver work and [`DEFAULT_POSE_MS`] per
-/// pose, [`DEFAULT_REQUEST_MS`] for the whole request (wire `poseTimeMs`, `requestTimeMs`; `0` = unlimited). The time budgets
-/// need a host clock (the wasm worker has one; native callers that install none are bounded by the move count alone).
+/// [`MOTION_SOLVE_BUDGET_EXCEEDED`] instead of running on. Defaults: [`pose_work_for`] the assembly's parts in units of solver work
+/// and [`DEFAULT_POSE_MS`] per pose, [`DEFAULT_REQUEST_MS`] for the whole request (wire `poseTimeMs`, `requestTimeMs`; `0` =
+/// unlimited). The time budgets need a host clock (the wasm worker has one; native callers that install none, and the gate's
+/// clock that always reads 0, are bounded by the work count alone). After [`BUDGET_STOP_AFTER`] poses in a row out of budget, or
+/// once the request's own budget has run out, the rest of a `solvePoses` request is refused without being solved.
 #[derive(Debug, Clone, Copy)]
 pub struct Budgets {
-    pub pose_work: usize,
+    /// Units of solver work per pose; `None`: [`pose_work_for`] the assembly; `Some(0)`: no cap.
+    pub pose_work: Option<usize>,
     pub pose_ms: f64,
     pub request_ms: f64,
 }
 impl Default for Budgets {
     fn default() -> Self {
-        Budgets { pose_work: POSE_WORK, pose_ms: DEFAULT_POSE_MS, request_ms: DEFAULT_REQUEST_MS }
+        Budgets { pose_work: None, pose_ms: DEFAULT_POSE_MS, request_ms: DEFAULT_REQUEST_MS }
     }
 }
 impl Budgets {
@@ -304,16 +323,61 @@ impl Budgets {
 }
 
 /// Most solver work one pose may take ([`Assembly::pose_work`]: one unit per component solve plus one per least-squares iteration
-/// in it; about 10 s of a large assembly natively). The per-component move budget (1000 moves per component) alone grows with
-/// the assembly: on a 162-part engine whose pose did not settle it allowed 162,000 moves, each a pass over every part (half an
-/// hour natively, longer in the browser). A pose that settles needs far less (that engine's 361-pose crank study: at most 12,706
-/// units in one pose, 20 times under this).
-pub const POSE_WORK: usize = 250_000;
+/// in it, plus [`super::mate::MOVE_WORK`] per solve that moves its part): [`POSE_WORK_PER_PART`] per component, at least
+/// [`POSE_WORK_MIN`]. The per-component move budget (1000 moves per component) alone allowed a pose that never settles 1000
+/// passes over every part per part: half an hour natively on a 162-part engine, 10 to 20 s on a dozen parts. A pose that settles
+/// needs far less: the 162-part engine's 361-pose crank study at most 12,706 units in one pose before the moves were weighted
+/// (at most 95 moves, so under 13,700 now; 85 per part; the budget there is 97,200), small assemblies a few hundred. A small
+/// assembly that creeps now stops within a fraction of a second, natively and in the gate.
+pub fn pose_work_for(components: usize) -> usize {
+    (POSE_WORK_PER_PART * components).max(POSE_WORK_MIN)
+}
+/// See [`pose_work_for`].
+pub const POSE_WORK_PER_PART: usize = 600;
+/// See [`pose_work_for`].
+pub const POSE_WORK_MIN: usize = 3_000;
+/// Poses in a row refused out of their work budget after which the rest of a `solvePoses` request is refused unsolved (a study of a
+/// pose the parts cannot reach ends in seconds, not after every pose ran into its own budget).
+pub const BUDGET_STOP_AFTER: usize = 3;
 /// Default wall-clock budget of one pose's solve, ms (`poseTimeMs`).
 pub const DEFAULT_POSE_MS: f64 = 10_000.0;
 /// Default wall-clock budget of a whole `solvePoses` or `sweepDriver` request, ms (`requestTimeMs`): the poses after it runs out
 /// are refused without being solved.
 pub const DEFAULT_REQUEST_MS: f64 = 600_000.0;
+
+/// Rounds of carrying `couple` followers whose free leader the parts turned (see [`Runner::solve_pose`]); a pose whose followers
+/// have not settled by then is refused.
+const CARRY_ROUNDS: usize = 3;
+
+/// A `couple` whose free leader the solve turned while its follower stayed off the couple's value.
+#[derive(Debug, Clone)]
+struct Drift {
+    couple: usize,
+    /// The leader's value before the solve and now, in its pose unit.
+    before: f64,
+    after: f64,
+    /// The follower's value for the leader's, and where it is.
+    want: f64,
+    got: f64,
+}
+
+/// Why a free `couple` leader's follower cannot be carried (see [`Runner::drifted_leaders`]).
+#[derive(Debug, Clone, Copy)]
+enum CarryStop {
+    /// The leader's whole turns, as what turned it gives them, disagree with where the parts put it.
+    Disagree,
+    /// The leader was turned (or the pose moved a drive) by something whose whole turns are not known (see [`Runner::turn_of`]).
+    Unknown,
+    /// The leader's value (whole turns counted) is outside the rows of the couple's table, which has no period.
+    Outside(f64),
+}
+
+/// A hinge's turn in one pose (see [`Runner::turn_of`]).
+enum Turn {
+    Known(f64),
+    Disagree,
+    Unknown,
+}
 
 /// Natural (undriven) values of the mates, restored when a pose does not list them.
 struct Natural {
@@ -331,7 +395,7 @@ impl Runner {
         // closed loops are solved jointly, and every pose is checked before it is returned (see `motion_loop`)
         br.asm.joint_loops = true;
         // every pose is bounded (the default budgets; a request sets its own with `set_budgets`)
-        br.asm.pose_work = POSE_WORK;
+        br.asm.pose_work = pose_work_for(br.asm.components.len());
         br.asm.pose_ms = DEFAULT_POSE_MS;
         let natural = asm.mates.iter().map(|m| Natural { angle: m.ext.as_ref().and_then(|e| e.angle) }).collect();
         let mates = asm.mates.iter().map(|m| (m.id.clone(), m.kind, m.mover)).collect();
@@ -340,11 +404,27 @@ impl Runner {
             let _ix = br.body.as_ref().map(|b| FaceIndexScope::open(b, faces.clone()));
             loop_mates(&br)
         };
-        Runner { br, natural, mates, on_loop, conflict: None, loop_conflict: vec![], faces, budget_detail: None, request_deadline: None, request_ms: 0.0 }
+        let n = br.asm.mates.len();
+        let sym_parts: Vec<usize> = {
+            let _ix = br.body.as_ref().map(|b| FaceIndexScope::open(b, faces.clone()));
+            br.asm
+                .mates
+                .iter()
+                .filter(|m| m.kind == K::Symmetric)
+                .flat_map(|m| {
+                    let e = m.ext.as_deref();
+                    [Some(m.mover), e.map(|e| e.tc), br.component_of(&m.target), e.and_then(|e| e.c.as_deref()).and_then(|c| br.component_of(c))]
+                })
+                .flatten()
+                .collect()
+        };
+        let mut run = Runner { br, natural, mates, on_loop, conflict: None, loop_conflict: vec![], faces, budget_detail: None, request_deadline: None, request_ms: 0.0, turn: vec![None; n], last_set: vec![], prev_set: vec![], sym_parts };
+        run.sync_turns();
+        run
     }
     /// Apply the work budgets of a request (see [`Budgets`]); the request's clock starts now.
     pub fn set_budgets(&mut self, b: &Budgets) {
-        self.br.asm.pose_work = b.pose_work;
+        self.br.asm.pose_work = b.pose_work.unwrap_or_else(|| pose_work_for(self.br.asm.components.len()));
         self.br.asm.pose_ms = b.pose_ms;
         self.request_ms = b.request_ms;
         self.request_deadline = if b.request_ms > 0.0 { ck_core::budget::mark().map(|t| t + b.request_ms) } else { None };
@@ -385,6 +465,13 @@ impl Runner {
     /// Solve one pose from the current state. The error is `(code, driver last set)`.
     pub fn solve(&mut self, pose: &[(String, f64)]) -> Result<(), (String, Option<String>)> {
         self.budget_detail = None;
+        // a value that is not a number (NaN, an infinity) is refused before anything moves
+        if let Some((id, v)) = pose.iter().find(|(_, v)| !v.is_finite()) {
+            self.conflict = None;
+            self.loop_conflict.clear();
+            self.budget_detail = Some(format!("The pose sets {id} to {v}, which is not a finite number, so it was not solved. Give {id} a number."));
+            return Err((crate::regen::codes::INVALID_VALUE.to_string(), Some(id.clone())));
+        }
         // the request's budget (one clock reading per pose, only when the request has a limit and the host a clock)
         if let Some(d) = self.request_deadline {
             if ck_core::budget::mark().is_some_and(|t| t > d) {
@@ -397,14 +484,174 @@ impl Runner {
                 return Err((MOTION_SOLVE_BUDGET_EXCEEDED.to_string(), None));
             }
         }
-        self.indexed(|run| run.solve_pose(pose))
+        // every component's state before its first move is kept, so a refused pose is undone exactly (geometry and placement, bit
+        // for bit): the next pose starts where it would have without it
+        let dist: Vec<f64> = self.br.asm.mates.iter().map(|m| m.distance).collect();
+        self.br.asm.undo = Some(vec![]);
+        let mut r = self.indexed(|run| run.solve_pose(pose));
+        if let Err((code, mate)) = &r {
+            // a pose refused by its solve in an assembly with limits: solved again with the limits off, from where it started; one
+            // that then passes a limit was held back by it (the drive and the limit move the part in turn, so it runs out of
+            // budget or ends in a conflict): a conflict naming the limit
+            if (code == "mateConflict" || code == MOTION_SOLVE_BUDGET_EXCEEDED) && self.conflict.is_none() && has_limits(&self.br.asm) {
+                if let Some(hit) = self.limit_fight(pose) {
+                    let unit = if hit.of_angle { " degrees" } else { " mm" };
+                    let mate = mate.clone();
+                    self.loop_conflict = vec![hit.mate.clone()];
+                    self.budget_detail = Some(format!(
+                        "This pose pushes the parts past the {} of {} ({}{unit}): the limit holds them back, so the pose is refused. Drive to a value inside the limit.",
+                        hit.bound, hit.mate, hit.value
+                    ));
+                    r = Err(("mateConflict".to_string(), mate));
+                }
+            }
+            super::mate::undo(&mut self.br);
+            for (m, d) in self.br.asm.mates.iter_mut().zip(dist) {
+                m.distance = d;
+            }
+        } else {
+            self.note_turns();
+        }
+        self.br.asm.undo = None;
+        r
+    }
+    /// The limit a refused pose passes: the pose solved again from where it started with the limits off; `None` when it does not
+    /// settle without them either, or settles inside them. The parts are put back where the pose started (the journal is open).
+    fn limit_fight(&mut self, pose: &[(String, f64)]) -> Option<LimitHit> {
+        let (conflict, loops, detail) = (self.conflict.take(), std::mem::take(&mut self.loop_conflict), self.budget_detail.take());
+        super::mate::undo(&mut self.br);
+        self.br.asm.skip_limits = true;
+        let ok = self.indexed(|run| run.solve_pose(pose)).is_ok();
+        let hit = if ok { self.indexed(|r| limit_violation(&r.br)) } else { None };
+        self.br.asm.skip_limits = false;
+        super::mate::undo(&mut self.br);
+        (self.conflict, self.loop_conflict, self.budget_detail) = (conflict, loops, detail);
+        hit
     }
     fn solve_pose(&mut self, pose: &[(String, f64)]) -> Result<(), (String, Option<String>)> {
         self.conflict = None;
         // `couple` relations: a follower takes ratio x leader + offset (or its table's value) from a driven leader, and the leader
         // is found from a driven follower (chains settle in a few passes)
-        let pose = self.couple_pose(pose)?;
-        let pose = &pose[..];
+        let full = self.couple_pose(pose, &[])?;
+        // `couple` leaders the pose leaves free (a gear's follower, a hinge on a closed loop, a hinge that holds its value): their
+        // value before the solve, counted in whole turns (see `turn`), to check their followers after it
+        self.sync_turns();
+        // a leader whose swing the mechanism bounds inside a half turn ([`Runner::swing_bounded`]) set half a turn or more from
+        // where it is: no motion of the parts takes it there (its follower would take whole turns it never makes)
+        for ci in 0..self.br.asm.couples.len() {
+            let c = &self.br.asm.couples[ci];
+            let Some(li) = self.mate_index(&c.leader).filter(|&i| self.mates[i].1 == K::Hinge) else { continue };
+            let (Some(v), Some(b)) = (full.iter().find(|(id, _)| *id == c.leader).map(|p| p.1), self.turn[li]) else { continue };
+            if (v - b).abs() >= 180.0 && self.turns_matter(ci) && self.swing_bounded(li) {
+                let detail = format!(
+                    "{} swings less than half a turn either way however the parts move, so it cannot be turned from {b:.4} to {v:.4} and {} cannot take the whole turns it gives {}: set {} within half a turn of where it is",
+                    c.leader, c.id, c.follower, c.leader
+                );
+                let id = c.id.clone();
+                self.conflict = Some(CouplingConflict { coupling: c.id.clone(), mates: vec![c.leader.clone(), c.follower.clone()], detail });
+                self.loop_conflict.clear();
+                self.budget_detail = None;
+                return Err(("mateConflict".to_string(), Some(id)));
+            }
+        }
+        let free_leaders: Vec<(usize, f64)> = (0..self.br.asm.couples.len())
+            .filter(|&ci| !full.iter().any(|(id, _)| *id == self.br.asm.couples[ci].leader))
+            .filter_map(|ci| self.leader_value(ci).map(|v| (ci, v)))
+            .collect();
+        self.last_set = full.clone();
+        self.solve_drives(&full)?;
+        // a free leader the parts turned carries its follower: the follower is set to the couple's value for where the leader now
+        // is, and the pose solved again from there (the leader stays free), until every such follower sits on its couple; one
+        // that does not (the follower's parts turn the leader again, or the pose cannot take the follower's value) is refused
+        let mut carried: Vec<(usize, f64)> = vec![];
+        for round in 0..=CARRY_ROUNDS {
+            let drift = match self.drifted_leaders(&free_leaders) {
+                Ok(d) => d,
+                Err(why) => {
+                    let (ci, code, detail) = {
+                        let (ci, _) = why;
+                        let c = &self.br.asm.couples[ci];
+                        match why.1 {
+                            CarryStop::Outside(after) => {
+                                let t = c.table.as_ref().unwrap();
+                                (ci, OUT_OF_RANGE, format!(
+                                    "the parts turn {} to {after}, outside the rows of the table of {} ({} to {}), so {} has no value there: drive {} back inside them",
+                                    c.leader, c.id, t.x[0], t.x[t.x.len() - 1], c.follower, c.leader
+                                ))
+                            }
+                            CarryStop::Disagree => (ci, "mateConflict", format!(
+                                "the parts turn {} through a gear, rack or screw to where the turn of what drives it does not put it (a gear knows the angle of a wheel it is turned from only within a turn), so how many whole turns it made cannot be told and {} cannot carry {} with it: drive {} itself",
+                                c.leader, c.id, c.follower, c.leader
+                            )),
+                            CarryStop::Unknown => (ci, "mateConflict", format!(
+                                "the parts turn {}, and how many whole turns it made is known only when the pose or a couple sets it, a rack's slide turns it (a pinion with a hinge of its own), a gear's own drive turns it, or gears turn it from one of these (wheels on fixed parts); it was turned another way (a closed loop, a hinge on a moving part, a screw), so {} cannot carry {} with it: drive {} itself",
+                                c.leader, c.id, c.follower, c.leader
+                            )),
+                        }
+                    };
+                    let c = &self.br.asm.couples[ci];
+                    let id = c.id.clone();
+                    self.conflict = Some(CouplingConflict { coupling: c.id.clone(), mates: vec![c.leader.clone(), c.follower.clone()], detail });
+                    self.loop_conflict.clear();
+                    self.budget_detail = None;
+                    return Err((code.to_string(), Some(id)));
+                }
+            };
+            let Some(first) = drift.first() else { return Ok(()) };
+            let refuse = |run: &mut Runner, d: &Drift| {
+                let c = &run.br.asm.couples[d.couple];
+                let id = c.id.clone();
+                let detail = if (d.after - d.before).abs() > 1e-9 {
+                    format!(
+                        "the parts turn {} from {:.4} to {:.4}, but this pose does not drive it, and {} could not carry {} with it: drive {} instead",
+                        c.leader, d.before, d.after, c.id, c.follower, c.leader
+                    )
+                } else {
+                    format!(
+                        "{} is at {:.4}, off the {:.4} that {} gives for {} at {:.4}, and this pose could not carry it there: drive {} instead",
+                        c.follower, d.got, d.want, c.id, c.leader, d.after, c.leader
+                    )
+                };
+                run.conflict = Some(CouplingConflict { coupling: c.id.clone(), mates: vec![c.leader.clone(), c.follower.clone()], detail });
+                run.loop_conflict.clear();
+                run.budget_detail = None;
+                Err(("mateConflict".to_string(), Some(id)))
+            };
+            if round == CARRY_ROUNDS {
+                return refuse(self, first);
+            }
+            for d in &drift {
+                match carried.iter_mut().find(|(ci, _)| *ci == d.couple) {
+                    Some(c) => c.1 = d.want,
+                    None => carried.push((d.couple, d.want)),
+                }
+            }
+            // a carried follower that leads a carried couple sets that couple's follower going forward (from its new value, not
+            // the one the drift was measured from): a chain is carried in its order
+            let couples = &self.br.asm.couples;
+            let fols: Vec<String> = carried.iter().map(|(ci, _)| couples[*ci].follower.clone()).collect();
+            carried.retain(|(ci, _)| !fols.contains(&couples[*ci].leader));
+            let mut again: Vec<(String, f64)> = pose.to_vec();
+            again.extend(carried.iter().map(|(ci, v)| (self.br.asm.couples[*ci].follower.clone(), *v)));
+            let skip: Vec<usize> = carried.iter().map(|c| c.0).collect();
+            let solved = match self.couple_pose(&again, &skip) {
+                Ok(full) => {
+                    self.last_set = full.clone();
+                    self.solve_drives(&full)
+                }
+                Err(e) => Err(e),
+            };
+            if solved.is_err() {
+                let first = first.clone();
+                return refuse(self, &first);
+            }
+        }
+        Ok(())
+    }
+    /// One solve of the pose `pose` (with its couple values filled in): the drives set, the parts solved, the couples that it sets
+    /// from both sides checked.
+    fn solve_drives(&mut self, pose: &[(String, f64)]) -> Result<(), (String, Option<String>)> {
+        self.conflict = None;
         let mut first = None;
         let mut last = None;
         self.br.asm.frozen.clear();
@@ -473,17 +720,6 @@ impl Runner {
                 }
             }
         }
-        // `couple` leaders the pose leaves free (a crank on a closed loop turned by a joint inside the loop): their value before the
-        // solve, to catch a leader the parts turn while its followers stay (`drifted_leader`)
-        let free_leaders: Vec<(usize, f64)> = self
-            .br
-            .asm
-            .couples
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !pose.iter().any(|(id, _)| *id == c.leader))
-            .filter_map(|(ci, c)| self.measure(&c.leader).map(|(v, _)| (ci, v)))
-            .collect();
         let r: Result<(), FeatureError> = solve_all(&mut self.br, first.unwrap_or(0));
         if let Err(e) = &r {
             if let Some((_, Json::Arr(a))) = e.params.iter().find(|(k, _)| k == "mates") {
@@ -504,13 +740,6 @@ impl Runner {
             self.conflict = Some(c);
             return Err(("mateConflict".to_string(), Some(id)));
         }
-        // (only after a loop driven from a joint inside it: elsewhere a couple whose leader another mate turns keeps the replies it
-        // always had)
-        if let Some(c) = self.br.asm.loop_riders.then(|| self.drifted_leader(&free_leaders)).flatten() {
-            let id = c.coupling.clone();
-            self.conflict = Some(c);
-            return Err(("mateConflict".to_string(), Some(id)));
-        }
         Ok(())
     }
     /// The measured value of drivable mate `id` in its pose unit (degrees for a hinge or revolute, mm otherwise) and that unit's
@@ -524,31 +753,347 @@ impl Runner {
             _ => (v, POS_TOL),
         })
     }
-    /// A `couple` whose leader the pose does not set but the solve moved (`free`: couple index, leader value before), while its
-    /// follower stayed off the couple's value for where the leader now is: a couple only carries a leader the pose drives, so the
-    /// pose would break it. Refused, naming the leader to drive instead.
-    fn drifted_leader(&self, free: &[(usize, f64)]) -> Option<CouplingConflict> {
+    /// The `couple`s whose leader the pose does not set (`free`: couple index, leader value before the solve, counted in whole
+    /// turns) whose follower is off the couple's value for where the leader now is (beyond the tolerance of its unit), whether
+    /// the leader moved or not: the follower must be carried there. The leader's value now counts its whole turns
+    /// ([`Runner::turned`]), so a couple whose ratio is not a whole number gives the same follower as driving the leader there
+    /// would (a crank past 180 degrees carrying a 2:1 camshaft, a gear turning its partner past half a turn in one pose).
+    /// `Err`: a couple whose follower cannot be carried: its leader was turned through a gear, rack or screw to where the turn
+    /// of what drives it does not put it ([`CarryStop::Disagree`]); on a couple that depends on whole turns, through a turn that
+    /// is not followed, when the leader or any drive moved in this pose ([`CarryStop::Unknown`]); or its
+    /// leader is outside the rows of its table ([`CarryStop::Outside`]).
+    fn drifted_leaders(&self, free: &[(usize, f64)]) -> Result<Vec<Drift>, (usize, CarryStop)> {
         let diff = |a: f64, b: f64, hinge: bool| if hinge { let d = (a - b).rem_euclid(360.0); d.min(360.0 - d) } else { (a - b).abs() };
+        let mut out = vec![];
         for &(ci, before) in free {
             let c = &self.br.asm.couples[ci];
-            let hinge = |id: &str| self.mates.iter().find(|m| m.0 == id).is_some_and(|m| matches!(m.1, K::Hinge | K::Revolute));
-            let Some((after, tol)) = self.measure(&c.leader) else { continue };
-            if diff(after, before, hinge(&c.leader)) <= tol {
+            let Some((now, _)) = self.measure(&c.leader) else { continue };
+            let after = match self.mate_index(&c.leader).filter(|&i| self.is_hinge_at(i)) {
+                None => now,
+                Some(li) => {
+                    let dm = wrap180(now - before);
+                    match self.turn_of(li, before, true) {
+                        Turn::Known(a) => a,
+                        // (the parts are not where the turn puts the leader: refused whatever the couple)
+                        Turn::Disagree => return Err((ci, CarryStop::Disagree)),
+                        // (a turn that is not followed can be any number of turns, however small it looks: refused once anything
+                        // moves)
+                        Turn::Unknown if self.turns_matter(ci) && (dm.abs() > 1e-6 || self.driven_jump() > 1e-9) => {
+                            return Err((ci, CarryStop::Unknown))
+                        }
+                        _ => before + dm,
+                    }
+                }
+            };
+            let Some((got, ftol)) = self.measure(&c.follower) else { continue };
+            // (a leader outside the rows of a table without a period: refused as driving it there is)
+            let Some(want) = c.follow(after) else { return Err((ci, CarryStop::Outside(after))) };
+            if !(diff(got, want, self.is_hinge(&c.follower)) <= ftol) {
+                out.push(Drift { couple: ci, before, after, want, got });
+            }
+        }
+        Ok(out)
+    }
+    fn is_hinge(&self, id: &str) -> bool {
+        self.mate_index(id).is_some_and(|i| self.is_hinge_at(i))
+    }
+    fn is_hinge_at(&self, i: usize) -> bool {
+        matches!(self.mates[i].1, K::Hinge | K::Revolute)
+    }
+    fn mate_index(&self, id: &str) -> Option<usize> {
+        self.mates.iter().position(|m| m.0 == id)
+    }
+    /// Couple `ci`'s leader value before the pose: a hinge's counted in whole turns ([`Runner::turn`]), another's as measured.
+    fn leader_value(&self, ci: usize) -> Option<f64> {
+        let id = &self.br.asm.couples[ci].leader;
+        match self.mate_index(id) {
+            Some(i) if self.is_hinge_at(i) => self.turn[i],
+            _ => self.measure(id).map(|m| m.0),
+        }
+    }
+    /// The follower of couple `ci` depends on its leader's whole turns: a table, a follower that is not a hinge, or a ratio that
+    /// is not a whole number.
+    fn turns_matter(&self, ci: usize) -> bool {
+        let c = &self.br.asm.couples[ci];
+        c.table.is_some() || !self.is_hinge(&c.follower) || (c.ratio - c.ratio.round()).abs() > 1e-9
+    }
+    /// How far this pose moves its drives (in their units, a gear's own drive times its follower's turn per turn), from where
+    /// the last pose that solved set them (a hinge counted in whole turns; a drive not set before from where it is, or 0).
+    fn driven_jump(&self) -> f64 {
+        self.last_set
+            .iter()
+            .filter_map(|(id, v)| {
+                let i = self.mate_index(id)?;
+                let prev = match self.turn[i] {
+                    Some(t) => t,
+                    None => self.prev_set.iter().find(|(p, _)| p == id).map(|p| p.1).or_else(|| self.measure(id).map(|m| m.0)).unwrap_or(0.0),
+                };
+                let m = &self.br.asm.mates[i];
+                let gain = match (m.kind, m.ext.as_deref()) {
+                    (K::Gear, Some(e)) if e.ratio.is_finite() && e.ratio != 0.0 => (1.0 / e.ratio.abs()).max(1.0),
+                    _ => 1.0,
+                };
+                Some((v - prev).abs() * gain)
+            })
+            .fold(0.0, f64::max)
+    }
+    /// Bring every hinge's value counted in whole turns ([`Runner::turn`]) to where the parts are now (the turn since it was
+    /// noted, within half a turn).
+    fn sync_turns(&mut self) {
+        for i in 0..self.mates.len() {
+            if !self.is_hinge_at(i) {
                 continue;
             }
-            let (Some(fw), Some((got, ftol))) = (c.follow(after), self.measure(&c.follower)) else { continue };
-            if diff(got, fw, hinge(&c.follower)) > ftol {
-                return Some(CouplingConflict {
-                    coupling: c.id.clone(),
-                    mates: vec![c.leader.clone(), c.follower.clone()],
-                    detail: format!(
-                        "the parts turn {} from {before:.4} to {after:.4}, but this pose does not drive it, so {} does not carry {} with it: drive {} instead",
-                        c.leader, c.id, c.follower, c.leader
-                    ),
-                });
+            let now = self.measure(&self.mates[i].0).map(|m| m.0);
+            self.turn[i] = match (self.turn[i], now) {
+                (Some(prev), Some(now)) => Some(prev + wrap180(now - prev)),
+                (_, now) => now,
+            };
+        }
+    }
+    /// After a pose that solved: each hinge's value counted in whole turns, as the pose set it (a value it lists, one its couples
+    /// gave, a carried follower's) or as the parts turned it ([`Runner::turned`]).
+    fn note_turns(&mut self) {
+        let next: Vec<Option<f64>> = (0..self.mates.len())
+            .map(|i| {
+                if !self.is_hinge_at(i) {
+                    return None;
+                }
+                let now = self.measure(&self.mates[i].0)?.0;
+                let Some(before) = self.turn[i] else { return Some(now) };
+                if let Some(set) = self.last_set.iter().find(|(p, _)| *p == self.mates[i].0).map(|p| p.1) {
+                    // (the value set, when the parts put the hinge there: it carries the whole turns the measurement cannot see)
+                    if wrap180(set - now).abs() < 1e-6 {
+                        return Some(set);
+                    }
+                }
+                Some(self.turned(i, before).unwrap_or(before + wrap180(now - before)))
+            })
+            .collect();
+        self.turn = next;
+        self.prev_set = self.last_set.clone();
+    }
+    /// Hinge `i`'s value now counted in whole turns, from `before` (`None` unless [`Turn::Known`], see [`Runner::turn_of`]).
+    fn turned(&self, i: usize, before: f64) -> Option<f64> {
+        // (an unknown turn is taken as measured here, as a bounded one is: no need to look for the bound)
+        match self.turn_of(i, before, false) {
+            Turn::Known(a) => Some(a),
+            _ => None,
+        }
+    }
+    /// Hinge `i`'s value now counted in whole turns, from `before`: the measured turn (within half a turn), with the whole turns
+    /// the pose gave it where they are known ([`Runner::predicted_turn`]: set by the pose, or turned through gears or a rack
+    /// from a hinge or slide the pose sets). [`Turn::Disagree`]: the parts are not where that turn puts them (modulo a turn,
+    /// within a degree). Without such a turn, a hinge off every closed loop holds its value and one whose swing the mechanism
+    /// bounds inside a half turn ([`Runner::swing_bounded`]) is known by the measured turn; every other one is [`Turn::Unknown`]
+    /// (a hinge on a closed loop, on a moving part, turned by a screw: the measured turn is right only within half a turn).
+    /// `bound`: look for a bound on the swing ([`Runner::swing_bounded`]; it reads the faces, so only inside a pose's solve).
+    fn turn_of(&self, i: usize, before: f64, bound: bool) -> Turn {
+        let Some((now, _)) = self.measure(&self.mates[i].0) else { return Turn::Unknown };
+        let dm = wrap180(now - before);
+        match self.predicted_turn(i, 0, usize::MAX) {
+            Some(dp) if wrap180(dp - dm).abs() < 1.0 => Turn::Known(before + dm + 360.0 * ((dp - dm) / 360.0).round()),
+            Some(_) => Turn::Disagree,
+            // a hinge off every closed loop the pose does not set holds its value (see `solve_drives`): it did not turn
+            None if !self.on_loop[i] && !self.near_symmetric(i) => Turn::Known(before + dm),
+            // a hinge that cannot turn half a turn either way, whatever moves: the measured turn is its turn
+            None if bound && self.swing_bounded(i) => Turn::Known(before + dm),
+            None => Turn::Unknown,
+        }
+    }
+    /// A part of hinge `i` is touched by a `symmetric` mate.
+    fn near_symmetric(&self, i: usize) -> bool {
+        let m = &self.br.asm.mates[i];
+        self.sym_parts.contains(&m.mover) || m.ext.as_deref().is_some_and(|e| self.sym_parts.contains(&e.tc))
+    }
+    /// Hinge `i` provably cannot turn half a turn either way however the parts move (a bound from the mechanism, not from the
+    /// pose): it joins a part `p` that can only slide along a fixed axis square to the hinge (concentric with a fixed part's
+    /// cylinder) to a link whose other hinge, parallel to it, is on a part turning about a fixed axis parallel to them (a crank;
+    /// or on a fixed part), and the crank's reach across the slide (its radius plus how far its axis is off the line the hinge
+    /// slides on) is shorter than the link. The link then never stands square to the slide, so it stays inside a half turn,
+    /// and as `p` does not turn (the link keeps the hinge parallel to the crank's axis), so does the hinge. (A piston's pin in a
+    /// crank and slider.) Anything else is not bounded.
+    fn swing_bounded(&self, i: usize) -> bool {
+        let Some(body) = self.br.body.as_ref() else { return false };
+        let asm = &self.br.asm;
+        let axis = |id: &str| -> Option<(Vec3, Vec3)> {
+            match geo(body, id)? {
+                G::Cyl { o, d, .. } => Some((o, d)),
+                _ => None,
+            }
+        };
+        let ends = |m: &super::mate::MateRec| -> Option<(usize, usize)> { Some((m.mover, m.ext.as_deref().map(|e| e.tc).or_else(|| self.br.component_of(&m.target))?)) };
+        let fixed = |c: usize| asm.components[c].fixed;
+        let h = &asm.mates[i];
+        if h.kind != K::Hinge {
+            return false;
+        }
+        let (Some((q1, a)), Some((x, y))) = (axis(&h.target), ends(h)) else { return false };
+        let par = |u: Vec3| u.cross(a).len() < 1e-6;
+        for (link, p) in [(x, y), (y, x)] {
+            if fixed(p) || fixed(link) || p == link {
+                continue;
+            }
+            // `p` only slides along (or turns about) a fixed axis `b` square to the hinge
+            let slide = asm.mates.iter().find_map(|m| {
+                if m.kind != K::Concentric {
+                    return None;
+                }
+                let (c0, c1) = ends(m)?;
+                let (other, face) = if c0 == p { (c1, &m.target) } else if c1 == p { (c0, &m.moving) } else { return None };
+                let (_, b) = fixed(other).then(|| axis(face)).flatten()?;
+                (b.dot(a).abs() < 1e-6).then_some(b)
+            });
+            let Some(b) = slide else { continue };
+            let n = a.cross(b).normalize();
+            for (j, h2) in asm.mates.iter().enumerate() {
+                if j == i || h2.kind != K::Hinge {
+                    continue;
+                }
+                let Some((c0, c1)) = ends(h2) else { continue };
+                let crank = if c0 == link { c1 } else if c1 == link { c0 } else { continue };
+                if crank == p || crank == link {
+                    continue;
+                }
+                let Some((q2, a2)) = axis(&h2.target) else { continue };
+                if !par(a2) {
+                    continue;
+                }
+                // the crank's fixed axis (a point on it)
+                let o = if fixed(crank) {
+                    Some(q2)
+                } else {
+                    asm.mates.iter().enumerate().find_map(|(k, h3)| {
+                        if k == j || k == i || h3.kind != K::Hinge {
+                            return None;
+                        }
+                        let (d0, d1) = ends(h3)?;
+                        let ground = if d0 == crank { d1 } else if d1 == crank { d0 } else { return None };
+                        let (o, a3) = fixed(ground).then(|| axis(&h3.target)).flatten()?;
+                        par(a3).then_some(o)
+                    })
+                };
+                let Some(o) = o else { continue };
+                let r = (q2 - o).reject(a).len();
+                let l = (q2 - q1).reject(a).len();
+                let e = n.dot(o - q1);
+                if e.abs() + r < l * (1.0 - 1e-6) - 1e-6 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// How far hinge `i` turns in this pose (degrees, whole turns counted), when the pose decides it: a value the pose sets, a
+    /// pinion turned from the slide of its rack, a hinge on a fixed part on either wheel of a gear driven by its own drive (from
+    /// how far that drive moved), or a hinge on a fixed part turned through a gear by a hinge on a fixed part whose turn is known
+    /// (chains of gears followed, `skip`: the gear just come through).
+    fn predicted_turn(&self, i: usize, depth: usize, skip: usize) -> Option<f64> {
+        if depth > 8 || !self.is_hinge_at(i) {
+            return None;
+        }
+        let before = self.turn[i]?;
+        if let Some(v) = self.last_set.iter().find(|(p, _)| *p == self.mates[i].0).map(|p| p.1) {
+            return Some(v - before);
+        }
+        if self.mates[i].1 != K::Hinge {
+            return None;
+        }
+        for (id, v) in &self.last_set {
+            let Some(si) = self.mate_index(id) else { continue };
+            if matches!(self.mates[si].1, K::Slot | K::Distance) {
+                if let Some((h, deg)) = pinion_drive_for_slide(&self.br, si, *v) {
+                    if h == i {
+                        return Some(deg - before);
+                    }
+                }
+            }
+        }
+        let asm = &self.br.asm;
+        let on_fixed_axis = |h: usize| -> Option<Vec3> {
+            let e = asm.mates[h].ext.as_deref()?;
+            let cr = e.creation?;
+            asm.components[e.tc].fixed.then_some(cr.ax_t.1)
+        };
+        let hax = on_fixed_axis(i)?;
+        let mover = self.mates[i].2;
+        for (gi, g) in asm.mates.iter().enumerate() {
+            if gi == skip || g.kind != K::Gear {
+                continue;
+            }
+            let Some(ge) = g.ext.as_deref() else { continue };
+            let Some(cr) = ge.creation else { continue };
+            if !(ge.ratio.is_finite() && ge.ratio != 0.0) {
+                continue;
+            }
+            // (as the gear itself turns its follower: by k times the driver's turn)
+            let k = if g.flip { 1.0 } else { -1.0 } * cr.ax_t.1.dot(cr.ax_m.1).signum() / ge.ratio;
+            if let Some(phi) = ge.angle {
+                // the gear's own drive turns its driver to `phi` and its follower to k x `phi`: both wheels' turns are known from
+                // how far the drive moved (a swapped gear, whose drive turns its mover alone, is not followed)
+                if ge.swapped || !(g.mover == mover || ge.tc == mover) {
+                    continue;
+                }
+                let Some(prev) = self.gear_drive_before(gi) else { continue };
+                let d = phi.to_degrees() - prev;
+                let (my_ax, f) = if ge.tc == mover { (cr.ax_t.1, 1.0) } else { (cr.ax_m.1, k) };
+                let s = hax.dot(my_ax);
+                if s.abs() < 0.99 {
+                    continue;
+                }
+                return Some(s.signum() * f * d);
+            }
+            let (other, my_ax, other_ax, factor) = if g.mover == mover {
+                (ge.tc, cr.ax_m.1, cr.ax_t.1, k)
+            } else if ge.tc == mover {
+                (g.mover, cr.ax_t.1, cr.ax_m.1, 1.0 / k)
+            } else {
+                continue;
+            };
+            let s = hax.dot(my_ax);
+            if s.abs() < 0.99 {
+                continue;
+            }
+            for j in 0..self.mates.len() {
+                if j == i || self.mates[j].1 != K::Hinge || self.mates[j].2 != other {
+                    continue;
+                }
+                let Some(ax2) = on_fixed_axis(j) else { continue };
+                let s2 = ax2.dot(other_ax);
+                if s2.abs() < 0.99 {
+                    continue;
+                }
+                if let Some(d2) = self.predicted_turn(j, depth + 1, gi) {
+                    return Some(s.signum() * factor * s2.signum() * d2);
+                }
             }
         }
         None
+    }
+    /// Gear `gi`'s own drive (its driver's turn from where the gear was made, degrees, whole turns counted) before this pose: the
+    /// value the last pose that solved set, the gear's own value when no pose set it, or else its driver's hinge on a fixed part
+    /// (counted in whole turns) when the gear was not driven; `None` when none of these tells it.
+    fn gear_drive_before(&self, gi: usize) -> Option<f64> {
+        let g = &self.br.asm.mates[gi];
+        if let Some(v) = self.prev_set.iter().find(|(p, _)| *p == g.id).map(|p| p.1) {
+            return Some(v);
+        }
+        if let Some(a) = self.natural[gi].angle {
+            return Some(a.to_degrees());
+        }
+        let ge = g.ext.as_deref()?;
+        let cr = ge.creation?;
+        let asm = &self.br.asm;
+        (0..self.mates.len()).find_map(|j| {
+            if self.mates[j].1 != K::Hinge || self.mates[j].2 != ge.tc {
+                return None;
+            }
+            let he = asm.mates[j].ext.as_deref()?;
+            let hc = he.creation?;
+            let s = hc.ax_t.1.dot(cr.ax_t.1);
+            (asm.components[he.tc].fixed && s.abs() >= 0.99).then_some(())?;
+            self.turn[j].map(|t| s.signum() * t)
+        })
     }
     /// The pose with the values its `couple` relations give: a follower not in the pose takes its leader's value through the
     /// couple, and a leader not in the pose is found from its follower, through the inverse of a table or as
@@ -559,7 +1104,9 @@ impl Runner {
     /// `detail`: a leader outside the rows of a table without a period (`outOfRange`), a follower with no single leader value for it
     /// (`coupleNotInvertible`: a periodic or up-and-down table, a value outside the follower rows, a linear couple with ratio 0),
     /// a value set from two sides that disagree (`mateConflict`).
-    fn couple_pose(&mut self, pose: &[(String, f64)]) -> Result<Vec<(String, f64)>, (String, Option<String>)> {
+    /// `carried`: couples whose follower the pose lists only because the solve carried it (see [`Runner::solve_pose`]); their
+    /// leader stays free (it is not found from the follower).
+    fn couple_pose(&mut self, pose: &[(String, f64)], carried: &[usize]) -> Result<Vec<(String, f64)>, (String, Option<String>)> {
         let mut pose: Vec<(String, f64)> = pose.to_vec();
         let listed = pose.len();
         let couples = &self.br.asm.couples;
@@ -619,6 +1166,7 @@ impl Runner {
                             grew = true;
                         }
                     }
+                    (None, Some(_)) if carried.contains(&ci) => {}
                     (None, Some(fi)) => {
                         // the follower is set and the leader is free: the leader is turned to match (through the table's inverse,
                         // or (follower - offset) / ratio)
@@ -769,8 +1317,9 @@ impl Runner {
 
 /// Solve `poses` (each `[(mate id, value)]`) on a copy of `body` / `asm`, without contact checking.
 /// An unknown or undrivable mate fails the whole request (`Err((code, mate))`);
-/// a pose the mates cannot satisfy is reported in that pose and the sweep goes on
-/// from the last good pose.
+/// a pose the mates cannot satisfy is reported in that pose, with the placements of the last good pose (the assembly's own
+/// before the first; never the half-solved state), and the next pose starts from the last good pose, so a refused pose changes
+/// nothing after it.
 pub fn solve_poses(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64)>]) -> Result<Vec<Pose>, (String, String)> {
     solve_poses_with(body, asm, poses, &ContactOpts::off())
 }
@@ -795,7 +1344,17 @@ pub fn solve_poses_budget(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64
     let stretching = !run.br.asm.stretches.is_empty();
     // (a stretched part that a driver or a closed loop moves: every pose is refused, nothing is solved)
     let structural = if stretching { run.stretch_structure() } else { None };
+    // poses in a row refused out of budget, and the first one's reason: past [`BUDGET_STOP_AFTER`] of them (or once the request's
+    // own budget ran out) the rest is refused unsolved
+    let (mut over, mut first_over): (usize, Option<String>) = (0, None);
+    let mut stopped: Option<String> = None;
     for p in poses {
+        // (a refused pose is undone exactly by `solve`: the parts are where the last good pose left them)
+        if let Some(why) = &stopped {
+            let places = run.named();
+            out.push(Pose { error: Some((MOTION_SOLVE_BUDGET_EXCEEDED.to_string(), None)), places, contact: None, conflict: None, mates: vec![], stretch: vec![], detail: Some(why.clone()) });
+            continue;
+        }
         // `stretch` mates: a display-only scale per stretched part, computed and checked after the solve (the contact check below
         // keeps the rigid parts)
         let (mut stretch, mut detail, mut refused) = (vec![], None, None);
@@ -824,6 +1383,23 @@ pub fn solve_poses_budget(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64
         };
         if detail.is_none() && r.is_err() {
             detail = run.budget_detail.take();
+        }
+        let out_of_budget = r.as_ref().is_err_and(|e| e.0 == MOTION_SOLVE_BUDGET_EXCEEDED);
+        if out_of_budget {
+            over += 1;
+            first_over.get_or_insert_with(|| detail.clone().unwrap_or_default());
+            // (the request's own budget: `solve` refuses it before solving, naming the request)
+            let request = run.request_deadline.is_some_and(|d| ck_core::budget::mark().is_some_and(|t| t > d));
+            if over >= BUDGET_STOP_AFTER || request {
+                let first = first_over.clone().unwrap_or_default();
+                stopped = Some(if request {
+                    format!("Not solved: this request's time budget ({} ms) ran out, so its remaining poses were not solved.", run.request_ms)
+                } else {
+                    format!("Not solved: {over} poses in a row ran out of their work budget, so the rest of this request was stopped. The first: {first}")
+                });
+            }
+        } else {
+            over = 0;
         }
         out.push(Pose { error: r.err(), places: run.named(), contact, conflict: run.conflict.clone(), mates, stretch, detail });
     }
@@ -1087,8 +1663,9 @@ fn probe(run: &mut Runner, pose: &[(String, f64)], contact: &dyn Fn(&Runner) -> 
 /// the stop is that limit; otherwise the solver.
 fn classify_failure(run: &mut Runner, pose: &[(String, f64)], dflt: StopReason) -> StopReason {
     // with nothing that can be a limit the answer is `dflt` whatever the solve does: skip it (a failing solve is the costly kind);
-    // a solve that ran out of its budget is not tried again either (it would only run out again)
-    if !has_limits(&run.br.asm) || matches!(&dflt, StopReason::Solver { code } if code == MOTION_SOLVE_BUDGET_EXCEEDED) {
+    // a solve out of its budget is tried again too (a `limits` mate pushing back against the drive is such a solve; without the
+    // limits it settles, and the solve again has its budget)
+    if !has_limits(&run.br.asm) {
         return dflt;
     }
     let saved = run.places();

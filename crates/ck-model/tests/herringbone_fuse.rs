@@ -118,17 +118,23 @@ fn gear_sketch(z: usize, m: f64, pa_deg: f64, beta_deg: f64) -> String {
     )
 }
 
-fn regen_src(src: &str) -> (Vec<String>, Option<Body>, f64) {
-    // a clock without a limit: only makes the CK_BOOL_DBG stage timers read real time
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(std::time::Instant::now);
-    ck_core::budget::set_clock(|| T0.get().unwrap().elapsed().as_secs_f64() * 1e3);
+/// Runs `src` with no time limit. The fuse of the 48 tooth gear takes 30 to 60 s on its own and passed two minutes beside the
+/// full test tier, the default per-feature budget (`ck_core::budget::DEFAULT_FEATURE_MS`), so a live host clock made the test
+/// fail on a loaded machine with `booleanBudgetExceeded` instead of judging the result. So no clock is installed (time budgets are inert, as in the
+/// gate). `clock`: install one anyway (the by-hand profile, for the stage and feature times), with the limits off.
+fn regen_src(src: &str, clock: bool) -> (Vec<String>, Option<Body>, f64, Vec<regen::FeatureTime>) {
+    if clock {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(std::time::Instant::now);
+        ck_core::budget::set_clock(|| T0.get().unwrap().elapsed().as_secs_f64() * 1e3);
+    }
     let part = Part::parse(src).unwrap();
     let mut ex = Exec(Brep::new());
+    let opts = RegenOpts { feature_time_ms: Some(0.0), regen_time_ms: Some(0.0), ..RegenOpts::default() };
     let t = std::time::Instant::now();
-    let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
+    let r = regen::regen(&part, &opts, &mut ex);
     let ms = t.elapsed().as_secs_f64() * 1e3;
-    (r.errors.iter().map(|e| format!("{}: {}", e.feature, e.error.describe())).collect(), ex.0.body.take(), ms)
+    (r.errors.iter().map(|e| format!("{}: {}", e.feature, e.error.describe())).collect(), ex.0.body.take(), ms, r.feature_times)
 }
 
 fn volume(b: &Body) -> f64 {
@@ -154,19 +160,19 @@ fn herringbone_halves_fuse_at_the_mid_plane() {
     // twisted half has the volume area * HALF, and the herringbone twice that. (The face integrals of a screw patch whose
     // profile is a spline with a couple of dozen spans used to come out 0.3 percent short, which made the fused result
     // look like it had gained material: booleanVolumeMismatch.)
-    let (e, plain, _) = regen_src(&part_src(&sketch, &format!(r#",{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{HALF}}}"#)));
+    let (e, plain, _, _) = regen_src(&part_src(&sketch, &format!(r#",{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{HALF}}}"#)), false);
     assert!(e.is_empty(), "{e:?}");
     let area_depth = volume(&plain.unwrap());
 
     let f2 = format!(r#",{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{HALF},"twist":{tw},"twistCentre":[0,0]}}"#);
     let f3 = format!(r#",{{"type":"extrude","id":"F3","op":"add","sketch":"F1","end":"blind","depth":{HALF},"flip":true,"twist":-{tw},"twistCentre":[0,0]}}"#);
-    let (e, half, ms) = regen_src(&part_src(&sketch, &f2));
+    let (e, half, ms, _) = regen_src(&part_src(&sketch, &f2), false);
     assert!(e.is_empty(), "{e:?}");
     let vh = volume(&half.unwrap());
     eprintln!("twisted half {vh:.3} vs area*depth {area_depth:.3} ({:.2e}), {ms:.0} ms", (vh - area_depth) / area_depth);
     assert!((vh - area_depth).abs() < 1e-4 * area_depth, "twisted half volume {vh} vs {area_depth}");
 
-    let (e, body, ms) = regen_src(&part_src(&sketch, &format!("{f2}{f3}")));
+    let (e, body, ms, _) = regen_src(&part_src(&sketch, &format!("{f2}{f3}")), false);
     eprintln!("herringbone {z}T: {ms:.0} ms, errors {e:?}");
     assert!(e.is_empty(), "{e:?}");
     let b = body.unwrap();
@@ -175,4 +181,29 @@ fn herringbone_halves_fuse_at_the_mid_plane() {
     let (got, want) = (volume(&b), 2.0 * area_depth);
     eprintln!("fused volume {got:.3} expected {want:.3} ({:.2e})", (got - want) / want);
     assert!((got - want).abs() < 1e-4 * want, "volume {got} vs {want}");
+}
+
+/// By hand (`CK_HERRINGBONE_PROFILE=24,32,48`, with `CK_BOOL_DBG=1` for the boolean's stage times): how the build time of
+/// the herringbone grows with the tooth count, feature by feature (host clock, no limits).
+#[test]
+fn herringbone_build_time_by_tooth_count() {
+    let Ok(list) = std::env::var("CK_HERRINGBONE_PROFILE") else { return };
+    for z in list.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+        // (at 16 teeth and fewer the root fillet of this construction does not meet the flank: no sketch)
+        let Ok(sketch) = std::panic::catch_unwind(|| gear_sketch(z, 2.0, 20.0, 30.0)) else {
+            eprintln!("PROFILE {z}T: no gear sketch for this tooth count");
+            continue;
+        };
+        let r = 2.0 * z as f64 / 2.0 / 30f64.to_radians().cos();
+        let tw = HALF * 30f64.to_radians().tan() / r * 180.0 / std::f64::consts::PI;
+        let f2 = format!(r#",{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{HALF},"twist":{tw},"twistCentre":[0,0]}}"#);
+        let f3 = format!(r#",{{"type":"extrude","id":"F3","op":"add","sketch":"F1","end":"blind","depth":{HALF},"flip":true,"twist":-{tw},"twistCentre":[0,0]}}"#);
+        eprintln!("PROFILE {z}T begin");
+        let (e, half, ms_half, _) = regen_src(&part_src(&sketch, &f2), true);
+        let faces_half = half.as_ref().map_or(0, |b| b.num_faces());
+        let (e2, body, ms, times) = regen_src(&part_src(&sketch, &format!("{f2}{f3}")), true);
+        let faces = body.as_ref().map_or(0, |b| b.num_faces());
+        let ft: Vec<String> = times.iter().map(|t| format!("{} {} {:.0} ms", t.id, t.type_name, t.ms)).collect();
+        eprintln!("PROFILE {z}T: twisted half {ms_half:.0} ms ({faces_half} faces, errors {e:?}); herringbone {ms:.0} ms ({faces} faces, errors {e2:?}); features [{}]", ft.join(", "));
+    }
 }

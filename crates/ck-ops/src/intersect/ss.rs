@@ -397,11 +397,67 @@ fn plane_spline_extrusion_parallel(p: &Frame, profile: &Curve, d: Vec3, tol: f64
     let gs: Vec<f64> = ts.iter().map(|&t| g(t)).collect();
     let ds: Vec<f64> = ts.iter().map(|&t| dg(t)).collect();
     let band = 4.0 * tol;
+    let m = ts.len() - 1;
+    let inb: Vec<bool> = gs.iter().map(|v| v.abs() <= band).collect();
     let mut roots: Vec<f64> = vec![];
-    for k in 0..ts.len() - 1 {
-        // a sample on the plane, or close to it: a touch, a profile end on the plane or a piece lying in it (march)
-        if gs[k].abs() <= band || gs[k + 1].abs() <= band {
+    if inb.iter().any(|&x| x) {
+        // Samples on the plane or a few tolerances from it. A plane through a point of the profile (a tool sized to the
+        // part's box, ending on a sketch point of a spline wall) puts a sample on the root itself; where the profile
+        // crosses the plane there, the crossing is still a clean root. Each run of such samples is taken as one
+        // crossing when it is short, the samples on both sides of it are clear of the plane on opposite sides, and the
+        // distance runs monotonically through it (the derivative has one strict sign at every sample from one side to
+        // the other): then there is exactly one root between the two outer samples, found by bisection. Anything else
+        // (a touch, an end of an open profile on the plane, a piece lying in it) is left to the march.
+        let closed = closed_profile(profile, t0, t1, tol);
+        // a closed profile is walked cyclically over its samples 0..m (sample m is sample 0 again)
+        let cyc = if closed { m } else { m + 1 };
+        if (0..cyc).all(|k| inb[k]) || (!closed && (inb[0] || inb[m])) {
             return None;
+        }
+        let start = (0..cyc).find(|&k| !inb[k]).unwrap();
+        let mut k = 0;
+        while k < cyc {
+            let i = (start + k) % cyc;
+            if !inb[i] {
+                k += 1;
+                continue;
+            }
+            // the run of in-band samples from i, and the clear samples before and after it
+            let mut len = 0;
+            while len < cyc && inb[(i + len) % cyc] {
+                len += 1;
+            }
+            let prev = (i + cyc - 1) % cyc;
+            let next = (i + len) % cyc;
+            k += len;
+            if len > 3 || gs[prev] * gs[next] >= 0.0 {
+                return None;
+            }
+            let sgn = (gs[next] - gs[prev]).signum();
+            if (0..len + 2).any(|j| ds[(prev + j) % cyc] * sgn <= 0.0) {
+                return None;
+            }
+            let across_seam = closed && prev > next;
+            let root = if !across_seam {
+                bisect(&g, ts[prev], ts[next])
+            } else {
+                // the run spans the seam of a closed profile: the root lies on one side of it
+                let ge = g(t1);
+                if ge == 0.0 {
+                    t1
+                } else if (ge > 0.0) == (gs[prev] > 0.0) {
+                    bisect(&g, t0, ts[next])
+                } else {
+                    bisect(&g, ts[prev], t1)
+                }
+            };
+            roots.push(root);
+        }
+    }
+    for k in 0..m {
+        // intervals with an end in the band are the runs above
+        if inb[k] || inb[k + 1] {
+            continue;
         }
         let mut ends = vec![(ts[k], gs[k])];
         if ds[k] * ds[k + 1] < 0.0 {
@@ -422,13 +478,110 @@ fn plane_spline_extrusion_parallel(p: &Frame, profile: &Curve, d: Vec3, tol: f64
     }
     let near = |a: Vec3, b: Vec3| (a - b).cross(d).len() <= 10.0 * tol.max(1e-9);
     let mut lines: Vec<Vec3> = vec![];
-    for t in roots {
+    for &t in &roots {
         let q = profile.eval(t);
         if !lines.iter().any(|&o| near(o, q)) {
             lines.push(q);
         }
     }
+    // Independent check, not from the samples above. Every line lies on the plane (its distance; on the wall it lies by
+    // construction: a point of the profile and the extrusion's own direction). And the roots are certified: the distance
+    // is a polynomial on each knot span, whose Bezier control values bound it, so subdividing a span until each piece has
+    // control values of one sign (no root) or strictly monotone ones (exactly one root, at a sign change) isolates every
+    // root without sampling; a wiggle between two samples (three crossings in one interval) is found however narrow, and
+    // a touch or a piece lying in the plane never certifies. Every isolated root must hold a root found above, and every
+    // root found above must lie in an isolating piece; anything else is left to the march, as before.
+    if lines.iter().any(|&o| (o - p.o).dot(n).abs() > tol) {
+        return None;
+    }
+    let closed = closed_profile(profile, t0, t1, tol);
+    let iv = certified_root_pieces(bs, p.o, n, closed)?;
+    let eps = 1e-12 * (t1 - t0);
+    // each piece holds one root, so two distinct lines in one piece are a wrong answer; a root outside every piece is a
+    // touch (the profile tangent to the plane, |g| within tol, no crossing), kept as before
+    let mut hit: Vec<Option<Vec3>> = vec![None; iv.len()];
+    for &t in &roots {
+        let find = |t: f64| iv.iter().position(|&(a, b)| t >= a - eps && t <= b + eps);
+        // (a closed profile: a root at its end is the root at its start)
+        match find(t).or_else(|| closed.then(|| find(t - (t1 - t0))).flatten()) {
+            Some(k) => {
+                let q = profile.eval(t);
+                if hit[k].is_some_and(|o| !near(o, q)) {
+                    return None;
+                }
+                hit[k] = Some(q);
+            }
+            None if g(t).abs() <= tol => {}
+            None => return None,
+        }
+    }
+    if !hit.iter().all(|h| h.is_some()) {
+        return None;
+    }
     Some(curves(lines.into_iter().map(|o| Curve::Line { o, d }).collect()))
+}
+
+/// The pieces of the domain of `bs` that each hold exactly one root of its signed distance to the plane through `o` with
+/// normal `n`, certified from Bezier control values (see [`plane_spline_extrusion_parallel`]); `None` when some piece
+/// does not certify (a touch, a piece in the plane, a non-positive weight) within the subdivision limits. A root on a
+/// piece boundary belongs to the piece after it (the end of an open profile keeps its own).
+fn certified_root_pieces(bs: &ck_geom::nurbs::bspline::BSplineCurve<Vec3>, o: Vec3, n: Vec3, closed: bool) -> Option<Vec<(f64, f64)>> {
+    let (_, t1) = bs.domain();
+    let mut out = vec![];
+    let mut budget = 200_000usize;
+    for seg in bs.bezier_segments() {
+        let (a, b) = seg.domain();
+        if let Some(w) = &seg.weights {
+            if w.iter().any(|&x| !(x > 0.0)) {
+                return None;
+            }
+        }
+        // the numerator of a rational distance has the same sign and roots: control values weighted
+        let c: Vec<f64> = seg.ctrl.iter().enumerate().map(|(i, &q)| (q - o).dot(n) * seg.weights.as_ref().map_or(1.0, |w| w[i])).collect();
+        isolate_roots(&c, a, b, 0, !closed && b >= t1, &mut out, &mut budget)?;
+    }
+    Some(out)
+}
+
+fn isolate_roots(c: &[f64], a: f64, b: f64, depth: usize, last: bool, out: &mut Vec<(f64, f64)>, budget: &mut usize) -> Option<()> {
+    *budget = budget.checked_sub(1)?;
+    if c.iter().all(|&v| v > 0.0) || c.iter().all(|&v| v < 0.0) {
+        return Some(());
+    }
+    let up = c.windows(2).all(|w| w[1] > w[0]);
+    let down = c.windows(2).all(|w| w[1] < w[0]);
+    if up || down {
+        let (c0, cp) = (c[0], c[c.len() - 1]);
+        if c0 == 0.0 || (cp != 0.0 && (c0 > 0.0) != (cp > 0.0)) || (cp == 0.0 && last) {
+            out.push((a, b));
+        }
+        return Some(());
+    }
+    if depth >= 48 {
+        return None;
+    }
+    // de Casteljau at the middle
+    let mut l = Vec::with_capacity(c.len());
+    let mut r = vec![0.0; c.len()];
+    let mut w = c.to_vec();
+    let k = c.len();
+    l.push(w[0]);
+    r[k - 1] = w[k - 1];
+    for j in 1..k {
+        for i in 0..k - j {
+            w[i] = 0.5 * (w[i] + w[i + 1]);
+        }
+        l.push(w[0]);
+        r[k - 1 - j] = w[k - 1 - j];
+    }
+    let m = 0.5 * (a + b);
+    isolate_roots(&l, a, m, depth + 1, false, out, budget)?;
+    isolate_roots(&r, m, b, depth + 1, last, out, budget)
+}
+
+/// Whether a profile ends where it starts (within `tol`).
+fn closed_profile(profile: &Curve, t0: f64, t1: f64, tol: f64) -> bool {
+    profile.eval(t0).dist(profile.eval(t1)) <= tol
 }
 
 /// A cylinder whose axis runs along the rulings of an extrusion with a planar profile square to them (a round boss or
@@ -2116,5 +2269,164 @@ mod tests {
         let cf = Frame::identity();
         let arc = Curve::Circle { frame: Frame::identity(), r: 4.0 + 1e-7 };
         assert!(cylinder_extrusion_parallel(&cf, 4.0, &arc, Vec3::Z, 1e-6).is_none());
+    }
+
+    /// The sample grid of [`plane_spline_extrusion_parallel`] (8 per knot span, 512 at least).
+    fn spline_samples(bs: &ck_geom::nurbs::bspline::BSplineCurve<Vec3>) -> Vec<f64> {
+        let (t0, t1) = bs.domain();
+        let mut ks: Vec<f64> = ck_geom::nurbs::basis::distinct_knots(&bs.knots).into_iter().filter(|&k| k > t0 && k < t1).collect();
+        ks.insert(0, t0);
+        ks.push(t1);
+        let per = (512 / (ks.len() - 1)).max(8);
+        let mut ts: Vec<f64> = ks.windows(2).flat_map(|w| (0..per).map(move |j| w[0] + (w[1] - w[0]) * j as f64 / per as f64)).collect();
+        ts.push(t1);
+        ts
+    }
+
+    /// A spline wall (the points of a blade's curved edge, extruded along z) and a plane along the rulings through one of
+    /// the samples of the profile, where the profile crosses the plane and comes back over it (an overshoot 0.14 high,
+    /// as an interpolating spline makes past a point it passes through): both crossings are lines, each on both surfaces,
+    /// and there are as many as a dense independent sampling finds. Before, a sample on the plane was taken as a touch
+    /// and the pair was marched, which lost one of the two lines. A plane at the overshoot's top (a touch) still marches.
+    #[test]
+    fn plane_through_a_sample_of_a_spline_wall_finds_both_lines() {
+        let pts = [(17.72, 5.0), (15.0, 40.0), (10.0, 65.0), (7.5, 80.0), (-2.0, 60.0), (-10.0, 30.0), (-17.0, 0.0), (-19.955, -65.0)];
+        let pts: Vec<Vec3> = pts.iter().map(|&(x, y)| Vec3::new(x, y, 0.0)).collect();
+        let bs = interpolate(&pts, 3, Param::ChordLength).unwrap();
+        let ts = spline_samples(&bs);
+        let profile = Curve::BSpline(bs.clone());
+        let wall = Surface::Extrusion { profile: Box::new(profile.clone()), dir: Vec3::Z };
+        let tol = 1e-6;
+        // the top of the overshoot, from a dense scan
+        let (mut tmax, mut ymax) = (0.0, f64::NEG_INFINITY);
+        let (a, b) = bs.domain();
+        for i in 0..=200_000 {
+            let t = a + (b - a) * i as f64 / 200_000.0;
+            let y = bs.eval(t).y;
+            if y > ymax {
+                (tmax, ymax) = (t, y);
+            }
+        }
+        // planes through the samples on either side of the top, at least 0.02 below it
+        let mut tried = 0;
+        for &t in ts.iter().filter(|&&t| (t - tmax).abs() > 1e-9) {
+            let y = bs.eval(t).y;
+            if y < ymax - 0.15 || y > ymax - 0.02 {
+                continue;
+            }
+            tried += 1;
+            let plane = Frame { o: Vec3::new(0.0, y, 0.0), x: Vec3::Z, y: Vec3::X, z: Vec3::Y };
+            let res = plane_spline_extrusion_parallel(&plane, &profile, Vec3::Z, tol).unwrap_or_else(|| panic!("plane y = {y}: left to the march"));
+            // the oracle: sign changes of the distance on a dense grid
+            let n = 100_000;
+            let mut want = 0;
+            for i in 0..n {
+                let (p, q) = (bs.eval(a + (b - a) * i as f64 / n as f64).y - y, bs.eval(a + (b - a) * (i + 1) as f64 / n as f64).y - y);
+                if (p > 0.0) != (q > 0.0) && p != 0.0 {
+                    want += 1;
+                }
+            }
+            assert_eq!(want, 2, "plane y = {y}");
+            let cs = res.curves();
+            assert_eq!(cs.len(), 2, "plane y = {y}: {res:?}");
+            let ps = Surface::Plane { frame: plane };
+            for c in cs {
+                assert!(matches!(c.curve(), Curve::Line { .. }));
+                assert!(on_both(&ps, &wall, c.curve(), (-5.0, 5.0), 1e-9), "{c:?}");
+            }
+        }
+        assert!(tried >= 2, "only {tried} samples in the band");
+        // the top itself: a touch, left to the march
+        let plane = Frame { o: Vec3::new(0.0, ymax, 0.0), x: Vec3::Z, y: Vec3::X, z: Vec3::Y };
+        assert!(plane_spline_extrusion_parallel(&plane, &profile, Vec3::Z, tol).is_none());
+        // an end of the open profile on the plane: left to the march
+        let plane = Frame { o: Vec3::new(0.0, 5.0, 0.0), x: Vec3::Z, y: Vec3::X, z: Vec3::Y };
+        assert!(plane_spline_extrusion_parallel(&plane, &profile, Vec3::Z, tol).is_none());
+    }
+
+    /// One cubic Bezier span: x = -1 + 2t, y = f(x) (exact for a cubic f).
+    fn cubic_profile(f: impl Fn(f64) -> f64) -> ck_geom::nurbs::bspline::BSplineCurve<Vec3> {
+        let p = |t: f64| Vec3::new(-1.0 + 2.0 * t, f(-1.0 + 2.0 * t), 0.0);
+        let (p0, p1, p2, p3) = (p(0.0), p(1.0 / 3.0), p(2.0 / 3.0), p(1.0));
+        let b1 = (p0 * -5.0 + p1 * 18.0 + p2 * -9.0 + p3 * 2.0) * (1.0 / 6.0);
+        let b2 = (p0 * 2.0 + p1 * -9.0 + p2 * 18.0 + p3 * -5.0) * (1.0 / 6.0);
+        ck_geom::nurbs::bspline::BSplineCurve { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], ctrl: vec![p0, b1, b2, p3], weights: None }
+    }
+
+    /// Crossings of y = f(x) with y = h over x in [-1, 1], from a dense scan (very dense near 0, where the features are).
+    fn cubic_crossings(f: &dyn Fn(f64) -> f64, h: f64) -> usize {
+        let mut xs: Vec<f64> = (0..=20_000).map(|i| -1.0 + 2.0 * i as f64 / 20_000.0).collect();
+        xs.extend((0..=1_000_000).map(|i| -0.02 + 0.04 * i as f64 / 1_000_000.0));
+        xs.sort_by(f64::total_cmp);
+        let mut last: Option<bool> = None;
+        let mut c = 0;
+        for x in xs {
+            let v = f(x) - h;
+            if v == 0.0 {
+                continue;
+            }
+            if last.is_some_and(|l| l != (v > 0.0)) {
+                c += 1;
+            }
+            last = Some(v > 0.0);
+        }
+        c
+    }
+
+    fn plane_y(h: f64) -> Frame {
+        Frame { o: Vec3::new(0.0, h, 0.0), x: Vec3::Z, y: Vec3::X, z: Vec3::Y }
+    }
+
+    /// Three crossings within 3e-3 of each other, inside one sample interval of the profile (a wiggle of a fitted edge
+    /// about the plane): the closed form must not report one line. Before the roots were certified it gave one line where
+    /// the profile runs 1.9e-5 (19 tol) and, at the larger scale, 2e-3 past the plane between the crossings.
+    #[test]
+    fn three_crossings_in_one_sample_interval_are_not_one_line() {
+        for (f, h) in [
+            (Box::new(|x: f64| 1e4 * (x - 0.002) * x * (x - 0.003)) as Box<dyn Fn(f64) -> f64>, 2e-6),
+            (Box::new(|x: f64| 1e6 * x * (x - 2e-3) * (x - 3e-3)) as Box<dyn Fn(f64) -> f64>, 0.0),
+        ] {
+            let bs = cubic_profile(&f);
+            let want = cubic_crossings(&*f, h);
+            assert_eq!(want, 3);
+            if let Some(r) = plane_spline_extrusion_parallel(&plane_y(h), &Curve::BSpline(bs), Vec3::Z, 1e-6) {
+                assert_eq!(r.curves().len(), want, "{r:?}");
+            }
+        }
+    }
+
+    /// A sweep of cubic spans y = K (x - c - a)(x - c + a)(x - c - l) against planes y = h (through a sample of the
+    /// profile, on a root, and a hair off it): whenever the closed form answers, it has every crossing the dense scan
+    /// finds, each line on the plane. (It may leave a case to the march.)
+    #[test]
+    fn plane_by_spline_wall_never_returns_too_few_lines() {
+        let tol = 1e-6;
+        let (mut answered, mut cases) = (0, 0);
+        for k in [1e2, 1e3, 1e4, 1e5, 1e6] {
+            for a in [1e-4, 3e-4, 1e-3, 1.5e-3] {
+                for l in [1e-4, 5e-4, 2e-3, 3e-3] {
+                    for c in [0.0, 7e-4, 1e-3] {
+                        let f = move |x: f64| k * (x - c - a) * (x - c + a) * (x - c - l);
+                        let bs = cubic_profile(f);
+                        let ts = spline_samples(&bs);
+                        // the sample nearest the features, and planes through it, on the middle root, a hair off
+                        let ts_near = ts.iter().cloned().min_by(|p, q| (bs.eval(*p).x - c).abs().total_cmp(&(bs.eval(*q).x - c).abs())).unwrap();
+                        for h in [bs.eval(ts_near).y, 0.0, 2e-6, -3e-6] {
+                            cases += 1;
+                            let want = cubic_crossings(&f, h);
+                            let Some(r) = plane_spline_extrusion_parallel(&plane_y(h), &Curve::BSpline(bs.clone()), Vec3::Z, tol) else { continue };
+                            answered += 1;
+                            let cs = r.curves();
+                            assert!(cs.len() >= want, "K {k} a {a} l {l} c {c} h {h}: {} lines, {want} crossings", cs.len());
+                            for cv in cs {
+                                let Curve::Line { o, .. } = cv.curve() else { panic!("{cv:?}") };
+                                assert!((o.y - h).abs() <= tol, "a line off the plane: {o:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(answered > cases / 4, "the closed form answered only {answered} of {cases}");
     }
 }

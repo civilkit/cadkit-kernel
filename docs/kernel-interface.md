@@ -175,6 +175,49 @@ before every curved face was searched, the box can be smaller than the body, and
 (do not conclude that a part fits an envelope from it). In the crate, `ck_ops::bbox::widen_by_faces` and
 `ck_ops::agent::exact_bbox` return a `complete` flag for the same reason.
 
+### Booleans that change nothing are checked: `issue: "overlapMissed"`
+
+A cut that removes nothing (`cutNoEffect`) and an intersect that leaves nothing (`intersectNoOverlap`, `combineEmpty`)
+are answers about the operands sharing no volume, and the boolean reached them from its intersection curves. Before
+either is returned, an independent check (`ck_ops::boolean::overlap::witness`) samples a grid of points on each
+operand's faces, kept inside the face's own trim loops, and tests them against the other solid: a cheap screen (the
+distance to the other solid's nearest boundary feature and the side it gives), then ray parity against the other's faces
+in six fixed directions (at least three inside, none outside). A point inside the other solid farther than a clear
+margin (2000 times the welding tolerance, at least 1e-4 of the operands' size) from its boundary proves an overlap; the
+boolean then fails with `booleanFailed` and `params.issue: "overlapMissed"`, `at` (the point), `depth` (its distance
+from the other solid's boundary), `detail` and `hint`, instead of the wrong no-op. A tool that misses, touches at a point
+or along a face, lies in a hollow, or overlaps by less than the margin keeps `cutNoEffect`. The check runs only on those
+no-op answers, and only when both operands are closed. An intersect feature whose result has faces but next to no volume
+(1e-9 of the lump's or less, which the feature treats as empty) is checked the same way before it counts as empty.
+Revolved closed sketch splines, whose two-lap profile used to lose every intersection curve this way, are cut to one lap
+before the boolean, as extruded ones were. Booleans on such rings that used to fail or come back as a silent no-op now
+succeed, so features after them are reached for the first time: a fillet or chamfer on the arcs where a plane meets the
+ring's revolved face can leave its trim edges 1e-3 to 3e-3 off that face, which the blend keeps with a `resultSuspect`
+warning (blends are refused only above 1e-2, `ck_ops::blend::guard::WELD_OFF`). Tests: `crates/ck-model/tests/revolve_closed_spline_cut.rs`,
+`crates/ck-model/tests/boolean_no_op_cost.rs`.
+
+Cost. Only the faces whose box meets the other operand's box are sampled, the grid per face shrinks (from 20 x 20 to no
+fewer than 4 x 4) once many faces are sampled, at most 400 points per side are screened (the nearest-feature search
+visits the other solid's faces in the order of their box distance and stops at the first box farther than the best
+feature found), and at most 64 per side go on to the ray test. A no-op cut next to a body of several hundred faces costs
+milliseconds to tens of milliseconds, not seconds.
+
+What it does not catch. It is a sampled search, not a proof of disjointness:
+- An overlap that falls between the grid points can be missed. Measured: a box of 10 with a ball of radius 3 sunk 0.02
+  into it is missed (found from a depth of 0.05); a plate of 1000 with a ball of radius 1 sunk 0.15 is missed (the margin
+  there is 0.14; found from 0.2); two crossing 1 x 1 bars of length 20 or more, which share 1 mm3 at a depth of 0.5, are
+  missed (found at lengths 5 and 10); two balls of radius 50 that overlap by 1 mm (a 78 mm3 lens) are missed (the grid on a
+  sphere face is 18 by 9 degrees, the lens cap 8 degrees).
+- The grid is coarser beside a body with many faces near the other operand (n x n per face with n = sqrt(24000 / faces
+  sampled), from 20 down to 4), so more overlaps are missed there than the figures above suggest. Measured: a 60 x 40 x 4
+  plate carrying a cell grid (918 faces, grid 5 x 5), tilted 4 degrees and dipping 0.2 or 0.3 into the top of a box
+  (11 and 22 mm3 shared) is missed; the plain 6-face plate in the same place is found, and at 1 and 2 degrees of tilt
+  both are found. A full 20 x 20 grid on every face found the 4 degree dips but cost seconds per no-op cut on such
+  bodies.
+- Unions are not checked, and neither is a cut or intersect that changed the body: the check judges only the no-op
+  answers. A boolean that loses intersection curves can still return a wrong changed body; where such a body is invalid,
+  the feature's central result check reports it (`resultInvalid` / `resultSuspect`), otherwise nothing does.
+
 ## `cellGrid`: vents, grilles and perforations
 
 One feature cuts a regular grid of cells through a flat face or round the wall of a cylinder (`crates/ck-model/src/features/cell_grid.rs`,
@@ -486,6 +529,44 @@ both curvatures, `g2` and the mid normal must agree. Code: `crates/ck-ops/src/cu
 
 Not covered: `checkIntersection` and the other measurement queries still read only the solid; an edge between a sheet and the
 solid (two bodies) is not judged; a face id present on both the solid and a surface body answers for the solid.
+
+
+## Control nets: `surfaceNet`, `netCurvature`
+
+- `surfaceNet {face, fit?, tol?}` answers the B-spline net of any face of the solid or a surface body (the lookup of
+  `curvatureAt`): `{face, body?, kind, exact, reparametrised, cut, periodic, closed, seam, poles, ties, degree, knots, size,
+  points (row by row, i * nv + j), weights|null, domain, window, reversed, trimmed, loops, maxDeviation, samples, tol}`.
+  B-spline faces give their stored net (cut by knot insertion when the face covers part of the surface, `cut: true`).
+  Planes, cylinders, cones, spheres, tori and revolutions / extrusions of line, circle, ellipse or spline profiles give the
+  exact rational form over the face's window (`ck_geom::convert::surface_to_nurbs`), `reparametrised: true` where an angle
+  direction is a rational arc; `ck_geom::convert::arc_param` / `arc_angle` map angles to net parameters exactly, and
+  `loops` (the boundary polylines) are in net parameters. Screw, offset, sweep and blend faces (and other profiles) are
+  refused `surfaceNetNotExact` unless `fit: true` (then `exact: false`, measured `maxDeviation`). A face that goes more than
+  once round a periodic surface, or a spline with unclamped knots, is refused `surfaceNetPeriodic`; a bare unbounded
+  surface `surfaceNetUnbounded`; a failed conversion `surfaceNetFailed`.
+- `exact: true` means the net reproduces the face's surface over `window` and `window` holds the whole face. The second
+  part is checked apart from the window's construction (`surface_net::face_outside_window`): the face's tessellation
+  vertices, projected onto the surface and shifted by periods into the window, must be within `tol`
+  of the surface at their clamped window parameters, else `surfaceNetMismatch`. A periodic direction's range is the
+  rest of the period after the largest gap between the face's edge samples and mesh vertices that no edge piece or mesh
+  side crosses (pole points do not count); no such gap means a whole turn from the surface's seam. The window's extent
+  comes from the edges (dense samples, extremes refined), not from the mesh, so the mesh check is independent of it. Known conservative
+  refusals: offsets of analytic surfaces without `fit`, unclamped spline knots.
+- Strictness: the net is evaluated against the face's own surface (9 x 9 over the window, dense edge samples, 9 x 9 over the
+  net's domain mapped back, closed-form distance for the five quadric/torus kinds) and refused `surfaceNetMismatch
+  {maxDeviation, at, tol}` above `tol` (default 1e-6 mm; a fit 1e-6 of its size when larger). Flags: `closed` (first and
+  last lines one curve with equal weights), `poles` (collapsed boundary lines), `ties` and `seam`, by the rule of
+  `crates/ck-geom/src/net_ties.rs` (adapted from solidcore, Apache-2.0).
+- `netCurvature {degree, knots, points, weights?, size?, grid?}` (stateless): exact `k1, k2, gaussian, mean, d1, d2`, the
+  normal Su x Sv and the point on a `grid` (default 17 x 17, at most 256 a side) over the net's domain, each value confirmed
+  by finite differences inside the knot span holding the sample (`ck_geom::curvature_check::fd_partials_within`,
+  `confirm_with`); `singular` (degenerate tangent plane), `knot` (on a knot line of reduced continuity: right / upper span's
+  values) and `refused` (`curvatureUnconfirmed`) list samples whose values are `null`. A malformed net is refused:
+  `netInvalid`, `netKnotsInvalid`, `netSizeMismatch`, `netNotFinite`, `netWeightInvalid`, `netTooLarge` (over 64 x 64).
+- Refusals of both are `{error, detail, hint, ...}` plus the registry's `cause`, `action`, `severity`. Types:
+  `ControlNet` (packages/part-model), `surfaceNet` / `netCurvature` (packages/session/src/queries.ts). Code:
+  `crates/ck-ops/src/surface_net.rs`, `crates/ck-geom/src/net_curvature.rs`; tests `crates/ck-model/tests/surface_net.rs`,
+  `crates/ck-wasm/tests/net_queries.rs`.
 
 ## Local service
 

@@ -27,7 +27,7 @@ The feature default is large so that a result does not depend on machine load: a
 |---|---|---|
 | `featureBudgetExceeded` | A feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `stoppedIn` (the code the feature would have reported; `cause` is the user-facing sentence) |
 | `regenBudgetExceeded` | The document ran past `regenTimeMs`; this and the following features did not run | the same |
-| `booleanBudgetExceeded` | A boolean was stopped by a limit, or a failing boolean that had already run 12 s did not start its three robust retries | `budgetMs`, `elapsedMs`, `hint` |
+| `booleanBudgetExceeded` | A boolean was stopped by a limit: `featureTimeMs` / `regenTimeMs`, or a limit of the operation around it (a fillet's own time limit, the max-size search). A failing boolean whose retries have used a fixed amount of effort (counted the same on every machine, not timed) starts no more retries and reports `booleanFailed` with its diagnosis instead | `budgetMs`, `elapsedMs`, `hint` |
 
 A feature that fails while a limit is running out reports the limit, whatever its own code was. Slow cases still exist, for example a linear pattern with count 100 of a revolve followed by a fillet, which takes 5 to 30 s on a quiet machine; it ends in a result or `featureBudgetExceeded`, never a trap. The cost is the boolean with a 100-instance tool, a matter of speed rather than a missing bound.
 

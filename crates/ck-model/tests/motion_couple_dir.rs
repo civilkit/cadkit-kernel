@@ -382,3 +382,186 @@ fn the_train_sample_sweeps_from_the_follower_hinge() {
         assert!(near(wrap180(qb - b), 0.0, 1e-6), "driver-driven follower {qb} vs {b}");
     }
 }
+
+#[test]
+fn a_pinion_its_rack_turns_past_half_a_turn_in_one_pose_carries_a_couple_follower_by_the_whole_turn() {
+    // the slide F3 moves the rack (the pin), the pinion's hinge F7 turns 11.46 degrees per mm; F7 leads a fourth pin (F11) at 0.5
+    let cyl = cylp(5.0, 20.0);
+    let mut f = slide_rack("hinge");
+    f.push(ins("F9", &cyl, r#","fixed":true,"dx":-40"#));
+    f.push(ins("F10", &cyl, r#","dx":-37,"dy":3,"dz":0"#));
+    f.push(mate("F11", "hinge", "F2.S.e1@F10.1", "F2.S.e1@F9.1", ""));
+    f.push(r#"{"type":"mate","id":"F12","kind":"couple","leader":"F7","follower":"F11","ratio":0.5,"offset":0}"#.to_string());
+    let r = run(&f);
+    let solve = |vs: &[f64]| {
+        let ps: Vec<_> = vs.iter().map(|v| pose(&[("F3", *v)])).collect();
+        let out = motion::solve_poses(&r.body, &r.asm, &ps).unwrap();
+        for (k, p) in out.iter().enumerate() {
+            assert!(p.error.is_none(), "{vs:?} pose {k}: {:?} {:?}", p.error, p.conflict.as_ref().map(|c| &c.detail));
+        }
+        out
+    };
+    // the pinion's real turn, followed through 0.25 mm steps
+    let steps: Vec<f64> = (0..=64).map(|k| -8.0 + 0.25 * k as f64).collect();
+    let out = solve(&steps);
+    let mut turn = ang_y(place_of(&out[0], "F6"));
+    for w in out.windows(2) {
+        turn += wrap180(ang_y(place_of(&w[1], "F6")) - ang_y(place_of(&w[0], "F6")));
+    }
+    let start = ang_y(place_of(&out[0], "F6"));
+    assert!((turn - start).abs() > 180.0, "{}", turn - start);
+    // -8 to 8 in one pose, from -8: the follower takes half of the pinion's whole turn, as in the steps
+    let one_go = solve(&[-8.0, 8.0]).pop().unwrap();
+    let stepped = out.last().unwrap();
+    let a = ang_y(place_of(&one_go, "F10"));
+    assert!(near(wrap180(a - 0.5 * turn), 0.0, 1e-6), "follower at {a}, want {} (pinion at {turn})", 0.5 * turn);
+    assert!(near(wrap180(a - ang_y(place_of(stepped, "F10"))), 0.0, 1e-6));
+}
+
+/// Each target of `drv` solved in one pose from `from` against the same target reached in steps of at most `step` (all of which
+/// solve): solved and placed as the steps place it (within `tol`), or refused (a `mateConflict` naming a couple, or a solver
+/// refusal such as running out of budget); never solved and placed differently. Returns how many were solved.
+fn one_go_agrees(r: &Run, drv: &str, from: f64, targets: &[f64], step: f64, tol: f64) -> usize {
+    let mut solved = 0;
+    for &to in targets {
+        let n = ((to - from).abs() / step).ceil().max(1.0) as usize;
+        let steps: Vec<_> = (0..=n).map(|k| pose(&[(drv, from + (to - from) * k as f64 / n as f64)])).collect();
+        let st = motion::solve_poses(&r.body, &r.asm, &steps).unwrap();
+        let one = motion::solve_poses(&r.body, &r.asm, &[pose(&[(drv, from)]), pose(&[(drv, to)])]).unwrap();
+        // (no truth to compare with when the start or a step is refused by the solver)
+        if one[0].error.is_some() || st.iter().any(|p| p.error.as_ref().is_some_and(|e| e.0 != "mateConflict")) {
+            continue;
+        }
+        match &one[1].error {
+            None => {
+                for (k, p) in st.iter().enumerate() {
+                    assert!(p.error.is_none(), "{drv} {to}: solved in one pose, refused at step {k}: {:?}", p.error);
+                }
+                for ((ia, xa), (_, xb)) in one[1].places.iter().zip(&st.last().unwrap().places) {
+                    let d = xa.r.iter().zip(&xb.r).chain(xa.t.iter().zip(&xb.t)).map(|(p, q)| (p - q).abs()).fold(0.0f64, f64::max);
+                    assert!(d <= tol, "{drv} {to}: {ia} differs from the steps by {d}");
+                }
+                solved += 1;
+            }
+            Some(e) => {
+                if e.0 == "mateConflict" {
+                    assert!(one[1].conflict.as_ref().is_some_and(|c| !c.coupling.is_empty()), "{drv} {to}: no couple named");
+                }
+            }
+        }
+    }
+    solved
+}
+/// A wheel `F21` on a fixed post `F20` (hinge `F22`) geared (`F23`, ratio 0.25, the wheel following) to `driver_part`, and a
+/// fourth pin `F25` on post `F24` (hinge `F26`) that F22 leads at 0.5 (`F27`), or a slot follower at 0.01 mm per degree.
+fn geared_couple_extra(driver_part: &str, dx: f64, slot: bool) -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    let mut f = vec![
+        ins("F20", &cyl, &format!(r#","fixed":true,"dx":{dx}"#)),
+        ins("F21", &cyl, &format!(r#","dx":{},"dy":3"#, dx + 3.0)),
+        mate("F22", "hinge", "F2.S.e1@F21.1", "F2.S.e1@F20.1", ""),
+        mate("F23", "gear", "F2.S.e1@F21.1", &format!("F2.S.e1@{driver_part}.1"), r#","ratio":0.25"#),
+    ];
+    if slot {
+        f.push(ins("F30", &boxp(40.0, 20.0, 10.0), &format!(r#","fixed":true,"dx":{}"#, dx + 60.0)));
+        f.push(ins("F31", &cylp(2.0, 10.0), &format!(r#","dx":{},"dy":3,"dz":4"#, dx + 65.0)));
+        f.push(mate("F32", "slot", "F2.S.e1@F31.1", "F2.S.e4@F30.1", r#","b2":"F2.S.e2@F30.1","min":-8,"max":8"#));
+        f.push(r#"{"type":"mate","id":"F27","kind":"couple","leader":"F22","follower":"F32","ratio":0.01,"offset":0}"#.to_string());
+    } else {
+        f.push(ins("F24", &cyl, &format!(r#","fixed":true,"dx":{}"#, dx + 40.0)));
+        f.push(ins("F25", &cyl, &format!(r#","dx":{},"dy":3"#, dx + 43.0)));
+        f.push(mate("F26", "hinge", "F2.S.e1@F25.1", "F2.S.e1@F24.1", ""));
+        f.push(r#"{"type":"mate","id":"F27","kind":"couple","leader":"F22","follower":"F26","ratio":0.5,"offset":0}"#.to_string());
+    }
+    f
+}
+
+#[test]
+fn a_leader_geared_to_a_pinion_its_rack_turns_carries_its_follower_by_the_whole_turn() {
+    // the slide F3 moves the rack, the pinion's hinge F7 turns 11.46 degrees per mm, the gear F23 turns F21 four times as far:
+    // followed from the slide, so one pose places everything as small steps do (with a hinge follower and a slot follower)
+    for slot in [false, true] {
+        let mut f = slide_rack("hinge");
+        f.extend(geared_couple_extra("F6", -40.0, slot));
+        let r = run(&f);
+        let targets: Vec<f64> = (1..=16).map(|k| -8.0 + k as f64).collect();
+        let n = one_go_agrees(&r, "F3", -8.0, &targets, 0.05, 1e-9);
+        assert_eq!(n, targets.len(), "slot follower {slot}");
+    }
+    // a pinion with no hinge of its own (only concentric): its turn is not followed; the solver does not place this train (every
+    // pose runs out of budget), and nothing comes back solved off
+    let mut f = slide_rack("concentric");
+    f.extend(geared_couple_extra("F6", -40.0, false));
+    let r = run(&f);
+    let targets: Vec<f64> = (1..=16).map(|k| -8.0 + k as f64).collect();
+    one_go_agrees(&r, "F3", -8.0, &targets, 0.05, 1e-9);
+}
+
+#[test]
+fn a_leader_geared_to_a_screws_nut_never_comes_back_off() {
+    // a wheel geared to the nut F3 of a screw leads a couple: the nut's turn is not followed. Driven by the screw's own drive F5
+    // the solver does not place this train (out of budget); driven by the screw's hinge F4 the nut stays; either way nothing
+    // comes back solved off (a hinge follower and a slot follower)
+    for slot in [false, true] {
+        let mut f = screw_doc();
+        f.extend(geared_couple_extra("F3", 120.0, slot));
+        let r = run(&f);
+        let targets: Vec<f64> = (1..=18).map(|k| 10.0 * k as f64).collect();
+        one_go_agrees(&r, "F5", 0.0, &targets, 1.0, 1e-9);
+        one_go_agrees(&r, "F4", 0.0, &targets, 1.0, 1e-9);
+    }
+    // the wheel geared to the screw itself (F2): turned by the screw's hinge F4 (on a fixed part) it is followed; by the screw's
+    // own drive F5 it is not; never solved off either way
+    let mut f = screw_doc();
+    f.extend(geared_couple_extra("F2", 120.0, false));
+    let r = run(&f);
+    let targets: Vec<f64> = (1..=36).map(|k| 10.0 * k as f64).collect();
+    one_go_agrees(&r, "F5", 0.0, &targets, 1.0, 1e-9);
+    one_go_agrees(&r, "F4", 0.0, &targets, 1.0, 1e-9);
+}
+
+#[test]
+fn a_leader_two_gears_below_a_rack_never_comes_back_off() {
+    // the slide F3 moves the rack, the pinion's hinge F7 turns, the gear F23 turns F21 four times as far, and a second gear F43
+    // turns F41 (hinge F42) twice as far again; F42 leads a fourth pin (hinge F46) at 0.5
+    let cyl = cylp(5.0, 20.0);
+    let mut f = slide_rack("hinge");
+    f.extend([
+        ins("F20", &cyl, r#","fixed":true,"dx":-40"#),
+        ins("F21", &cyl, r#","dx":-37,"dy":3"#),
+        mate("F22", "hinge", "F2.S.e1@F21.1", "F2.S.e1@F20.1", ""),
+        mate("F23", "gear", "F2.S.e1@F21.1", "F2.S.e1@F6.1", r#","ratio":0.25"#),
+        ins("F40", &cyl, r#","fixed":true,"dx":-80"#),
+        ins("F41", &cyl, r#","dx":-77,"dy":3"#),
+        mate("F42", "hinge", "F2.S.e1@F41.1", "F2.S.e1@F40.1", ""),
+        mate("F43", "gear", "F2.S.e1@F41.1", "F2.S.e1@F21.1", r#","ratio":0.5"#),
+        ins("F44", &cyl, r#","fixed":true,"dx":-120"#),
+        ins("F45", &cyl, r#","dx":-117,"dy":3"#),
+        mate("F46", "hinge", "F2.S.e1@F45.1", "F2.S.e1@F44.1", ""),
+        r#"{"type":"mate","id":"F47","kind":"couple","leader":"F42","follower":"F46","ratio":0.5,"offset":0}"#.to_string(),
+    ]);
+    let r = run(&f);
+    let targets: Vec<f64> = (1..=32).map(|k| -8.0 + 0.5 * k as f64).collect();
+    one_go_agrees(&r, "F3", -8.0, &targets, 0.05, 1e-9);
+}
+
+#[test]
+fn a_leader_on_a_pinion_hinged_to_a_moving_part_never_comes_back_off() {
+    // the pinion's post F5 is not fixed but turns on a hinge F51 about a fixed post F50 on its own axis: the pinion's hinge F7
+    // leads a pin (hinge F26) at 0.5; never solved off
+    let cyl = cylp(5.0, 20.0);
+    let mut f = slide_rack("hinge");
+    let k = f.iter().position(|x| x.contains(r#""id":"F5""#)).unwrap();
+    f[k] = ins("F5", &cyl, r#","dx":0,"dy":0,"dz":0"#);
+    f.extend([
+        ins("F50", &cyl, r#","fixed":true,"dx":0,"dy":-25,"dz":0"#),
+        mate("F51", "hinge", "F2.S.e1@F5.1", "F2.S.e1@F50.1", ""),
+        ins("F24", &cyl, r#","fixed":true,"dx":40"#),
+        ins("F25", &cyl, r#","dx":43,"dy":3"#),
+        mate("F26", "hinge", "F2.S.e1@F25.1", "F2.S.e1@F24.1", ""),
+        r#"{"type":"mate","id":"F27","kind":"couple","leader":"F7","follower":"F26","ratio":0.5,"offset":0}"#.to_string(),
+    ]);
+    let r = run(&f);
+    let targets: Vec<f64> = (1..=16).map(|k| -8.0 + k as f64).collect();
+    one_go_agrees(&r, "F3", -8.0, &targets, 0.05, 1e-9);
+}

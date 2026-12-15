@@ -938,6 +938,7 @@ pub fn record_conflict(br: &mut Brep, new: &MateRec, tc: usize) -> Vec<String> {
 }
 
 fn move_comp(br: &mut Brep, k: usize, x: &Xf) {
+    super::mate::journal(br, k);
     let range = br.asm.components[k].range.clone();
     x.range(br.body.as_mut().unwrap(), &range);
     let c = &mut br.asm.components[k];

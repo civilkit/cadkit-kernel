@@ -57,13 +57,34 @@ Loops poll `ck_core::budget::poll()` (cheap: reads the clock every 16th call) or
 returns true. Polled today: every boolean attempt and the retry ladder, the imprint face-pair loop, the pattern
 instance loop. A feature that fails while a limit is running out reports the limit, whatever its own code was.
 
+The retries of a boolean whose plain ladder failed are bounded by deterministic effort, not time. Effort is the polled
+work (`ck_core::budget::work`) plus the curve and surface evaluations (`ck_core::budget::evals`, which also follow the
+marched intersections). The bound is `RETRY_EFFORT_BASE + RETRY_EFFORT_PER_FACE` times the operands' face count (ck-ops
+`boolean/apply.rs`). It covers the three robust retries, and, under a `CallBudget`, every retry a caller makes of the same
+boolean: the `autoFuzzy` tolerances and the `retryPerturb` attempts. Once it is spent no further attempt starts and the
+boolean fails as the geometry's failure, `booleanFailed` with the diagnosis of its last attempt. (Before, the gate was
+12 s of host clock: a boolean that needed a robust retry passed on a quiet machine and failed under load.)
+
+So the boolean itself, with its retries, takes the same course for the same input on every machine, under any load and
+with or without a host clock. That holds for the boolean, not for the whole pipeline: these limits still read the host
+clock and can change a result under load:
+
+- `featureTimeMs` / `regenTimeMs` (the outer safety net: `featureBudgetExceeded`, `regenBudgetExceeded`, or
+  `booleanBudgetExceeded` from a boolean they stop);
+- the blend's own 40 s feature scope (`blend/rounds.rs` `BLEND_BUILD_MS`), its 20 s retry gate (`RETRY_MS`) and the
+  free-form blend's 1.5 / 2.5 s gates (`blend/freeform.rs`); these measure time including the booleans inside them;
+- the shell's wall search (`shell.rs` `SEARCH_SKIP_MS`, `SEARCH_MS`, 3 s);
+- the max-size search (`features/max_size.rs`: `SEARCH_MS`, `TRIAL_MS` and the others, alongside its deterministic
+  `SEARCH_WORK` / `TRIAL_WORK` work scopes);
+- the motion study's pose, bisection and request limits (`features/motion.rs`) and central validation (`LIMIT_MS`).
+
 ## Error codes added
 
 | code | when | params |
 |---|---|---|
 | `featureBudgetExceeded` | a feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `stoppedIn` (the code the feature would have reported; not `cause`, which is the user-facing sentence) |
 | `regenBudgetExceeded` | the document ran past `regenTimeMs`; this and the following features were not run | same |
-| `booleanBudgetExceeded` | a boolean was stopped by a limit, or a failing boolean that had already run 12 s did not start its three robust retries | `budgetMs`, `elapsedMs`, `hint` |
+| `booleanBudgetExceeded` | a boolean was stopped by a limit: `featureTimeMs` / `regenTimeMs`, a scope of its caller (the blend's 40 s scope, the max-size search's time and work scopes). The retry bound of a failing boolean does not report it (`booleanFailed` instead) | `budgetMs`, `elapsedMs`, `hint` |
 | `thickenFailed` (new details) | thicken: an edge has no offset image, the offset boundary does not chain, the offset vertices do not weld (sheet extremely large or small against the tolerance), or the volume is not positive | `detail` (message plus hint) |
 
 ## Fixed in this work

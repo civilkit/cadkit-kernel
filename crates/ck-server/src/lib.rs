@@ -103,6 +103,10 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("continuity", query::continuity),
     ("curvatureAt", curvature::curvature_at),
     ("curvatureMap", curvature::curvature_map),
+    // Extension: the control net of any face (exact, or a fit on request), checked against the face.
+    ("surfaceNet", curvature::surface_net),
+    // Extension: exact curvature of a bare control net on a grid (stateless, for net editing).
+    ("netCurvature", curvature::net_curvature),
     ("comb", comb::comb),
     ("drawing", drawing::drawing),
     // Extensions: agent interface (docs/agent-queries.md).

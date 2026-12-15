@@ -333,6 +333,28 @@ impl FeatureError {
                 ),
             );
         }
+        // a cut that would have removed nothing (or an intersect that would have left nothing) although the independent
+        // overlap check found a point of one operand deep inside the other: `booleanFailed;overlapMissed=<x>|<y>|<z>|<depth>`
+        if let Some((c, d)) = code.split_once(";overlapMissed=") {
+            let n: Vec<f64> = d.split('|').filter_map(|x| x.parse::<f64>().ok()).collect();
+            let mut e = FeatureError { code: c.to_string(), params: Vec::new() }.with("issue", Json::Str("overlapMissed".to_string()));
+            if n.len() >= 3 {
+                e = e.with("at", Json::Arr(n[..3].iter().map(|&x| Json::Num(x)).collect()));
+            }
+            let depth = n.get(3).copied().unwrap_or(0.0);
+            return e
+                .with("depth", Json::Num(depth))
+                .with(
+                    "detail",
+                    Json::Str(format!(
+                        "the bodies overlap (a point {depth:.3e} mm inside both was found) but no intersection between their faces survived, so the result would have wrongly been unchanged or empty"
+                    )),
+                )
+                .with(
+                    "hint",
+                    Json::Str("the intersection of the faces was lost, so the operation is refused rather than reported as changing nothing; move or resize the tool by a small amount (0.01), or split the tool or the body into simpler pieces".to_string()),
+                );
+        }
         // an operand with a feature no thicker than the welding tolerance (a 1e-6 mm slab): `booleanFailed;thinFeature=<len>`
         if let Some((c, d)) = code.split_once(";thinFeature=") {
             let len = d.parse::<f64>().unwrap_or(0.0);
@@ -404,17 +426,6 @@ impl FeatureError {
             return FeatureError { code: c.to_string(), params: Vec::new() }
                 .with("what", Json::Str(what.to_string()))
                 .with("message", Json::Str(format!("{what} is not implemented yet")));
-        }
-        // a boolean that stopped retrying after a long time: `booleanBudgetExceeded;elapsedMs=<n>;budgetMs=<n>`
-        if let Some((c, d)) = code.split_once(";elapsedMs=") {
-            let (elapsed, budget) = d.split_once(";budgetMs=").unwrap_or((d, "0"));
-            return FeatureError { code: c.to_string(), params: Vec::new() }
-                .with("budgetMs", Json::Num(budget.parse::<f64>().unwrap_or(0.0)))
-                .with("elapsedMs", Json::Num(elapsed.parse::<f64>().unwrap_or(0.0)))
-                .with(
-                    "hint",
-                    Json::Str("the boolean did not assemble and the retries at looser tolerances were not started because it had already run long; the operands probably touch tangentially or nearly coincide over a large area. Move the tool by a small amount (0.01), unite the bodies that touch first, make near-coincident faces exactly coincident, or give the feature a fuzzy `tolerance`".to_string()),
-                );
         }
         // a boolean that could not be assembled (no nearer cause diagnosed)
         if code == "booleanFailed" {
@@ -1395,7 +1406,8 @@ pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, res
     let mut open: Option<(usize, f64)> = None;
     fn close(times: &mut [FeatureTime], open: &mut Option<(usize, f64)>, t: Option<f64>) {
         if let (Some((k, t0)), Some(t)) = (open.take(), t) {
-            times[k].ms = (t - t0).max(0.0);
+            // (added to: an insert adds the time the assembly pre-pass spent building its part before the loop)
+            times[k].ms += (t - t0).max(0.0);
         }
     }
     for (i, f) in part.features[..n].iter().enumerate().skip(start) {

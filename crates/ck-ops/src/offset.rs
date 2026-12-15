@@ -1585,19 +1585,42 @@ pub(crate) fn solve_point(p0: Vec3, surfs: &[&Surface]) -> Option<Vec3> {
 /// pieces may wrap; `bs(t) == bs(t + L)` for `L` = half the domain) or a single closed lap (the
 /// seam point is both the first and the last parameter).
 fn lap_length(bs: &ck_geom::nurbs::bspline::BSplineCurve) -> Option<f64> {
+    if let Some(l) = two_lap_length(bs) {
+        return Some(l);
+    }
+    let (a, b) = bs.domain();
+    let scale = 1.0 + bs.eval(a).len();
+    (bs.eval(a).dist(bs.eval(b)) < 1e-9 * scale).then_some(b - a)
+}
+
+/// The lap length `L` of a two-lap unrolled closed spline (`bs(t) == bs(t + L)`, `L` half the domain), `None` for any
+/// other curve (open, or a single closed lap).
+fn two_lap_length(bs: &ck_geom::nurbs::bspline::BSplineCurve) -> Option<f64> {
     let (a, b) = bs.domain();
     let l = 0.5 * (b - a);
     if !(l.is_finite() && l > 0.0) {
         return None;
     }
     let scale = 1.0 + bs.eval(a).len();
-    if (0..7).all(|k| {
-        let t = a + l * (k as f64 + 0.37) / 7.0;
-        bs.eval(t).dist(bs.eval(t + l)) < 1e-9 * scale
-    }) {
-        return Some(l);
-    }
-    (bs.eval(a).dist(bs.eval(b)) < 1e-9 * scale).then_some(b - a)
+    (0..7)
+        .all(|k| {
+            let t = a + l * (k as f64 + 0.37) / 7.0;
+            bs.eval(t).dist(bs.eval(t + l)) < 1e-9 * scale
+        })
+        .then_some(l)
+}
+
+thread_local! {
+    /// Whether [`single_lap_body`] also cuts revolved two-lap profiles (on; [`set_revolution_single_lap`] turns it off
+    /// so the tests can reach the boolean's overlap check with the two-lap faces that used to defeat the trim).
+    static REVOLUTION_SINGLE_LAP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Test hook: turn the single-lap cut of revolved two-lap profiles in [`single_lap_body`] on or off for this thread
+/// (on by default). Returns the previous setting.
+#[doc(hidden)]
+pub fn set_revolution_single_lap(on: bool) -> bool {
+    REVOLUTION_SINGLE_LAP.with(|c| c.replace(on))
 }
 
 /// Copy of `src` whose two-lap closed-spline curves (wall profiles of extruded closed splines,
@@ -1606,6 +1629,12 @@ fn lap_length(bs: &ck_geom::nurbs::bspline::BSplineCurve) -> Option<f64> {
 /// every closest-parameter search (boolean, pcurve rebuild, mass) may land on the wrong lap and
 /// scramble a face's pcurves; with one lap per curve there is a single answer.
 pub fn single_lap_body(src: &Body) -> Body {
+    single_lap_body_with(src, REVOLUTION_SINGLE_LAP.with(|c| c.get()))
+}
+
+/// [`single_lap_body`] with the revolved profiles cut or not, whatever the test hook says (the boolean's overlap check
+/// always works on single-lap faces).
+pub(crate) fn single_lap_body_with(src: &Body, revolutions: bool) -> Body {
     use ck_geom::nurbs::bspline::BSplineCurve;
     let mut out = src.clone();
     let window = |bs: &BSplineCurve, lo: f64, hi: f64| -> Option<BSplineCurve> {
@@ -1640,6 +1669,47 @@ pub fn single_lap_body(src: &Body) -> Body {
         }
         if let Some(w) = window(bs, lo, hi) {
             out.faces[f.idx()].surface = Surface::Extrusion { profile: Box::new(Curve::BSpline(w)), dir: *dir };
+        }
+    }
+    // Revolved closed sketch splines carry the same two-lap profile (v is the profile parameter): a closest-point
+    // search may land on the other lap, so the boolean trims every intersection curve as outside the face and takes the
+    // tool for a miss. Only the two-lap case is cut (an open or single closed lap profile is left as it is), windowed
+    // on the v range of the face's pcurves with the same margin and the same "less than a lap" rule.
+    if revolutions {
+        for f in src.face_ids() {
+            let Surface::Revolution { profile, axis_o, axis } = &src.face(f).surface else { continue };
+            let Curve::BSpline(bs) = &**profile else { continue };
+            let Some(l) = two_lap_length(bs) else { continue };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut missing = false;
+            for &lp in &src.face(f).loops {
+                if !src.lp(lp).alive {
+                    continue;
+                }
+                for &c in &src.lp(lp).coedges {
+                    if !src.coedge(c).alive {
+                        continue;
+                    }
+                    // (a face without pcurves gives no window: leave the face as it is)
+                    let Some(pc) = &src.coedge(c).pcurve else {
+                        missing = true;
+                        continue;
+                    };
+                    let (ta, tb) = src.coedge_params(c);
+                    for k in 0..=16 {
+                        let v = pc.eval(ta + (tb - ta) * k as f64 / 16.0).y;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            if missing || !(lo.is_finite() && hi.is_finite()) || hi - lo > 0.85 * l {
+                continue;
+            }
+            let (a, b) = bs.domain();
+            let m = 0.04 * l;
+            let w = bs.segment((lo - m).max(a), (hi + m).min(b));
+            out.faces[f.idx()].surface = Surface::Revolution { profile: Box::new(Curve::BSpline(w)), axis_o: *axis_o, axis: *axis };
         }
     }
     for e in src.edge_ids() {

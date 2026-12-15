@@ -118,6 +118,17 @@ impl ScrewVLine {
     }
 }
 
+thread_local! {
+    static THIRDS_EVALUATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`Surface::thirds`] has run on this thread: a count, independent of the machine's speed, of the third
+/// partials evaluated (each a full basis evaluation on a large spline base), for tests that guard against an evaluation
+/// that asks for them where it does not need them (an offset's second partials in a volume integrand).
+pub fn thirds_evaluations() -> u64 {
+    THIRDS_EVALUATIONS.with(|c| c.get())
+}
+
 impl Surface {
     /// Content key for memoising pure functions of surfaces: the bits of every field of an analytic surface
     /// (exact), the [`Self::fingerprint`] hash of a B-spline net (its control net is too big to copy per query).
@@ -327,6 +338,7 @@ impl Surface {
     }
 
     pub fn eval(&self, u: f64, v: f64) -> Vec3 {
+        ck_core::budget::count_eval();
         match self {
             Surface::Plane { frame } => frame.o + frame.x * u + frame.y * v,
             Surface::Cylinder { frame, r } => frame.o + radial(frame, u) * *r + frame.z * v,
@@ -363,6 +375,7 @@ impl Surface {
     /// bit for bit (the second partials are left zero where the first-order evaluation is cheaper: spline
     /// surfaces, and extrusions and revolutions of a line or spline profile).
     pub fn derivs1(&self, u: f64, v: f64) -> SurfDerivs {
+        ck_core::budget::count_eval();
         match self {
             Surface::BSpline(b) => {
                 if let Some((p, du, dv)) = b.derivs1_nr(u, v) {
@@ -387,7 +400,9 @@ impl Surface {
         self.derivs2(u, v)
     }
 
-    pub fn derivs2(&self, u: f64, v: f64) -> SurfDerivs {        match self {
+    pub fn derivs2(&self, u: f64, v: f64) -> SurfDerivs {
+        ck_core::budget::count_eval();
+        match self {
             Surface::Plane { frame } => SurfDerivs {
                 p: frame.o + frame.x * u + frame.y * v,
                 du: frame.x,
@@ -539,6 +554,7 @@ impl Surface {
     /// second ones. The offset branch below is the first half of `derivs2`'s, the very same operations in the
     /// same order (`point_and_partials_matches_derivs2` pins it).
     pub fn point_and_partials(&self, u: f64, v: f64) -> (Vec3, Vec3, Vec3) {
+        ck_core::budget::count_eval();
         self.point_and_partials_cached(u, v, &mut Default::default())
     }
 
@@ -547,6 +563,7 @@ impl Surface {
     /// the last u and v in `cache` ([`BSplineSurface::derivs2_cached`], the same numbers bit for bit). The cache
     /// belongs to this surface only.
     pub fn point_and_partials_cached(&self, u: f64, v: f64, cache: &mut crate::nurbs::bsurf::Basis2Cache) -> (Vec3, Vec3, Vec3) {
+        ck_core::budget::count_eval();
         let Surface::Offset { base, dist } = self else {
             let d = self.derivs2(u, v);
             return (d.p, d.du, d.dv);
@@ -579,6 +596,8 @@ impl Surface {
     /// reached by direct calls — the offset evaluation itself collapses
     /// nested offsets and uses the base's exact thirds).
     pub fn thirds(&self, u: f64, v: f64) -> SurfThirds {
+        ck_core::budget::count_eval();
+        THIRDS_EVALUATIONS.with(|c| c.set(c.get() + 1));
         match self {
             Surface::Plane { .. } => SurfThirds::default(),
             Surface::Cylinder { frame, r } => {

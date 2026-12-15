@@ -684,6 +684,13 @@ pub fn nearest_boundary_distance(b: &Body, q: Vec3) -> Option<f64> {
     nearest_feature(b, q).map(|(d, _)| d)
 }
 
+/// The nearest boundary feature of `q` among `faces` (and their edges and vertices): (distance, side), side < 0 inside.
+/// The caller picks the faces (those whose boxes come nearest `q`), so the answer is that of the whole body only when the
+/// nearest feature is among them.
+pub fn nearest_boundary_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<(f64, f64)> {
+    nearest_feature_in(b, faces, q)
+}
+
 /// Nearest boundary feature of `q`: (distance, side) with side < 0 inside,
 /// > 0 outside (dot of q − p with the feature's (pseudo-)normal).
 fn nearest_feature(b: &Body, q: Vec3) -> Option<(f64, f64)> {

@@ -5,6 +5,7 @@
 // (open/read/edit/history/undo) and verify.
 import type { KernelTransport } from '../../driver/src/verify.js';
 import { meshFromBody, type MeshData } from '../../render/src/mesh.js';
+import type { ControlNet } from '../../part-model/src/index.js';
 import { F3D_DECODER_MISSING, F3dDecoderMissingError, loadF3dDecoder, type F3dDecoder, type F3dFeaturesResult } from '../../kernel-client/src/f3d-decoder.js';
 
 export interface QueryOpts {
@@ -402,7 +403,9 @@ export interface SweepReport {
 
 /** Solve poses of the tag's assembly (`[{mateId: value}]`, degrees / mm; a driver a pose does not list keeps its value); read only. Contact is checked unless `contact: false`.
  *  `poseTimeMs` (default 10000) and `requestTimeMs` (default 600000) bound the wall-clock time of one pose and of the request (0 = unlimited);
- *  a pose past them is refused with `motionSolveBudgetExceeded`, as is a pose whose solve takes more than its work budget (250000 units). */
+ *  a pose past them is refused with `motionSolveBudgetExceeded`, as is a pose whose solve takes more than its work budget (600 units per
+ *  part, at least 3000); after 3 such poses in a row (or the request's time) the rest are refused unsolved, `detail` starting `Not solved:`.
+ *  A refused pose carries the last good pose's `places`; the next pose starts from there. */
 export async function solvePoses(
   kernel: KernelTransport,
   req: { poses: Array<Record<string, number>>; contact?: boolean; clearance?: number; chord?: number; poseTimeMs?: number; requestTimeMs?: number },
@@ -1290,4 +1293,99 @@ export async function importSat(
 ): Promise<ImportReport> {
   const res = await call<ImportReport>(kernel, { type: 'importSat', tag: opts.tag ?? 'imp', name: opts.name ?? 'import', data });
   return { ...res, errors: res.errors ?? [], warnings: res.warnings ?? [] };
+}
+
+/** A refused query record: the code, the developer / agent text, and the registry's plain sentences. */
+export interface QueryRefusal {
+  error: string;
+  detail: string;
+  hint?: string;
+  cause?: string;
+  action?: string;
+  severity?: string;
+  face?: string;
+  /** surfaceNetNotExact: the face's surface kind */
+  kind?: string;
+  /** surfaceNetMismatch: the largest distance found between net and face (mm), where, and the tolerance */
+  maxDeviation?: number | null;
+  at?: [number, number, number];
+  tol?: number;
+}
+
+/** The control net of a face (`surfaceNet`), checked against the face at many points before it is returned. */
+export interface SurfaceNetReport extends ControlNet {
+  face: string;
+  /** the surface body's id when the face is not on the solid */
+  body?: string;
+  kind: string;
+  /** false only for a fit (`fit: true` on a screw, offset, sweep or blend face) */
+  exact: boolean;
+  /** an angle direction is a rational arc: the net's inner parameters are not the face's (`loops` are in the net's) */
+  reparametrised: boolean;
+  /** a B-spline face cut down to its window by knot insertion */
+  cut: boolean;
+  periodic: [boolean, boolean];
+  closed: [boolean, boolean];
+  seam: Array<{ dir: 'u' | 'v'; at: number }>;
+  /** boundary lines of the net that collapse to one point */
+  poles: Array<'u0' | 'u1' | 'v0' | 'v1'>;
+  /** control points that are one point (a seam pair, a pole line), as [i, j] */
+  ties: Array<Array<[number, number]>>;
+  weights: number[] | null;
+  domain: [[number, number], [number, number]];
+  /** the face's uv window in its surface's own parameters */
+  window: [[number, number], [number, number]];
+  /** the face's normal is the opposite of the net's Su x Sv */
+  reversed: boolean;
+  /** the face's boundary is not the window's rectangle */
+  trimmed: boolean;
+  /** the face's boundary loops as uv polylines in the net's parameters */
+  loops: Array<Array<[number, number]>>;
+  maxDeviation: number;
+  samples: number;
+  tol: number;
+}
+
+/** The control net of any face of the solid or a surface body. Without `fit`, screw / offset / sweep / blend faces are refused. */
+export async function surfaceNet(
+  kernel: KernelTransport,
+  face: string,
+  opts: QueryOpts & { fit?: boolean } = {},
+): Promise<SurfaceNetReport | QueryRefusal> {
+  const msg: Record<string, unknown> = { type: 'surfaceNet', tag: opts.tag ?? 'main', face };
+  if (opts.fit !== undefined) msg.fit = opts.fit;
+  if (opts.tol !== undefined) msg.tol = opts.tol;
+  return call<SurfaceNetReport | QueryRefusal>(kernel, msg);
+}
+
+/** Exact curvature of a bare net on a grid (`netCurvature`); arrays are row by row, sample `[i, j]` at `i * size[1] + j`. */
+export interface NetCurvatureReport {
+  size: [number, number];
+  domain: [[number, number], [number, number]];
+  u: number[];
+  v: number[];
+  points: Array<[number, number, number] | null>;
+  /** unit normal Su x Sv; null where the sample is singular or refused */
+  normals: Array<[number, number, number] | null>;
+  /** principal curvatures k1 >= k2, positive where the surface bends away from the normal */
+  k1: Array<number | null>;
+  k2: Array<number | null>;
+  gaussian: Array<number | null>;
+  mean: Array<number | null>;
+  d1: Array<[number, number, number] | null>;
+  d2: Array<[number, number, number] | null>;
+  /** samples where the tangent plane degenerates (pole, apex, collapsed edge) */
+  singular: number[];
+  /** samples on a knot line where the curvature may jump: the values of the span to the right / above */
+  knot: number[];
+  refused: Array<{ i: number; j: number; error: 'curvatureUnconfirmed'; detail: string }>;
+  confirmed: number;
+}
+
+/** Stateless: no tag. A malformed net (netInvalid, netKnotsInvalid, netSizeMismatch, netNotFinite, netWeightInvalid, netTooLarge) is refused. */
+export async function netCurvature(kernel: KernelTransport, net: ControlNet, grid?: [number, number]): Promise<NetCurvatureReport | QueryRefusal> {
+  const msg: Record<string, unknown> = { type: 'netCurvature', degree: net.degree, knots: net.knots, size: net.size, points: net.points };
+  if (net.weights) msg.weights = net.weights;
+  if (grid) msg.grid = grid;
+  return call<NetCurvatureReport | QueryRefusal>(kernel, msg);
 }

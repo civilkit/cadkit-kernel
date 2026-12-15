@@ -235,7 +235,9 @@ const GOLDEN: &[u64] = &[
     0xbd30b95a7a0f0f8a,
     0xc64e8e53f803d470,
     0x7805b68bc468eba4,
-    0xb2bbdc3e058edbdc,
+    // (the refused pose at 25 now carries the placements of the pose before it, and the pose after starts from exactly there, not
+    // from the half-solved state)
+    0x6dd8da0d5c6dfc70,
     0x69d9f19fb5217c85,
     0xe9c0ef49101342db,
     0xa8b7af2bb4b0d27c,

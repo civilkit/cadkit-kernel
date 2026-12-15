@@ -84,6 +84,11 @@ fn engine(r: f64, l: f64, phases: &[f64]) -> Engine {
 
 /// [`engine`] with more features (parts and mates) after its own.
 fn engine_with(r: f64, l: f64, phases: &[f64], extra: &[String]) -> Engine {
+    engine_try(r, l, phases, extra).unwrap()
+}
+
+/// [`engine_with`], or why the document does not build.
+fn engine_try(r: f64, l: f64, phases: &[f64], extra: &[String]) -> Result<Engine, String> {
     let mut feats = vec![ins("F1", &ground(), r#","fixed":true"#)];
     // crank: y 5..10, main hole F4 at 0, pin F6 at +r, pin F8 at -r
     feats.push(ins("F2", &plate(-r - 6.0, r + 6.0, &[0.0, r, -r], 3.2), r#","dy":5"#));
@@ -112,9 +117,13 @@ fn engine_with(r: f64, l: f64, phases: &[f64], extra: &[String]) -> Engine {
     let p = Part::parse(&part(&feats.join(","))).unwrap();
     let mut ex = Brep::new();
     let res = regen(&p, &RegenOpts::default(), &mut ex);
-    assert!(res.errors.is_empty(), "{:?}", res.errors.iter().map(|e| (&e.feature, e.error.describe())).collect::<Vec<_>>());
-    assert!(ex.asm.conflicts.is_empty(), "{:?}", ex.asm.conflicts);
-    Engine { body: ex.body.clone().unwrap(), asm: ex.asm.clone(), r, l, phases: phases.to_vec(), pistons }
+    if !res.errors.is_empty() {
+        return Err(format!("{:?}", res.errors.iter().map(|e| (&e.feature, e.error.describe())).collect::<Vec<_>>()));
+    }
+    if !ex.asm.conflicts.is_empty() {
+        return Err(format!("{:?}", ex.asm.conflicts));
+    }
+    Ok(Engine { body: ex.body.clone().unwrap(), asm: ex.asm.clone(), r, l, phases: phases.to_vec(), pistons })
 }
 
 impl Engine {
@@ -266,7 +275,7 @@ fn replies(e: &Engine, b: &motion::Budgets) -> String {
 #[test]
 fn the_budgets_change_no_pose_that_settles() {
     within(120, "budgets", || {
-        let unlimited = motion::Budgets { pose_work: 0, pose_ms: 0.0, request_ms: 0.0 };
+        let unlimited = motion::Budgets { pose_work: Some(0), pose_ms: 0.0, request_ms: 0.0 };
         for (r, l, ph) in [(20.0, 60.0, vec![0.0]), (20.0, 60.0, vec![0.0, 180.0, 180.0, 0.0])] {
             let e = engine(r, l, &ph);
             let a = replies(&e, &motion::Budgets::default());
@@ -281,7 +290,7 @@ fn the_budgets_change_no_pose_that_settles() {
 fn a_pose_out_of_work_is_refused_naming_what_was_moving() {
     within(60, "work budget", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
-        let tight = motion::Budgets { pose_work: 5, ..motion::Budgets::default() };
+        let tight = motion::Budgets { pose_work: Some(5), ..motion::Budgets::default() };
         let ps = motion::solve_poses_budget(&e.body, &e.asm, &[vec![(DRV.to_string(), 37.0)]], &motion::ContactOpts::off(), &tight).unwrap();
         let j = ps[0].to_json();
         assert_eq!(j.get("ok"), Some(&ck_json::Json::Bool(false)));
@@ -336,30 +345,385 @@ fn poses_past_the_request_budget_are_refused_and_never_half_solved() {
     }
 }
 
+/// A wheel (`F20`) on the ground's pivot pin, hinge `F300`, and a couple `F301` (ratio 1) from `leader` to it.
+fn wheel(leader: &str) -> Vec<String> {
+    wheel_r(leader, 1.0, 0.0)
+}
+/// [`wheel`] with the couple's ratio and offset.
+fn wheel_r(leader: &str, ratio: f64, offset: f64) -> Vec<String> {
+    vec![
+        ins("F20", &plate(-10.0, 10.0, &[0.0], 3.2), r#","dy":40"#),
+        mate("F300", "hinge", "F4.S.e1@F20.1", "F4.S.e1@F1.1", ""),
+        format!(r#"{{"type":"mate","id":"F301","kind":"couple","leader":"{leader}","follower":"F300","ratio":{ratio},"offset":{offset}}}"#),
+    ]
+}
+/// `x` degrees brought into (-180, 180].
+fn wrap180(x: f64) -> f64 {
+    let y = x.rem_euclid(360.0);
+    if y > 180.0 { y - 360.0 } else { y }
+}
+
 #[test]
-fn a_pose_that_turns_an_undriven_couple_leader_is_refused_naming_it() {
+fn a_couple_leader_the_parts_turn_carries_its_follower() {
     within(60, "couple leader", || {
-        // a wheel on the ground's pivot pin follows the crank through a couple (ratio 1)
-        let extra = vec![
-            ins("F20", &plate(-10.0, 10.0, &[0.0], 3.2), r#","dy":40"#),
-            mate("F300", "hinge", "F4.S.e1@F20.1", "F4.S.e1@F1.1", ""),
-            r#"{"type":"mate","id":"F301","kind":"couple","leader":"F100","follower":"F300","ratio":1,"offset":0}"#.to_string(),
-        ];
-        let e = engine_with(20.0, 60.0, &[0.0], &extra);
+        // the crank leads the wheel
+        let e = engine_with(20.0, 60.0, &[0.0], &wheel("F100"));
         // driven through its leader: the wheel follows
         let mut run = motion::Runner::new(&e.body, &e.asm);
         assert!(run.solve(&[(DRV.to_string(), 30.0)]).is_ok(), "{:?}", run.conflict);
         assert!((measured(&run, "F300") - 30.0).abs() < 1e-6, "{}", measured(&run, "F300"));
-        // a joint inside the loop turns the crank, which the pose does not drive: the couple cannot carry the wheel, so the pose
-        // is refused at once, naming the crank to drive instead (not returned with the wheel left behind)
+        // a joint inside the loop turns the crank, which the pose does not drive: the couple carries the wheel to the crank's new
+        // angle (it was left behind, or the pose refused)
+        for deg in [5.0, -12.0] {
+            let mut run = motion::Runner::new(&e.body, &e.asm);
+            let t = Instant::now();
+            let r = run.solve(&[("F202".to_string(), deg)]);
+            assert!(t.elapsed().as_secs_f64() < 5.0);
+            assert!(r.is_ok(), "{deg}: {r:?} {:?}", run.conflict);
+            residuals_ok(&run).unwrap();
+            let crank = measured(&run, DRV);
+            assert!(crank.abs() > 1.0, "{deg}: the crank turned ({crank})");
+            assert!((measured(&run, "F300") - crank).abs() < 1e-6, "{deg}: wheel {} crank {crank}", measured(&run, "F300"));
+            assert!((measured(&run, "F202") - deg).abs() < 1e-6);
+        }
+        // the leader on the loop (the rod's piston-pin hinge), the crank driven: the wheel turns with the rod, whatever else rides
+        // the loop
+        let e = engine_with(20.0, 60.0, &[0.0], &wheel("F202"));
+        for deg in [30.0, 75.0, -140.0] {
+            let mut run = motion::Runner::new(&e.body, &e.asm);
+            assert!(run.solve(&[(DRV.to_string(), deg)]).is_ok(), "{deg}: {:?}", run.conflict);
+            residuals_ok(&run).unwrap();
+            let lead = measured(&run, "F202");
+            assert!(lead.abs() > 1.0, "{deg}: {lead}");
+            assert!((measured(&run, "F300") - lead).abs() < 1e-6, "{deg}: wheel {} leader {lead}", measured(&run, "F300"));
+            e.check_pose(&places(&run), deg, "leader on the loop");
+        }
+        // a whole study: every pose meets the couple
+        let poses: Vec<Vec<(String, f64)>> = (0..=24).map(|i| vec![(DRV.to_string(), 15.0 * i as f64)]).collect();
+        for p in motion::solve_poses(&e.body, &e.asm, &poses).unwrap() {
+            assert!(p.error.is_none(), "{:?}", p.error);
+        }
+    });
+}
+
+#[test]
+fn a_follower_that_cannot_be_carried_is_refused_naming_the_leader() {
+    within(60, "follower on the loop", || {
+        // the crank leads the rod's own hinge on the crank pin (on the loop): driving the rod's other hinge turns the crank, and
+        // the follower then cannot take the couple's value without a second drive of the rod
+        let extra = vec![r#"{"type":"mate","id":"F301","kind":"couple","leader":"F100","follower":"F200","ratio":1,"offset":0}"#.to_string()];
+        let e = engine_with(20.0, 60.0, &[0.0], &extra);
         let mut run = motion::Runner::new(&e.body, &e.asm);
         let t = Instant::now();
         let r = run.solve(&[("F202".to_string(), 5.0)]);
-        assert!(t.elapsed().as_secs_f64() < 5.0);
-        assert_eq!(r.as_ref().map_err(|e| e.0.as_str()), Err("mateConflict"));
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{} s", t.elapsed().as_secs_f64());
+        assert_eq!(r.as_ref().map_err(|e| e.0.as_str()), Err("mateConflict"), "{r:?}");
         let c = run.conflict.clone().expect("the couple named");
         assert_eq!(c.coupling, "F301");
-        assert_eq!(c.mates, vec!["F100".to_string(), "F300".to_string()]);
+        assert_eq!(c.mates, vec!["F100".to_string(), "F200".to_string()]);
         assert!(c.detail.contains("drive F100 instead"), "{}", c.detail);
+    });
+}
+
+fn json_of(p: &motion::Pose) -> String {
+    ck_json::to_string(&p.to_json())
+}
+
+#[test]
+fn a_refused_pose_changes_nothing_after_it() {
+    within(60, "refused poses", || {
+        let e = engine(20.0, 60.0, &[0.0, 180.0]);
+        let crank = |d: f64| vec![(DRV.to_string(), d)];
+        let alone = motion::solve_poses(&e.body, &e.asm, &[crank(30.0), crank(60.0)]).unwrap();
+        assert!(alone.iter().all(|p| p.error.is_none()));
+        // a value that is not a number, and poses past the rod's reach (solved part way, then refused), in between
+        let bad: [Vec<(String, f64)>; 4] = [crank(f64::NAN), crank(f64::INFINITY), vec![("F202".to_string(), 40.0)], vec![("F212".to_string(), -35.0)]];
+        for (i, b) in bad.into_iter().enumerate() {
+            let with = motion::solve_poses(&e.body, &e.asm, &[crank(30.0), b.clone(), crank(60.0)]).unwrap();
+            assert_eq!(json_of(&with[0]), json_of(&alone[0]));
+            // refused before anything moved, or undone exactly after the solve moved parts: the pose after it is the same, bit
+            // for bit
+            let _ = i;
+            assert_eq!(json_of(&with[2]), json_of(&alone[1]), "{b:?}");
+            // the refused pose carries the placements of the last good one, never a half-solved state
+            assert!(with[1].error.is_some(), "{b:?}");
+            assert_eq!(with[1].places, with[0].places, "{b:?}");
+        }
+        // a value that is not a number is refused before anything moves, naming the driver and why
+        let p = &motion::solve_poses(&e.body, &e.asm, &[crank(f64::NAN)]).unwrap()[0];
+        assert_eq!(p.error, Some(("invalidValue".to_string(), Some(DRV.to_string()))));
+        assert!(p.detail.as_deref().is_some_and(|d| d.contains("not a finite number")), "{:?}", p.detail);
+    });
+}
+
+#[test]
+fn a_study_of_a_pose_the_parts_cannot_reach_ends_in_seconds() {
+    // both hinges of a rod driven (on the crank pin and on the piston pin): the part-by-part pass creeps and never settles; with
+    // no host clock (native, the gate) each pose crept for 10 to 20 s before
+    let (ps, secs) = within(120, "both hinges", || {
+        let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
+        let poses: Vec<Vec<(String, f64)>> = (0..361).map(|i| vec![("F200".to_string(), 40.0 + i as f64), ("F202".to_string(), 5.0)]).collect();
+        let t = Instant::now();
+        let ps = motion::solve_poses(&e.body, &e.asm, &poses).unwrap();
+        (ps, t.elapsed().as_secs_f64())
+    });
+    assert!(secs < 10.0, "{secs} s");
+    assert!(ps.iter().all(|p| p.error.is_some()));
+    // after a few poses out of budget the rest is refused unsolved, naming the first cause
+    let over = ps.iter().position(|p| p.detail.as_deref().is_some_and(|d| d.starts_with("Not solved"))).expect("the rest stopped");
+    assert_eq!(over, 3, "stopped at {over}");
+    for p in &ps[over..] {
+        assert_eq!(p.error.as_ref().map(|e| e.0.as_str()), Some("motionSolveBudgetExceeded"));
+        let d = p.detail.as_deref().unwrap();
+        assert!(d.contains("in a row") && d.contains("The first: The solve of this pose was stopped"), "{d}");
+        assert_eq!(p.places, ps[0].places);
+    }
+}
+
+#[test]
+fn a_hinge_driven_past_its_limits_mate_is_a_conflict_naming_the_limit() {
+    // a door on a hinge (F3) whose swing a `limits` mate (F4) stops at 110 degrees: the drive and the limit move the door in turn,
+    // so a pose past it never settles; it is refused as a conflict naming the limit, never as out of budget, and it does not count
+    // towards stopping the rest of the request
+    let (ps, secs) = within(120, "door past its limit", || {
+        let p = Part::parse(include_str!("fixtures/assembly-hinge-door.ckpart")).unwrap();
+        let mut ex = Brep::new();
+        let res = regen(&p, &RegenOpts::default(), &mut ex);
+        assert!(res.errors.is_empty());
+        let (body, asm) = (ex.body.clone().unwrap(), ex.asm.clone());
+        let door = |d: f64| vec![("F3".to_string(), d)];
+        let single = motion::solve_poses(&body, &asm, &[door(150.0)]).unwrap();
+        let study: Vec<_> = [50.0, 150.0, 60.0, 150.0, 170.0, 130.0, 160.0, 80.0, -150.0, 100.0].into_iter().map(door).collect();
+        let t = Instant::now();
+        let ps = motion::solve_poses(&body, &asm, &study).unwrap();
+        (single.into_iter().chain(ps).collect::<Vec<_>>(), t.elapsed().as_secs_f64())
+    });
+    for (i, p) in ps.iter().enumerate() {
+        let past = [0, 2, 4, 5, 6, 7, 9].contains(&i);
+        if past {
+            assert_eq!(p.error, Some(("mateConflict".to_string(), Some("F3".to_string()))), "{i}: {:?}", p.detail);
+            assert_eq!(p.mates, vec!["F4".to_string()], "{i}");
+            let d = p.detail.as_deref().unwrap_or("");
+            assert!(d.contains("max of F4") && d.contains("110"), "{i}: {d}");
+        } else {
+            assert!(p.error.is_none(), "{i}: {:?} {:?}", p.error, p.detail);
+        }
+    }
+    assert!(secs < 20.0, "{secs} s");
+}
+
+#[test]
+fn a_carried_couple_counts_the_whole_turns_of_its_leader() {
+    // a camshaft: the crank leads a wheel; past 180 degrees the crank's measured angle wraps, and a nudge of the rod that turns
+    // the crank a little must carry the wheel a little (as driving the crank there does), not half a turn. The crank turned
+    // through the loop has no bound on its turn, so a ratio that is not a whole number (the whole turns matter) is refused
+    // naming the couple; a whole-number ratio is carried
+    within(120, "camshaft", || {
+        for ratio in [0.5, 2.0, -2.0, -0.5] {
+            let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F100", ratio, 0.0));
+            for start in [350.0, 190.0, 170.0, 10.0, 530.0] {
+                let mut run = motion::Runner::new(&e.body, &e.asm);
+                assert!(run.solve(&[(DRV.to_string(), start)]).is_ok());
+                let rod = measured(&run, "F202");
+                let r = run.solve(&[("F202".to_string(), rod + 0.01)]);
+                if ratio.fract() != 0.0 {
+                    assert_eq!(r.as_ref().map_err(|e| e.0.as_str()), Err("mateConflict"), "{ratio} {start}");
+                    assert_eq!(run.conflict.as_ref().map(|c| c.coupling.as_str()), Some("F301"));
+                    continue;
+                }
+                assert!(r.is_ok(), "{ratio} {start}: {r:?} {:?}", run.conflict);
+                residuals_ok(&run).unwrap();
+                let crank = start + wrap180(measured(&run, DRV) - start);
+                assert!((crank - start).abs() < 1.0 && (crank - start).abs() > 1e-4, "{ratio} {start}: crank {crank}");
+                let carried = measured(&run, "F300");
+                // the crank driven straight to where the nudge took it
+                let mut run = motion::Runner::new(&e.body, &e.asm);
+                assert!(run.solve(&[(DRV.to_string(), start)]).is_ok());
+                assert!(run.solve(&[(DRV.to_string(), crank)]).is_ok());
+                let straight = measured(&run, "F300");
+                assert!(wrap180(carried - straight).abs() < 1e-6, "{ratio} {start}: carried {carried}, driven {straight}");
+                assert!(wrap180(straight - ratio * crank).abs() < 1e-6, "{ratio} {start}: {straight} for crank {crank}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_couple_off_its_value_is_carried_even_when_its_leader_stays() {
+    within(60, "couple off at rest", || {
+        // the rod's piston-pin hinge leads a wheel at ratio 2, offset 10: in the assembled pose both read 0, off by 10
+        let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F202", 2.0, 10.0));
+        for crank in [0.0, 1e-9, 15.0, 0.0] {
+            let mut run = motion::Runner::new(&e.body, &e.asm);
+            assert!(run.solve(&[(DRV.to_string(), crank)]).is_ok(), "{crank}: {:?}", run.conflict);
+            let (lead, fol) = (measured(&run, "F202"), measured(&run, "F300"));
+            assert!(wrap180(fol - (2.0 * lead + 10.0)).abs() < 1e-6, "{crank}: wheel {fol} for leader {lead}");
+        }
+        // a chain: the rod pin leads the wheel (1), the wheel leads a second wheel (2, offset 5)
+        let mut extra = wheel_r("F202", 1.0, 0.0);
+        extra.push(ins("F21", &plate(-10.0, 10.0, &[0.0], 3.2), r#","dy":55"#));
+        extra.push(mate("F400", "hinge", "F4.S.e1@F21.1", "F4.S.e1@F1.1", ""));
+        extra.push(r#"{"type":"mate","id":"F401","kind":"couple","leader":"F300","follower":"F400","ratio":2,"offset":5}"#.to_string());
+        let e = engine_with(20.0, 60.0, &[0.0], &extra);
+        let poses: Vec<Vec<(String, f64)>> = [0.0, 30.0, 200.0, 0.0].iter().map(|c| vec![(DRV.to_string(), *c)]).collect();
+        let mut run = motion::Runner::new(&e.body, &e.asm);
+        for p in &poses {
+            assert!(run.solve(p).is_ok(), "{p:?}: {:?}", run.conflict);
+            let (a, b, c) = (measured(&run, "F202"), measured(&run, "F300"), measured(&run, "F400"));
+            assert!(wrap180(b - a).abs() < 1e-6 && wrap180(c - (2.0 * b + 5.0)).abs() < 1e-6, "{p:?}: {a} {b} {c}");
+        }
+    });
+}
+
+#[test]
+fn a_study_with_refused_poses_between_gives_the_plain_study_bit_for_bit() {
+    // poses that run out of budget (both hinges of rod 0 driven, one past its reach) between the poses of a crank study: every crank pose is the
+    // same, bit for bit, as in the study alone (a refused pose is undone exactly; before, rounding built up until valid poses were
+    // refused)
+    let (plain, mixed, secs) = within(400, "refused poses between", || {
+        let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
+        let crank: Vec<Vec<(String, f64)>> = (0..=360).map(|i| vec![(DRV.to_string(), i as f64)]).collect();
+        let mut mix = vec![];
+        for (i, p) in crank.iter().enumerate() {
+            if i % 10 == 5 {
+                // (the rod pin past the tilt the rod can reach: never a pose, and the part-by-part pass creeps to the budget)
+                mix.push(vec![("F200".to_string(), 3.0), ("F202".to_string(), 40.0)]);
+            }
+            mix.push(p.clone());
+        }
+        let plain = motion::solve_poses(&e.body, &e.asm, &crank).unwrap();
+        let t = Instant::now();
+        let mixed = motion::solve_poses(&e.body, &e.asm, &mix).unwrap();
+        (plain, mixed, t.elapsed().as_secs_f64())
+    });
+    assert!(plain.iter().all(|p| p.error.is_none()));
+    let refused: Vec<_> = mixed.iter().filter(|p| p.error.is_some()).collect();
+    assert_eq!(refused.len(), 36);
+    let solved: Vec<String> = mixed.iter().filter(|p| p.error.is_none()).map(json_of).collect();
+    assert_eq!(solved.len(), plain.len());
+    for (i, (a, b)) in solved.iter().zip(plain.iter().map(json_of)).enumerate() {
+        assert!(*a == b, "crank pose {i} differs");
+    }
+    assert!(secs < 120.0, "{secs} s");
+}
+
+#[test]
+fn a_pose_past_a_limit_on_a_loop_is_a_conflict_and_does_not_stop_the_study() {
+    within(120, "piston limit", || {
+        // a `limits` mate on the piston's travel in its bore
+        let mut found = None;
+        for lim in [r#","min":-230,"max":-190"#, r#","min":190,"max":230"#] {
+            for (a, b) in [("F2.C0@F11.1", "F2.C0@F12.1"), ("F2.C1@F11.1", "F2.C1@F12.1")] {
+                if found.is_none() {
+                    found = engine_try(20.0, 60.0, &[0.0], &[mate("F260", "limits", a, b, lim)]).ok();
+                }
+            }
+        }
+        let e = found.expect("a limits mate on the piston builds");
+        let crank = |c: f64| vec![(DRV.to_string(), c)];
+        // the limit stops the piston somewhere between 30 and 120 degrees of crank (the sweep finds where)
+        let o = motion::SweepOpts { contact: motion::ContactOpts::off(), ..motion::SweepOpts::default() };
+        let s = motion::sweep(&e.body, &e.asm, DRV, 0.0, 180.0, &o).unwrap();
+        let motion::StopReason::Limit(hit) = &s.stop else { panic!("{:?}", s.stop) };
+        assert_eq!(hit.mate, "F260");
+        let at = s.reached;
+        assert!(at > 30.0 && at < 150.0, "{at}");
+        let study = [150.0, 160.0, 170.0, 30.0, 175.0, 20.0];
+        let ps = motion::solve_poses(&e.body, &e.asm, &study.iter().map(|c| crank(*c)).collect::<Vec<_>>()).unwrap();
+        for (c, p) in study.iter().zip(&ps) {
+            if *c > at {
+                assert_eq!(p.error, Some(("mateConflict".to_string(), Some(DRV.to_string()))), "{c}: {:?}", p.detail);
+                assert_eq!(p.mates, vec!["F260".to_string()], "{c}");
+                assert!(p.detail.as_deref().is_some_and(|d| d.contains("of F260")), "{c}: {:?}", p.detail);
+            } else {
+                assert!(p.error.is_none(), "{c}: {:?} {:?}", p.error, p.detail);
+            }
+        }
+    });
+}
+
+/// The turn of hinge `id` (degrees, whole turns counted) at each crank angle `0, sgn, 2 sgn, ... 360 sgn` of a 1-degree crank
+/// study of the plain engine (no couple: nothing refused).
+fn stepped_hinge(id: &str, sgn: f64) -> Vec<f64> {
+    let e = engine(20.0, 60.0, &[0.0]);
+    let mut run = motion::Runner::new(&e.body, &e.asm);
+    let mut acc = measured(&run, id);
+    let mut out = vec![acc];
+    for k in 1..=360 {
+        let before = measured(&run, id);
+        assert!(run.solve(&[(DRV.to_string(), sgn * k as f64)]).is_ok(), "{k}");
+        acc += wrap180(measured(&run, id) - before);
+        out.push(acc);
+    }
+    out
+}
+
+#[test]
+fn a_couple_led_by_a_hinge_on_a_moving_part_is_refused_unless_its_swing_is_bounded() {
+    within(600, "crank and rod", || {
+        // the rod's hinge on the crank pin (F200) turns a whole turn per crank turn: led at 0.5, a crank pose in one go is either
+        // placed as the 1-degree study places it or refused naming the couple (the measured turn is right only within half a
+        // turn, and nothing bounds this hinge's turn)
+        let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F200", 0.5, 0.0));
+        for sgn in [1.0, -1.0] {
+            let truth = stepped_hinge("F200", sgn);
+            assert!(truth[360].abs() > 300.0, "{}", truth[360]);
+            for k in 1..=360 {
+                let t = sgn * k as f64;
+                let mut run = motion::Runner::new(&e.body, &e.asm);
+                match run.solve(&[(DRV.to_string(), t)]) {
+                    Ok(()) => {
+                        let (got, want) = (measured(&run, "F300"), 0.5 * truth[k]);
+                        assert!(wrap180(got - want).abs() < 1e-6, "F100 {t}: wheel {got}, the study gives {want}");
+                        assert!(![190.0, 270.0, 300.0, -300.0].contains(&t), "F100 {t} came back solved");
+                    }
+                    Err(r) => {
+                        assert_eq!(r.0, "mateConflict", "F100 {t}");
+                        let c = run.conflict.as_ref().expect("the couple named");
+                        assert_eq!((c.coupling.as_str(), r.1.as_deref()), ("F301", Some("F301")), "F100 {t}");
+                    }
+                }
+            }
+        }
+        // led at ratio 1 the whole turns do not matter: every pose is carried
+        for t in [90.0, 170.0, 190.0, 270.0, 300.0, -300.0, 720.0] {
+            let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F200", 1.0, 0.0));
+            let mut run = motion::Runner::new(&e.body, &e.asm);
+            assert!(run.solve(&[(DRV.to_string(), t)]).is_ok(), "ratio 1, F100 {t}: {:?}", run.conflict);
+            assert!(wrap180(measured(&run, "F300") - measured(&run, "F200")).abs() < 1e-6, "ratio 1, F100 {t}");
+        }
+        // the rod's hinge on the piston pin (F202) swings less than 20 degrees either way (the crank's reach, 20, is shorter than
+        // the rod, 60): its measured turn is its turn, and a couple at 0.5 solves at every crank angle
+        let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F202", 0.5, 0.0));
+        let targets: Vec<f64> = (-36..=72).map(|k| 10.0 * k as f64).chain([190.0, 270.0, 300.0, -300.0, 720.0, 1000.0]).collect();
+        for t in targets {
+            let mut run = motion::Runner::new(&e.body, &e.asm);
+            assert!(run.solve(&[(DRV.to_string(), t)]).is_ok(), "F202 leader, F100 {t}: {:?}", run.conflict);
+            let lead = wrap180(measured(&run, "F202"));
+            assert!(lead.abs() < 20.0, "F100 {t}: {lead}");
+            assert!(wrap180(measured(&run, "F300") - 0.5 * lead).abs() < 1e-6, "F202 leader, F100 {t}");
+        }
+    });
+}
+
+#[test]
+fn a_bounded_leader_set_by_half_a_turn_or_more_is_refused_naming_the_couple() {
+    within(120, "bounded leader set by whole turns", || {
+        // rod 30, crank 20: the piston-pin hinge F202 swings less than 42 degrees either way; set to 370 it would sit at 10 and
+        // the couple would give the wheel 185, a turn no motion of the parts makes: refused naming the couple, nothing moved
+        let e = engine_with(20.0, 30.0, &[0.0], &wheel_r("F202", 0.5, 0.0));
+        let mut run = motion::Runner::new(&e.body, &e.asm);
+        assert!(run.solve(&[("F202".to_string(), 10.0)]).is_ok(), "{:?}", run.conflict);
+        assert!(wrap180(measured(&run, "F300") - 5.0).abs() < 1e-6);
+        let before = places(&run);
+        for v in [370.0, -350.0, 190.0] {
+            let r = run.solve(&[("F202".to_string(), v)]);
+            assert_eq!(r.as_ref().map_err(|e| (e.0.as_str(), e.1.as_deref())), Err(("mateConflict", Some("F301"))), "{v}");
+            assert_eq!(run.conflict.as_ref().map(|c| c.coupling.as_str()), Some("F301"));
+            assert_eq!(places(&run), before, "{v}: nothing moved");
+        }
+        // within half a turn of where it is, it solves
+        assert!(run.solve(&[("F202".to_string(), -20.0)]).is_ok(), "{:?}", run.conflict);
+        assert!(wrap180(measured(&run, "F300") + 10.0).abs() < 1e-6);
     });
 }

@@ -94,7 +94,7 @@ Each feature has the same parts: a field table (name, type, default, meaning), t
 
 With `tolerance` above 0, any planar, cylindrical or spherical face of the tool that lies within `tolerance` of an equal-kind face of the body is moved exactly onto it before the boolean, so nearly coincident faces are treated as coincident. Geometry closer than `tolerance` is merged, so a sliver thinner than that is removed and a gap thinner than that is closed. A snap that fails, makes the tool invalid or changes its volume by more than 4 x `tolerance` x area is discarded and the exact boolean runs. Useful values are 1e-6 to 1e-3 mm.
 
-With `autoFuzzy: true`, a boolean that fails (`booleanFailed`), comes out implausible (the volume check) or comes out with more validity issues than its operands is retried with the fuzzy values 1e-7, 1e-5 and 1e-3 (those above `tolerance`); the first retry that is plausible and valid wins. If none is, the first error stands. A feature whose result depended on the fuzzy value carries the warning `booleanFuzzy {tolerance}`.
+With `autoFuzzy: true`, a boolean that fails (`booleanFailed`, except the `overlapMissed` refusal of a no-op, which a retry cannot change), comes out implausible (the volume check) or comes out with more validity issues than its operands is retried with the fuzzy values 1e-7, 1e-5 and 1e-3 (those above `tolerance`); the first retry that is plausible and valid wins. If none is, the first error stands. A feature whose result depended on the fuzzy value carries the warning `booleanFuzzy {tolerance}`.
 
 ## Errors and warnings
 

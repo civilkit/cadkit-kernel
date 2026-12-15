@@ -298,6 +298,8 @@ fn a_leader_held_by_another_drive_is_refused_when_the_values_disagree() {
     let g = one(&r, &[("F5", 30.0)]);
     assert!(g.error.is_none(), "{:?}", g.error);
     let f6 = ang_y(place_of(&g, "F3"));
+    // the gear turns F6, which the pose does not drive: the couple carries F10 with it (it stayed behind before)
+    assert!(near(wrap180(ang_y(place_of(&g, "F9")) - (2.0 * f6 + 10.0)), 0.0, 1e-6), "{} {f6}", ang_y(place_of(&g, "F9")));
     // F10 set so the couple wants F6 elsewhere: refused, with the gear and both drives named
     let p = one(&r, &[("F5", 30.0), ("F10", 2.0 * (f6 + 25.0) + 10.0)]);
     assert_eq!(code(&p), Some("mateConflict"), "{:?}", p.error);
@@ -328,6 +330,356 @@ fn a_leader_held_by_another_drive_is_refused_when_the_values_disagree() {
     assert!(p.error.is_none(), "{:?}", p.error);
     assert!(near(wrap180(ang_y(place_of(&p, "F2")) - 25.0), 0.0, 1e-6));
     assert!(near(wrap180(ang_y(place_of(&p, "F3")) - 25.0), 0.0, 1e-6));
+}
+
+// ------------------------------------------------------------------------------ followers carried by a leader that a gear turns
+
+/// [`couple_doc`] with a gear `F7` of `ratio` from F2 (driven by its hinge F5) to F3 (hinge F6), and `couples`.
+fn gear_doc_ratio(ratio: f64, couples: &[String]) -> Vec<String> {
+    let mut f = couple_doc("", &[]);
+    f.push(mate("F7", "gear", "F2.S.e1@F2.1", "F2.S.e1@F3.1", &format!(r#","ratio":{ratio}"#)));
+    f.extend(couples.iter().cloned());
+    f
+}
+/// The last pose of `poses` (all solved).
+fn last_of(r: &Run, poses: &[Vec<(&str, f64)>]) -> motion::Pose {
+    let ps: Vec<_> = poses.iter().map(|p| pose(p)).collect();
+    let mut out = motion::solve_poses(&r.body, &r.asm, &ps).unwrap();
+    for (k, p) in out.iter().enumerate() {
+        assert!(p.error.is_none(), "pose {k} {:?}: {:?} {:?}", poses[k], p.error, p.conflict.as_ref().map(|c| &c.detail));
+    }
+    out.pop().unwrap()
+}
+/// The turn of component `id` (degrees about +y, whole turns counted) along `F5` stepped from 0 to `to` by 5 degrees (the
+/// gear is followed through small steps, independently of the couple carry).
+fn stepped_turn(r: &Run, id: &str, to: f64) -> f64 {
+    let n = (to.abs() / 5.0).ceil() as usize;
+    let ps: Vec<_> = (0..=n).map(|k| pose(&[("F5", to * k as f64 / n as f64)])).collect();
+    let out = motion::solve_poses(&r.body, &r.asm, &ps).unwrap();
+    let mut acc = 0.0;
+    let mut prev = ang_y(place_of(&out[0], id));
+    for p in &out[1..] {
+        assert!(p.error.is_none(), "{:?} {:?}", p.error, p.conflict.as_ref().map(|c| &c.detail));
+        let a = ang_y(place_of(p, id));
+        acc += wrap180(a - prev);
+        prev = a;
+    }
+    ang_y(place_of(&out[0], id)) + acc
+}
+
+#[test]
+fn a_leader_a_gear_turns_past_half_a_turn_in_one_pose_carries_its_follower_by_the_whole_turn() {
+    for gear in [1.0, 1.5] {
+        for (ratio, offset) in [(0.5, 0.0), (2.0, 0.0), (-0.5, 10.0), (1.5, -20.0)] {
+            let r = run(&gear_doc_ratio(gear, &[couple("F11", "F6", "F10", &format!(r#","ratio":{ratio},"offset":{offset}"#))]));
+            for to in [300.0, 340.0, -300.0, 700.0] {
+                // the leader's real turn, followed through 5 degree steps of the gear
+                let f6 = stepped_turn(&r, "F3", to);
+                assert!(f6.abs() > 180.0, "{f6}");
+                let want = ratio * f6 + offset;
+                let one_go = last_of(&r, &[vec![("F5", 0.0)], vec![("F5", to)]]);
+                let a = ang_y(place_of(&one_go, "F9"));
+                assert!(near(wrap180(a - want), 0.0, 1e-6), "gear {gear} couple {ratio} to {to}: follower at {a}, want {want} (leader turned {f6})");
+                // the same as reaching it in steps
+                let steps = last_of(&r, &[vec![("F5", 0.0)], vec![("F5", to / 3.0)], vec![("F5", 2.0 * to / 3.0)], vec![("F5", to)]]);
+                same_places(&one_go, &steps, 1e-6).unwrap_or_else(|e| panic!("gear {gear} couple {ratio} to {to}: {e}"));
+                // and the next small step goes on from the whole turn
+                let next = last_of(&r, &[vec![("F5", 0.0)], vec![("F5", to)], vec![("F5", to + 10.0)]]);
+                let f6n = stepped_turn(&r, "F3", to + 10.0);
+                assert!(near(wrap180(ang_y(place_of(&next, "F9")) - (ratio * f6n + offset)), 0.0, 1e-6), "gear {gear} couple {ratio} after {to}");
+            }
+        }
+    }
+}
+
+/// [`gear_doc_ratio`] (ratio 1: F5 turns F2, the gear F7 turns F3, hinge F6) with a second gear `F12` of `ratio` between F3 and
+/// F9 (hinge F10), and F10 leading a fourth pin F14 (hinge F15 on post F13) at 0.5.
+fn two_gears_doc(ratio: f64) -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    let mut f = gear_doc_ratio(1.0, &[]);
+    f.push(mate("F12", "gear", "F2.S.e1@F3.1", "F2.S.e1@F9.1", &format!(r#","ratio":{ratio}"#)));
+    f.push(ins("F13", &cyl, r#","fixed":true,"dx":90"#));
+    f.push(ins("F14", &cyl, r#","dx":93,"dy":3,"dz":0"#));
+    f.push(mate("F15", "hinge", "F2.S.e1@F14.1", "F2.S.e1@F13.1", ""));
+    f.push(couple("F16", "F10", "F15", r#","ratio":0.5,"offset":0"#));
+    f
+}
+
+#[test]
+fn a_leader_at_the_end_of_two_gears_carries_its_follower_by_the_whole_turn() {
+    // ratio 0.5: F9 turns twice as far as F3, which the gear places from F3 within a turn uniquely
+    let r = run(&two_gears_doc(0.5));
+    for to in [250.0, -340.0] {
+        let f10 = stepped_turn(&r, "F9", to);
+        assert!(f10.abs() > 360.0, "{f10}");
+        let p = last_of(&r, &[vec![("F5", 0.0)], vec![("F5", to)]]);
+        let a = ang_y(place_of(&p, "F14"));
+        assert!(near(wrap180(a - 0.5 * f10), 0.0, 1e-6), "to {to}: follower at {a}, want {} (leader turned {f10})", 0.5 * f10);
+    }
+    // ratio 2: F9 turns half as far, and the gear places it from F3 known only within a turn, so one large step leaves F9 half a
+    // turn from where steps take it; the couple's leader is then not where its whole turns say: refused naming the couple, not
+    // returned with the follower off
+    let r = run(&two_gears_doc(2.0));
+    for to in [250.0, -340.0] {
+        let ps = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F5", 0.0)]), pose(&[("F5", to)])]).unwrap();
+        assert!(ps[0].error.is_none());
+        assert_eq!(ps[1].error.as_ref().map(|e| (e.0.as_str(), e.1.as_deref())), Some(("mateConflict", Some("F16"))), "to {to}");
+        assert_eq!(ps[1].conflict.as_ref().map(|c| c.coupling.as_str()), Some("F16"));
+    }
+}
+
+/// Each target of `drv` solved in one pose from rest against the same target reached in steps of at most `step` (all of which
+/// solve): either solved and placed as the steps place it (within `tol`), or refused naming a couple; never solved and placed
+/// differently. Returns how many were solved.
+fn one_go_agrees_with_steps(r: &Run, drv: &str, targets: &[f64], step: f64, tol: f64) -> usize {
+    let mut solved = 0;
+    for &to in targets {
+        let n = (to.abs() / step).ceil().max(1.0) as usize;
+        let steps: Vec<_> = (0..=n).map(|k| pose(&[(drv, to * k as f64 / n as f64)])).collect();
+        let st = motion::solve_poses(&r.body, &r.asm, &steps).unwrap();
+        let truth = st.last().unwrap();
+        let one = motion::solve_poses(&r.body, &r.asm, &[pose(&[(drv, 0.0)]), pose(&[(drv, to)])]).unwrap();
+        match &one[1].error {
+            None => {
+                for (k, p) in st.iter().enumerate() {
+                    assert!(p.error.is_none(), "{drv} {to}: solved in one pose, refused at step {k}: {:?}", p.error);
+                }
+                same_places(&one[1], truth, tol).unwrap_or_else(|e| panic!("{drv} {to}: one pose against steps: {e}"));
+                solved += 1;
+            }
+            Some(e) => {
+                assert_eq!(e.0, "mateConflict", "{drv} {to}: {e:?}");
+                assert!(one[1].conflict.as_ref().is_some_and(|c| !c.coupling.is_empty()), "{drv} {to}: no couple named");
+            }
+        }
+    }
+    solved
+}
+/// Two gears below a gear's own drive: [`couple_doc`] with gear `F7` (`g1`) from F2 to F3, driven by its own drive, a second gear
+/// `F12` (`g2`) between F3 and F9 (hinge F10), and F10 leading `follower`: "hinge" (F15 on a fourth pin, at 0.5), "hinge1" (at
+/// 1), "slot" (a pin in a slot F32, 0.01 mm per degree), or nothing.
+fn own_drive_doc(g1: f64, g2: f64, follower: &str) -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    let mut f = gear_doc_ratio(g1, &[]);
+    f.push(mate("F12", "gear", "F2.S.e1@F3.1", "F2.S.e1@F9.1", &format!(r#","ratio":{g2}"#)));
+    match follower {
+        "hinge" | "hinge1" => {
+            f.push(ins("F13", &cyl, r#","fixed":true,"dx":90"#));
+            f.push(ins("F14", &cyl, r#","dx":93,"dy":3,"dz":0"#));
+            f.push(mate("F15", "hinge", "F2.S.e1@F14.1", "F2.S.e1@F13.1", ""));
+            let ratio = if follower == "hinge" { 0.5 } else { 1.0 };
+            f.push(couple("F16", "F10", "F15", &format!(r#","ratio":{ratio},"offset":0"#)));
+        }
+        "slot" => {
+            f.push(ins("F30", &boxp(40.0, 20.0, 10.0), r#","fixed":true,"dx":150"#));
+            f.push(ins("F31", &cylp(2.0, 10.0), r#","dx":155,"dy":3,"dz":4"#));
+            f.push(mate("F32", "slot", "F2.S.e1@F31.1", "F2.S.e4@F30.1", r#","b2":"F2.S.e2@F30.1","min":-8,"max":8"#));
+            f.push(couple("F16", "F10", "F32", r#","ratio":0.01,"offset":0"#));
+        }
+        _ => {}
+    }
+    f
+}
+
+#[test]
+fn a_leader_two_gears_below_a_gear_drive_of_its_own_carries_its_follower_by_the_whole_turn() {
+    // the gear's own drive F7 turns both its wheels by a known amount, so the wheels below it are followed as from a hinge drive
+    // (the second gear multiplies F3's turn by 4 or 8: F7 at 40 turns F10 320 degrees)
+    let cases: [(f64, f64, &str, Vec<f64>); 6] = [
+        (0.5, 0.25, "hinge", vec![20.0, 40.0, 44.0, 44.95, 45.5, -44.95]),
+        (0.5, 0.25, "slot", vec![20.0, 44.95, -44.95]),
+        (0.5, 0.25, "hinge1", vec![44.95]),
+        (0.5, 0.125, "hinge", vec![22.0, 30.0, 44.95]),
+        (1.0, 0.25, "hinge", vec![89.9, 60.0]),
+        (1.5, 0.25, "hinge", vec![89.9]),
+    ];
+    for (g1, g2, fol, targets) in cases {
+        let r = run(&own_drive_doc(g1, g2, fol));
+        let n = one_go_agrees_with_steps(&r, "F7", &targets, 1.0, 1e-9);
+        assert_eq!(n, targets.len(), "gear {g1} / {g2} {fol}: every target solves as the steps do");
+    }
+    // F7 = 40 (the reviewer's case): F10 at 320 and F15 at 160, as the closed form gives
+    let r = run(&own_drive_doc(0.5, 0.25, "hinge"));
+    let p = last_of(&r, &[vec![("F7", 0.0)], vec![("F7", 40.0)]]);
+    let f10 = stepped_turn_of(&r, "F7", "F9", 40.0, 1.0);
+    assert!(near(f10.abs(), 320.0, 1e-6), "{f10}");
+    assert!(near(wrap180(ang_y(place_of(&p, "F14")) - 0.5 * f10), 0.0, 1e-6));
+    // every F7 from 1 to 180 in one pose from rest, against the same pose in a 1-degree study
+    let steps: Vec<_> = (0..=180).map(|k| pose(&[("F7", k as f64)])).collect();
+    let st = motion::solve_poses(&r.body, &r.asm, &steps).unwrap();
+    for t in 1..=180 {
+        let one = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F7", 0.0)]), pose(&[("F7", t as f64)])]).unwrap();
+        match &one[1].error {
+            None => {
+                assert!(st[t].error.is_none(), "F7 {t}: the study refused it");
+                same_places(&one[1], &st[t], 1e-9).unwrap_or_else(|e| panic!("F7 {t}: {e}"));
+            }
+            Some(e) => assert_eq!((e.0.as_str(), one[1].conflict.as_ref().map(|c| c.coupling.as_str())), ("mateConflict", Some("F16")), "F7 {t}"),
+        }
+    }
+    // the gear's own drive with no couple, and with a whole-number couple: never refused
+    for (g1, fol) in [(0.5, ""), (1.5, ""), (0.5, "hinge1")] {
+        let r = run(&own_drive_doc(g1, 0.25, fol));
+        for to in [44.95, 91.0, 136.0, 300.0, 1000.0] {
+            let ps = motion::solve_poses(&r.body, &r.asm, &[pose(&[("F7", 0.0)]), pose(&[("F7", to)])]).unwrap();
+            assert!(ps.iter().all(|p| p.error.is_none()), "gear {g1} {fol} F7 {to}: {:?}", ps[1].error);
+        }
+    }
+}
+/// The turn of component `id` (degrees about +y, whole turns counted) along `drv` stepped from 0 to `to` by at most `step`.
+fn stepped_turn_of(r: &Run, drv: &str, id: &str, to: f64, step: f64) -> f64 {
+    let n = (to.abs() / step).ceil() as usize;
+    let ps: Vec<_> = (0..=n).map(|k| pose(&[(drv, to * k as f64 / n as f64)])).collect();
+    let out = motion::solve_poses(&r.body, &r.asm, &ps).unwrap();
+    let mut acc = ang_y(place_of(&out[0], id));
+    for w in out.windows(2) {
+        assert!(w[1].error.is_none(), "{:?}", w[1].error);
+        acc += wrap180(ang_y(place_of(&w[1], id)) - ang_y(place_of(&w[0], id)));
+    }
+    acc
+}
+
+#[test]
+fn a_leader_geared_to_a_part_on_a_moving_part_is_refused_once_anything_moves() {
+    // the second pin's post F4 is not fixed but turns on its own hinge F20 about the first post's axis (a part on a moving part):
+    // the turn of the pin geared to it is not followed, so a couple that depends on whole turns is refused whenever the pose
+    // moves anything; a pose that moves nothing solves
+    let mut f = couple_doc("", &[]);
+    let k = f.iter().position(|x| x.contains(r#""id":"F4""#)).unwrap();
+    f[k] = ins("F4", &cylp(5.0, 20.0), r#","dx":30"#);
+    f.push(ins("F19", &cylp(5.0, 20.0), r#","fixed":true,"dx":30,"dz":40"#));
+    f.push(mate("F20", "hinge", "F2.S.e1@F4.1", "F2.S.e1@F19.1", ""));
+    f.push(mate("F7", "gear", "F2.S.e1@F2.1", "F2.S.e1@F3.1", r#","ratio":1.5"#));
+    f.push(couple("F11", "F6", "F10", r#","ratio":0.5"#));
+    let r = run(&f);
+    assert_eq!(one_go_agrees_with_steps(&r, "F5", &[10.0, 40.0, 100.0, 300.0], 1.0, 1e-9), 0);
+    let p = one(&r, &[]);
+    assert!(p.error.is_none(), "{:?} {:?}", p.error, p.conflict.as_ref().map(|c| &c.detail));
+}
+
+#[test]
+fn a_chain_with_both_links_off_at_rest_is_carried_in_its_order() {
+    // F5 -> F6 (x2 + 5), F6 -> F10 (x -0.5 + 20): at rest all three sit at 0, where the chain wants F6 at 5 and F10 at 17.5
+    let c1 = couple("F11", "F5", "F6", r#","ratio":2,"offset":5"#);
+    let c2 = couple("F12", "F6", "F10", r#","ratio":-0.5,"offset":20"#);
+    for couples in [vec![c1.clone(), c2.clone()], vec![c2.clone(), c1.clone()]] {
+        let r = run(&couple_doc("", &couples));
+        let empty = one(&r, &[]);
+        assert!(empty.error.is_none(), "{:?} {:?}", empty.error, empty.conflict.as_ref().map(|c| &c.detail));
+        assert!(near(wrap180(ang_y(place_of(&empty, "F2"))), 0.0, 1e-9));
+        assert!(near(wrap180(ang_y(place_of(&empty, "F3")) - 5.0), 0.0, 1e-6), "{}", ang_y(place_of(&empty, "F3")));
+        assert!(near(wrap180(ang_y(place_of(&empty, "F9")) - 17.5), 0.0, 1e-6), "{}", ang_y(place_of(&empty, "F9")));
+        // as driving the leader where it is
+        same_places(&empty, &one(&r, &[("F5", 0.0)]), 1e-9).unwrap();
+    }
+    // only the second link off: F6 stays, F10 is carried
+    let r = run(&couple_doc("", &[couple("F11", "F5", "F6", r#","ratio":2"#), couple("F12", "F6", "F10", r#","ratio":-0.5,"offset":20"#)]));
+    let empty = one(&r, &[]);
+    assert!(empty.error.is_none(), "{:?}", empty.error);
+    assert!(near(wrap180(ang_y(place_of(&empty, "F3"))), 0.0, 1e-9));
+    assert!(near(wrap180(ang_y(place_of(&empty, "F9")) - 20.0), 0.0, 1e-6));
+    same_places(&empty, &one(&r, &[("F5", 0.0)]), 1e-9).unwrap();
+}
+
+/// A pins-on-posts scene with a gear of `gear` from F2 (driven by F5) to F3 (hinge F6), a table couple `F11` from F6 to F10 with
+/// the rows 0/0, 90/45, 180/90, 270/45, 360/0 (`period` added to it) and a witness couple `F16` F6 -> F15 at 0.25 on a fourth pin.
+fn table_gear_doc(gear: f64, period: &str) -> Vec<String> {
+    let cyl = cylp(5.0, 20.0);
+    let mut f = gear_doc_ratio(gear, &[]);
+    f.push(ins("F13", &cyl, r#","fixed":true,"dx":90"#));
+    f.push(ins("F14", &cyl, r#","dx":93,"dy":3,"dz":0"#));
+    f.push(mate("F15", "hinge", "F2.S.e1@F14.1", "F2.S.e1@F13.1", ""));
+    f.push(couple("F11", "F6", "F10", &format!(r#","table":[[0,0],[90,45],[180,90],[270,45],[360,0]]{period}"#)));
+    f.push(couple("F16", "F6", "F15", r#","ratio":0.25,"offset":0"#));
+    f
+}
+/// Each pose of `path` (F5 values) solved in one runner against driving F6 straight to its value (F5's turn through the gear,
+/// whole turns counted, `per` degrees of F6 per degree of F5): the same refusal, or the same places.
+fn table_path_agrees(r: &Run, per: f64, path: &[f64]) -> Vec<Option<String>> {
+    let ps: Vec<_> = path.iter().map(|v| pose(&[("F5", *v)])).collect();
+    let out = motion::solve_poses(&r.body, &r.asm, &ps).unwrap();
+    let mut codes = vec![];
+    for (v, p) in path.iter().zip(&out) {
+        let f6 = per * v;
+        let d = one(r, &[("F6", f6)]);
+        assert_eq!(code(p), code(&d), "F5 {v} (F6 {f6}): carried {:?} {:?}, driven {:?}", p.error, p.conflict.as_ref().map(|c| &c.detail), d.error);
+        if p.error.is_none() {
+            // (F3, F9 and F14: F2 is placed by the gear from F6's side, which knows F6 only within a turn when F6 is driven)
+            for id in ["F3", "F9", "F14"] {
+                let (a, b) = (ang_y(place_of(p, id)), ang_y(place_of(&d, id)));
+                assert!(near(wrap180(a - b), 0.0, 1e-6), "F5 {v} (F6 {f6}): {id} at {a}, driven {b}");
+            }
+        } else {
+            assert_eq!(p.error.as_ref().and_then(|e| e.1.as_deref()), Some("F11"), "F5 {v}");
+            assert_eq!(p.conflict.as_ref().map(|c| c.coupling.as_str()), Some("F11"));
+        }
+        codes.push(code(p).map(str::to_string));
+    }
+    codes
+}
+/// F6's turn per degree of F5 through the gear (read from a small pose).
+fn gear_per(r: &Run) -> f64 {
+    // (one of +-10 keeps F6 inside the table's rows)
+    let (v, p) = [10.0, -10.0].into_iter().map(|v| (v, one(r, &[("F5", v)]))).find(|(_, p)| p.error.is_none()).expect("a small pose solves");
+    ang_y(place_of(&p, "F3")) / v
+}
+
+#[test]
+fn a_leader_turned_outside_the_rows_of_a_table_is_refused_as_driving_it_there_is() {
+    let r = run(&table_gear_doc(1.5, ""));
+    let per = gear_per(&r);
+    assert!(near(per.abs(), 1.0 / 1.5, 1e-9), "{per}");
+    let per = per.signum() / 1.5;
+    // the F5 path for F6 values
+    let path = |f6: &[f64]| f6.iter().map(|v| v / per).collect::<Vec<_>>();
+    let outside = Some("outOfRange".to_string());
+    // F6 at 240 then 360 (the last row, reached as a sum of turns): solved, as driving F6 there
+    assert_eq!(table_path_agrees(&r, per, &path(&[0.0, 240.0, 360.0])), vec![None, None, None]);
+    assert_eq!(table_path_agrees(&r, per, &path(&[0.0, 360.0])), vec![None, None]);
+    // F6 below the first row: refused outOfRange naming the table couple, each pose
+    let codes = table_path_agrees(&r, per, &path(&[0.0, -120.0, -240.0, -360.0]));
+    assert_eq!(codes, vec![None, outside.clone(), outside.clone(), outside.clone()]);
+    // past the last row by more than a hair: refused
+    assert_eq!(table_path_agrees(&r, per, &path(&[0.0, 400.0])), vec![None, outside.clone()]);
+    // a hair past either end row: that row's value
+    for (f6, row) in [(360.0 + 1e-10, 360.0), (-1e-10, 0.0)] {
+        let (a, b) = (one(&r, &[("F6", f6)]), one(&r, &[("F6", row)]));
+        assert!(a.error.is_none(), "{f6}: {:?}", a.error);
+        same_places(&a, &b, 1e-9).unwrap();
+    }
+    assert_eq!(code(&one(&r, &[("F6", 360.001)])), Some("outOfRange"));
+    // a table with a period: every value has a row, as driving it there
+    let r = run(&table_gear_doc(1.5, r#","period":360"#));
+    for p in [vec![0.0, 180.0, 360.0, 540.0], vec![0.0, -540.0], vec![0.0, 700.0, -300.0]] {
+        assert!(table_path_agrees(&r, per, &p).iter().all(Option::is_none), "{p:?}");
+    }
+}
+
+#[test]
+fn a_geared_leader_the_parts_put_off_its_whole_turn_is_refused_in_small_steps_too() {
+    // two gears, the second of 0.75: the gear places F9 from F3 known only within a turn, so past F3's half turn F9 sits a
+    // third of a turn from where F5 / 0.75 puts it, in small steps as in one; every pose is either refused naming the couple or
+    // has F10 at F5 / 0.75 and F15 at half of it
+    let r = run(&two_gears_doc(0.75));
+    for path in [vec![0.0, 60.333, 120.667, 181.0], vec![0.0, 83.333, 166.667, 250.0], vec![0.0, 181.0], vec![0.0, 250.0]] {
+        let ps: Vec<_> = path.iter().map(|v| pose(&[("F5", *v)])).collect();
+        let out = motion::solve_poses(&r.body, &r.asm, &ps).unwrap();
+        for (v, p) in path.iter().zip(&out) {
+            match &p.error {
+                None => {
+                    let f10 = v / 0.75;
+                    assert!(near(wrap180(ang_y(place_of(p, "F9")) - f10), 0.0, 1e-6), "{path:?} at {v}: F10 at {} want {f10}", ang_y(place_of(p, "F9")));
+                    assert!(near(wrap180(ang_y(place_of(p, "F14")) - 0.5 * f10), 0.0, 1e-6), "{path:?} at {v}");
+                }
+                Some(e) => {
+                    assert_eq!((e.0.as_str(), e.1.as_deref()), ("mateConflict", Some("F16")), "{path:?} at {v}");
+                    assert!(p.conflict.as_ref().is_some_and(|c| c.coupling == "F16"));
+                }
+            }
+        }
+        // the last pose of each path is past F3's half turn, where the gear puts F9 off: refused
+        assert!(out.last().unwrap().error.is_some(), "{path:?}");
+    }
 }
 
 // ------------------------------------------------------------------------------ replies that never met the unmet case
@@ -361,11 +713,17 @@ fn golden_cases() -> Vec<(&'static str, String)> {
 const GOLDEN: &[u64] = &[
     0x8c344ce88a9fe8fa,
     0x3f06784705024590,
-    0x23ca2fb3bd895884,
+    // (the empty pose: F5, F6 and F10 rest at 0, where the chain wants F6 at 5 (2 x 0 + 5) and F10 at 17.5 (-0.5 x 5 + 20); both
+    // links are now carried in the chain's order and the pose solves with F6 at 5 and F10 at 17.5, as {"F5": 0} does; before
+    // it was refused)
+    0xf8da52377fb4b113,
     0x32109a5c0b7cf57f,
     0xcc9a9e7fe90ba25c,
     0x52b784298ee7d3ae,
-    0x17df523d27f15058,
+    // (the gear turns F6, the leader of F11: F10 is carried with it, where it stayed behind before; at F5 = 0 too, where F10 rests
+    // at 0 and the couple wants 10. F5 at -400: F6 at -93.33 and F10 at -176.67 as before; F6's value now counts the whole turns
+    // the gear gave it (266.67), which changes F10's value in the last bits only, 2 x 266.67 + 10 being a whole turn away)
+    0xb8cc1e08c72ab5c6,
     0xb8129803c5040bd2,
     0x94920cab2bfe6309,
 ];
@@ -380,4 +738,17 @@ fn replies_that_never_drive_a_follower_alone_are_unchanged() {
         }
     }
     assert_eq!(got.as_slice(), GOLDEN);
+}
+
+#[test]
+fn a_leader_geared_through_a_wheel_on_a_moving_part_never_comes_back_off() {
+    // [`two_gears_doc`] with the middle wheel's post F4 hinged (F20) to a fixed post instead of fixed: the leader F10 sits on a
+    // fixed post but is turned through a wheel on a moving part, which is not followed; never solved off
+    let mut f = two_gears_doc(0.5);
+    let k = f.iter().position(|x| x.contains(r#""id":"F4""#)).unwrap();
+    f[k] = ins("F4", &cylp(5.0, 20.0), r#","dx":30"#);
+    f.push(ins("F19", &cylp(5.0, 20.0), r#","fixed":true,"dx":30,"dz":40"#));
+    f.push(mate("F20", "hinge", "F2.S.e1@F4.1", "F2.S.e1@F19.1", ""));
+    let r = run(&f);
+    one_go_agrees_with_steps(&r, "F5", &[10.0, 40.0, 100.0, 200.0, 300.0], 1.0, 1e-9);
 }

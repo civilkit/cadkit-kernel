@@ -285,8 +285,6 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
     if lp.vars.is_empty() {
         return Ok(false);
     }
-    // (a frozen part carried by a loop part: the loop is driven from a joint inside it)
-    let riders = (0..n).any(|k| carrier[k] != k && carrier[k] < n && lp.vars.contains(&carrier[k]));
     let grounded = |k: usize| k >= n || carrier[k] == n;
     for (mi, m) in br.asm.mates.iter().enumerate() {
         let on = lp.mates.contains(&mi);
@@ -466,7 +464,6 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
         }
         return Err(conflict(worst(v, br, eps)));
     }
-    br.asm.loop_riders = riders;
     for (v, &k) in lp.vars.iter().enumerate() {
         let x = d[v];
         if x == Xf::IDENTITY {
@@ -474,6 +471,7 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
         }
         // the part, then the frozen parts that ride on it (their drives hold them to it, so they move as it does)
         for c in std::iter::once(k).chain((0..n).filter(|&c| c != k && carrier[c] == k)) {
+            super::mate::journal(br, c);
             let range = br.asm.components[c].range.clone();
             x.range(br.body.as_mut().unwrap(), &range);
             let comp = &mut br.asm.components[c];

@@ -1698,6 +1698,16 @@ thread_local! {
     static FACE_VOL_ABOUT: std::cell::RefCell<std::collections::HashMap<[u64; 5], f64>> = std::cell::RefCell::new(Default::default());
 }
 
+thread_local! {
+    static FACE_VOL_INTEGRATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many face shares [`signed_volume`] has integrated on this thread (the shares it did not find kept): a count,
+/// independent of the machine's speed, for tests that guard the keeping.
+pub fn face_volume_integrations() -> u64 {
+    FACE_VOL_INTEGRATIONS.with(|c| c.get())
+}
+
 /// Entries of `FACE_VOL_ABOUT` before it is cleared.
 const FACE_VOL_ABOUT_CAP: usize = 1 << 16;
 
@@ -1714,6 +1724,7 @@ fn face_volume_about(b: &Body, f: FaceId, r: Vec3) -> f64 {
         return x;
     }
     let x = face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0];
+    FACE_VOL_INTEGRATIONS.with(|c| c.set(c.get() + 1));
     FACE_VOL_ABOUT.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= FACE_VOL_ABOUT_CAP {
