@@ -5,8 +5,9 @@
 //! cylinders, extrusions) the natural continuation IS the linear one, so
 //! all four shapes produce the same geometry here — pinned by the oracle
 //! probe (square sheet, edge extended 5: the result is the exact
-//! rectangle). Splines would differ (reflective mirrors the second
-//! derivative); that path is not reconstructed yet.
+//! rectangle). On B-spline faces they differ (extend/shaped.rs): `linear` is
+//! ruled along the end tangents, `reflective` mirrors the end piece, `soft`
+//! mirrors it with the curvature carried on (C2).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {

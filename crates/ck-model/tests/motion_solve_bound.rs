@@ -591,9 +591,13 @@ fn a_study_with_refused_poses_between_gives_the_plain_study_bit_for_bit() {
             }
             mix.push(p.clone());
         }
-        let plain = motion::solve_poses(&e.body, &e.asm, &crank).unwrap();
+        // (both studies under a work budget of 1000 per pose rather than the assembly's 8400: every crank pose settles well
+        // inside it, bit for bit as with the default, and each refused pose stops after 1000 units instead of 8400, which took
+        // about 35 s of the test's time on the box)
+        let b = motion::Budgets { pose_work: Some(1000), ..Default::default() };
+        let plain = motion::solve_poses_budget(&e.body, &e.asm, &crank, &motion::ContactOpts::off(), &b).unwrap();
         let t = Instant::now();
-        let mixed = motion::solve_poses(&e.body, &e.asm, &mix).unwrap();
+        let mixed = motion::solve_poses_budget(&e.body, &e.asm, &mix, &motion::ContactOpts::off(), &b).unwrap();
         (plain, mixed, t.elapsed().as_secs_f64())
     });
     assert!(plain.iter().all(|p| p.error.is_none()));
@@ -725,5 +729,35 @@ fn a_bounded_leader_set_by_half_a_turn_or_more_is_refused_naming_the_couple() {
         // within half a turn of where it is, it solves
         assert!(run.solve(&[("F202".to_string(), -20.0)]).is_ok(), "{:?}", run.conflict);
         assert!(wrap180(measured(&run, "F300") + 10.0).abs() < 1e-6);
+    });
+}
+
+#[test]
+fn a_held_ground_hinge_leads_its_couple_with_a_symmetric_mate_on_the_ground() {
+    within(120, "symmetric mate on the ground", || {
+        // a wheel F300 on the ground's pin, off every loop and held while the crank turns, leads a second wheel F400 at 0.5; a
+        // symmetric mate places a plate F40 against the ground elsewhere: the ground is not a part the symmetric mate can move,
+        // so F300 still holds its value and every crank pose solves with the couple met
+        let mut extra = vec![
+            ins("F20", &plate(-10.0, 10.0, &[0.0], 3.2), r#","dy":40"#),
+            mate("F300", "hinge", "F4.S.e1@F20.1", "F4.S.e1@F1.1", ""),
+            ins("F21", &plate(-10.0, 10.0, &[0.0], 3.2), r#","dy":55"#),
+            mate("F400", "hinge", "F4.S.e1@F21.1", "F4.S.e1@F1.1", ""),
+            r#"{"type":"mate","id":"F401","kind":"couple","leader":"F300","follower":"F400","ratio":0.5,"offset":0}"#.to_string(),
+        ];
+        for sym in [false, true] {
+            if sym {
+                extra.push(ins("F40", &plate(70.0, 90.0, &[], 3.2), r#","dy":-5"#));
+                extra.push(mate("F330", "symmetric", "F2.C0@F40.1", "F2.C1@F1.1", r#","c":"F2.C0@F1.1""#));
+            }
+            let e = engine_with(20.0, 60.0, &[0.0], &extra);
+            let mut run = motion::Runner::new(&e.body, &e.asm);
+            for v in [30.0, 190.0, 400.0] {
+                let r = run.solve(&[(DRV.to_string(), v)]);
+                assert!(r.is_ok(), "symmetric {sym}, F100 {v}: {r:?} {:?}", run.conflict);
+                let (a, b) = (measured(&run, "F300"), measured(&run, "F400"));
+                assert!(wrap180(b - 0.5 * a).abs() < 1e-6, "symmetric {sym}, F100 {v}: {a} {b}");
+            }
+        }
     });
 }

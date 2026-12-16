@@ -35,7 +35,7 @@ use ck_geom::nurbs::bsurf::BSplineSurface;
 use ck_geom::surface::Surface;
 use ck_geom::Vec3;
 
-/// A closed interval; every operation rounds outward by one ulp.
+/// A closed interval; every operation rounds outward by one ulp (an exact zero bound excepted, see [`dn_z`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Iv {
     pub lo: f64,
@@ -49,6 +49,42 @@ fn dn(x: f64) -> f64 {
 #[inline]
 fn up(x: f64) -> f64 {
     x.next_up()
+}
+
+thread_local! {
+    static WIDEN_EXACT_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Widen an exact zero bound too, by one ulp to the smallest subnormal (the rule before; per thread, for tests that
+/// compare the two). Off (the default), a bound that is an exact zero stays zero.
+pub fn set_widen_exact_zero(on: bool) {
+    WIDEN_EXACT_ZERO.with(|c| c.set(on));
+}
+
+/// Lower / upper bound of a rounded result `x`, where `exact` says the operation was exact if `x` is zero. An exact
+/// zero is the true value and needs no widening. Widened, it becomes a subnormal, and the subnormals then run through
+/// every later operation on that coordinate: the control points of a planar section share one coordinate, so their
+/// differences from the base point are such zeros, and subnormal arithmetic costs many times a normal operation on
+/// some CPUs (four to ten times the whole interval evaluation of a screw face on the build machine). A bound is never wider
+/// than under the old rule. In practice, at geometric scale, it has the same bits wherever it is not an exact zero:
+/// a few-ulp subnormal is lost when it is added to a normal number. That is not a guarantee: scaled by a huge factor,
+/// it reaches the normal range (`[3, 3] - [3, 3]` times 1e300 is `[-4.9e-24, 4.9e-24]` under the old rule and
+/// `[0, 0]` now). No such case has been seen in surface evaluations.
+#[inline]
+fn dn_z(x: f64, exact: bool) -> f64 {
+    if x == 0.0 && exact && !WIDEN_EXACT_ZERO.with(std::cell::Cell::get) {
+        0.0
+    } else {
+        dn(x)
+    }
+}
+#[inline]
+fn up_z(x: f64, exact: bool) -> f64 {
+    if x == 0.0 && exact && !WIDEN_EXACT_ZERO.with(std::cell::Cell::get) {
+        0.0
+    } else {
+        up(x)
+    }
 }
 
 impl Iv {
@@ -71,18 +107,24 @@ impl Iv {
     }
     #[inline]
     pub fn add(self, o: Iv) -> Iv {
-        Iv { lo: dn(self.lo + o.lo), hi: up(self.hi + o.hi) }
+        // a sum or difference that rounds to zero is exact (IEEE addition is exact wherever its result is subnormal or
+        // zero: gradual underflow)
+        Iv { lo: dn_z(self.lo + o.lo, true), hi: up_z(self.hi + o.hi, true) }
     }
     #[inline]
     pub fn sub(self, o: Iv) -> Iv {
-        Iv { lo: dn(self.lo - o.hi), hi: up(self.hi - o.lo) }
+        Iv { lo: dn_z(self.lo - o.hi, true), hi: up_z(self.hi - o.lo, true) }
     }
     #[inline]
     pub fn mul(self, o: Iv) -> Iv {
         let p = [self.lo * o.lo, self.lo * o.hi, self.hi * o.lo, self.hi * o.hi];
         let lo = p.iter().cloned().fold(f64::INFINITY, f64::min);
         let hi = p.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        Iv { lo: dn(lo), hi: up(hi) }
+        // a zero product is exact only when a factor is zero (otherwise it underflowed from a nonzero value): every
+        // product that came out zero must have a zero factor
+        let exact = (self.lo == 0.0 || self.hi == 0.0 || o.lo == 0.0 || o.hi == 0.0)
+            && [(self.lo, o.lo), (self.lo, o.hi), (self.hi, o.lo), (self.hi, o.hi)].iter().all(|&(a, b)| a * b != 0.0 || a == 0.0 || b == 0.0);
+        Iv { lo: dn_z(lo, exact), hi: up_z(hi, exact) }
     }
     #[inline]
     pub fn scale(self, k: f64) -> Iv {
@@ -105,7 +147,10 @@ impl Iv {
         let p = [self.lo / o.lo, self.lo / o.hi, self.hi / o.lo, self.hi / o.hi];
         let lo = p.iter().cloned().fold(f64::INFINITY, f64::min);
         let hi = p.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        Some(Iv { lo: dn(lo), hi: up(hi) })
+        // a zero quotient is exact only with a zero dividend (the divisor excludes zero here): every quotient that came
+        // out zero must have one
+        let exact = (self.lo == 0.0 || self.hi == 0.0) && [self.lo, self.hi].iter().all(|&a| a == 0.0 || (a / o.lo != 0.0 && a / o.hi != 0.0));
+        Some(Iv { lo: dn_z(lo, exact), hi: up_z(hi, exact) })
     }
     /// Square root (IEEE sqrt is correctly rounded); `None` for a negative interval.
     pub fn sqrt(self) -> Option<Iv> {
@@ -148,12 +193,12 @@ impl Iv {
     }
 }
 
-type V3 = [Iv; 3];
+pub(crate) type V3 = [Iv; 3];
 
-fn v3(v: Vec3) -> V3 {
+pub(crate) fn v3(v: Vec3) -> V3 {
     [Iv::pt(v.x), Iv::pt(v.y), Iv::pt(v.z)]
 }
-fn vadd(a: V3, b: V3) -> V3 {
+pub(crate) fn vadd(a: V3, b: V3) -> V3 {
     [a[0].add(b[0]), a[1].add(b[1]), a[2].add(b[2])]
 }
 fn vscale(a: Vec3, k: Iv) -> V3 {
@@ -238,22 +283,22 @@ pub fn ideriv(s: &Surface, u: Iv, v: Iv) -> Option<IDerivs> {
     .filter(|d| [d.p, d.du, d.dv].iter().flatten().all(|e| e.finite()))
 }
 
-fn vsub(a: V3, b: V3) -> V3 {
+pub(crate) fn vsub(a: V3, b: V3) -> V3 {
     [a[0].sub(b[0]), a[1].sub(b[1]), a[2].sub(b[2])]
 }
-fn vmul(a: V3, k: Iv) -> V3 {
+pub(crate) fn vmul(a: V3, k: Iv) -> V3 {
     [a[0].mul(k), a[1].mul(k), a[2].mul(k)]
 }
-fn vdot(a: V3, b: V3) -> Iv {
+pub(crate) fn vdot(a: V3, b: V3) -> Iv {
     a[0].mul(b[0]).add(a[1].mul(b[1])).add(a[2].mul(b[2]))
 }
-fn vcross(a: V3, b: V3) -> V3 {
+pub(crate) fn vcross(a: V3, b: V3) -> V3 {
     [a[1].mul(b[2]).sub(a[2].mul(b[1])), a[2].mul(b[0]).sub(a[0].mul(b[2])), a[0].mul(b[1]).sub(a[1].mul(b[0]))]
 }
-fn vhull(a: V3, b: V3) -> V3 {
+pub(crate) fn vhull(a: V3, b: V3) -> V3 {
     [a[0].hull(b[0]), a[1].hull(b[1]), a[2].hull(b[2])]
 }
-fn vdiv(a: V3, k: Iv) -> Option<V3> {
+pub(crate) fn vdiv(a: V3, k: Iv) -> Option<V3> {
     Some([a[0].div(k)?, a[1].div(k)?, a[2].div(k)?])
 }
 
@@ -273,7 +318,7 @@ fn rot_u(z: Vec3, w: V3, su: Iv, cu: Iv) -> V3 {
 }
 
 /// Point and first derivative of a curve over a parameter interval.
-fn curve_ideriv(c: &Curve, t: Iv) -> Option<(V3, V3)> {
+pub(crate) fn curve_ideriv(c: &Curve, t: Iv) -> Option<(V3, V3)> {
     let (st, ct) = (t.sin(), t.cos());
     let r = match c {
         Curve::Line { o, d } => (vadd(v3(*o), vscale(*d, t)), v3(*d)),
@@ -318,7 +363,7 @@ fn curve_ideriv(c: &Curve, t: Iv) -> Option<(V3, V3)> {
 // reaching past it is clamped, and the derivative along that direction also takes the value 0.
 
 /// Homogeneous point `(w (P - c), w)` (polynomial: `w = 1`).
-type H4 = [Iv; 4];
+pub(crate) type H4 = [Iv; 4];
 
 fn hlerp(a: &H4, b: &H4, al: Iv) -> H4 {
     std::array::from_fn(|i| a[i].add(al.mul(b[i].sub(a[i]))))
@@ -430,7 +475,7 @@ impl Drop for Extend {
 /// pairs, and whether the interval reached outside the domain. Under [`Extend`] the parts past the domain
 /// are pieces of the first and last spans (their polynomials continued), and the interval is not reported
 /// as outside.
-fn pieces(t: &[f64], p: usize, n: usize, x: Iv) -> Option<(Vec<(Iv, usize)>, bool)> {
+pub(crate) fn pieces(t: &[f64], p: usize, n: usize, x: Iv) -> Option<(Vec<(Iv, usize)>, bool)> {
     if !x.finite() || x.lo > x.hi {
         return None;
     }
@@ -463,7 +508,7 @@ fn pieces(t: &[f64], p: usize, n: usize, x: Iv) -> Option<(Vec<(Iv, usize)>, boo
 }
 
 /// A tensor-product net `net[i][j]` (degree `qu` x `qv`, spans `ku`, `kv`) restricted to `u x v`.
-fn restrict2(net: &[Vec<H4>], qu: usize, ku: usize, tu: &[f64], u: Iv, qv: usize, kv: usize, tv: &[f64], v: Iv) -> Option<Vec<H4>> {
+pub(crate) fn restrict2(net: &[Vec<H4>], qu: usize, ku: usize, tu: &[f64], u: Iv, qv: usize, kv: usize, tv: &[f64], v: Iv) -> Option<Vec<H4>> {
     let rows: Vec<Vec<H4>> = net.iter().map(|r| restrict(r, qv, kv, tv, v)).collect::<Option<_>>()?;
     let mut out = Vec::new();
     for j in 0..rows[0].len() {
@@ -482,7 +527,7 @@ fn diff_v(net: &[Vec<H4>], q: usize, k: usize, t: &[f64]) -> Option<Vec<Vec<H4>>
 }
 
 /// Hulls of the homogeneous parts of a set of control points: (xyz, w).
-fn hhull(pts: &[H4]) -> (V3, Iv) {
+pub(crate) fn hhull(pts: &[H4]) -> (V3, Iv) {
     let mut a = [pts[0][0], pts[0][1], pts[0][2]];
     let mut w = pts[0][3];
     for p in &pts[1..] {
@@ -493,7 +538,7 @@ fn hhull(pts: &[H4]) -> (V3, Iv) {
 }
 
 /// Projected hull (rational convex hull property; every weight positive) of a set of control points.
-fn proj_hull(pts: &[H4]) -> Option<V3> {
+pub(crate) fn proj_hull(pts: &[H4]) -> Option<V3> {
     let mut out: Option<V3> = None;
     for p in pts {
         if !(p[3].lo > 0.0) {
@@ -511,7 +556,7 @@ fn hull_opt(a: Option<V3>, b: V3) -> V3 {
 
 /// Point and first partials of a B-spline surface over `u x v`, plus the second partials
 /// `(uu, uv, vv)` when `second`.
-fn bspline_ideriv(s: &BSplineSurface, u: Iv, v: Iv, second: bool) -> Option<(IDerivs, Option<[V3; 3]>)> {
+pub(crate) fn bspline_ideriv(s: &BSplineSurface, u: Iv, v: Iv, second: bool) -> Option<(IDerivs, Option<[V3; 3]>)> {
     let (pu, pv) = (s.deg_u, s.deg_v);
     let (tu, tv) = (&s.knots_u, &s.knots_v);
     let (pcu, out_u) = pieces(tu, pu, s.nu - 1, u)?;
@@ -641,7 +686,7 @@ fn bspline_curve_ideriv2(b: &BSplineCurve, t: Iv, second: bool) -> Option<(V3, V
 
 /// Point, first and second derivative of a curve over a parameter interval (the profile kinds a swept
 /// offset base can have here; `None` for the others).
-fn curve_ideriv2(c: &Curve, t: Iv) -> Option<(V3, V3, V3)> {
+pub(crate) fn curve_ideriv2(c: &Curve, t: Iv) -> Option<(V3, V3, V3)> {
     let (st, ct) = (t.sin(), t.cos());
     let r = match c {
         Curve::Line { o, d } => (vadd(v3(*o), vscale(*d, t)), v3(*d), [Iv::ZERO; 3]),

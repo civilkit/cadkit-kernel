@@ -292,10 +292,38 @@ stations graded towards the radius points and the edge ends; the radius of the b
 removed volume (box edge, radii 1 and 3). Same limits as before: straight edges between two planar faces (other edges
 answer `blendUnsupported` with the reason), edges that meet at a vertex must agree on the radius there
 (`variableRadiusMismatch`). An edge end whose end face is not normal to the edge (a drafted wall) is accepted.
+A law that is one radius everywhere (both radii, every point, one conic `rho`) on an edge the variable builder does not
+take (a circle or ellipse rim, a spline) builds the constant fillet of that radius, checked as the constant fillet is.
+
+Every variable fillet is checked independently where it is built (tests `blend_variable_gaps.rs`): the body's volume
+against the section integral of the law, each section cut down to the end faces (square or oblique, flush on a plate),
+the mitre planes of a corner and the rounded part of a partial edge (`startOffset` / `endOffset`); a corner of three
+rounds against the material its ball patch takes off. Where that reference does not describe the body the fillet is
+refused (`blendUnsupported`, detail "cannot be checked independently" and why): an edge end on a curved face or on more
+than one other face (an earlier round, a hole wall), a concave round meeting another picked edge or ending on a face not
+square to it (square facing either way along the edge is accepted: the side walls under a pocket's ceiling edge), three
+rounds at a corner whose edges are not square to each other, and two rounds at a corner that is not its own mirror image
+in the plane between the two edges (a 90 degree edge meeting a 104 degree one: the mitre would leave a step). Past an
+end where the body ends at a plane leaning from square, the check's sections run out to where that plane has cut all of
+the section, found from the end face and the section alone, and the tool runs on at least that far; where the law's
+run-on cannot reach (a size falling toward that end) the fillet is refused (`blendUnsupported`, detail "...to leave the
+end face"). (The constant fillet's run-on, r + 1 or 5% of the edge, is not sized to the lean: past an end face leaning far
+from square it leaves a notch in front of that face; not changed here.) Where two
+picked edges' laws differ off a shared corner, the rounds still meet in the mitre plane with a step between their sections
+(`cornerNotTangent`; OCCT blends a patch, within 5e-4 of the volume in the blend corpus). Bands: the two-station linear
+law (a ruled cone) 1e-7 of the volume; every other law 5e-5 of the material the round takes off (the graded loft follows
+the ordinary laws to 1.4e-5 of it). A law other than the two-station linear one whose size changes by more than 1 mm per
+mm of edge anywhere (radius points close together with very different radii) is refused before building
+(`blendUnsupported`, detail "...changes too steeply..." naming the stretch, the hint the spacing it needs): a 3 mm rise
+over 0.044 mm of a 40 mm edge was built 4e-4 of the round off its law.
 
 Refusals: `invalidValue {field: "radiusLaw", detail, hint}` (any other law), `invalidValue {field: "points", detail,
-hint}` (a point off `(0, 1)`, out of order, a radius not above 0, not a list), `blendTooLarge` (a radius, also at an inner
-point, wider than a face of the edge).
+hint}` (a point off `(0, 1)`, out of order, closer than 0.001 of the edge to another point or to an end, a radius not
+above 0, not a list), `invalidValue {field: "radii", detail,
+hint}` (also a pick's own radii that do not evaluate to finite numbers), `blendTooLarge` (a radius, also at an inner
+point or between two radius stations, wider than a face of the edge; an edge of either face inside the strip the round
+takes from it, a slot or hole across the contact line, found exactly rather than at sample points; with a detail naming
+where).
 
 ## `boundarySurface`: one Coons patch on four boundary curves
 

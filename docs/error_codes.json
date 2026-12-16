@@ -31,6 +31,7 @@
       {"when":"no blend face","cause":"This fillet runs into an earlier one, or doesn't fit the faces here.","action":"Make this one first, or use a smaller size."},
       {"when":"rounds cross","cause":"Two fillets cross each other here.","action":"Fillet the edges in separate features, or use a smaller radius."},
       {"when":"in-place corner","cause":"The fillet can't turn this corner.","action":"Fillet the edges at the corner in separate features."},
+      {"when":"did not join the body","cause":"The fillet's shape could not be joined to the body here.","action":"Let the radius change more gently, or fillet this edge before the features it meets."},
       {"when":"the chamfer line","cause":"At this angle the chamfer never meets the face on the other side of the edge.","action":"Use another angle or distance."},
       {"cause":"This fillet or chamfer can't be built on the selected edges.","action":"Use a smaller size, or select fewer edges at once."}
     ]},
@@ -112,6 +113,11 @@
       {"when":"curved face or edge","cause":"Three fillets meet at a corner with a curved face.","action":"Fillet the top edges and the wall edges in separate features."},
       {"when":"angle measured from a ball","cause":"A chamfer angle can't be measured from a ball face.","action":"Measure the angle from the flat or conical face, or use two distances."},
       {"when":"chamfer against the ball cannot be cut here","cause":"Other parts of the body sit too close to this chamfer on a ball.","action":"Chamfer the edge before adding the nearby features, or use a fillet."},
+      {"when":"variable radius","cause":"A variable fillet follows only straight edges between two flat faces.","action":"Use a constant radius on this edge, or pick straight edges between flat faces."},
+      {"when":"its two faces are parallel","cause":"The two faces of this edge lie in one plane, so there is no corner to fillet or chamfer.","action":"Pick an edge where the two faces meet at an angle."},
+      {"when":"changes too steeply","cause":"The radius changes too steeply between these radius points for the fillet to follow it.","action":"Move the radius points further apart, or bring their radii closer together."},
+      {"when":"leave the end face","cause":"The face at the end of this edge leans so far from square that the fillet can't be run out through it here.","action":"Fillet the edge before making the slanted end face, or make that face less oblique."},
+      {"when":"cannot be checked independently","cause":"The result of this variable fillet can't be checked where its edge ends or meets another, so it was not used.","action":"Use a constant radius here, or fillet the edges that meet at a corner one at a time."},
       {"cause":"A fillet or chamfer can't follow this edge or corner.","action":"Select fewer edges at once, or treat the edges one at a time."}
     ]},
     "blendVolumeMismatch": {"severity": "error", "rows": [
@@ -353,6 +359,11 @@
       {"cause":"The curve from the formulas crosses itself.","action":"Check the formulas."}
     ]},
     "extendFolds": {"severity": "error", "rows": [
+      {"when":"breaks down","cause":"The surface can't be continued this far in its own shape.","action":"Shorten the extension."},
+      {"when":"curls back","cause":"The extension would come back onto the surface, or within a small distance of it, away from the edge.","action":"Shorten the extension."},
+      {"when":"bends so sharply","cause":"The surface bends so sharply at this edge that the extension can't be proved to stay clear of it.","action":"Pick another edge, or smooth the surface near this edge."},
+      {"when":"proved clear","cause":"The extension comes so near the surface that it can't be proved to stay clear of it.","action":"Shorten the extension."},
+      {"when":"cannot reach","cause":"Continued in its own shape, the surface never gets this far from the edge.","action":"Shorten the extension."},
       {"cause":"The extension folds over itself.","action":"Shorten the extension."}
     ]},
     "extendNoTarget": {"severity": "error", "rows": [
@@ -365,6 +376,10 @@
       {"cause":"The target lies behind the edge.","action":"Pick a target in front, or flip the direction."}
     ]},
     "extendUnsupported": {"severity": "error", "rows": [
+      {"when":"distance only","cause":"This surface can be extended by a distance only, not up to another surface.","action":"Enter a distance."},
+      {"when":"does not grow across","cause":"The surface narrows to a point or a line along this edge.","action":"Pick another edge."},
+      {"when":"not smooth with the face","cause":"The surface beyond this edge has a crease, so the extension would not be smooth.","action":"Pick another edge."},
+      {"when":"spline face","cause":"Only a surface that still has its four original sides can be extended this way.","action":"Extend the surface before trimming or cutting it."},
       {"cause":"This edge can't be extended.","action":"Pick a straight or smooth open edge."}
     ]},
     "extrudeRegionNone": {"severity": "error", "rows": [
@@ -526,6 +541,7 @@
       {"when":"place frame of the inserted part","cause":"The placement of the inserted part would squash, stretch or mirror it.","action":"Give the placement as a pure rotation and move; scale or mirror the part itself.","fields":["place"]},
       {"when":"squashes the body","cause":"The scale factor would squash the body flat.","action":"Use a larger factor along that axis.","fields":["factor"]},
       {"when":"largest model size","cause":"The scale factor would make the body larger than any model can be.","action":"Use a smaller factor.","fields":["factor"]},
+      {"when":"extension distance","cause":"The extension distance must be above 0.","action":"Enter a distance above 0.","fields":["distance"]},
       {"cause":"The value for {field} is out of range.","action":"Enter a value the field accepts."},
       {"cause":"A value in this feature is out of range.","action":"Check the values in the feature's fields."}
     ]},
@@ -1177,6 +1193,9 @@
     ]},
     "upToPointBehind": {"severity": "error", "rows": [
       {"cause":"The end point is behind the sketch.","action":"Pick a point in front of the sketch, or flip the direction."}
+    ]},
+    "variableRadiusMismatch": {"severity": "error", "rows": [
+      {"cause":"Two edges of this variable fillet meet at a corner with different radii there.","action":"Give the edges the same radius at the corner they share."}
     ]},
     "volumeChanged": {"severity": "warning", "rows": [
       {"cause":"The part's volume changed by more than expected.","action":"Check the result."}

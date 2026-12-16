@@ -265,21 +265,22 @@ fn variable_picks_core(
     // every (vertex, radius) of every pick
     let mut ends: Vec<(ck_topo::body::VertexId, f64)> = vec![];
     let mut eids: Vec<ck_topo::body::EdgeId> = vec![];
+    // the end of each picked edge nearer its pick (where its law starts)
+    let mut near_of: Vec<ck_topo::body::VertexId> = vec![];
     for ((fa, fb, at), law) in edges.iter().zip(laws) {
         let rr = [law.near(), law.far()];
         let e = find_edge(b, fa, fb, *at).ok_or_else(|| BlendError::code("missingEdge"))?;
         eids.push(e);
         let ed = b.edge(e);
         let (near_v, far_v) = if at.dist(b.vertex(ed.v0).p) <= at.dist(b.vertex(ed.v1).p) { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) };
+        near_of.push(near_v);
         for (vx, r) in [(near_v, rr[0]), (far_v, rr[1])] {
             ends.push((vx, r));
             match at_vertex.iter().find(|x| x.0 == vx) {
                 Some(&(_, r0)) if (r0 - r).abs() > 1e-9 * (1.0 + r0.abs()) => {
                     let p = b.vertex(vx).p;
-                    return Err(BlendError::detail(
-                        "variableRadiusMismatch",
-                        &format!("radius {r0} and {r} at the vertex ({:.4}, {:.4}, {:.4})", p.x, p.y, p.z),
-                    ));
+                    let at = format!("radius {r0} and {r} at the vertex ({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+                    return Err(BlendError::detail("variableRadiusMismatch", &at));
                 }
                 Some(_) => {}
                 None => at_vertex.push((vx, r)),
@@ -304,6 +305,9 @@ fn variable_picks_core(
                 if j != k && ej != eids[k] && (b.edge(ej).v0 == vx || b.edge(ej).v1 == vx) {
                     let n = away(eids[k], vx) - away(ej, vx);
                     if n.len() > 1e-9 {
+                        if BlendKind::of(v.profile) == BlendKind::VariableFillet {
+                            mirror_corner(b, eids[k], ej, vx, n.normalize(), &FaceName::blend(feature, k as u32).id())?;
+                        }
                         mitres.push((b.vertex(vx).p, n.normalize()));
                     }
                 }
@@ -324,14 +328,91 @@ fn variable_picks_core(
                 continue;
             }
             let name = FaceName::other(feature, &format!("V{nv}"));
+            // the independent check of the patch: the material it takes off, integrated over the corner's cube from the
+            // three laws (the corner's three edges square to each other; any other corner is refused, not left unchecked)
+            let vp = b.vertex(corner.vertex).p;
+            let p = format!("({:.4}, {:.4}, {:.4})", vp.x, vp.y, vp.z);
+            let mut rho: Vec<(SizeLaw, f64, bool)> = vec![];
+            let mut dirs: Vec<Vec3> = vec![];
+            for &e in &corner.edges {
+                let Some(k) = eids.iter().position(|&x| x == e) else { break };
+                let ed = b.edge(e);
+                let other = if ed.v0 == corner.vertex { ed.v1 } else { ed.v0 };
+                dirs.push((b.vertex(other).p - vp).normalize());
+                rho.push((laws[k].clone(), b.vertex(other).p.dist(vp), near_of[k] == corner.vertex));
+            }
+            if rho.len() != 3 || (0..3).any(|i| dirs[i].dot(dirs[(i + 1) % 3]).abs() > 1e-9) {
+                return Err(unchecked(&name.id(), format!("three rounds meet at the corner {p}, whose edges are not square to each other")));
+            }
             let Ok(tool) = super::corner::sphere_corner_tool(b, &corner, rs[0], feature, &name, tol) else { continue };
             let Ok((mut cut, _)) = super::build::apply_tool(&cur, &tool, Op::Cut, &name, vec![], tol) else { continue };
             super::corner::fix_sphere_pcurves(&mut cut, &name.id());
+            // (each law as a function of the distance from the corner along its edge)
+            let from_corner = |x: &(SizeLaw, f64, bool), a: f64| x.0.at(if x.2 { a / x.1 } else { 1.0 - a / x.1 });
+            let want: f64 = rho.iter().map(|x| sphere_patch_volume(rs[0], &|a: f64| from_corner(x, a))).sum();
+            let (v0, v1) = (ck_topo::mass::mass_props(&cur).volume, ck_topo::mass::mass_props(&cut).volume);
+            let band = 1e-3 * want + 1e-11 * v0.abs();
+            let off = (v0 - v1) - want;
+            super::diag::dbg(&format!("{}: sphere patch takes off {:.9}, reference {want:.9}, off {off:.3e}, band {band:.3e}", name.id(), v0 - v1));
+            if !(off.abs() <= band) {
+                return Err(BlendError {
+                    detail: Some(format!(
+                        "{}: the corner patch at {p} takes off {:.6} mm3, but the three rounds' laws and the ball of radius {} give {want:.6} mm3 (off {off:.3e})",
+                        name.id(),
+                        v0 - v1,
+                        rs[0]
+                    )),
+                    params: vec![("hint".into(), "fillet the edges that meet at this corner in separate features, or give them one constant radius".into())],
+                    ..BlendError::code("blendFailed")
+                });
+            }
             cur = cut;
             nv += 1;
         }
     }
     Ok(cur)
+}
+
+/// Which feature the shared builder is working for, for the words of its refusals.
+#[derive(Clone, Copy, PartialEq)]
+enum BlendKind {
+    VariableChamfer,
+    TwoDistanceFillet,
+    VariableFillet,
+}
+
+impl BlendKind {
+    fn of(p: FilletProfile) -> BlendKind {
+        match p {
+            FilletProfile::Chamfer => BlendKind::VariableChamfer,
+            FilletProfile::Distances(_) => BlendKind::TwoDistanceFillet,
+            _ => BlendKind::VariableFillet,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            BlendKind::VariableChamfer => "a variable chamfer",
+            BlendKind::TwoDistanceFillet => "a two-distance fillet",
+            BlendKind::VariableFillet => "a variable fillet",
+        }
+    }
+
+    fn straight_only(self) -> &'static str {
+        match self {
+            BlendKind::VariableChamfer => "only straight edges are chamfered with a distance that changes along the edge",
+            BlendKind::TwoDistanceFillet => "only straight edges take a round with two distances",
+            BlendKind::VariableFillet => "only straight edges take a radius that changes along the edge",
+        }
+    }
+
+    fn curved_hint(self) -> &'static str {
+        match self {
+            BlendKind::VariableChamfer => "chamferType \"variable\" needs a straight edge between two planar faces; only straight and circular edges are chamfered, and a circular one with an equal, distances or angle chamfer",
+            BlendKind::TwoDistanceFillet => "a two-distance fillet needs a straight edge between two planar faces; use a constant radius or a conic fillet on a curved edge",
+            BlendKind::VariableFillet => "filletType \"variable\" needs a straight edge between two planar faces; use a constant radius on a curved edge or face",
+        }
+    }
 }
 
 fn unsupported_var(m: &str, hint: &str) -> BlendError {
@@ -346,12 +427,15 @@ fn unsupported() -> BlendError {
 fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law: &SizeLaw, feature: &str, k: u32, tol: f64, mitres: &[(Vec3, Vec3)]) -> Result<Body, BlendError> {
     let e = find_edge(b, fa, fb, at).ok_or_else(|| BlendError::code("missingEdge"))?;
     let ed = b.edge(e).clone();
+    // (the variable chamfer, the variable fillet and the two-distance fillet share this builder: each refusal names the
+    // feature it was asked for)
+    let what = BlendKind::of(v.profile);
     if !matches!(ed.curve, Curve::Line { .. }) {
-        return Err(unsupported_var(&format!("a variable chamfer on this {} edge is not supported: only straight edges are chamfered with a distance that changes along the edge", ed.curve.kind()), "chamferType \"variable\" needs a straight edge between two planar faces; use an equal, distances or angle chamfer on a circular edge"));
+        return Err(unsupported_var(&format!("{} on this {} edge is not supported: {}", what.noun(), ed.curve.kind(), what.straight_only()), what.curved_hint()));
     }
     let faces: [FaceId; 2] = [b.find_face(fa).ok_or_else(|| BlendError::code("missingEdge"))?, b.find_face(fb).ok_or_else(|| BlendError::code("missingEdge"))?];
     if faces.iter().any(|&f| !matches!(b.face(f).surface, Surface::Plane { .. })) {
-        return Err(unsupported_var("a variable chamfer on this edge is not supported: one of its faces is not planar", "chamferType \"variable\" needs a straight edge between two planar faces; only straight and circular edges are chamfered, and a circular one with an equal, distances or angle chamfer"));
+        return Err(unsupported_var(&format!("{} on this edge is not supported: one of its faces is not planar", what.noun()), what.curved_hint()));
     }
     let (pa, pb) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
     let len = pa.dist(pb);
@@ -374,7 +458,7 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
     let (n1, n2) = (b.planar_normal(faces[0]), b.planar_normal(faces[1]));
     let c12 = n1.dot(n2);
     if (1.0 - c12).abs() < 1e-9 || (1.0 + c12).abs() < 1e-9 {
-        return Err(unsupported_var("a variable chamfer on this edge is not supported: its two faces are parallel", "the two faces of the edge must meet at an angle"));
+        return Err(unsupported_var(&format!("{} on this edge is not supported: its two faces are parallel", what.noun()), "the two faces of the edge must meet at an angle"));
     }
     let phi = c12.clamp(-1.0, 1.0).acos();
     let co = b.edge_coedges(e).into_iter().find(|&c| b.coedge_face(c) == faces[0]).ok_or_else(|| BlendError::code("missingEdge"))?;
@@ -410,15 +494,74 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
     // An end face that is not normal to the edge (a drafted wall, a slanted cap) puts the end section's contact point a
     // little past the face's end, off the face, though the round is not too large: at an end, the contact line is
     // followed into the edge (up to half its length, at most twice the radius) before the point counts as off the face.
-    let checks: Vec<f64> = law.stations.iter().map(|x| x.0 * len).collect();
-    for t in checks {
+    // A variable fillet (not the chamfer or the two-distance fillet that share this builder) is checked independently
+    // wherever it is built (`strict`): the contact lines are followed along the whole edge, not only at the law's
+    // stations (a face that narrows between two stations), and the built volume is compared with the section integral
+    // cut down to the ends and corners (`section_check`); where that reference cannot describe the input, the fillet is
+    // refused instead of being returned unchecked.
+    let strict = what == BlendKind::VariableFillet;
+    if strict {
+        strip_check(b, e, &faces, near, dir, len, (s_near.max(0.0), len - s_far.max(0.0)), law, &|t| contacts(t).ok().map(|(p, ta, tb, _)| (p, ta, tb)), &name.id(), &rad_at)?;
+    }
+    let station_checks: Vec<f64> = law.stations.iter().map(|x| x.0 * len).collect();
+    let mut checks: Vec<(f64, bool)> = station_checks.iter().map(|&t| (t, false)).collect();
+    if strict {
+        // between the stations: the loft's own stations and an even spread, on the part of the edge that is rounded
+        let (lo, hi) = (s_near.max(0.0), len - s_far.max(0.0));
+        let mut more: Vec<f64> = graded_stations(law, len, 0.0, 0.0);
+        more.extend((1..64).map(|i| len * i as f64 / 64.0));
+        checks.extend(more.into_iter().filter(|t| *t > lo && *t < hi && !station_checks.iter().any(|x| (x - t).abs() < 1e-9 * (1.0 + len))).map(|t| (t, true)));
+    }
+    for (t, between) in checks {
         let (_, ta, tb, rr) = contacts(t)?;
-        let toward = if t <= 0.0 { dir } else if t >= len { -dir } else { Vec3::ZERO };
         let reach = (0.5 * len).min(2.0 * rr);
+        // (at an end, and between the stations within the reach of an end, where an end face not square to the edge puts
+        // the contact point a little past the face's end)
+        let toward = if t <= 0.0 || (between && t < reach) {
+            dir
+        } else if t >= len || (between && t > len - reach) {
+            -dir
+        } else {
+            Vec3::ZERO
+        };
         for (f, q) in [(faces[0], ta), (faces[1], tb)] {
             let on = |k: usize| point_in_face(b, f, q + toward * (reach * k as f64 / 32.0), tol) != Where::Out;
             if !on(0) && (toward == Vec3::ZERO || !(1..=32).any(on)) {
-                return Err(BlendError::code("blendTooLarge"));
+                if !between {
+                    return Err(BlendError::code("blendTooLarge"));
+                }
+                return Err(BlendError {
+                    detail: Some(format!(
+                        "{}: the round of size {:.6} at {:.1}% of the edge ({:.4}, {:.4}, {:.4}) reaches past the face {}: the face is narrower there than the round",
+                        name.id(),
+                        rad_at(t),
+                        100.0 * t / len,
+                        q.x,
+                        q.y,
+                        q.z,
+                        b.face_id_str(f)
+                    )),
+                    ..BlendError::code("blendTooLarge")
+                });
+            }
+        }
+    }
+    // a law that is not the two-station cone is lofted through graded stations, and the loft's rails follow it only where
+    // the size changes gently: a 3 mm rise over 0.044 mm of a 40 mm edge was built 4e-4 of the round off its law, all of
+    // it within 0.1 mm of that stretch. Refused by name where the size changes faster than MAX_LAW_SLOPE.
+    if strict && !law.is_two_linear() {
+        if let Some((s0, s1, r0, r1, slope)) = steepest_stretch(law, len) {
+            if slope > MAX_LAW_SLOPE {
+                let run = (s1 - s0) * len;
+                return Err(unsupported_var(
+                    &format!(
+                        "{}: the radius law changes too steeply between {:.2}% and {:.2}% of the edge: from {r0} to {r1} over {run:.4} mm, up to {slope:.3} mm of radius per mm of edge, where the round follows its law only up to {MAX_LAW_SLOPE} mm per mm",
+                        name.id(),
+                        100.0 * s0,
+                        100.0 * s1,
+                    ),
+                    &format!("move those radius points apart (at least {:.4} mm of edge for this change) or bring their radii closer together", run * slope / MAX_LAW_SLOPE),
+                ));
             }
         }
     }
@@ -444,6 +587,7 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
     // An end plane oblique to the edge (a drafted boss on a flat plate) is not met by a flush end square to the edge: the
     // tool then runs on a little and is cut down by that plane, so the round ends on the face at every point.
     let mut end_clips: Vec<(Vec3, Vec3)> = vec![];
+    let (v_near, v_far) = if near_is_v0 { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) };
     if convex && v.profile != FilletProfile::Chamfer {
         // None: not flush; Some(None): flush square to the edge; Some(Some(n)): flush on the plane with outward normal n
         let flush_end = |vx: ck_topo::body::VertexId, out: Vec3| -> Option<Option<Vec3>> {
@@ -463,7 +607,6 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
             }
             super::ends::hole_wall_reflex_end(b, vx, &faces, out).then_some(None)
         };
-        let (v_near, v_far) = if near_is_v0 { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) };
         for (vx, out, near_end) in [(v_near, -dir, true), (v_far, dir, false)] {
             let Some(plane) = flush_end(vx, out) else { continue };
             // the section reaches about 3 rmax from the edge; past the plane by its tilt over that reach
@@ -482,12 +625,63 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
             }
         }
     }
+    // A variable fillet's check integrates the sections past each end out to where the end plane has cut all of the
+    // section (`end_reach`, from the end face and the section alone); the tool must run on at least that far. A face that
+    // leans far from square to the edge puts that reach well past the run-on above (3 tan(a) r for a box end leaning a;
+    // a tool that stopped short of it left a notch standing in front of the face, and a check over the tool's own extent
+    // agreed with it). Where the law's run-on cannot reach so far (a size that falls toward the end), refused by name.
+    let mut ref_ext = [0.0f64; 2];
+    if strict {
+        let planes = end_planes(b, &faces, [(v_near, -dir), (v_far, dir)], &name.id())?;
+        let sec = |t: f64| contacts(t).ok().map(|(p, ta, tb, _)| (p, ta, tb));
+        for (i, &(vx, n, c)) in planes.iter().enumerate() {
+            let (t_end, sgn, out) = if i == 0 { (0.0, -1.0, -dir) } else { (len, 1.0, dir) };
+            let offset = if i == 0 { s_near } else { s_far };
+            if offset > 0.0 {
+                ref_ext[i] = -offset;
+                continue;
+            }
+            if !convex {
+                // (a concave tool stops at the vertex, on an end face square to the edge: see `reference_halves`)
+                continue;
+            }
+            let p = b.vertex(vx).p;
+            let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+            let Some(u) = end_reach(&sec, p, n, c, t_end, sgn, out) else {
+                return Err(unsupported_var(
+                    &format!("{}: past the end of the edge at {at} the round grows faster than the end face leans away from it: no run-on past the edge is long enough to leave the end face", name.id()),
+                    LEANING_END_HINT,
+                ));
+            };
+            ref_ext[i] = u;
+            let m = if i == 0 { &mut m0 } else { &mut m1 };
+            let want = u + 0.05 * rmax;
+            if u > 1e-9 * (1.0 + len) && *m < want {
+                let (r_end, g) = if i == 0 { (law.near(), law.outward_slope(true) / len) } else { (law.far(), law.outward_slope(false) / len) };
+                let cap = if g < 0.0 { 0.5 * r_end / -g } else { f64::INFINITY };
+                if want > cap {
+                    let deg = c.abs().clamp(-1.0, 1.0).acos().to_degrees();
+                    return Err(unsupported_var(
+                        &format!(
+                            "{}: the face at the end of the edge at {at} leans {deg:.2} degrees from square to it: the round would have to run on {u:.4} mm past the edge to leave the end face, but its size, falling toward that end, gives out after {cap:.4} mm",
+                            name.id()
+                        ),
+                        LEANING_END_HINT,
+                    ));
+                }
+                *m = want;
+            }
+        }
+    }
     if s_near > 0.0 {
         m0 = -s_near;
     }
     if s_far > 0.0 {
         m1 = -s_far;
     }
+    // where the independent check's sections run and what cuts them (refused here, before any building, when it cannot
+    // describe the input)
+    let reference: Option<Vec<Half>> = if strict { Some(reference_halves(b, &faces, [(v_near, -dir), (v_far, dir)], convex, mitres, &end_clips, &name.id())?) } else { None };
     // a conic whose rho changes is not a ruled family (the weights would be interpolated, not rho):
     // sample it at nine stations instead of two
     let n_st = if matches!(v.profile, FilletProfile::Conic(_)) && (v.rhos[0] - v.rhos[1]).abs() > 1e-9 { 9 } else { 2 };
@@ -600,22 +794,506 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
     let cur_faces: Vec<FaceId> = [fa, fb].iter().filter_map(|n| cur.find_face(n)).collect();
     let hook = |f: FaceId, g: FaceId| -> Option<Vec<Curve>> { (Some(g) == blend_f && cur_faces.contains(&f)).then(Vec::new) };
     let out = apply_tool_hooked(cur, &tool, op, &name, hint, tol, Some(&hook)).map(|x| x.0).map_err(|e| {
-        if e.code == "blendFailed" && e.detail.is_none() {
-            BlendError::detail("blendFailed", &format!("{}: {}", name.id(), super::build::last_fail()))
+        let raw = e.detail.clone().unwrap_or_else(super::build::last_fail);
+        if e.code == "blendFailed" && (e.detail.is_none() || raw.starts_with("check:")) {
+            // (the boolean's own diagnosis, `check: [OpenEdge(..)]`, is for the debug log, not for the user)
+            super::diag::dbg(&format!("{}: {raw}", name.id()));
+            BlendError {
+                detail: Some(format!("{}: the round's tool did not join the body into a closed solid (the radius law changes too sharply for the tool, or the round meets other edges of the body)", name.id())),
+                params: vec![("hint".into(), "let the radius change more gently along the edge (radius points further apart, end sizes closer together), or fillet this edge before the features it meets".into())],
+                ..BlendError::code("blendFailed")
+            }
         } else {
             e
         }
     })?;
-    // the independent volume check, where every section across the edge is the law's own (no mitre, no offset, ends
-    // square to the edge)
-    let square_ends = [ed.v0, ed.v1].iter().all(|&vx| {
-        let out_dir = if (vx == ed.v0) == near_is_v0 { -dir } else { dir };
-        end_face_square(b, vx, &faces, out_dir)
-    });
-    if s_near <= 0.0 && s_far <= 0.0 && mitres.is_empty() && end_clips.is_empty() && square_ends {
-        section_volume_check(cur, &out, &name.id(), len, phi, convex, v.profile, law)?;
+    if let Some(halves) = reference {
+        // the independent volume check of a variable fillet: the section integral of the law from where the tool starts
+        // to where it ends, each section cut down to the body's end planes, the mitre planes of a corner and the planes
+        // that end the round on an oblique face
+        // (exact: the ruled cone of a circular or chord section; the conic and curvature sections, whose lofted rails were
+        // never checked before, take the band of the graded laws)
+        let exact = law.is_two_linear() && matches!(v.profile, FilletProfile::Circular | FilletProfile::Chord);
+        let poly = |t: f64, n: usize| -> Option<Vec<Vec3>> {
+            let (p, ta, tb, rr) = contacts(t).ok()?;
+            let mut pts = vec![p, ta];
+            match v.profile {
+                FilletProfile::Chamfer => {}
+                FilletProfile::Circular | FilletProfile::Chord => {
+                    // the arc about its centre, from the first contact to the second (the shorter way)
+                    let cc = p + (n1 + n2) * (s * rr / (1.0 + c12));
+                    let (a, w) = (ta - cc, tb - cc);
+                    let e1 = a.normalize();
+                    let e2 = (w - e1 * w.dot(e1)).normalize();
+                    let th = w.dot(e2).atan2(w.dot(e1));
+                    pts.extend((1..n).map(|i| {
+                        let x = th * i as f64 / n as f64;
+                        cc + (e1 * x.cos() + e2 * x.sin()) * a.len()
+                    }));
+                }
+                _ => {
+                    // (the conic, curvature and two-distance sections: the builder's own plane curve, sampled)
+                    let fr = Frame::from_normal(p, dir);
+                    let uv = |q: Vec3| {
+                        let w = fr.world_to_uv(q);
+                        Vec2::new(w.x, w.y)
+                    };
+                    let (cp, t1, t2) = (uv(p), uv(ta), uv(tb));
+                    let seg = match v.profile {
+                        FilletProfile::Conic(_) => super::g2::conic_segment(rho_at(t.clamp(0.0, len)), t1, cp, t2)?,
+                        FilletProfile::Curvature(sh) => super::g2::g2_segment(rad_at(t), sh, phi, t1, cp, t2)?,
+                        _ => {
+                            let w = (0.5 * leg1.dot(leg2).clamp(-1.0, 1.0).acos()).sin();
+                            super::g2::conic_segment(w / (1.0 + w), t1, cp, t2)?
+                        }
+                    };
+                    let mut q: Vec<Vec3> = (1..n)
+                        .map(|i| {
+                            let w = seg.curve.eval(seg.t0 + (seg.t1 - seg.t0) * i as f64 / n as f64);
+                            fr.o + fr.x * w.x + fr.y * w.y
+                        })
+                        .collect();
+                    if q.first().is_some_and(|x| x.dist(tb) < x.dist(ta)) {
+                        q.reverse();
+                    }
+                    pts.extend(q);
+                }
+            }
+            pts.push(tb);
+            Some(pts)
+        };
+        let area = |t: f64| -> f64 {
+            let Some(tri) = poly(t, 1) else { return f64::NAN };
+            // the section lies in the triangle of its corner and contacts: wholly on the kept side of every plane, it is the
+            // law's own section (closed form where there is one)
+            let scale = 1e-12 * (1.0 + tri[0].dist(tri[1]) + tri[0].dist(tri[2]));
+            if halves.iter().all(|&(o, n)| tri.iter().all(|q| (*q - o).dot(n) >= -scale)) {
+                if let Some(a) = section_area(v.profile, rad_at(t), phi) {
+                    return a;
+                }
+            }
+            if halves.iter().any(|&(o, n)| tri.iter().all(|q| (*q - o).dot(n) <= scale)) {
+                return 0.0;
+            }
+            let cut = |n: usize| poly(t, n).map_or(f64::NAN, |pts| clipped_area(&pts, &halves, dir));
+            // (polygons of 256 and 512 sides along the curve; their error falls as 1 / n^2)
+            (4.0 * cut(512) - cut(256)) / 3.0
+        };
+        // (from where the round starts to where the end planes have cut all of its section, or the offsets: `ref_ext`, not
+        // the tool's own run-on)
+        let (a0, a1) = (-ref_ext[0], len + ref_ext[1]);
+        let mut breaks: Vec<f64> = vec![a0, a1];
+        breaks.extend(law.breaks().into_iter().map(|x| x * len).filter(|t| *t > a0 && *t < a1));
+        // where a corner or contact of the section crosses a cutting plane, the area has a kink, often over a stretch far
+        // shorter than the panels' node spacing (the foot of a drafted edge on a plate): those places are found on a fine
+        // scan and bisected, and become panel ends, so no clipped stretch falls between the quadrature nodes
+        let sides = |t: f64| -> Vec<bool> {
+            let Some(tri) = poly(t, 1) else { return vec![] };
+            halves.iter().flat_map(|&(o, n)| tri.iter().map(move |q| (*q - o).dot(n) >= 0.0).collect::<Vec<_>>()).collect()
+        };
+        let scan = 2048;
+        let mut prev = (a0, sides(a0));
+        for i in 1..=scan {
+            let t = a0 + (a1 - a0) * i as f64 / scan as f64;
+            let cur = sides(t);
+            if cur != prev.1 {
+                let (mut lo, mut hi) = (prev.0, t);
+                for _ in 0..60 {
+                    let mid = 0.5 * (lo + hi);
+                    if sides(mid) == prev.1 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                breaks.push(0.5 * (lo + hi));
+            }
+            prev = (t, cur);
+        }
+        let change = integrate_panels(&area, &mut breaks, 1e-7 * rmax * rmax * (a1 - a0).max(1.0), 4000);
+        section_check(cur, &out, &name.id(), change, convex, exact, law)?;
+    } else {
+        // the two-distance fillet: the independent volume check where every section across the edge is the law's own (no
+        // mitre, no offset, ends square to the edge)
+        let square_ends = [ed.v0, ed.v1].iter().all(|&vx| {
+            let out_dir = if (vx == ed.v0) == near_is_v0 { -dir } else { dir };
+            end_face_square(b, vx, &faces, out_dir)
+        });
+        if s_near <= 0.0 && s_far <= 0.0 && mitres.is_empty() && end_clips.is_empty() && square_ends {
+            section_volume_check(cur, &out, &name.id(), len, phi, convex, v.profile, law)?;
+        }
     }
     Ok(out)
+}
+
+/// The kept side of a plane: the points `x` with `(x - o) . n >= 0`.
+type Half = (Vec3, Vec3);
+
+/// The strip each face of the edge gives up to the round (between the edge and the contact line, over the rounded part
+/// `[lo, hi]` of the edge) must hold no boundary of that face: an edge of the face inside it (a slot or hole that crosses
+/// the contact line, a step, a face that narrows) means the face is narrower there than the round (`blendTooLarge`, naming
+/// where). The face's edges are tested exactly, not at sample points along the round: in the face's plane, with `u`
+/// along the edge and `w` across it, a line edge is clipped to the strip's `u` range and `w > 0`, and the contact
+/// distance less `w` is checked at the clipped ends, at the law's stations between them (where it is linear between them:
+/// a linear law, exact) and at 64 points between (the smooth law's cubics). A curved edge is taken as the polyline of
+/// 1024 points along it. The edges at the two ends of the blended edge belong to the end faces, which the check's end
+/// planes take care of.
+#[allow(clippy::too_many_arguments)]
+fn strip_check(
+    b: &Body,
+    e: ck_topo::body::EdgeId,
+    faces: &[FaceId; 2],
+    near: Vec3,
+    dir: Vec3,
+    len: f64,
+    (lo, hi): (f64, f64),
+    law: &SizeLaw,
+    contacts: &dyn Fn(f64) -> Option<(Vec3, Vec3, Vec3)>,
+    blend: &str,
+    rad_at: &dyn Fn(f64) -> f64,
+) -> Result<(), BlendError> {
+    let ed = b.edge(e);
+    let eps = 1e-7 * (1.0 + len + law.range().1);
+    let Some((pm, ta, tb)) = contacts(0.5 * (lo + hi)) else { return Err(BlendError::code("blendFailed")) };
+    let breaks: Vec<f64> = law.breaks().iter().map(|x| x * len).collect();
+    for (fi, &f) in faces.iter().enumerate() {
+        let side = if fi == 0 { ta - pm } else { tb - pm }.normalize();
+        let width = |u: f64| contacts(u).map_or(f64::NAN, |(p, a, c)| if fi == 0 { (a - p).dot(side) } else { (c - p).dot(side) });
+        let uw = |q: Vec3| ((q - near).dot(dir), (q - near).dot(side));
+        for x in b.face_edges(f) {
+            let ex = b.edge(x);
+            if x == e || [ex.v0, ex.v1].iter().any(|&v| v == ed.v0 || v == ed.v1) {
+                continue;
+            }
+            let pts: Vec<Vec3> = if matches!(ex.curve, Curve::Line { .. }) {
+                vec![b.vertex(ex.v0).p, b.vertex(ex.v1).p]
+            } else {
+                (0..=1024).map(|i| ex.curve.eval(ex.t0 + (ex.t1 - ex.t0) * i as f64 / 1024.0)).collect()
+            };
+            for w in pts.windows(2) {
+                let (a, c) = (uw(w[0]), uw(w[1]));
+                // (Liang-Barsky: the part of the segment with lo < u < hi and w > 0, by eps)
+                let (mut l0, mut l1) = (0.0f64, 1.0f64);
+                let mut keep = true;
+                for (p, q) in [(-(c.0 - a.0), a.0 - (lo + eps)), (c.0 - a.0, (hi - eps) - a.0), (-(c.1 - a.1), a.1 - eps)] {
+                    if p == 0.0 {
+                        if q < 0.0 {
+                            keep = false;
+                        }
+                    } else {
+                        let r = q / p;
+                        if p < 0.0 {
+                            l0 = l0.max(r);
+                        } else {
+                            l1 = l1.min(r);
+                        }
+                    }
+                }
+                if !keep || l0 > l1 {
+                    continue;
+                }
+                let at = |l: f64| (a.0 + (c.0 - a.0) * l, a.1 + (c.1 - a.1) * l);
+                let mut ls: Vec<f64> = (0..=64).map(|i| l0 + (l1 - l0) * i as f64 / 64.0).collect();
+                if (c.0 - a.0).abs() > 1e-300 {
+                    ls.extend(breaks.iter().map(|u| (u - a.0) / (c.0 - a.0)).filter(|l| *l > l0 && *l < l1));
+                }
+                for l in ls {
+                    let (u, wv) = at(l);
+                    let d = width(u);
+                    if wv < d - eps {
+                        let q = w[0] + (w[1] - w[0]) * l;
+                        return Err(BlendError {
+                            detail: Some(format!(
+                                "{blend}: the round of size {:.6} at {:.1}% of the edge reaches past the face {}: an edge of that face comes within {wv:.6} mm of the blended edge at ({:.4}, {:.4}, {:.4}), where the round needs {d:.6} mm: the face is narrower there than the round",
+                                rad_at(u),
+                                100.0 * u / len,
+                                b.face_id_str(f),
+                                q.x,
+                                q.y,
+                                q.z
+                            )),
+                            ..BlendError::code("blendTooLarge")
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Two variable rounds that meet at the vertex `vx` end on the mitre plane through it (normal `m`, the difference of the
+/// edges' directions away from the vertex). Their sections meet there without a step only when the corner is its own
+/// mirror image in that plane: the plane swaps the two edges and maps the face they share to itself, and it must swap
+/// their other faces too (equal angles between the faces of each edge, placed alike). Two rounds of one size at a box
+/// corner, or at an acute or obtuse corner of vertical walls, then meet in the intersection of their surfaces, which lies
+/// in that plane. Elsewhere (a 90 degree edge meeting a 104 degree one on a wedge) the two sections differ on the plane
+/// and the mitre leaves a step, which the check (cut at the same plane) cannot see: refused by name.
+/// (A law that differs on the two edges near the vertex also meets in a mitre with a step: the convention of the
+/// variable corner, reported as `cornerNotTangent`, against which the blend corpus holds OCCT's patch to 5e-4.)
+fn mirror_corner(b: &Body, ek: ck_topo::body::EdgeId, ej: ck_topo::body::EdgeId, vx: ck_topo::body::VertexId, m: Vec3, blend: &str) -> Result<(), BlendError> {
+    let (fk, fj) = (b.edge_faces(ek), b.edge_faces(ej));
+    let shared: Vec<FaceId> = fk.iter().copied().filter(|f| fj.contains(f)).collect();
+    let p = b.vertex(vx).p;
+    let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+    if fk.len() != 2 || fj.len() != 2 || shared.len() != 1 {
+        return Err(unchecked(blend, format!("two picked edges meet at the corner {at} without sharing one face")));
+    }
+    let (gk, gj) = (fk.iter().copied().find(|f| *f != shared[0]).unwrap(), fj.iter().copied().find(|f| *f != shared[0]).unwrap());
+    if [shared[0], gk, gj].iter().any(|&f| !matches!(b.face(f).surface, Surface::Plane { .. })) {
+        // (a curved face: the edge is refused by name when it is built)
+        return Ok(());
+    }
+    let (ns, nk, nj) = (b.planar_normal(shared[0]).normalize(), b.planar_normal(gk).normalize(), b.planar_normal(gj).normalize());
+    let mirror = |x: Vec3| x - m * (2.0 * x.dot(m));
+    if (mirror(nk) - nj).len() > 1e-9 || (mirror(ns) - ns).len() > 1e-9 {
+        let angle = |a: Vec3| 180.0 - a.dot(ns).clamp(-1.0, 1.0).acos().to_degrees();
+        return Err(unchecked(
+            blend,
+            format!(
+                "two rounds meet at the corner {at} between faces at different angles ({:.2} and {:.2} degrees) or not placed alike about the plane between the edges: their sections differ there and the mitre would leave a step",
+                angle(nk),
+                angle(nj)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The steepest a law that is not the two-station cone may change: mm of size per mm of edge. The graded loft follows
+/// the ordinary laws to 1.4e-5 of their change (a linear kink of slope 0.1) and less; three laws just past the radius
+/// points' 0.001 spacing, slopes 45 to 114, were built 1.1e-4 to 4.1e-4 of the round off the law.
+const MAX_LAW_SLOPE: f64 = 1.0;
+
+/// The stretch between two stations of `law` where its size changes fastest along an edge of length `len`:
+/// `(s0, s1, size at s0, size at s1, the largest |d size / d length| on it)` (the smooth law sampled, 64 steps a stretch).
+fn steepest_stretch(law: &SizeLaw, len: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    let mut best: Option<(f64, f64, f64, f64, f64)> = None;
+    for w in law.stations.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let steps = if law.law == RadiusLaw::Linear { 1 } else { 64 };
+        let mut slope = 0.0f64;
+        for k in 0..steps {
+            let (u0, u1) = (a.0 + (b.0 - a.0) * k as f64 / steps as f64, a.0 + (b.0 - a.0) * (k + 1) as f64 / steps as f64);
+            slope = slope.max((law.at(u1) - law.at(u0)).abs() / ((u1 - u0) * len));
+        }
+        if slope.is_finite() && !best.is_some_and(|x| slope <= x.4) {
+            best = Some((a.0, b.0, a.1, b.1, slope));
+        }
+    }
+    best
+}
+
+/// The action for a round that cannot be run out through a steeply leaning end face.
+const LEANING_END_HINT: &str = "fillet the edge before making the slanted end face, or make that face less oblique";
+
+/// A variable fillet whose result the independent check cannot judge here (`blendUnsupported`, with the reason).
+fn unchecked(blend: &str, why: String) -> BlendError {
+    unsupported_var(
+        &format!("{blend}: the variable fillet's result cannot be checked independently here: {why}"),
+        "use a constant radius on this edge, or fillet the edges that meet at this corner in separate features",
+    )
+}
+
+/// The planes that bound the sections of a variable round, for its independent check: the mitre planes of a corner and
+/// the planes that end a convex round on an oblique end face (the tool keeps their positive side), and at each end of
+/// the edge where the body ends (a convex edge whose one other face there leans away from the edge, a box's end face),
+/// that face's plane (the material behind it). The round's sections run from where the tool starts to where it ends
+/// (the margins, the flush ends and the offsets), so these planes are what cuts them. Refused (`blendUnsupported`,
+/// "cannot be checked independently") where the reference does not describe the body: an end with more than one other
+/// face or a curved one (an earlier round, a hole wall), an end face along the edge, a concave round whose end face is
+/// not square to the edge (its tool stops square and would overhang or fall short), and a concave round that meets
+/// another picked edge (concave tools are not mitred; they overlap).
+fn reference_halves(b: &Body, faces: &[FaceId; 2], ends: [(ck_topo::body::VertexId, Vec3); 2], convex: bool, mitres: &[(Vec3, Vec3)], end_clips: &[(Vec3, Vec3)], blend: &str) -> Result<Vec<Half>, BlendError> {
+    let mut halves: Vec<Half> = vec![];
+    if convex {
+        halves.extend(mitres.iter().chain(end_clips).copied());
+    } else if !mitres.is_empty() {
+        return Err(unchecked(blend, "a concave round meets another picked edge at a vertex, where the two rounds overlap".into()));
+    }
+    for (vx, n, c) in end_planes(b, faces, ends, blend)? {
+        let p = b.vertex(vx).p;
+        if convex {
+            // the body ends at this face: the material is behind it (a face leaning toward the edge instead ends the tool:
+            // flush, or by its plane in `end_clips`)
+            if c > 0.0 {
+                halves.push((p, -n));
+            }
+        } else if c.abs() < 1.0 - 1e-12 {
+            // (a concave tool stops square to the edge: on an end face square to it, facing out along the edge (the top of
+            // an L bracket, c = 1) or back into the edge (a pocket's side wall under its ceiling edge, c = -1), and nowhere else)
+            let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+            return Err(unchecked(blend, format!("a concave round ends at {at} on a face that is not square to the edge")));
+        }
+    }
+    Ok(halves)
+}
+
+/// The face that ends the blended edge at each of its two ends (`ends`: the vertex and the direction out of the edge
+/// there): the vertex, the face's outward unit normal `n` and `c = n . out`. Refused ("cannot be checked
+/// independently") where that is not one plane across the edge: an end with more than one other face or a curved one
+/// (an earlier round, a hole wall), an end face along the edge.
+fn end_planes(b: &Body, faces: &[FaceId; 2], ends: [(ck_topo::body::VertexId, Vec3); 2], blend: &str) -> Result<Vec<(ck_topo::body::VertexId, Vec3, f64)>, BlendError> {
+    let mut out_planes = vec![];
+    for (vx, out) in ends {
+        let p = b.vertex(vx).p;
+        let mut others: Vec<FaceId> = vec![];
+        for x in b.edge_ids().filter(|&x| b.edge(x).v0 == vx || b.edge(x).v1 == vx) {
+            for f in b.edge_faces(x) {
+                if !faces.contains(&f) && !others.contains(&f) {
+                    others.push(f);
+                }
+            }
+        }
+        let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+        if others.len() != 1 {
+            return Err(unchecked(blend, format!("the end of the edge at {at} meets {} other faces", others.len())));
+        }
+        if !matches!(b.face(others[0]).surface, Surface::Plane { .. }) {
+            return Err(unchecked(blend, format!("the end of the edge at {at} is on a curved face")));
+        }
+        let n = b.planar_normal(others[0]).normalize();
+        let c = n.dot(out);
+        if c.abs() <= 1e-9 {
+            return Err(unchecked(blend, format!("the face at the end of the edge at {at} runs along the edge")));
+        }
+        out_planes.push((vx, n, c));
+    }
+    Ok(out_planes)
+}
+
+/// How far past an end of the edge (`t_end`, 0 or the edge's length; `out` the direction out of the edge there) the
+/// round's section must run before the end plane (through `v`, outward normal `n`, `c = n . out`) has cut all of it:
+/// the smallest `u >= 0` at which the corner and both contacts of the section at `t_end + u` along `out` lie on the far
+/// side of that plane (behind a face the body ends at, c > 0; inside the material a face leaning toward the edge bounds,
+/// c < 0). Found from the end face and the section alone, not from the tool's run-on, so that the independent check
+/// integrates the sections out to where the end plane takes them, wherever the tool stops. The size past the end follows
+/// the law's own extrapolation; `None` when the sections grow out of the plane faster than it leans away from them.
+fn end_reach(contacts: &dyn Fn(f64) -> Option<(Vec3, Vec3, Vec3)>, v: Vec3, n: Vec3, c: f64, t_end: f64, sgn: f64, out: Vec3) -> Option<f64> {
+    // the far side: (q - v) . h <= 0, with h the kept side's normal; (p - v) . h = u (out . h) = -u |c|
+    let h = if c > 0.0 { -n } else { n };
+    let k = -out.dot(h);
+    if !(k > 0.0) {
+        return None;
+    }
+    let need = |u: f64| -> Option<f64> {
+        let (p, ta, tb) = contacts(t_end + sgn * u)?;
+        let off = (p - v).dot(h) + u * k;
+        Some([ta - p, tb - p].iter().map(|w| (w.dot(h) + off) / k).fold(0.0, f64::max))
+    };
+    let mut u = need(0.0)?;
+    for _ in 0..200 {
+        let next = need(u)?;
+        if next <= u * (1.0 + 1e-12) + 1e-12 {
+            return Some(u);
+        }
+        u = next;
+    }
+    None
+}
+
+/// Area of the plane polygon `pts` (normal `axis`) cut down to the kept side of each of `halves`.
+fn clipped_area(pts: &[Vec3], halves: &[Half], axis: Vec3) -> f64 {
+    let mut poly: Vec<Vec3> = pts.to_vec();
+    for &(o, n) in halves {
+        let f = |q: Vec3| (q - o).dot(n);
+        let mut next: Vec<Vec3> = Vec::with_capacity(poly.len() + 2);
+        for i in 0..poly.len() {
+            let (a, c) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (fa, fc) = (f(a), f(c));
+            if fa >= 0.0 {
+                next.push(a);
+            }
+            if (fa >= 0.0) != (fc >= 0.0) {
+                next.push(a + (c - a) * (fa / (fa - fc)));
+            }
+        }
+        poly = next;
+        if poly.len() < 3 {
+            return 0.0;
+        }
+    }
+    let o = poly[0];
+    let mut a = 0.0;
+    for i in 1..poly.len() - 1 {
+        a += (poly[i] - o).cross(poly[i + 1] - o).dot(axis);
+    }
+    0.5 * a.abs()
+}
+
+/// The integral of `f` over the panels between consecutive `breaks` (sorted here), each by 8-point Gauss-Legendre halved
+/// until the halves agree with the whole to `tol` (scaled to the panel's share): exact at once for the closed-form
+/// sections of a law between its stations, and it narrows in on the kinks where a cutting plane crosses the sections.
+/// At most `budget` halvings in all (a sampled integrand's own noise must not split every panel down to the depth
+/// limit): past that the panels keep their halved sums.
+fn integrate_panels(f: &dyn Fn(f64) -> f64, breaks: &mut Vec<f64>, tol: f64, budget: usize) -> f64 {
+    fn gl(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+        ck_topo::mass::GL.iter().map(|(x, w)| 0.5 * (b - a) * w * f(0.5 * (a + b) + 0.5 * (b - a) * x)).sum()
+    }
+    fn adapt(f: &dyn Fn(f64) -> f64, a: f64, b: f64, whole: f64, tol: f64, depth: u32, left: &std::cell::Cell<usize>) -> f64 {
+        let m = 0.5 * (a + b);
+        let (l, r) = (gl(f, a, m), gl(f, m, b));
+        if !(l + r).is_finite() || (l + r - whole).abs() <= tol || depth == 0 || left.get() == 0 {
+            return l + r;
+        }
+        left.set(left.get() - 1);
+        adapt(f, a, m, l, 0.5 * tol, depth - 1, left) + adapt(f, m, b, r, 0.5 * tol, depth - 1, left)
+    }
+    breaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    let span = (breaks[breaks.len() - 1] - breaks[0]).max(1e-300);
+    let left = std::cell::Cell::new(budget);
+    breaks.windows(2).map(|w| adapt(f, w[0], w[1], gl(f, w[0], w[1]), tol * (w[1] - w[0]) / span, 30, &left)).sum()
+}
+
+/// The independent volume check of a variable fillet: the built body's volume, measured on its faces (divergence
+/// theorem, not taken from the tool), against the input's less (convex) or plus (concave) `change`, the section integral
+/// of the law cut down to the ends and corners. A disagreement is refused (`blendFailed` with the numbers and a hint):
+/// beyond 1e-7 of the volume (and 1e-4 of the change) for an `exact` construction (the two-station linear law: a ruled
+/// cone, cut by planes); beyond 5e-5 of the change for the other laws, whose lofted rails follow the law to about 2e-5 of
+/// its change and round the kink of a piecewise-linear law (measured: 1.4e-5 of the change at a kink, 6e-6 for a fade from
+/// 0.1 to 8 and back, 1e-6 on a drafted edge; the conic and curvature sections take this band too). (The band was 5e-4,
+/// 35 times that: laws that changed too steeply for the rails, 1.1e-4 to 4.1e-4 off, passed it; those are now refused
+/// before building, `MAX_LAW_SLOPE`, and this band would refuse them too.)
+fn section_check(cur: &Body, out: &Body, blend: &str, change: f64, convex: bool, exact: bool, law: &SizeLaw) -> Result<(), BlendError> {
+    let v_in = ck_topo::mass::mass_props(cur).volume;
+    let v_out = ck_topo::mass::mass_props(out).volume;
+    let want = if convex { v_in - change } else { v_in + change };
+    let off = v_out - want;
+    let tol = if exact { (1e-7 * v_in.abs()).min(1e-4 * change).max(1e-10 * v_in.abs()) } else { (5e-5 * change).max(1e-10 * v_in.abs()) };
+    super::diag::dbg(&format!("{blend}: section check: volume {v_out:.9}, reference {want:.9} (change {change:.9}), off {off:.3e}, band {tol:.3e}"));
+    if change.is_finite() && off.is_finite() && off.abs() <= tol {
+        return Ok(());
+    }
+    let (lo, hi) = law.range();
+    // (a law that is one size everywhere was not built exactly for a reason other than its law: say so, not "bring the
+    // end sizes closer")
+    let constant = hi - lo <= 1e-9 * hi;
+    let (sizes, hint) = if constant {
+        (
+            format!("the round of size {hi} was not built as its law gives"),
+            "something along the edge that the round meets (a hole, slot or step in the faces next to it) may not be accounted for: fillet this edge before adding that feature, or use a constant-radius fillet",
+        )
+    } else if law.stations.len() > 2 {
+        // (radius points: the rails do not follow a stretch that changes too sharply, or a sharp kink between stretches)
+        (
+            format!("sizes {lo} to {hi} with {} radius points were not built exactly", law.stations.len() - 2),
+            "let the radius change more gently: move the radius points further apart, or bring their radii closer together",
+        )
+    } else {
+        (
+            format!("sizes {lo} to {hi} (ratio {:.4}) were not built exactly", lo / hi),
+            "bring the end sizes closer together (the small one at least a tenth of the large one), or add an inner radius point between them",
+        )
+    };
+    Err(BlendError {
+        detail: Some(format!(
+            "{blend}: the built round's volume {v_out:.6} mm3 is {off:.3e} mm3 ({:.2e} of the volume) off {want:.6} mm3, the volume its radius law gives (a section integral along the edge, cut at its ends and corners; change {change:.6}): {sizes}",
+            off / v_in,
+        )),
+        params: vec![("hint".into(), hint.into())],
+        ..BlendError::code("blendFailed")
+    })
 }
 
 /// The one face at the end vertex `vx` of the blended edge other than the edge's two `faces` is a plane square to the
@@ -683,6 +1361,42 @@ fn section_volume_check(cur: &Body, out: &Body, blend: &str, len: f64, phi: f64,
         params: vec![("hint".into(), "bring the end sizes closer together (the small one at least a tenth of the large one), or add an inner radius point between them".into())],
         ..BlendError::code("blendFailed")
     })
+}
+
+/// The material the sphere patch at a corner of three mutually square convex edges takes off, in the sector of one of
+/// them (the part of the corner's cube nearer that edge than the other two: the mitre planes), its round of radius
+/// `rho(a)` at distance `a` from the vertex. In local coordinates `(a, b, w)` along the three edges from the vertex
+/// (`b`, `w` the distances from the edge's two faces), the cube is `[0, r]^3` and the ball the patch keeps has its
+/// centre at `(r, r, r)`; the mitred rounds have left the points of the sector with `b`, `w` <= `a` that are not in the
+/// corner square of side `rho` outside the circle about `(rho, rho)`. The patch takes off those of them outside the
+/// ball. Integrated over `w` in closed form, then over `b` and `a` (adaptive Gauss-Legendre). With `rho = r` the three
+/// sectors add up to `(2 - sqrt 2 - pi / 6) r^3` (the three-cylinder solid's octant less the ball's).
+fn sphere_patch_volume(r: f64, rho: &dyn Fn(f64) -> f64) -> f64 {
+    let inner = |a: f64| -> f64 {
+        let rh = rho(a);
+        let len_w = |b: f64| -> f64 {
+            // kept by the round: w in [lo, a]
+            let lo = if b < rh { (rh - (rh * rh - (rh - b) * (rh - b)).max(0.0).sqrt()).min(a) } else { 0.0 };
+            let kept = a - lo;
+            // inside the ball: w in [r - h, r + h]
+            let g = r * r - (a - r) * (a - r) - (b - r) * (b - r);
+            if g <= 0.0 {
+                return kept;
+            }
+            let h = g.sqrt();
+            let both = ((r + h).min(a) - (r - h).max(lo)).max(0.0);
+            kept - both
+        };
+        let mut br = vec![0.0, a];
+        for x in [rh, r - (r * r - (a - r) * (a - r)).max(0.0).sqrt()] {
+            if x > 0.0 && x < a {
+                br.push(x);
+            }
+        }
+        integrate_panels(&len_w, &mut br, 1e-11 * r * r, 300)
+    };
+    let mut br = vec![0.0, r];
+    integrate_panels(&inner, &mut br, 1e-10 * r * r * r, 300)
 }
 
 fn p_edge_plane(p: Vec3, n: Vec3) -> (Vec3, Vec3) {
@@ -890,5 +1604,34 @@ mod tests {
         assert!((vol(&out) - 7739.61644).abs() < 1e-3, "{}", vol(&out));
         let e = variable_fillet(&b, &pick(4.0), spec(FilletProfile::Circular, [1.0, 12.0]), "F3", 1e-6).unwrap_err();
         assert_eq!(e.code, "blendTooLarge");
+    }
+
+    /// The pieces of the independent check that cut sections down: a polygon clipped by planes, the panel integral, and
+    /// the corner patch's reference, which for one radius everywhere is the closed form `(2 - sqrt 2 - pi / 6) r^3`
+    /// (the three-cylinder solid's octant less the ball's).
+    #[test]
+    fn clipped_sections_panels_and_the_corner_patch() {
+        let sq = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        assert!((clipped_area(&sq, &[], Vec3::Z) - 1.0).abs() < 1e-15);
+        let half = (Vec3::new(0.25, 0.0, 0.0), Vec3::X);
+        assert!((clipped_area(&sq, &[half], Vec3::Z) - 0.75).abs() < 1e-15);
+        let diag = (Vec3::ZERO, Vec3::new(1.0, -1.0, 0.0).normalize());
+        assert!((clipped_area(&sq, &[half, diag], Vec3::Z) - (0.5 - 0.5 * 0.25 * 0.25)).abs() < 1e-15);
+        assert_eq!(clipped_area(&sq, &[(Vec3::new(2.0, 0.0, 0.0), Vec3::X)], Vec3::Z), 0.0);
+        // a kinked integrand: |t - 1| on [0, 3] is 2.5
+        let mut br = vec![0.0, 3.0];
+        let v = integrate_panels(&|t: f64| (t - 1.0).abs(), &mut br, 1e-12, 4000);
+        assert!((v - 2.5).abs() < 1e-9, "{v}");
+        for r in [1.0, 3.0, 12.7] {
+            let v: f64 = (0..3).map(|_| sphere_patch_volume(r, &|_| r)).sum();
+            let want = (2.0 - std::f64::consts::SQRT_2 - std::f64::consts::PI / 6.0) * r * r * r;
+            assert!((v - want).abs() < 1e-6 * want, "r {r}: {v} vs {want}");
+        }
+        // the laws reach the reference: a round that grows away from the corner and one that shrinks move the patch's
+        // volume to opposite sides of the one-radius value
+        let grow: f64 = sphere_patch_volume(3.0, &|a: f64| 3.0 + 0.05 * a);
+        let shrink: f64 = sphere_patch_volume(3.0, &|a: f64| 3.0 - 0.05 * a);
+        let same: f64 = sphere_patch_volume(3.0, &|_| 3.0);
+        assert!(grow != same && shrink != same && (grow - same) * (shrink - same) < 0.0, "{grow} {same} {shrink}");
     }
 }

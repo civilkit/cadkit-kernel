@@ -280,8 +280,8 @@ pub struct Runner {
     last_set: Vec<(String, f64)>,
     /// The values the last pose that solved set (to measure how far a pose moves the drives).
     prev_set: Vec<(String, f64)>,
-    /// The components a `symmetric` mate touches (its mover, its target, its mirror face's part): a hinge on one of them is
-    /// never taken as holding its value (see [`Runner::turn_of`]; `on_loop` does not see the mirror face).
+    /// The parts that are not fixed a `symmetric` mate touches (its mover, its target, its mirror face's part): a hinge on one
+    /// of them is never taken as holding its value (see [`Runner::turn_of`]; `on_loop` does not see the mirror face).
     sym_parts: Vec<usize>,
 }
 
@@ -416,6 +416,8 @@ impl Runner {
                     [Some(m.mover), e.map(|e| e.tc), br.component_of(&m.target), e.and_then(|e| e.c.as_deref()).and_then(|c| br.component_of(c))]
                 })
                 .flatten()
+                // (a fixed part is left out: a hinge on the ground whose mover no `symmetric` mate touches still holds its value)
+                .filter(|&c| !br.asm.components[c].fixed)
                 .collect()
         };
         let mut run = Runner { br, natural, mates, on_loop, conflict: None, loop_conflict: vec![], faces, budget_detail: None, request_deadline: None, request_ms: 0.0, turn: vec![None; n], last_set: vec![], prev_set: vec![], sym_parts };

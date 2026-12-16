@@ -64,7 +64,7 @@ fn corners(s: &BSplineSurface, ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64))) -
 }
 
 /// Top boundary edges, all directed along increasing parameter: [A->B (v0), B->C (u1), D->C (v1), A->D (u0)].
-fn top_edges(b: &mut Body, s: &BSplineSurface, ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64)), vs: &[VertexId]) -> [EdgeId; 4] {
+pub(crate) fn top_edges(b: &mut Body, s: &BSplineSurface, ((u0, u1), (v0, v1)): ((f64, f64), (f64, f64)), vs: &[VertexId]) -> [EdgeId; 4] {
     let cv0 = s.iso_v(v0);
     let cu1 = s.iso_u(u1);
     let cv1 = s.iso_v(v1);
@@ -78,7 +78,7 @@ fn top_edges(b: &mut Body, s: &BSplineSurface, ((u0, u1), (v0, v1)): ((f64, f64)
 }
 
 /// The patch's loop A->B->C->D (counter-clockwise in (u, v)) with its exact iso-line pcurves.
-fn top_loop(e: &[EdgeId; 4], (u0, u1, v0, v1): (f64, f64, f64, f64)) -> Vec<(EdgeId, bool, Curve2)> {
+pub(crate) fn top_loop(e: &[EdgeId; 4], (u0, u1, v0, v1): (f64, f64, f64, f64)) -> Vec<(EdgeId, bool, Curve2)> {
     vec![
         (e[0], false, Curve2::Line { o: Vec2::new(0.0, v0), d: Vec2::X }),
         (e[1], false, Curve2::Line { o: Vec2::new(u1, 0.0), d: Vec2::Y }),

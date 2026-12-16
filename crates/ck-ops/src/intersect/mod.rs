@@ -17,6 +17,7 @@ pub mod cs;
 pub mod family;
 pub mod patch;
 pub mod ss;
+pub mod surf_distance;
 
 use ck_geom::curve::Curve;
 use ck_geom::surface::Surface;

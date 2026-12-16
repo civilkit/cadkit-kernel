@@ -1095,7 +1095,11 @@ export interface BoundarySurfaceFeature {
   [key: string]: unknown;
 }
 
-/** Extend a surface body across one or more of its free edges (plane sheet edges, cylinder sheet rims). */
+/**
+ * Extend a surface body across one or more of its free edges (plane sheet edges, cylinder sheet rims, and a side of a
+ * B-spline sheet bounded by four edges along its surface's sides, by `distance` only: measured on the surface along
+ * its parameter line through the middle of the edge's parameter range, not the edge's geometric middle).
+ */
 export interface ExtendFeature {
   type: 'extend';
   id: string;
@@ -1107,7 +1111,11 @@ export interface ExtendFeature {
   end?: 'distance' | 'surface';
   /** With `end: 'surface'`: the surface body to extend up to (`{id}` = its feature id). */
   target?: { id: string; [key: string]: unknown } | null;
-  /** Only 'same' (the default, the natural continuation of the face) is built; 'linear', 'soft' and 'reflective' are refused. */
+  /**
+   * 'same' (the default): the natural continuation of the face. On a B-spline face also 'linear' (straight along the
+   * edge's tangents across, tangent continuous), 'reflective' (the end of the face mirrored, tangent continuous) and
+   * 'soft' (mirrored with the curvature carried on, curvature continuous); on other faces those three are refused.
+   */
   shape?: 'same' | 'linear' | 'soft' | 'reflective';
   [key: string]: unknown;
 }

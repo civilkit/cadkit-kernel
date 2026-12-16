@@ -321,6 +321,16 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
             }
         })
         .collect();
+    // (ours) a pick's own `radii` is held to the feature's rule: two finite numbers >= 0, not both 0 (an expression that
+    // evaluates to NaN or infinity is refused here by name, not deep in the builder without a reason)
+    for (i, p) in per_pick.iter().enumerate() {
+        if p.iter().any(|r| !(*r >= 0.0) || !r.is_finite()) || (p[0] == 0.0 && p[1] == 0.0) {
+            return Err(FeatureError::new("invalidValue")
+                .with("field", Json::Str("radii".into()))
+                .with("detail", Json::Str(format!("edge {i}: a variable fillet needs radii [near, far], two finite numbers >= 0 that are not both 0, not [{}, {}]", p[0], p[1])))
+                .with("hint", Json::Str("give a positive radius at least at one end, e.g. radii [4, 1]".into())));
+        }
+    }
     // several edges with one constant radius: the constant-radius builder (sphere patches at corners)
     if sel.len() > 1 && profile == P::Circular && !has_points && per_pick.iter().all(|p| (p[0] - p[1]).abs() < 1e-12 && (p[0] - per_pick[0][0]).abs() < 1e-12) {
         let out = ck_ops::blend::build::blend_edges(body, &sel, ck_ops::blend::build::Spec::Fillet(per_pick[0][0], profile), &f.id, super::TOL).map_err(blend_error)?;
@@ -341,6 +351,25 @@ fn exec_variable_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature, edge
     {
         use super::blend_options::{facts, unsupported, BlendOpt};
         if let Some(reason) = unsupported(&facts(body, &sel), BlendOpt::FilletVariable) {
+            // a law that is one radius everywhere (both ends of every pick and every inner point; one conic ratio) is the
+            // constant round, which the constant builders take on these edges: built and checked as the constant fillet
+            let r0 = per_pick[0][0];
+            let same = |x: f64| (x - r0).abs() <= 1e-12 * r0;
+            let constant = per_pick.iter().all(|p| same(p[0]) && same(p[1])) && pick_points.iter().flatten().all(|&(_, r)| same(r));
+            let one_rho = !matches!(profile, P::Conic(_)) || (rhos[0] - rhos[1]).abs() <= 1e-12;
+            if constant && one_rho {
+                let mut g = f.clone();
+                if let Json::Obj(m) = &mut g.raw {
+                    m.retain(|(k, _)| !matches!(k.as_str(), "filletType" | "radii" | "radiusLaw" | "points" | "rhos"));
+                }
+                g.raw.set("radius", Json::Num(r0));
+                if let P::Conic(_) = profile {
+                    g.raw.set("rho", Json::Num(rhos[0]));
+                }
+                // (the constant fillet records its own span)
+                br.spans.pop();
+                return exec_fillet_inner(br, state, &g);
+            }
             return Err(blend_error(ck_ops::blend::BlendError {
                 detail: Some(reason.to_string()),
                 params: vec![("hint".into(), "use a constant radius, or pick straight edges between two flat faces".into())],
@@ -370,6 +399,9 @@ fn radius_law(f: &Feature) -> Result<ck_ops::blend::interp::RadiusLaw, FeatureEr
 
 /// `points: [{at, radius}]` of a variable fillet (or of one pick): inner radius points, `at` a fraction of the edge
 /// from its end nearer the pick, strictly between 0 and 1 and increasing; `radius` > 0. Absent: none.
+/// The least distance (a fraction of the edge) between two radius points of a variable fillet, and from a point to an end.
+const MIN_POINT_GAP: f64 = 1e-3;
+
 fn radius_points(state: &RegenState, j: Option<&Json>) -> Result<Vec<(f64, f64)>, FeatureError> {
     let bad = |detail: String| {
         FeatureError::new("invalidValue")
@@ -396,6 +428,20 @@ fn radius_points(state: &RegenState, j: Option<&Json>) -> Result<Vec<(f64, f64)>
             if at <= prev {
                 return Err(bad(format!("radius point {k}: at {at} does not come after the previous point's {prev}")));
             }
+        }
+        // (ours) radius points closer than a thousandth of the edge to each other or to an end make the radius jump over
+        // a sliver of the edge, which the round's tool cannot follow (it came back as a broken boolean, or as a volume
+        // the law did not give, with an unrelated hint): refused here by name
+        let (gap, from) = match out.last() {
+            Some(&(prev, _)) => (at - prev, format!("the previous point (at {prev})")),
+            None => (at, "the near end of the edge".to_string()),
+        };
+        if gap < MIN_POINT_GAP || 1.0 - at < MIN_POINT_GAP {
+            let (gap, from) = if gap < MIN_POINT_GAP { (gap, from) } else { (1.0 - at, "the far end of the edge".to_string()) };
+            return Err(FeatureError::new("invalidValue")
+                .with("field", Json::Str("points".into()))
+                .with("detail", Json::Str(format!("radius point {k} at {at} is {gap:.3e} of the edge from {from}: radius points must be at least {MIN_POINT_GAP} of the edge apart and from its ends")))
+                .with("hint", Json::Str("spread the radius points out along the edge, or leave out a point that nearly repeats another".into())));
         }
         out.push((at, r));
     }

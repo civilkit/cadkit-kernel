@@ -16,6 +16,14 @@
 //! - extend `end:"surface"` to a target plane (probe ext3b): the face
 //!   grows exactly to the target plane y=−7 (see `reach`).
 //!
+//! - a B-spline face bounded by four edges along the sides of a rectangle of
+//!   its surface's parameters: end `distance` only; shape `same` continues
+//!   the surface naturally across the picked side (untrimmed, then the end
+//!   spans' polynomial carried on), `linear` / `reflective` / `soft` cut it at
+//!   the edge and continue it ruled / mirrored / mirrored with C2 (see
+//!   extend/shaped.rs); every result is checked independently (see
+//!   extend/spline.rs).
+//!
 //! Errors: `extendNotBoundary` ("only open boundary edges extend"),
 //! `extendNoTarget`, `extendPointBehind`, `extendUnsupported` ("the face
 //! is degenerate at the edge"), `extendFolds` ("the surface folds where it
@@ -28,10 +36,16 @@
 //! body registers under the feature id. `end` = Distance(d) or
 //! Surface(plane) — resolve the target ref first. `shape`
 //! same/linear/soft/reflective all extend naturally on analytic surfaces
-//! (see extend/shape.rs).
+//! (see extend/shape.rs; ck-model refuses the other shapes on them, where
+//! the oracle adds a separate face), and differ on B-spline faces.
 
+pub mod natural;
 mod reach;
 pub mod shape;
+mod shaped;
+mod spline;
+#[doc(hidden)]
+pub use spline::set_sampled_clearance;
 
 use crate::surfacing::knit::BodyExt;
 use ck_geom::curve::Curve;
@@ -125,12 +139,14 @@ fn face_loop(b: &Body, f: FaceId) -> Vec<(EdgeId, bool)> {
 
 /// Rebuild `f` extended across `e`.
 fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, tol: f64) -> Result<(), ExtendError> {
-    let _ = shape;
     let loop0 = face_loop(out, f);
     if loop0.iter().any(|&(x, _)| out.edge_coedges(x).len() > 1) {
         // shared edges would need splitting in neighbours — single-face
         // sheets only in this pass
         return Err(ExtendError::code("extendUnsupported"));
+    }
+    if matches!(out.face(f).surface, Surface::BSpline(_)) {
+        return spline::extend_bspline_face(out, f, e, shape, end, tol);
     }
     let pos = loop0.iter().position(|&(x, _)| x == e).expect("edge in face");
     let face = out.face(f);

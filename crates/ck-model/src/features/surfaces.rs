@@ -612,13 +612,19 @@ pub fn exec_extend(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
         edges.push(e);
     }
     let slot = slot.unwrap();
-    if let Some(sh) = f.raw.get("shape").and_then(|s| s.as_str()) {
-        if sh != "same" {
-            // oracle: linear / soft / reflective add a separate spline face `X<k>`
+    let shape = match f.raw.get("shape").and_then(|s| s.as_str()) {
+        None => sf::extend::Shape::Same,
+        Some(sh) => sf::extend::Shape::parse(sh).ok_or_else(|| FeatureError::new(&super::extrude::todo("extend shape other than same")))?,
+    };
+    if shape != sf::extend::Shape::Same {
+        // a B-spline face continues with the other shapes (its own construction, one face); on the analytic faces the
+        // oracle adds a separate spline face `X<k>` for linear / soft / reflective, not built here
+        let body = br.slot_body(slot).ok_or_else(missing)?;
+        let spline = |e: EdgeId| body.edge_coedges(e).iter().filter(|&&c| body.coedge(c).alive).all(|&c| matches!(body.face(body.coedge_face(c)).surface, ck_geom::surface::Surface::BSpline(_)));
+        if !edges.iter().all(|&e| spline(e)) {
             return Err(FeatureError::new(&super::extrude::todo("extend shape other than same")));
         }
     }
-    let shape = f.raw.get("shape").and_then(|s| s.as_str()).and_then(sf::extend::Shape::parse).unwrap_or(sf::extend::Shape::Same);
     let end_kind = f.raw.get("end").and_then(|s| s.as_str()).unwrap_or("distance");
     let end = if end_kind == "surface" {
         let id = f.raw.get("target").and_then(|t| t.get_str("id")).ok_or_else(missing)?;

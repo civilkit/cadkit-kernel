@@ -207,3 +207,63 @@ fn herringbone_build_time_by_tooth_count() {
         eprintln!("PROFILE {z}T: twisted half {ms_half:.0} ms ({faces_half} faces, errors {e:?}); herringbone {ms:.0} ms ({faces} faces, errors {e2:?}); features [{}]", ft.join(", "));
     }
 }
+
+/// By hand (`CK_HERRINGBONE_ZERO_COMPARE=24,48`): the herringbone built with the interval arithmetic of the certified
+/// SSI steps widening exact zero bounds (the rule before, `certified::set_widen_exact_zero`) and keeping them, each on a
+/// fresh thread (its own memos): the bodies must be the same (faces, edges, vertices to the bit, volume to the bit).
+#[test]
+fn herringbone_exact_zero_bounds_compare_by_hand() {
+    let Ok(list) = std::env::var("CK_HERRINGBONE_ZERO_COMPARE") else { return };
+    let build = |z: usize, widen: bool| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || {
+                ck_ops::intersect::certified::set_widen_exact_zero(widen);
+                let sketch = gear_sketch(z, 2.0, 20.0, 30.0);
+                let r = 2.0 * z as f64 / 2.0 / 30f64.to_radians().cos();
+                let tw = HALF * 30f64.to_radians().tan() / r * 180.0 / std::f64::consts::PI;
+                let f2 = format!(r#",{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{HALF},"twist":{tw},"twistCentre":[0,0]}}"#);
+                let f3 = format!(r#",{{"type":"extrude","id":"F3","op":"add","sketch":"F1","end":"blind","depth":{HALF},"flip":true,"twist":-{tw},"twistCentre":[0,0]}}"#);
+                let (e, body, ms, _) = regen_src(&part_src(&sketch, &format!("{f2}{f3}")), false);
+                (e, body, ms)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    // faces (kind, name, loops, edges), and every vertex's coordinates as bits, sorted
+    let signature = |b: &Body| {
+        let mut faces: Vec<String> = b
+            .face_ids()
+            .map(|f| {
+                let fc = b.face(f);
+                format!("{} {:?} {} {}", fc.surface.kind(), fc.name, fc.loops.len(), b.face_edges(f).len())
+            })
+            .collect();
+        faces.sort();
+        let mut verts: Vec<[u64; 3]> = b.vertex_ids().map(|v| {
+            let p = b.vertex(v).p;
+            [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+        }).collect();
+        verts.sort();
+        (faces, b.edge_ids().count(), verts, volume(b).to_bits())
+    };
+    for z in list.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+        let (e_old, b_old, ms_old) = build(z, true);
+        let (e_new, b_new, ms_new) = build(z, false);
+        let valid = |b: &Option<Body>| b.as_ref().map_or(false, |b| ck_check::validate(b, 1e-6).is_empty());
+        let same = match (&b_old, &b_new) {
+            (Some(a), Some(b)) => signature(a) == signature(b),
+            _ => false,
+        };
+        let vol = |b: &Option<Body>| b.as_ref().map_or(0.0, volume);
+        eprintln!(
+            "ZERO_COMPARE {z}T widened: {ms_old:.0} ms, errors {e_old:?}, valid {}, volume {:.9}; exact zeros: {ms_new:.0} ms, errors {e_new:?}, valid {}, volume {:.9}; identical body {same}",
+            valid(&b_old),
+            vol(&b_old),
+            valid(&b_new),
+            vol(&b_new)
+        );
+        assert!(same && e_old.is_empty() && e_new.is_empty() && valid(&b_new), "{z}T differs");
+    }
+}

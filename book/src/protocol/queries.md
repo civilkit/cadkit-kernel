@@ -690,8 +690,8 @@ crank pin to 170 or 190 from rest) can land the parts on the mechanism's other b
 pose solver picks the branch so with or without a couple; the piston pin's hinge is then outside the swing the bound relies
 on, and there is no stepped motion to compare the couple with); a bounded hinge set by less than half a turn to a value its
 swing cannot reach is placed or refused by the solve as any unreachable pose is; and the test for a hinge that holds its value
-(off every closed loop) does not see a `symmetric` mate's mirror face, so a hinge on any part a `symmetric` mate touches is never
-taken as holding its value. A free leader whose value (whole turns counted) is outside the rows of its couple's table without a
+(off every closed loop) does not see a `symmetric` mate's mirror face, so a hinge on any part a `symmetric` mate touches (its mover,
+its target or its mirror face's part; fixed parts excepted, as no mate moves them) is never taken as holding its value. A free leader whose value (whole turns counted) is outside the rows of its couple's table without a
 period is refused with `outOfRange` naming the couple, as driving the leader there is; a value within 1e-9 (relative) of the
 first or last row, as a sum of turns can leave it, takes that row's value, on both paths. No pose is returned with a couple's follower off its value. A follower that cannot be carried (the pose cannot take its
 value, or it turns the leader again) is refused with `mateConflict`, `coupling`, `mates` `[leader, follower]` and a `detail` that

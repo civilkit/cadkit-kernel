@@ -10,6 +10,20 @@ slightly different radius law) and unequal radii at a vertex (`*unequal*`: 3e-4,
 as `known` and never fails the run, while a case that newly breaks still does. The corpus runs inside the `gate` check of
 `tools/remote_build.sh`, so every gate runs it (145 ok, 7 known, 2 without reference as of this writing).
 
+What the variable corner cases (`var_corner2`, `var_corner3`, `var_ring_top`) do and do not confirm:
+- The band of 5e-4 is of the whole body's volume. On these 20 mm boxes that is about 4 mm3, roughly 7% of the material
+  the rounds take off (about 53 mm3 for `var_corner2`): it shows the result is the right kind of body, not that its
+  corner is right to the band the other cases hold.
+- Where two picked edges' laws differ at a shared corner, the rounds meet in the mitre plane with a step between their
+  sections. That step convention is the kernel's own choice; nothing independent confirms it (OCCT blends a patch there
+  instead, hence the wider band).
+- The kernel's own check of such a corner (the section integral, `section_check` in `ck-ops/src/blend/interp.rs`) cuts
+  the sections with the same mitre plane the builder uses, so it confirms the body follows the laws up to that mitre,
+  not that the mitre is the right place to stop.
+- The `cornerNotTangent` warning these cases give does not single out a real step: it reports the normal jump across
+  the mitre, which every mitred corner has, so it also fires where the two laws' slopes match (x `[3, 2.98]` beside y
+  `[3, 2.99]` warns). It is not made to tell a step apart here; read it as "rounds meet in a mitre at this corner".
+
 ```
 node tools/blend_corpus.mjs [--wasm path] [--only substr] [--json out.json]     # run (exit 1 on any failure)
 node tools/blend_corpus.mjs --emit DIR [--wasm path]                            # base bodies as STEP + cases.json
