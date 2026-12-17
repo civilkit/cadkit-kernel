@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { netCurvature, surfaceNet } from './queries.js';
+import { freeformNet, netCurvature, surfaceNet } from './queries.js';
 import { angles, blendOptions, check, clearance, closestPoint, describe as describeNames, distance, exportMesh, extrema, heal, importBrep, importSat, importStep, massProps, maxDistance, meshDecimate, meshToSolid, probe, resolveDescriptions, section, sections, sldasmTree, symmetry, thickness, thicknessAt, validate } from './queries.js';
 import { defaultWasmPath as wasmPath } from '../../kernel-client/src/worker.js';
 import type { KernelReply } from '../../kernel-client/src/protocol.js';
@@ -275,5 +275,14 @@ describe('surfaceNet and netCurvature', () => {
     const net = { degree: [1, 1] as [number, number], knots: [[0, 0, 1, 1], [0, 0, 1, 1]] as [number[], number[]], size: [2, 2] as [number, number], points: [[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0]] as Array<[number, number, number]>, weights: null };
     await netCurvature(k, net, [3, 3]);
     assert.deepEqual(seen[2], { type: 'netCurvature', degree: [1, 1], knots: [[0, 0, 1, 1], [0, 0, 1, 1]], size: [2, 2], points: net.points, grid: [3, 3] });
+  });
+  it('freeformNet sends the face and only the settings given', async () => {
+    const seen: Record<string, unknown>[] = [];
+    const k = fake({ face: 'F2.C1', spans: [2, 2] }, seen);
+    const r = await freeformNet(k, 'F2.C1', { degreeU: 2, spansV: 4, tag: 's1' });
+    assert.deepEqual(seen[0], { type: 'freeformNet', tag: 's1', face: 'F2.C1', degreeU: 2, spansV: 4 });
+    assert.deepEqual((r as { spans: [number, number] }).spans, [2, 2]);
+    await freeformNet(k, 'F2.C0');
+    assert.deepEqual(seen[1], { type: 'freeformNet', tag: 'main', face: 'F2.C0' });
   });
 });

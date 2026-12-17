@@ -1025,7 +1025,13 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
             }
             EndConditions { ext: vec![], flush, mitre: vec![], patch: vec![], shared: super::ends::shared_ends(b, &eids), sel_pts: super::ends::selection_points(b, &eids) }
         };
-        junc.mitre = mitre_pairs(b, &eids, matches!(spec, Spec::Chamfer(d, ChamferLeg::Dist(d2)) if (d - d2).abs() < 1e-12));
+        // (the radius of each edge of the selection; per-edge radii that cannot be matched to the edges give none)
+        let sel_radii: Option<Vec<f64>> = match EDGE_RADII.with(|c| c.borrow().clone()) {
+            None => Some(vec![r; eids.len()]),
+            Some(v) => (v.len() == eids.len()).then_some(v),
+        };
+        let fillet_radii = if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) { sel_radii.as_deref() } else { None };
+        junc.mitre = mitre_pairs(b, &eids, matches!(spec, Spec::Chamfer(d, ChamferLeg::Dist(d2)) if (d - d2).abs() < 1e-12), fillet_radii);
         junc.patch.extend(overhangs.iter().map(|c| c.v));
         // reflex rim corners of a curved outline: both rim tools stop flush there, a wedge cut joins them afterwards
         let reflex = if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) && EDGE_RADII.with(|c| c.borrow().is_none()) { super::rim_reflex::corners(b, &eids) } else { vec![] };

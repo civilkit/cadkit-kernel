@@ -13,7 +13,15 @@ use super::{model::*, rounds::*};
 /// Reflex-corner pairs of the selection, see [`EndConditions::mitre`]: two selected straight convex edges of
 /// planar faces that share a vertex and exactly one face, each of whose end face at the vertex leans
 /// toward the material (the other edge's wall).
-pub(super) fn mitre_pairs(b: &Body, sel: &[EdgeId], equal_chamfer: bool) -> Vec<(Vec3, Vec3, Vec3)> {
+///
+/// With `fillet` (the radius of each edge of `sel`), also two convex edges of one radius at an acute or obtuse (not square) corner of the face they share, the third edge there convex and not
+/// selected, the corner its own mirror image in the bisector plane (the two other faces make one angle with the shared
+/// face): the two rounds of one radius meet in that plane, and each tool keeps its own side of it. Cut one after the other
+/// without the mitre, the second tool's boolean against the first round (two cylinders whose axes cross, meeting in a
+/// planar ellipse) kept material of the second round near the tip (2.19 mm3 at 60 degrees, r 2: neither the union nor the
+/// intersection of the two rounds; at 135 degrees, r 3, 0.013 mm3 short). Square corners keep the plain cuts, whose union
+/// is exact there.
+pub(super) fn mitre_pairs(b: &Body, sel: &[EdgeId], equal_chamfer: bool, fillet: Option<&[f64]>) -> Vec<(Vec3, Vec3, Vec3)> {
     let convex_line = |e: EdgeId| -> bool {
         super::mixed::line_edge_concave(b, e) == Some(false)
     };
@@ -38,7 +46,10 @@ pub(super) fn mitre_pairs(b: &Body, sel: &[EdgeId], equal_chamfer: bool) -> Vec<
     let concave_line = |e: EdgeId| -> bool { super::mixed::line_edge_concave(b, e) == Some(true) };
     let mut out = vec![];
     for (i, &a) in sel.iter().enumerate() {
-        for &c in &sel[i + 1..] {
+        for (j, &c) in sel.iter().enumerate().skip(i + 1) {
+            // (the mitre of two rounds is their meeting only when they have one radius: `fillet` holds the radius of each
+            // edge of `sel`)
+            let one_radius = fillet.is_some_and(|rs| rs.len() == sel.len() && (rs[i] - rs[j]).abs() <= 1e-12 * rs[i].abs().max(1.0));
             let both_convex = convex_line(a) && convex_line(c);
             let both_concave = concave_line(a) && concave_line(c);
             if a == c || !(both_convex || both_concave) {
@@ -60,7 +71,7 @@ pub(super) fn mitre_pairs(b: &Body, sel: &[EdgeId], equal_chamfer: bool) -> Vec<
                         // into the material of the other edge's wall and over-cut it; each keeps its own side of the
                         // mitre plane instead, which is the exact meeting of the two chamfer planes when both walls
                         // stand at one angle to the common face
-                        if !(equal_chamfer && skew_convex_pair(b, a, c, v)) {
+                        if !(equal_chamfer && skew_convex_pair(b, a, c, v)) && !(one_radius && acute_mirror_pair(b, a, c, v, sel)) {
                             continue;
                         }
                     }
@@ -80,6 +91,37 @@ pub(super) fn mitre_pairs(b: &Body, sel: &[EdgeId], equal_chamfer: bool) -> Vec<
         }
     }
     out
+}
+
+/// Two straight convex edges `a`, `c` of planar faces at `v` (sharing one face) that leave `v` at an angle other than 90 degrees, with a third
+/// edge at `v`, convex and not in `sel`, and whose other faces make the same angle with the shared face (the corner is its
+/// own mirror image in the bisector plane of the two edges), see [`mitre_pairs`].
+fn acute_mirror_pair(b: &Body, a: EdgeId, c: EdgeId, v: ck_topo::body::VertexId, sel: &[EdgeId]) -> bool {
+    let inc: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v).collect();
+    if inc.len() != 3 {
+        return false;
+    }
+    let Some(&third) = inc.iter().find(|&&x| x != a && x != c) else { return false };
+    if sel.contains(&third) || super::mixed::line_edge_concave(b, third) != Some(false) {
+        return false;
+    }
+    let away = |e: EdgeId| -> Vec3 {
+        let ed = b.edge(e);
+        let other = if ed.v0 == v { ed.v1 } else { ed.v0 };
+        (b.vertex(other).p - b.vertex(v).p).normalize()
+    };
+    // (not at a square corner, whose plain cuts are the exact union and whose result the corpus pins)
+    if away(a).dot(away(c)).abs() <= 1e-9 {
+        return false;
+    }
+    let (fa, fc) = (b.edge_faces(a), b.edge_faces(c));
+    let Some(&shared) = fa.iter().find(|f| fc.contains(f)) else { return false };
+    let (Some(&wa), Some(&wc)) = (fa.iter().find(|&&f| f != shared), fc.iter().find(|&&f| f != shared)) else { return false };
+    if [shared, wa, wc].iter().any(|&f| !matches!(b.face(f).surface, Surface::Plane { .. })) {
+        return false;
+    }
+    let ns = b.planar_normal(shared).normalize();
+    (b.planar_normal(wa).normalize().dot(ns) - b.planar_normal(wc).normalize().dot(ns)).abs() < 1e-9
 }
 
 /// Two straight convex edges of planar faces at `v` that share one face, leave `v` at an angle other than a straight

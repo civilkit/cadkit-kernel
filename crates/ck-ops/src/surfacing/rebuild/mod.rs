@@ -8,8 +8,9 @@
 //! 600 (the oracle's own numbers sit ~2e-10 off the exact values — its
 //! control net is a least-squares fit rather than an exact interpolation).
 //!
-//! Errors: `rebuildPeriodicFace` (periodic faces must be split first — the
-//! UI says so), `rebuildTooFine` (spans above the UI cap 50, GUESS),
+//! Errors: `rebuildPeriodicFace` (a face on a surface that repeats: cylinder,
+//! cone, sphere, torus, a closed revolution or extrusion), `rebuildTooFine`
+//! (spans above the UI cap 50, GUESS; degree above 25, the work bound),
 //! `rebuildFailed` ("The face cannot be rebuilt" / singular fit),
 //! `rebuildDirectionEdge` (the net-direction edge is not one of the
 //! face's edges — payload validation, Gate B).
@@ -21,6 +22,7 @@
 //! per-face continuity requirements (edges[]) belong to the feature layer
 //! (rebuildContinuityDegree/Rows/Inner).
 
+pub mod check;
 pub mod deviation;
 pub mod edits;
 pub mod net;
@@ -51,6 +53,90 @@ impl std::fmt::Display for RebuildError {
     }
 }
 
+/// The most spans a rebuild takes in one direction (`rebuildTooFine` above it).
+pub const MAX_SPANS: usize = 50;
+/// The highest degree a rebuild takes in one direction (`rebuildTooFine` above it): it bounds the work of the fit (a
+/// dense solve of `degree + spans` unknowns per row and column) and the size of the net before anything is allocated.
+pub const MAX_DEGREE: usize = 25;
+
+/// The refit of one face: its net (in the net's own parameters, `0..spans` each way), the face's uv window that the net
+/// covers (the net's parameter `t` maps to `u = uw.0 + (uw.1 - uw.0) * t / spans_u`, likewise `v`; it holds every edge
+/// of the face, see [`check::exact_form`]), and the proved bound [`check::check`] on the distance between net and face
+/// over the window, with the number of Bezier cells it was proved on.
+#[derive(Debug, Clone)]
+pub struct FaceNet {
+    pub net: ck_geom::nurbs::bsurf::BSplineSurface,
+    pub uw: (f64, f64),
+    pub vw: (f64, f64),
+    pub max_dev: f64,
+    pub cells: usize,
+}
+
+/// Refuse sizes the rebuild does not take (spans above [`MAX_SPANS`], degree above [`MAX_DEGREE`]), before any work.
+pub fn check_sizes(deg_u: usize, deg_v: usize, spans_u: usize, spans_v: usize) -> Result<(), RebuildError> {
+    if spans_u > MAX_SPANS || spans_v > MAX_SPANS {
+        return Err(RebuildError {
+            code: "rebuildTooFine",
+            detail: format!("{} x {} spans asked for: the rebuild takes at most {MAX_SPANS} spans each way", spans_u, spans_v),
+        });
+    }
+    if deg_u > MAX_DEGREE || deg_v > MAX_DEGREE {
+        return Err(RebuildError {
+            code: "rebuildTooFine",
+            detail: format!("degree {} x {} asked for: the rebuild takes a degree of at most {MAX_DEGREE} each way", deg_u, deg_v),
+        });
+    }
+    Ok(())
+}
+
+/// The refit net of face `f` of `body` (the body is not changed): what [`rebuild`] puts on the face.
+pub fn face_net(
+    body: &Body,
+    f: ck_topo::body::FaceId,
+    deg_u: usize,
+    deg_v: usize,
+    spans_u: usize,
+    spans_v: usize,
+    tol: f64,
+) -> Result<FaceNet, RebuildError> {
+    let face = body.face(f);
+    let periodic = face.surface.periods().0.is_some() || face.surface.periods().1.is_some();
+    if periodic {
+        return Err(RebuildError {
+            code: "rebuildPeriodicFace",
+            detail: format!("the face's {} surface repeats round its axis: a rebuild needs a surface that does not", face.surface.kind()),
+        });
+    }
+    let (form, uw, vw) = check::exact_form(body, f).map_err(|detail| RebuildError { code: "rebuildFailed", detail })?;
+    let (cells, work) = check::work(&form, uw, vw, deg_u, deg_v, spans_u, spans_v);
+    if work > check::MAX_CHECK_WORK {
+        return Err(RebuildError {
+            code: "rebuildTooFine",
+            detail: format!(
+                "checking this net against the face takes {work:.3e} point comparisons over {cells} cells, above the work bound {:.0e}: the face is too fine for a net this size",
+                check::MAX_CHECK_WORK
+            ),
+        });
+    }
+    let surface = &face.surface;
+    let bs = net::fit_surface(surface, uw, vw, deg_u, deg_v, spans_u, spans_v)
+        .map_err(|e| RebuildError { code: "rebuildFailed", detail: format!("the fit of the net failed: {e}") })?;
+    // a margin of 1e-12 mm for the rounding of the bound itself (about 2e-13 mm)
+    let limit = tol - 1e-12;
+    let c = check::check(&form, uw, vw, &bs, spans_u, spans_v, limit);
+    if !(c.max <= limit) {
+        return Err(RebuildError {
+            code: "rebuildFailed",
+            detail: format!(
+                "the rebuilt net strays from the face beyond the tolerance {tol:.0e} mm: the proved bound reaches {:.3e} mm near {:?}",
+                c.max,
+                [c.at.x, c.at.y, c.at.z]
+            ),
+        });
+    }
+    Ok(FaceNet { net: bs, uw, vw, max_dev: c.max, cells: c.cells })
+}
+
 /// Refit each named face's surface onto the net. Returns the body with the
 /// faces' surfaces replaced (edges untouched).
 pub fn rebuild(
@@ -65,44 +151,11 @@ pub fn rebuild(
     if faces.is_empty() {
         return Err(RebuildError::code("missingReference"));
     }
-    if spans_u > 50 || spans_v > 50 {
-        return Err(RebuildError::code("rebuildTooFine"));
-    }
+    check_sizes(deg_u, deg_v, spans_u, spans_v)?;
     let mut out = body.clone();
     for &f in faces {
-        let face = out.face(f);
-        let periodic = face.surface.periods().0.is_some() || face.surface.periods().1.is_some();
-        if periodic {
-            return Err(RebuildError::code("rebuildPeriodicFace"));
-        }
-        // the face's uv window (its loops' parametric bounds)
-        let mut uw = (f64::INFINITY, f64::NEG_INFINITY);
-        let mut vw = (f64::INFINITY, f64::NEG_INFINITY);
-        for l in &face.loops {
-            for &c in &out.lp(*l).coedges {
-                if !out.coedge(c).alive {
-                    continue;
-                }
-                let e = out.edge(out.coedge(c).edge);
-                for k in 0..=4 {
-                    let t = e.t0 + (e.t1 - e.t0) * (k as f64 / 4.0);
-                    let uv = out.coedge_uv(c, t, None);
-                    uw = (uw.0.min(uv.x), uw.1.max(uv.x));
-                    vw = (vw.0.min(uv.y), vw.1.max(uv.y));
-                }
-            }
-        }
-        if !(uw.0.is_finite() && vw.0.is_finite()) {
-            return Err(RebuildError::code("rebuildFailed"));
-        }
-        let surface = out.face(f).surface.clone();
-        let bs = net::fit_surface(&surface, uw, vw, deg_u, deg_v, spans_u, spans_v)
-            .map_err(|_| RebuildError::code("rebuildFailed"))?;
-        let (max, _mean) = deviation::deviation(&surface, &bs, uw, vw, 6);
-        if max > tol {
-            return Err(RebuildError::code("rebuildFailed"));
-        }
-        replace::replace_face(&mut out, f, ck_geom::surface::Surface::BSpline(Box::new(bs)));
+        let fnet = face_net(&out, f, deg_u, deg_v, spans_u, spans_v, tol)?;
+        replace::replace_face(&mut out, f, ck_geom::surface::Surface::BSpline(Box::new(fnet.net)));
     }
     Ok(out)
 }
@@ -214,6 +267,28 @@ mod tests {
         let b = rebuild(&body, &[f], 3, 3, 2, 2, 1e-6).unwrap();
         let mp = ck_topo::mass::mass_props(&b);
         assert!((mp.volume - 8000.0).abs() < 1e-5, "volume {}", mp.volume);
+    }
+
+    /// Faces with no exact polynomial form (a rational spline, an offset) are refused with that reason, before any fit.
+    #[test]
+    fn faces_without_an_exact_form_are_refused() {
+        use crate::surfacing::knit::BodyExt;
+        let body = box_body();
+        let f = body.face_ids().find(|&f| body.face(f).name.id() == "F2.C1").unwrap();
+        let plain = rebuild(&body, &[f], 3, 3, 2, 2, 1e-6).unwrap();
+        let ck_geom::surface::Surface::BSpline(bs) = plain.face(f).surface.clone() else { panic!() };
+        let mut rational = (*bs).clone();
+        rational.weights = Some((0..rational.ctrl.len()).map(|k| if k == 1 { 2.0 } else { 1.0 }).collect());
+        for (what, s) in [
+            ("rational", Surface::BSpline(Box::new(rational))),
+            ("offset", Surface::Offset { base: Box::new(Surface::plane(Vec3::new(0.0, 0.0, 9.0), Vec3::Z)), dist: 1.0 }),
+        ] {
+            let mut b = body.clone();
+            b.face_mut(f).surface = s;
+            let e = face_net(&b, f, 3, 3, 2, 2, 1e-6).unwrap_err();
+            assert_eq!(e.code, "rebuildFailed", "{what}");
+            assert!(e.detail.contains("no exact polynomial form"), "{what}: {}", e.detail);
+        }
     }
 
     #[test]

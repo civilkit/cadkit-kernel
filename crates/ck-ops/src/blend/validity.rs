@@ -300,14 +300,27 @@ pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> 
 }
 
 /// The exact volume change of a circular fillet of radius `r` on a selection whose every edge is a straight line between two
-/// perpendicular planar faces, when every end of every edge is either a corner of three selected edges of one sense, mutually
-/// perpendicular (a sphere octant patch), or a free end at a planar face square to the edge with the other two edges there
-/// unselected. Along an edge the section is the square-corner round, `r^2 (1 - pi/4)` per unit length, set back by `r` at a
-/// corner; a corner adds `r^3 (1 - pi/6)` (the cube of side `r` at the vertex minus the ball octant). Added for concave
-/// edges, removed for convex ones. This is independent of how the builders made the result, so a result that adds or
-/// removes material elsewhere (a corner tool reaching through a thin wall) is caught. `None` when the selection is outside
-/// that class, or when a round's strip does not stay on its face (a contact line off the face, two parallel strips on one
-/// face closer than `2 r`: overlapping strips are crossing rounds, whose volume this does not give).
+/// perpendicular planar faces, when every end of every edge is one of:
+/// - a corner of three selected edges of one sense, mutually perpendicular (a sphere octant patch): the round is set back by
+///   `r` there and the corner adds `r^3 (1 - pi/6)` (the cube of side `r` at the vertex minus the ball octant);
+/// - a free end at one planar face the body ends at (the other two edges there unselected), square to the edge or leaning
+///   away from square: the round runs on until that plane has cut all of its section. The section at offset `w` from the edge
+///   ends `-(w . n) / (o . n)` past the vertex (`o` the edge's direction out past it, `n` the end face's outward normal), so
+///   the end adds `-(n . W) / (o . n)`, `W = A c90 r (u1 + u2)` the section's first moment (`u1`, `u2` the in-face
+///   directions away from the edge, `c90 = (10 - 3 pi) / (3 (4 - pi))`): `A c90 r tan(lean)` on a box end leaning by `lean`;
+/// - a corner of two selected convex edges that share one face, the third edge there unselected, at an angle `theta` below
+///   180 degrees in that face: the two rounds remove their union, which for one radius and walls square to the shared face is
+///   their mitre on the bisector plane. Each round's section at offset `u` from its wall stops `u / tan(theta / 2)` short of the
+///   vertex, so each edge loses `A c90 r / tan(theta / 2)` (the section's moment about the wall leg over the half angle's
+///   tangent);
+/// - with `startOffset` / `endOffset` on a single picked edge, the offset end: square, at the offset.
+/// Along an edge the section is the square-corner round, `A = r^2 (1 - pi/4)` per unit length. Added for concave edges,
+/// removed for convex ones. Everything here comes from the input's faces and the radius alone, independent of how the
+/// builders made the result (their run-ons, clips and tool order), so a round that stops short of a leaning end face (a notch)
+/// or keeps material inside one of two rounds at an acute corner is caught. `None` when the selection is outside that class,
+/// or when a round's strip does not stay on its faces (a contact line off its face out to where the round ends, the cut of
+/// the section off the end face, two parallel strips on one face closer than `2 r`: overlapping strips are crossing rounds,
+/// whose volume this does not give).
 pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spec, tol: f64) -> Option<f64> {
     use ck_geom::surface::Surface;
     let Spec::Fillet(r, FilletProfile::Circular) = spec else { return None };
@@ -317,11 +330,25 @@ pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spe
     if super::rounds::EDGE_RADII.with(|c| c.borrow().as_ref().is_some_and(|v| v.iter().any(|&x| (x - r).abs() > 1e-12 * r))) {
         return None;
     }
-    if super::rounds::has_partial_offsets() || super::rounds::corner_setback().is_some() {
+    if super::rounds::corner_setback().is_some() {
         return None;
     }
-    let sel = affected(b, picks);
-    if sel.is_empty() {
+    let partial = super::rounds::has_partial_offsets();
+    // (the picks and the edges that continue them exactly: `affected` also takes an edge that turns off a pick by up to 5.7
+    // degrees, the top edge of an end face leaning 85 degrees, which the rounds do not follow; the result is then judged
+    // against the picked edges alone, and a build that did round such an edge is refused, not passed)
+    let picked: Vec<EdgeId> = picks.iter().filter_map(|(fa, fb, at)| super::build::find_edge(b, fa, fb, *at)).collect();
+    let sel: Vec<EdgeId> = affected(b, picks)
+        .into_iter()
+        .filter(|&x| {
+            picked.contains(&x)
+                || picked.iter().any(|&e| {
+                    let (ee, xe) = (b.edge(e), b.edge(x));
+                    [ee.v0, ee.v1].into_iter().filter(|v| *v == xe.v0 || *v == xe.v1).any(|v| away_dir(b, e, v).dot(away_dir(b, x, v)) < -1.0 + 1e-9)
+                })
+        })
+        .collect();
+    if sel.is_empty() || (partial && (sel.len() != 1 || picks.len() != 1)) {
         return None;
     }
     let is_plane = |f| matches!(b.face(f).surface, Surface::Plane { .. });
@@ -329,6 +356,9 @@ pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spe
     let incident = |v: ck_topo::body::VertexId| -> Vec<EdgeId> { b.edge_ids().filter(|&e| alive(e) && (b.edge(e).v0 == v || b.edge(e).v1 == v)).collect() };
     let a_edge = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
     let a_corner = r * r * r * (1.0 - std::f64::consts::PI / 6.0);
+    let c90 = (10.0 - 3.0 * std::f64::consts::PI) / (3.0 * (4.0 - std::f64::consts::PI));
+    // the section's first moment about either leg
+    let moment = a_edge * c90 * r;
     let size = {
         let (lo, hi) = b.bbox();
         (hi - lo).len()
@@ -352,6 +382,7 @@ pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spe
         convex_of.push((e, edge_info(b, e)?.convex));
     }
     let convex = |e: EdgeId| convex_of.iter().find(|x| x.0 == e).map(|x| x.1);
+    let off_face = |f: ck_topo::body::FaceId, q: Vec3| crate::boolean::classify::point_in_face(b, f, q, ptol) == crate::boolean::classify::Where::Out;
     let mut dv = 0.0;
     let mut corners: Vec<ck_topo::body::VertexId> = vec![];
     for &e in &sel {
@@ -359,13 +390,32 @@ pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spe
         let cv = convex(e)?;
         let sg = if cv { -1.0 } else { 1.0 };
         let fs = b.edge_faces(e);
-        let mut setback = [0.0f64; 2];
+        let (p0, p1) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
+        let len = b.edge_length(e);
+        let t = (p1 - p0) / len;
+        // the in-face directions away from the edge (on a face square to the other: the other's normal, against it when convex)
+        let us: [Vec3; 2] = [0, 1].map(|i| {
+            let other = b.planar_normal(fs[1 - i]).normalize();
+            if cv { -other } else { other }
+        });
+        // where the section ends at each end, measured from the vertex out past it: the corner line `ext[k][2]` and the
+        // contact on face i `ext[k][i]` (negative: short of the vertex); and the section's end plane, when it is cut by one
+        let mut ext = [[0.0f64; 3]; 2];
+        let mut end_cuts: Vec<(ck_topo::body::FaceId, ck_topo::body::VertexId, Vec3, Vec3)> = vec![];
+        let (off0, off1) = if partial { super::rounds::offsets_by_end(p0, p1, picks.first().map(|p| p.2)) } else { (0.0, 0.0) };
         for (k, v) in [ed.v0, ed.v1].into_iter().enumerate() {
+            let off = if k == 0 { off0 } else { off1 };
+            if off > 0.0 {
+                // (the round stops square at the offset: its whole section ends there)
+                ext[k] = [-off; 3];
+                continue;
+            }
             let inc = incident(v);
             if inc.len() != 3 {
                 return None;
             }
             let picked: Vec<EdgeId> = inc.iter().copied().filter(|x| sel.contains(x)).collect();
+            let od = -away_dir(b, e, v);
             match picked.len() {
                 3 => {
                     if picked.iter().any(|&x| convex(x) != Some(cv)) {
@@ -375,11 +425,36 @@ pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spe
                     if (0..3).any(|i| d[i].dot(d[(i + 1) % 3]).abs() > 1e-9) {
                         return None;
                     }
-                    setback[k] = r;
+                    ext[k] = [-r; 3];
                     if !corners.contains(&v) {
                         corners.push(v);
                         dv += sg * a_corner;
                     }
+                }
+                2 => {
+                    // two convex rounds at a corner of the face they share, the third edge sharp
+                    let x = picked.into_iter().find(|&x| x != e)?;
+                    if !cv || convex(x) != Some(true) {
+                        return None;
+                    }
+                    let fx = b.edge_faces(x);
+                    let shared: Vec<ck_topo::body::FaceId> = fs.iter().copied().filter(|f| fx.contains(f)).collect();
+                    let [c] = shared[..] else { return None };
+                    let theta = away_dir(b, e, v).dot(away_dir(b, x, v)).clamp(-1.0, 1.0).acos();
+                    if !(theta > 1f64.to_radians() && theta < 179f64.to_radians()) {
+                        return None;
+                    }
+                    // (both turn about the shared face's normal, a convex corner of that face: the other edge leaves the vertex
+                    // on the side of this edge's wall that the face lies on)
+                    let ic = fs.iter().position(|&f| f == c)?;
+                    if away_dir(b, x, v).dot(us[ic]) <= 0.0 {
+                        return None;
+                    }
+                    let back = 1.0 / (0.5 * theta).tan();
+                    // (the contact on the shared face stops at the bisector, r / tan(theta / 2) short of the vertex; the one on
+                    // the wall, and the corner line, run to the vertex)
+                    ext[k][ic] = -r * back;
+                    dv += sg * -moment * back;
                 }
                 1 => {
                     // the end face: the face at the vertex that is not one of the edge's two
@@ -391,29 +466,54 @@ pub fn exact_orthogonal_dv(b: &Body, picks: &[(String, String, Vec3)], spec: Spe
                             }
                         }
                     }
-                    if ends.len() != 1 || !is_plane(ends[0]) || b.planar_normal(ends[0]).normalize().dot(away_dir(b, e, v)).abs() < 1.0 - 1e-9 {
+                    let [g] = ends[..] else { return None };
+                    if !is_plane(g) {
                         return None;
+                    }
+                    let n = b.planar_normal(g).normalize();
+                    let on = n.dot(od);
+                    if on < 1.0 - 1e-9 {
+                        // (leaning away from square: the body ends at this plane; one that leans over the material is not in
+                        // the class)
+                        if on <= 1e-6 {
+                            return None;
+                        }
+                        for i in 0..2 {
+                            ext[k][i] = -(us[i] * r).dot(n) / on;
+                        }
+                        dv += sg * -(n.dot((us[0] + us[1]) * moment)) / on;
+                        end_cuts.push((g, v, od, n));
                     }
                 }
                 _ => return None,
             }
         }
-        let len = b.edge_length(e);
-        let run = len - setback[0] - setback[1];
-        if run < -ptol {
+        // the round's length along the corner line, and its contacts' extents
+        let run = len + ext[0][2] + ext[1][2];
+        if run < -ptol || (0..2).any(|i| len + ext[0][i] + ext[1][i] < -ptol) {
             return None;
         }
         dv += sg * a_edge * run.max(0.0);
-        // the strip stays on each face: its contact line (r into the face, square to the edge) lies on the face
-        let (p0, p1) = (b.vertex(ed.v0).p, b.vertex(ed.v1).p);
-        let t = (p1 - p0) / len;
+        // the strip stays on each face: its contact line (r into the face, square to the edge) lies on the face from where the
+        // round starts to where it ends
         for (i, &f) in fs.iter().enumerate() {
-            let other = b.planar_normal(fs[1 - i]).normalize();
-            let w = if cv { -other } else { other };
-            for k in 0..=4 {
-                let s = setback[0] + run.max(0.0) * k as f64 / 4.0;
-                let q = p0 + t * s + w * r;
-                if crate::boolean::classify::point_in_face(b, f, q, ptol) == crate::boolean::classify::Where::Out {
+            let (s0, s1) = (-ext[0][i], len + ext[1][i]);
+            for j in 0..=8 {
+                let s = s0 + (s1 - s0) * j as f64 / 8.0;
+                if off_face(f, p0 + t * s + us[i] * r) {
+                    return None;
+                }
+            }
+        }
+        // where the end face cuts the section, the cut lies on the end face: the contacts', and the arc's between them
+        for &(g, v, od, n) in &end_cuts {
+            let pv = b.vertex(v).p;
+            let on = n.dot(od);
+            let ctr = (us[0] + us[1]) * r;
+            for j in 0..=8 {
+                let a = std::f64::consts::FRAC_PI_2 * j as f64 / 8.0;
+                let w = ctr - (us[0] * a.cos() + us[1] * a.sin()) * r;
+                if off_face(g, pv + w + od * (-w.dot(n) / on)) {
                     return None;
                 }
             }
@@ -735,6 +835,14 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
         super::diag::dbg(&format!("check: through the wall: {:?}", e.params));
         return Err(e);
     }
+    if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
+        if let Some(e) = beyond_end_faces(input, &out, picks, spec, tol) {
+            return Err(e);
+        }
+        if let Some(e) = corner_union_points(input, &out, picks, spec, tol) {
+            return Err(e);
+        }
+    }
     if let Some((k, by)) = bbox_growth(input, &out, tol) {
         super::diag::dbg(&format!("check: bbox grows by {by} along axis {k}"));
         return Err(mismatch(format!(
@@ -746,7 +854,13 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
         let slack = 1e-4 * vi;
         let dv = vo - vi;
         if let Some(exact) = exact_orthogonal_dv(input, picks, spec, tol) {
-            let lim = 0.01 * exact.abs() + slack;
+            // (the builders make these rounds of exact planes, cylinders and spheres: 1e-6 of the change, and 1e-9 of the
+            // volume for the integration. It was 1% of the change and 1e-4 of the volume, which passed a notch of 2.8% in
+            // front of a leaning end face and 4% left inside the rounds of an acute corner. The volume term is more than the
+            // whole change of a round of radius 0.1 on a large part, so the check cannot see an error there; a band of 1e-6
+            // of the change alone, with 1e-12 of the volume for the exact integration, refused circular-pattern copies of a
+            // round of radius 0.5 off by 1e-6 of the change, the rounding of the rotated copies' faces)
+            let lim = 1e-6 * exact.abs() + 1e-9 * vi;
             // (the quick volume is good to about 1e-6 of the face shares; an apparent miss is measured again exactly)
             let exact_dv = || {
                 let v = |b: &Body| b.lump_ids().map(|l| ck_topo::mass::signed_volume(b, &lump_faces(b, l))).sum::<f64>();
@@ -798,6 +912,308 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
     };
     super::guard::check(input, &out, picks, size, convex, concave, tol)?;
     Ok(out)
+}
+
+/// A round that took material beyond the plane of the face its edge ends on. A convex straight round between two planes,
+/// ending at a vertex of three edges where the body ends at one more plane leaning from square, removes material only
+/// behind that plane (on the body's side of it): what the body has beyond the plane (a step that goes on past a short end
+/// face) belongs to other faces and stays. Points of the input beyond the plane, in the wedge between the edge's faces out
+/// to 1.5 times the round's setback and along the edge as far as the plane can cut its section, must still be in the result.
+/// Nothing here comes from the builder: the plane, the wedge and the reach are the input's faces and the radius. Points
+/// within two setbacks of another blended edge are left out (that edge's round may take them); at most 16 ends are looked
+/// at, a body with more leaning ends is not judged here.
+fn beyond_end_faces(input: &Body, out: &Body, picks: &[(String, String, Vec3)], spec: Spec, tol: f64) -> Option<BlendError> {
+    use crate::boolean::classify::{Class, Solid};
+    let r = super::rounds::EDGE_RADII.with(|c| c.borrow().as_ref().map(|v| v.iter().cloned().fold(spec.size(), f64::max))).unwrap_or(spec.size());
+    let picked: Vec<EdgeId> = picks.iter().filter_map(|(fa, fb, at)| super::build::find_edge(input, fa, fb, *at)).collect();
+    // (the picks themselves: `affected` also takes an edge turning up to 5.7 degrees off a pick, the top edge of an end face
+    // leaning 85 degrees, which the rounds do not follow and which hid that end from this check)
+    let sel = picked.clone();
+    let seg = |e: EdgeId| (input.vertex(input.edge(e).v0).p, input.vertex(input.edge(e).v1).p);
+    let seg_dist = |q: Vec3, (a, c): (Vec3, Vec3)| {
+        let d = c - a;
+        let t = if d.dot(d) > 0.0 { ((q - a).dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 };
+        q.dist(a + d * t)
+    };
+    let (mut s_in, mut s_out): (Option<Solid>, Option<Solid>) = (None, None);
+    let mut ends = 0;
+    for &e in &picked {
+        if !matches!(input.edge(e).curve, Curve::Line { .. }) {
+            continue;
+        }
+        let fs = input.edge_faces(e);
+        if fs.len() != 2 || fs.iter().any(|&f| !matches!(input.face(f).surface, Surface::Plane { .. })) {
+            continue;
+        }
+        let Some(info) = edge_info(input, e) else { continue };
+        if !info.convex || info.alpha < 1e-3 {
+            continue;
+        }
+        // the setback of the round on each face, and the in-face directions away from the edge
+        let setback = r / ((std::f64::consts::PI - info.alpha) / 2.0).tan();
+        let (n0, n1) = (input.planar_normal(fs[0]).normalize(), input.planar_normal(fs[1]).normalize());
+        let inface = |nf: Vec3, ng: Vec3| (ng - nf * ng.dot(nf)).try_normalize().map(|w| -w);
+        let (Some(w0), Some(w1)) = (inface(n0, n1), inface(n1, n0)) else { continue };
+        let ed = input.edge(e);
+        for v in [ed.v0, ed.v1] {
+            let inc: Vec<EdgeId> = input.edge_ids().filter(|&x| !input.edge_coedges(x).is_empty() && (input.edge(x).v0 == v || input.edge(x).v1 == v)).collect();
+            if inc.len() != 3 || inc.iter().any(|&x| x != e && sel.contains(&x)) {
+                continue;
+            }
+            let mut endf = vec![];
+            for &x in &inc {
+                for f in input.edge_faces(x) {
+                    if !fs.contains(&f) && !endf.contains(&f) {
+                        endf.push(f);
+                    }
+                }
+            }
+            let [g] = endf[..] else { continue };
+            if !matches!(input.face(g).surface, Surface::Plane { .. }) {
+                continue;
+            }
+            let od = -away_dir(input, e, v);
+            let n = input.planar_normal(g).normalize();
+            let on = od.dot(n);
+            if on <= 1e-6 || on >= 1.0 - 1e-9 {
+                continue;
+            }
+            ends += 1;
+            if ends > 16 {
+                return None;
+            }
+            let pv = input.vertex(v).p;
+            // (the contacts lie a setback from the edge on each face: the plane has cut all of the section that far past
+            // the vertex)
+            let reach = setback * [w0, w1].iter().map(|w| -w.dot(n) / on).fold(0.0f64, f64::max);
+            // (the grid steps across the section are a tenth of 1.5 setbacks: the tool takes at most the section's depth,
+            // `r - sqrt(r^2 - (r - y)^2)` at `y` from the edge, so a coarser grid stepped over a cut 0.5 r past the plane)
+            let ext = 1.5 * setback;
+            let others: Vec<(Vec3, Vec3)> = sel.iter().copied().filter(|&x| x != e).map(seg).collect();
+            let eps = (1e3 * tol).max(1e-6 * (1.0 + pv.len()));
+            for i in 0..10 {
+                for j in 0..10 {
+                    for k in 1..=12 {
+                        let q = pv + w0 * (ext * (i as f64 + 0.5) / 10.0) + w1 * (ext * (j as f64 + 0.5) / 10.0) + od * ((reach + ext) * k as f64 / 12.0);
+                        if (q - pv).dot(n) <= eps || others.iter().any(|&sg| seg_dist(q, sg) < ext) {
+                            continue;
+                        }
+                        let si = s_in.get_or_insert_with(|| Solid::new(input, tol));
+                        if !matches!(si.classify(q, Vec3::Z), Class::In) {
+                            continue;
+                        }
+                        let so = s_out.get_or_insert_with(|| Solid::new(out, tol));
+                        if !matches!(so.classify(q, Vec3::Z), Class::In) {
+                            let d = (q - pv).dot(n);
+                            super::diag::dbg(&format!("check: material beyond the end face taken at {q:?}, {d} past its plane"));
+                            return Some(BlendError::detail(
+                                "blendUnsupported",
+                                &format!(
+                                    "the round would take material beyond the plane of the face its edge ends on, at ({:.3}, {:.3}, {:.3}), {d:.4} past it: the body goes on there beyond a leaning end face",
+                                    q.x, q.y, q.z
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether the round of radius `r` on the straight convex edge through `p0` along `d` between planes of outward normals
+/// `n1`, `n2`, taken as running on without end, takes `q`: in the wedge of the faces, inside the kite of the edge, the two
+/// contacts and the ball's centre in the section, outside the ball.
+fn round_takes(q: Vec3, p0: Vec3, d: Vec3, n1: Vec3, n2: Vec3, r: f64) -> bool {
+    let w = q - p0;
+    let v = w - d * w.dot(d);
+    if n1.dot(v) > 0.0 || n2.dot(v) > 0.0 {
+        return false;
+    }
+    let c = (n1 + n2) * (-r / (1.0 + n1.dot(n2)));
+    if (v - c).len() <= r {
+        return false;
+    }
+    let (t1, t2) = (c + n1 * r, c + n2 * r);
+    let mid = (t1 + t2 + c) * (1.0 / 3.0);
+    let same_side = |a: Vec3, b: Vec3, p: Vec3| (b - a).cross(p - a).dot((b - a).cross(mid - a)) >= 0.0;
+    same_side(t1, c, v) && same_side(c, t2, v)
+}
+
+/// Two picked convex straight rounds at a corner (a vertex of three edges between planes, the third edge not picked), of
+/// one radius or two: near the corner the body is the input less the union of the two rounds, each taken as running on
+/// along its edge without end. Judged point by point (40 x 12 x 12) over each round's section (out to 1.2 setbacks) along each edge, out
+/// to where the other round's spring line crosses it and 2 r more (and 2 r short of either edge's far end; no point within
+/// 1.5 r, or 1.5 times its own round's setback, of another pick), skipping points within 1% of the smaller radius of where the union changes. From the input's
+/// faces and the radii alone. Cut one after the other, the second round's tool
+/// stopped `r + 1` past its edge's end on the first round's spring line, far from an obtuse corner: 5.1 mm3 of the second
+/// round stood inside the union at 170 degrees with radii 2 and 2.002, with no warning (per-edge radii have no exact
+/// volume).
+fn corner_union_points(input: &Body, out: &Body, picks: &[(String, String, Vec3)], spec: Spec, tol: f64) -> Option<BlendError> {
+    use crate::boolean::classify::{Class, Solid};
+    let picked: Vec<EdgeId> = picks.iter().filter_map(|(fa, fb, at)| super::build::find_edge(input, fa, fb, *at)).collect();
+    if picked.len() != picks.len() || picked.len() < 2 {
+        return None;
+    }
+    let radii: Vec<f64> = match super::rounds::EDGE_RADII.with(|c| c.borrow().clone()) {
+        None => vec![spec.size(); picked.len()],
+        Some(v) if v.len() == picked.len() => v,
+        Some(_) => return None,
+    };
+    let line_planes = |e: EdgeId| -> Option<(Vec3, Vec3)> {
+        if !matches!(input.edge(e).curve, Curve::Line { .. }) {
+            return None;
+        }
+        let fs = input.edge_faces(e);
+        if fs.len() != 2 || fs.iter().any(|&f| !matches!(input.face(f).surface, Surface::Plane { .. })) {
+            return None;
+        }
+        let i = edge_info(input, e)?;
+        (i.convex && i.alpha > 1e-3).then(|| (input.planar_normal(fs[0]).normalize(), input.planar_normal(fs[1]).normalize()))
+    };
+    let seg = |e: EdgeId| (input.vertex(input.edge(e).v0).p, input.vertex(input.edge(e).v1).p);
+    let seg_dist = |q: Vec3, (a, c): (Vec3, Vec3)| {
+        let d = c - a;
+        let t = if d.dot(d) > 0.0 { ((q - a).dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 };
+        q.dist(a + d * t)
+    };
+    let (mut s_in, mut s_out): (Option<Solid>, Option<Solid>) = (None, None);
+    let mut corners = 0;
+    for (i, &a) in picked.iter().enumerate() {
+        for (j, &c) in picked.iter().enumerate().skip(i + 1) {
+            let (ea, ec) = (input.edge(a), input.edge(c));
+            let Some(v) = [ea.v0, ea.v1].into_iter().find(|&v| ec.v0 == v || ec.v1 == v) else { continue };
+            let inc: Vec<EdgeId> = input.edge_ids().filter(|&x| !input.edge_coedges(x).is_empty() && (input.edge(x).v0 == v || input.edge(x).v1 == v)).collect();
+            if inc.len() != 3 || inc.iter().any(|&x| x != a && x != c && picked.contains(&x)) {
+                continue;
+            }
+            let (Some((a1, a2)), Some((c1, c2))) = (line_planes(a), line_planes(c)) else { continue };
+            let (ra, rc) = (radii[i], radii[j]);
+            let pv = input.vertex(v).p;
+            // (a convex corner of the face the two edges share: each edge leaves the vertex on the material's side of the
+            // other edge's wall. At a reflex corner the rounds meet in a mitre, not in the union of rounds running on)
+            let (fa, fc) = (input.edge_faces(a), input.edge_faces(c));
+            let Some(&shared) = fa.iter().find(|f| fc.contains(f)) else { continue };
+            let (Some(&wa), Some(&wc)) = (fa.iter().find(|&&f| f != shared), fc.iter().find(|&&f| f != shared)) else { continue };
+            let (awa, awc) = (away_dir(input, a, v), away_dir(input, c, v));
+            if awc.dot(input.planar_normal(wa).normalize()) > -1e-9 || awa.dot(input.planar_normal(wc).normalize()) > -1e-9 {
+                continue;
+            }
+            let rmax = ra.max(rc);
+            let (la, lc) = (seg(a), seg(c));
+            let (awa_n, awc_n) = (awa.normalize(), awc.normalize());
+            // (along each edge out to where the other round's spring line crosses it, `r / sin(phi)` for the edges `phi`
+            // apart, and 2 r more; across each round's section out to 1.2 times its setback)
+            let sin_phi = awa_n.cross(awc_n).len().max(0.05);
+            let lmin = la.0.dist(la.1).min(lc.0.dist(lc.1));
+            // (not within 2 r of an edge's far end, where its round ends on another face)
+            let reach = (rmax / sin_phi + 2.0 * rmax).min(lmin - 2.0 * rmax);
+            // A corner of one radius is exact without this check (the rounds meet in their mitre); a corner of two radii
+            // that it cannot judge is refused, not passed: a short second edge at an obtuse corner kept up to 3 mm3 of its
+            // round (170 degrees, edge 6 long, radii 2 and 2.002) with no warning
+            let unequal = (ra - rc).abs() > 1e-9 * rmax;
+            let unjudged = |why: &str| {
+                super::diag::dbg(&format!("check: corner of two rounds at {pv:?} not judged: {why}"));
+                BlendError::detail(
+                    "blendUnsupported",
+                    &format!(
+                        "at the corner ({:.3}, {:.3}, {:.3}) rounds of radius {ra} and {rc} meet, and {why}: a corner of rounds of unequal radii is built only where it can be checked; give its two edges one radius",
+                        pv.x, pv.y, pv.z
+                    ),
+                )
+            };
+            if reach < 2.0 * rmax {
+                if unequal {
+                    return Some(unjudged(&format!("an edge there ({lmin:.3} long) is too short to check the corner independently")));
+                }
+                continue;
+            }
+            corners += 1;
+            if corners > 24 {
+                if unequal {
+                    return Some(unjudged("the fillet has more corners than are checked (24)"));
+                }
+                continue;
+            }
+            let (da, dc) = ((la.1 - la.0).normalize(), (lc.1 - lc.0).normalize());
+            // (the other picks, each with how far its own round can reach from its edge: 1.5 times its setback, or 2 r
+            // off two planes; a point within that, or within 1.5 r of the pair's larger radius, may be taken by it)
+            let others: Vec<((Vec3, Vec3), f64)> = picked
+                .iter()
+                .enumerate()
+                .filter(|&(_, &x)| x != a && x != c)
+                .map(|(k, &x)| {
+                    let ro = radii[k];
+                    let reach_o = match line_planes(x) {
+                        Some((n1, n2)) => {
+                            let cn = n1.dot(n2).clamp(-1.0, 1.0);
+                            1.5 * ro * ((1.0 - cn) / (1.0 + cn).max(1e-12)).sqrt()
+                        }
+                        None => 2.0 * ro,
+                    };
+                    (seg(x), reach_o.max(1.5 * rmax))
+                })
+                .collect();
+            let union = |q: Vec3| round_takes(q, pv, da, a1, a2, ra) || round_takes(q, pv, dc, c1, c2, rc);
+            let h = 0.01 * ra.min(rc);
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+            let inface = |nf: Vec3, ng: Vec3| (ng - nf * ng.dot(nf)).try_normalize().map(|w| -w);
+            for (along, n1, n2, r) in [(awa_n, a1, a2, ra), (awc_n, c1, c2, rc)] {
+                let (Some(w1), Some(w2)) = (inface(n1, n2), inface(n2, n1)) else { continue };
+                // (`r tan(alpha / 2)` for the faces' normals `alpha` apart: r on a square edge)
+                let cn = n1.dot(n2).clamp(-1.0, 1.0);
+                let setback = r * ((1.0 - cn) / (1.0 + cn).max(1e-12)).sqrt();
+                let ext = 1.2 * setback;
+                let (kt, ks) = (40, 12);
+                for it in 0..kt {
+                    for ia in 0..ks {
+                        for ib in 0..ks {
+                            let q = pv + along * (reach * (it as f64 + 0.5) / kt as f64) + w1 * (ext * (ia as f64 + 0.5) / ks as f64) + w2 * (ext * (ib as f64 + 0.5) / ks as f64);
+                            if others.iter().any(|&(sg, ro)| seg_dist(q, sg) < ro) {
+                                continue;
+                            }
+                            let u = union(q);
+                            if axes.iter().any(|&x| union(q + x * h) != u || union(q - x * h) != u) {
+                                continue;
+                            }
+                            let si = s_in.get_or_insert_with(|| Solid::new(input, tol));
+                            if !matches!(si.classify(q, Vec3::Z), Class::In) {
+                                continue;
+                            }
+                            let so = s_out.get_or_insert_with(|| Solid::new(out, tol));
+                            let kept = matches!(so.classify(q, Vec3::Z), Class::In);
+                            // (confirmed by the majority of the classifier's rays: its first decisive ray alone read a
+                            // point 0.5 inside the mitre of a box's square corner as outside; a point the rays split on
+                            // is not judged, and at a corner of two radii that refuses the corner)
+                            let kept = if kept == u {
+                                let (ins, outs) = so.ray_votes(q);
+                                let (vin, vout) = (ins > outs + 1 || (outs == 0 && ins > 0), outs > ins + 1 || (ins == 0 && outs > 0));
+                                if !vin && !vout {
+                                    if unequal {
+                                        return Some(unjudged(&format!("the body could not be classified at ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
+                                    }
+                                    continue;
+                                }
+                                vin
+                            } else {
+                                kept
+                            };
+                            if kept == u {
+                                let what = if u { "material the two rounds take is left in the body" } else { "material outside both rounds is taken" };
+                                super::diag::dbg(&format!("check: corner of two rounds at {pv:?}: {what} at {q:?}"));
+                                return Some(mismatch(format!(
+                                    "at the corner ({:.3}, {:.3}, {:.3}) where two rounds of radius {ra} and {rc} meet, {what} at ({:.3}, {:.3}, {:.3}): the body there must be the input less the union of the two rounds",
+                                    pv.x, pv.y, pv.z, q.x, q.y, q.z
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether every edge `picks` blends (with what the blend propagates to) is convex, and whether every one is concave;

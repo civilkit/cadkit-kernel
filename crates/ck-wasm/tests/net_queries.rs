@@ -1,4 +1,4 @@
-//! `surfaceNet` and `netCurvature` through the request handler: a box face's net, a face of a surface body (a box with
+//! `surfaceNet`, `freeformNet` and `netCurvature` through the request handler: a box face's net, a face of a surface body (a box with
 //! its top deleted), refusals carrying the registry's cause and action, and the stateless net curvature.
 
 use ck_json::Json;
@@ -64,4 +64,38 @@ fn net_curvature_is_stateless_and_refusals_carry_the_registry_text() {
     let r = result(r#"{"type":"netCurvature","degree":[1,1],"knots":[[0,1,0,1],[0,0,1,1]],"points":[[0,0,0],[0,5,0],[5,0,0],[5,5,0]]}"#);
     assert_eq!(r.get_str("error"), Some("netKnotsInvalid"));
     assert!(r.get_str("cause").is_some() && r.get_str("action").is_some() && r.get_str("severity") == Some("error"), "{}", ck_json::to_string(&r));
+}
+
+#[test]
+fn freeform_net_is_the_net_the_feature_builds_and_refusals_carry_the_registry_text() {
+    regen("ffbox", "");
+    let q = result(r#"{"type":"freeformNet","tag":"ffbox","face":"F2.C1","degreeU":2,"degreeV":3,"spansU":4,"spansV":1}"#);
+    assert!(q.get("error").is_none(), "{}", ck_json::to_string(&q));
+    assert_eq!(q.get("size").and_then(Json::as_f64_vec), Some(vec![6.0, 4.0]));
+    // the feature with the same settings, through the same handler: its marker's net is the query's points, as text
+    let r = result(&format!(
+        r#"{{"type":"regen","tag":"ffdone","part":{{"format":"ck-part","version":1,"features":[{BOX},{{"type":"freeform","id":"F3","faces":["F2.C1"],"degreeU":2,"degreeV":3,"spansU":4,"spansV":1,"edits":[]}}]}}}}"#
+    ));
+    assert!(r.get_arr("errors").unwrap().is_empty(), "{:?}", r.get("errors"));
+    let mk = r.get_arr("markers").unwrap().iter().find(|m| m.as_arr().and_then(|a| a.first()).and_then(Json::as_str) == Some("F3")).expect("marker").clone();
+    let mf = mk.as_arr().unwrap()[1].get_arr("faces").unwrap()[0].clone();
+    assert_eq!(ck_json::to_string(q.get("points").unwrap()), ck_json::to_string(mf.get("net").unwrap()));
+    // the query left the first document as it was: asked again, the same reply
+    let again = result(r#"{"type":"freeformNet","tag":"ffbox","face":"F2.C1","degreeU":2,"degreeV":3,"spansU":4,"spansV":1}"#);
+    assert_eq!(ck_json::to_string(&q), ck_json::to_string(&again));
+    // refusals carry the registry's own row for the case
+    let r = result(r#"{"type":"freeformNet","tag":"ffbox","face":"F2.C1","spansU":51}"#);
+    assert_eq!(r.get_str("error"), Some("rebuildTooFine"));
+    assert_eq!(r.get_str("cause"), Some("More than 50 spans were asked for in one direction."), "{}", ck_json::to_string(&r));
+    assert_eq!(r.get_str("severity"), Some("error"));
+    let r = result(r#"{"type":"freeformNet","tag":"ffbox","face":"F2.C1","degreeV":30}"#);
+    assert_eq!(r.get_str("cause"), Some("The degree asked for is above 25, the most a rebuilt face can have."), "{}", ck_json::to_string(&r));
+    let r = result(r#"{"type":"freeformNet","tag":"ffbox","face":"F2.C1","degreeU":0}"#);
+    assert_eq!(r.get_str("error"), Some("invalidValue"));
+    assert_eq!(r.get_str("cause"), Some("The degree and spans of a control net must be whole numbers of at least 1."), "{}", ck_json::to_string(&r));
+    let r = result(r#"{"type":"freeformNet","tag":"ffbox","face":"nope"}"#);
+    assert_eq!(r.get_str("error"), Some("notFound"));
+    let r = ck_server::handle(br#"{"id":1,"msg":{"type":"freeformNet","tag":"ffnothing","face":"F2.C0"}}"#);
+    let (j, _) = ck_server::reply::decode(&r).unwrap();
+    assert_eq!(ck_json::parse(j).unwrap().get_bool("ok"), Some(false));
 }

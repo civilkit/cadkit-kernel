@@ -476,6 +476,32 @@ Known refusals (conservative, by design): an offset of a plane, cylinder, sphere
 
 On the 40 x 20 x 10 box, `{ "type": "surfaceNet", "face": "F2.C1" }` gives `kind: "plane"`, `degree: [1, 1]`, four points at the corners of the top, `weights: null`, `exact: true`, `trimmed: false`. On a fillet of radius 2 the net is `degree [2, 1]`, `size [3, 2]` with weights `[1, 1, 0.7071, 0.7071, 1, 1]`.
 
+### freeformNet
+
+The control net that a `freeform` feature with the given degree and spans would rebuild a face as, without building it: the preview of a Freeform edit numbers its points `[i, j]` the way the feature does. The feature's own refit runs on the body as it is (the body is not changed and nothing is kept). The face is looked up as the feature looks it up: on the surface bodies first, then on the solid.
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| `face` | string | | The face's name. |
+| `degreeU`, `degreeV` | whole number | `3` | Degrees of the rebuilt net, 1 to 25. |
+| `spansU`, `spansV` | whole number | `2` | Spans in each direction, 1 to 50. |
+
+The result is `{ face, body?, kind, degree, spans, knots, size, points, weights, domain, window, reversed, trimmed, loops, maxDeviation, cells, tol }`. `points` are row by row in world coordinates, point `[i, j]` at `points[i * size[1] + j]`, `size` is `[degreeU + spansU, degreeV + spansV]`, the knots are uniform and clamped, `weights` is `null`, `domain` is `[[0, spansU], [0, spansV]]`. `window` is the face's uv window in its surface's own parameters: net parameter `t` is `u = window[0][0] + (window[0][1] - window[0][0]) * t / spansU`, likewise `v`. `kind` is the face's surface before the rebuild; `reversed`, `trimmed` and `loops` (in net parameters) are as in `surfaceNet`. `points` are the same numbers, bit for bit, as the `net` of the feature's marker `{ face, degree, spans, size, net }` when the feature then runs with these settings and no edits.
+
+**Checked before it is returned, by a proof.** The feature accepts a refit only after its check, and so does the query. Samples cannot do it (a bump narrower than their spacing slips between them), so the face's surface is taken in an exact polynomial form (a plane bilinear over the window, a control-point face its own net over its whole domain, an extruded spline face the profile times a line), both it and the net are cut into Bezier patches on the merged knots, and the largest distance between matching control points bounds the distance everywhere (`maxDeviation`, over `cells`); it must be within `tol`. Faces with no exact polynomial form (rational splines, offsets, sweeps, blends, screws, extrusions of other curves) are refused, and so is a flat face with an edge whose extent has no certified bound (other than lines, arcs, ellipses and splines). The bound is at the same parameters, so a net whose shape is within `tol` but whose parameters drift slightly may be refused.
+
+Refusals are `{ error, detail, hint, face, cause, action, severity, ... }` with no net:
+
+| `error` | When |
+|---|---|
+| `notFound` | No body has a face of that name (or no `face` was given). |
+| `invalidValue` | A degree or span count is not a whole number of at least 1 (`field` names it). The feature truncates such values (2.7 becomes 2, 0 becomes 1); the query does not. |
+| `rebuildTooFine` | More than 50 spans, or a degree above 25, in one direction; or the check of the net against this face would be over its work bound (a fine control-point face with a big net; `detail` says "work bound"). Refused before any work. The feature refuses the same. |
+| `rebuildPeriodicFace` | The face is on a surface that repeats: any cylinder, cone, sphere or torus face, whole or not, and closed revolutions or extrusions. The feature refuses the same. |
+| `rebuildFailed` | The face has no exact polynomial form, an edge has no certified bound, the face has no edges, the fit failed, or the net strays from the face by more than `tol` (`detail` gives the bound and where). The feature refuses the same. |
+
+On the 40 x 20 x 10 box, `{ "type": "freeformNet", "face": "F2.C1" }` gives `degree: [3, 3]`, `spans: [2, 2]`, `size: [5, 5]`, 25 points on the top, `maxDeviation` below 1e-9.
+
 ### netCurvature
 
 Exact curvature of a bare control net on a grid. Stateless: no document, no tag; cheap enough to call on every drag frame of a net edit.

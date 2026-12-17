@@ -362,6 +362,7 @@
       {"when":"breaks down","cause":"The surface can't be continued this far in its own shape.","action":"Shorten the extension."},
       {"when":"curls back","cause":"The extension would come back onto the surface, or within a small distance of it, away from the edge.","action":"Shorten the extension."},
       {"when":"bends so sharply","cause":"The surface bends so sharply at this edge that the extension can't be proved to stay clear of it.","action":"Pick another edge, or smooth the surface near this edge."},
+      {"when":"proved not to turn","cause":"The extension turns so near a right angle from the edge that it can't be proved not to fold over.","action":"Shorten the extension."},
       {"when":"proved clear","cause":"The extension comes so near the surface that it can't be proved to stay clear of it.","action":"Shorten the extension."},
       {"when":"cannot reach","cause":"Continued in its own shape, the surface never gets this far from the edge.","action":"Shorten the extension."},
       {"cause":"The extension folds over itself.","action":"Shorten the extension."}
@@ -517,6 +518,8 @@
       {"cause":"Some parts of the import are not valid solids.","action":"Run Repair Part on the import."}
     ]},
     "insertPartErrors": {"severity": "error", "rows": [
+      {"needs":"shownFaces","cause":"The inserted part has features that don't build; it is shown as far as it builds.","action":"Open the part and fix its errors."},
+      {"needs":"notPlaced","cause":"The inserted part has features that don't build, and it is not shown: {notPlaced}.","action":"Open the part and fix its errors."},
       {"cause":"The inserted part has features that don't build.","action":"Open the part and fix its errors."}
     ]},
     "insertPartMissing": {"severity": "error", "rows": [
@@ -542,6 +545,7 @@
       {"when":"squashes the body","cause":"The scale factor would squash the body flat.","action":"Use a larger factor along that axis.","fields":["factor"]},
       {"when":"largest model size","cause":"The scale factor would make the body larger than any model can be.","action":"Use a smaller factor.","fields":["factor"]},
       {"when":"extension distance","cause":"The extension distance must be above 0.","action":"Enter a distance above 0.","fields":["distance"]},
+      {"when":"control net size","cause":"The degree and spans of a control net must be whole numbers of at least 1.","action":"Enter whole numbers of 1 or more."},
       {"cause":"The value for {field} is out of range.","action":"Enter a value the field accepts."},
       {"cause":"A value in this feature is out of range.","action":"Check the values in the feature's fields."}
     ]},
@@ -894,12 +898,19 @@
       {"cause":"The projection splits into separate pieces.","action":"Project onto one connected set of faces."}
     ]},
     "rebuildFailed": {"severity": "error", "rows": [
+      {"when":"strays","cause":"The rebuilt net strays from the face by more than the tolerance.","action":"Use more spans, or a degree between 2 and 5."},
+      {"when":"no exact polynomial form","cause":"This kind of face can't be checked exactly after a rebuild, so it isn't rebuilt.","action":"Pick a flat face, a control-point face, or an extruded spline face."},
+      {"when":"no certified bound","cause":"An edge of this face has a shape whose extent can't be bounded exactly, so the face isn't rebuilt.","action":"Pick another face, or draw that edge with lines, arcs or splines."},
       {"cause":"This face can't be rebuilt.","action":"Repair the part, or skip the face."}
     ]},
-    "rebuildPeriodicFace": {"severity": "warning", "rows": [
+    "rebuildPeriodicFace": {"severity": "error", "rows": [
+      {"when":"repeats","cause":"This face is on a surface that goes round, such as a cylinder or sphere, so it can't be rebuilt as one net.","action":"Pick a face on a flat or free-form surface."},
       {"cause":"A face that wraps around was rebuilt in pieces.","action":"Check the face."}
     ]},
-    "rebuildTooFine": {"severity": "warning", "rows": [
+    "rebuildTooFine": {"severity": "error", "rows": [
+      {"when":"work bound","cause":"Checking a net this size against this face would take too long.","action":"Use fewer spans or a lower degree."},
+      {"when":"degree","cause":"The degree asked for is above 25, the most a rebuilt face can have.","action":"Use a degree of 25 or less."},
+      {"when":"spans","cause":"More than 50 spans were asked for in one direction.","action":"Use 50 spans or fewer."},
       {"cause":"The rebuilt face is finer than the tolerance can hold.","action":"Check the face."}
     ]},
     "refMissing": {"severity": "error", "rows": [

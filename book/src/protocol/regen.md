@@ -60,7 +60,7 @@ That is the whole result for a part with no features. Optional keys follow when 
 | Key | Type | Content |
 |---|---|---|
 | `errors` | array | Failed features: `[featureId, { code, params }]`. See [Errors](errors.md). |
-| `components` | array | One entry per inserted part: `{ id, dof, place }`. |
+| `components` | array | One entry per inserted part: `{ id, dof, place }`, plus `partial: true` for a part that failed to build and is shown as far as it builds. |
 | `planes` | array | The reference planes: `[featureId, frame]`. |
 | `markers` | array | Per-feature drawing aids: `[featureId, object]`. |
 | `sketches` | array | The solved sketches: `[featureId, { frame, profiles, sketch, status? }]`. |
@@ -133,7 +133,7 @@ By default the kernel does not move the points of a sketch: the coordinates in t
 
 ### `components`, `assembly`
 
-Each `insertPart` feature adds a component to the document. `components` has `{ "id": "F6", "dof": 0, "place": { o, x, y, z } }` for each, sorted by id: the id of the inserting feature, its remaining degrees of freedom (0 when fully mated or fixed), and the current placement as a frame. `assembly`, present when the document has mates of the extended kinds or with `dofReport`, has the totals:
+Each `insertPart` feature adds a component to the document. `components` has `{ "id": "F6", "dof": 0, "place": { o, x, y, z } }` for each, sorted by id: the id of the inserting feature, its remaining degrees of freedom (0 when fully mated or fixed), and the current placement as a frame. A part that failed to build but is shown as far as it builds (its insert reports `insertPartErrors`) has `"partial": true`; the client should draw it so it does not pass for the finished part, and warn on export, mass properties or a BOM while one is present. `assembly`, present when the document has mates of the extended kinds or with `dofReport`, has the totals:
 
 ```json
 "assembly": {

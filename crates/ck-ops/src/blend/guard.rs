@@ -107,6 +107,13 @@ fn reaches(input: &Body, sel: &[EdgeId], r: f64) -> Vec<Reach> {
                 if at.len() >= 3 || (senses.iter().any(|&c| c) && senses.iter().any(|&c| !c)) {
                     run += 3.0 * r;
                 }
+                // an end face that leans away from square (the body ends at one plane oblique to the edge): the round runs on
+                // past the vertex until that plane has cut all of its section, `-(w . n) / (o . n)` for the section's contacts
+                // `w` (`side` into each face from the edge), `o` the edge's direction out past the vertex and `n` the end
+                // face's outward normal. Found from the end face and the section alone (`r tan(lean)` on a square edge)
+                if let Some(lean) = lean_reach(input, e, v, d, side) {
+                    run = run.max(lean);
+                }
                 (run * run + side * side).sqrt()
             };
             let n = if matches!(ed.curve, ck_geom::curve::Curve::Line { .. }) { 1 } else { 64 };
@@ -115,6 +122,51 @@ fn reaches(input: &Body, sel: &[EdgeId], r: f64) -> Vec<Reach> {
             Some(Reach { poly, side, end: [end(ed.v0), end(ed.v1)] })
         })
         .collect()
+}
+
+/// How far past vertex `v` a round of the straight edge `e` between two planes runs before the end face at `v` has cut all of
+/// its section, when that end face is a single plane leaning away from square (`d` the edge's direction leaving `v` along
+/// it, `side` the section's width on each face): the largest `-(w . n) / (o . n)` over the contacts `w = side u` (`u` the
+/// in-face direction away from the edge, on either face), `o = -d`, `n` the end face's outward normal. `None` when the end
+/// is not one plane the body ends at, or the round ends before the vertex.
+pub(super) fn lean_reach(b: &Body, e: EdgeId, v: VertexId, d: Vec3, side: f64) -> Option<f64> {
+    use ck_geom::surface::Surface;
+    if !matches!(b.edge(e).curve, ck_geom::curve::Curve::Line { .. }) {
+        return None;
+    }
+    let fs = b.edge_faces(e);
+    if fs.len() != 2 || fs.iter().any(|&f| !matches!(b.face(f).surface, Surface::Plane { .. })) {
+        return None;
+    }
+    let mut ends: Vec<FaceId> = vec![];
+    for x in b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v) {
+        for f in b.edge_faces(x) {
+            if !fs.contains(&f) && !ends.contains(&f) {
+                ends.push(f);
+            }
+        }
+    }
+    let [g] = ends[..] else { return None };
+    if !matches!(b.face(g).surface, Surface::Plane { .. }) {
+        return None;
+    }
+    let (o, n) = (-d, b.planar_normal(g).normalize());
+    let on = o.dot(n);
+    if on <= 1e-9 {
+        return None;
+    }
+    let convex = super::validity::edge_info(b, e)?.convex;
+    let (n0, n1) = (b.planar_normal(fs[0]).normalize(), b.planar_normal(fs[1]).normalize());
+    // (the in-face direction away from the edge on face f: square to the edge, against the other face's normal on a convex
+    // edge and along it on a concave one)
+    let inface = |nf: Vec3, ng: Vec3| -> Option<Vec3> {
+        let w = ng - nf * ng.dot(nf);
+        let w = w.try_normalize()?;
+        Some(if convex { -w } else { w })
+    };
+    let ws = [inface(n0, n1)? * side, inface(n1, n0)? * side];
+    let s = ws.iter().map(|w| -w.dot(n) / on).fold(0.0f64, f64::max);
+    (s > 0.0).then_some(s)
 }
 
 /// `(distance from q to the polyline, which end is nearest when the nearest point is an end: 0, 1, none)`.

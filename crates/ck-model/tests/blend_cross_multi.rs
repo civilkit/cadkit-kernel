@@ -250,21 +250,14 @@ fn oracle_self_checks() {
 
 // ---------------------------------------------------------------- the user's plate
 
-/// Relative volume tolerance against the oracle. The crossing build is the intersection of single-edge rounds, so its
-/// corners are the exact mitre and the volume agrees to 1e-6. Not so for the ORDINARY build below the tie (`crossing`
-/// false) when two rounded walls meet at a corner that is not a right angle (the user's plate: 86 to 94 degrees): main
-/// leaves up to 4e-4 more material there (0.03 r^3 per corner, r = 2.0: 4.0e-4, 2.4: 7e-4, 2.5: 8e-4), a corner effect of
-/// the ordinary builder that this change leaves alone; 5e-3 bounds it and the printed volumes record it.
-fn tol_for(pts: &[Pt], walls: &[usize], crossing: bool) -> f64 {
-    let n = pts.len();
-    if crossing || pts == &BOX[..] {
-        return 1e-6;
-    }
-    if walls.len() > 1 && walls.iter().any(|&w| walls.contains(&((w + 1) % n))) {
-        5e-3
-    } else {
-        1e-6
-    }
+/// Relative volume tolerance against the oracle: 1e-6 everywhere. The crossing build is the intersection of single-edge
+/// rounds, so its corners are the exact mitre. The ORDINARY build below the tie (`crossing` false), where two rounded walls
+/// meet at a corner that is not a right angle (the plate: 86 to 94 degrees), used to leave material of the second round
+/// near the tip (0.03 r^3 per corner: r 2.4 3.3 mm3 and r 2.5 3.7 mm3 over the plate, 7e-4 and 8e-4 of its volume) and
+/// was given 5e-3; the constant fillet now meets two rounds of one radius at such a corner in their mitre, and the plate
+/// matches the oracle to 1e-7.
+fn tol_for(_pts: &[Pt], _walls: &[usize], _crossing: bool) -> f64 {
+    1e-6
 }
 
 fn rel_name(o: &Out, n: &str) -> bool {

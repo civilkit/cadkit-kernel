@@ -2364,15 +2364,59 @@ impl crate::regen::FeatureExec for Brep {
         self.legacy_bodies = state.part.legacy_bodies();
         let prior = self.body.as_ref().map(bodies::named).unwrap_or_default();
         let central = self.central_before(state.validate, f);
+        let n_components = self.asm.components.len();
+        // an insert only appends: the arena lengths before it, to take a refused partial part off again
+        let lens_before = (f.type_name == "insertPart").then(|| self.body.as_ref().map(|b| b.lens()));
+        let verdict_before = (self.validated, self.owed);
         let r = self.exec_feature(state, f);
-        if r.is_ok() {
+        // an insert whose part failed to build but whose reached body was placed (`Brep::exec_insert`): its result is
+        // named and judged as an insert that built, so the body's verdict stays the baseline of the next feature
+        let placed_failed = matches!(&r, Err(e) if e.code == mate::INSERT_PART_ERRORS) && self.asm.components.len() > n_components;
+        if r.is_ok() || placed_failed {
             self.keep_body_names(f, &prior);
         }
-        if let (Some(hook), Some(b), true) = (self.corrupt_for_test, self.body.as_mut(), r.is_ok()) {
+        if let (Some(hook), Some(b), true) = (self.corrupt_for_test, self.body.as_mut(), r.is_ok() || placed_failed) {
             hook(b);
         }
         let r = match r {
             Ok(()) => self.central_check(state, f, central),
+            Err(e) if placed_failed => {
+                let n_warnings = state.result.warnings.len();
+                let refused = self.central_check(state, f, central).is_err();
+                let faulty = state.result.warnings[n_warnings.min(state.result.warnings.len())..].iter().any(|w| w.feature == f.id && (w.error.code == "resultInvalid" || w.error.code == "resultSuspect"));
+                if refused || faulty {
+                    // the placed part does not check clean in the assembly (the error mode refused it and put the body back,
+                    // or the warn mode found a fault): it is taken off again, with no warning about a body that is not there
+                    if !refused {
+                        match lens_before.flatten() {
+                            Some(n) => {
+                                if let Some(b) = self.body.as_mut() {
+                                    b.vertices.truncate(n[0]);
+                                    b.edges.truncate(n[1]);
+                                    b.coedges.truncate(n[2]);
+                                    b.loops.truncate(n[3]);
+                                    b.faces.truncate(n[4]);
+                                    b.shells.truncate(n[5]);
+                                    b.lumps.truncate(n[6]);
+                                }
+                            }
+                            None => self.body = None,
+                        }
+                        state.result.warnings.truncate(n_warnings);
+                    }
+                    (self.validated, self.owed) = verdict_before;
+                    self.asm.components.truncate(n_components);
+                    self.asm.face_ranges.pop();
+                    self.asm.edge_ranges.pop();
+                    let mut e = e;
+                    e.params.retain(|(k, _)| k != "shownFaces");
+                    Err(e
+                        .with("notPlaced", Json::Str("what it builds is not a valid solid".into()))
+                        .with("notPlacedDetail", Json::Str("it does not check clean in the assembly".into())))
+                } else {
+                    Err(e)
+                }
+            }
             e => e,
         };
         if let (Some(t), true) = (self.fuzz_used.take(), r.is_ok()) {

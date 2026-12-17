@@ -84,7 +84,7 @@ first keys are always present:
 ```jsonc
 {
   "errors": [],       // failed features: [featureId, {code, params}]; a failing feature does not fail the request
-  "components": [],   // inserted parts: {id, dof, place}
+  "components": [],   // inserted parts: {id, dof, place, partial?}
   "planes": [], "markers": [], "sketches": [], "sketches3": [], "curves": [],
   "body": null,       // the solid, or null when the document makes none
   "surfaces": []      // sheet bodies: [featureId, body]
@@ -165,6 +165,31 @@ decides, the two can differ, because the check runs at a different moment), and 
 placed. Tests:
 `only_the_deciding_checks_give_the_same_errors_blend_verdicts_and_bodies` (`crates/ck-model/tests/central_validate.rs`) and
 `crates/ck-wasm/tests/nested_checks.rs` (whole regen replies against hashes saved from the code before).
+
+An inserted part that fails to build (`insertPartErrors`) keeps its place: the body its own build reached (the features
+that built, the failing ones left out) is placed as the component, and its entry in `components[]` carries
+`partial: true`. The error then has `shownFaces` (its face count) and the cause "shown as far as it builds". It is not
+placed, and the error has `notPlaced` (the reason in plain words, used in the cause) and `notPlacedDetail` (developer
+text), when:
+- a feature of the part ran out of time (`...BudgetExceeded`): what it reached would depend on the machine;
+- the part's first solid feature (the first that is not a sketch, plane, axis, connector or curve) failed: what built
+  after it is not the part (a part that inserts parts has no such feature);
+- its place cannot be found;
+- the placed body does not pass every check of the central check (tier 1 and tier 2, whatever its size), run to the end
+  under a work limit of 200000 loop polls (`PARTIAL_CHECK_WORK`; `ck_check::Ctl::work_limited`). The limit never reads
+  the clock, so a document gets the same answer on every machine, and a check cut short by the limit refuses. This
+  check is needed because the nested regen judges few of its results and the insert's own check runs only on a feature
+  that succeeded. It is stricter than the check of a part that builds, which keeps a faulty result with a warning and
+  runs tier 2 only below 300 faces and within 300 ms. What it guarantees is what the checks look for: shell and loop
+  topology, edges and vertices on their curves and faces, loop crossings, closed lumps of positive volume. It does not
+  guarantee the body is what the part was meant to be;
+- the placed part, judged by the central check like an insert that builds (so its verdict stays the baseline of the next
+  feature), is refused (`error` mode) or gets `resultInvalid` / `resultSuspect` (`warn` mode): it is taken off again.
+
+A failure in a part inserted in the inserted part also carries `innerDetail`, the path down to the failing feature
+(`J1 > F4: missingSketch`). The kernel only marks the component. Drawing a partial component differently, and warning
+on export, mass properties or a BOM while one is present, is the client's job.
+Tests: `crates/ck-model/tests/insert_failed_part.rs`.
 
 ### Exact bounds and `boundsPartial`
 
@@ -307,8 +332,23 @@ in the plane between the two edges (a 90 degree edge meeting a 104 degree one: t
 end where the body ends at a plane leaning from square, the check's sections run out to where that plane has cut all of
 the section, found from the end face and the section alone, and the tool runs on at least that far; where the law's
 run-on cannot reach (a size falling toward that end) the fillet is refused (`blendUnsupported`, detail "...to leave the
-end face"). (The constant fillet's run-on, r + 1 or 5% of the edge, is not sized to the lean: past an end face leaning far
-from square it leaves a notch in front of that face; not changed here.) Where two
+end face"). (The constant fillet's straight tool runs on as far too, `r tan(lean)` past the vertex on a square edge, and is cut
+by the end plane itself; it used to stop r + 1 past it and leave a notch in front of a face leaning more than about 53
+degrees, or carve up to r + 1 into material the body has beyond a short end face. Such a round that takes material
+beyond its end face's plane is refused (`blendUnsupported`, detail "...beyond the plane of the face its edge ends
+on..."). Its exact volume check covers these ends, and two convex rounds at a corner of the face they share with the
+third edge sharp, `A c90 r / tan(theta / 2)` less per edge; such a corner that is not square is built as the mitre of the
+two rounds on the bisector plane. Two rounds of two radii at such a corner are cut one after the other, each tool ending at the
+plane of the face its edge ends on: they are the union of the two rounds; run on past that plane, the second tool kept
+up to 4% of the change inside the rounds. The second tool's end sits on the first round's surface, so its plane is
+taken from the face the edge ended on before the feature; without it an obtuse corner (150 to 170 degrees) was left
+part-cut. After the build, sample points along both edges out to where the second round's spring line crosses the first,
+`r / sin(phi)` plus 2 r, are checked against the union of the two rounds, and a body that differs is refused
+(`blendVolumeMismatch`, detail "at the corner ... where two rounds of radius ... meet ..."). Limit: a corner of two
+radii that this check cannot judge (an edge shorter than about 4 r, more than 24 such corners in one fillet, or a point
+the classifier's rays split on) is refused (`blendUnsupported`, "... a corner of rounds of unequal radii is built only
+where it can be checked ..."); a short second edge at an obtuse corner kept up to 3 mm3 of its round. One radius at
+such a corner is not affected.) Where two
 picked edges' laws differ off a shared corner, the rounds still meet in the mitre plane with a step between their sections
 (`cornerNotTangent`; OCCT blends a patch, within 5e-4 of the volume in the blend corpus). Bands: the two-station linear
 law (a ruled cone) 1e-7 of the volume; every other law 5e-5 of the material the round takes off (the graded loft follows
@@ -559,7 +599,7 @@ Not covered: `checkIntersection` and the other measurement queries still read on
 solid (two bodies) is not judged; a face id present on both the solid and a surface body answers for the solid.
 
 
-## Control nets: `surfaceNet`, `netCurvature`
+## Control nets: `surfaceNet`, `netCurvature`, `freeformNet`
 
 - `surfaceNet {face, fit?, tol?}` answers the B-spline net of any face of the solid or a surface body (the lookup of
   `curvatureAt`): `{face, body?, kind, exact, reparametrised, cut, periodic, closed, seam, poles, ties, degree, knots, size,
@@ -595,6 +635,36 @@ solid (two bodies) is not judged; a face id present on both the solid and a surf
   `ControlNet` (packages/part-model), `surfaceNet` / `netCurvature` (packages/session/src/queries.ts). Code:
   `crates/ck-ops/src/surface_net.rs`, `crates/ck-geom/src/net_curvature.rs`; tests `crates/ck-model/tests/surface_net.rs`,
   `crates/ck-wasm/tests/net_queries.rs`.
+- `freeformNet {face, degreeU?, degreeV?, spansU?, spansV?}` (defaults 3, 3, 2, 2, as the `freeform` feature's) answers the
+  net the `freeform` feature would rebuild the face as, with those settings and no edits, without building anything: the
+  feature's own refit (`surfacing::rebuild::face_net`) runs on the body as it is (not changed, nothing cached). The face is
+  found as the feature finds it (surface bodies first, then the solid). Reply `{face, body?, kind, degree, spans, knots,
+  size, points (row by row, i * nv + j, world coordinates), weights: null, domain ([0, spansU] x [0, spansV]), window (the
+  face's uv window in its surface's own parameters; net parameter t is u = window_u0 + (window_u1 - window_u0) * t /
+  spansU, likewise v), reversed, trimmed, loops (boundary polylines in net parameters), maxDeviation (the proved bound
+  below), cells, tol}` (tol is the feature's, 1e-6 mm). `points` equal bit for bit the `net` of the feature's marker
+  `{face, degree, spans, size, net}` when the feature then runs with the same settings. Refusals are the feature's:
+  `rebuildTooFine` (spans above 50 or degree above 25, before any work; the degree bound also applies to the feature;
+  and, detail "... above the work bound ...", when the check would take more than `MAX_CHECK_WORK` (2e6) point comparisons,
+  cells of the merged grid x (larger degree + 1)^2 each way, a function of the input only, decided before the fit),
+  `rebuildPeriodicFace` (a face on a cylinder, cone, sphere, torus or other repeating surface), `rebuildFailed` (a face
+  with no exact polynomial form, an edge with no certified bound, a failed fit, or the net strays above the tolerance;
+  `detail` gives the bound and where); plus `notFound` and `invalidValue` (a degree or span count that is not a whole
+  number of at least 1; the feature truncates such values, 2.7 to 2 and 0 to 1, the query refuses them).
+- The rebuild's check (`surfacing::rebuild::check`, used by the feature and so by the query) is a proof, not samples
+  (any fixed samples miss a local bump narrower than their spacing). The face's surface is taken in an exact polynomial
+  tensor form: a plane or a line extrusion bilinear over the window, a polynomial B-spline face its own net over its whole
+  domain (the window), an extrusion of a polynomial B-spline profile the profile times a line. The form, mapped into the
+  net's parameters, and the net are cut into Bezier patches on the merged knot grid (knot insertion), elevated to the same
+  degree, and the largest distance between corresponding control points bounds the distance between face and net
+  everywhere in each cell (convex hull). The check stops at the first cell over the tolerance (less 1e-12 mm for the
+  rounding of the bound); an accepted net has been bounded on every cell. Other faces (rational splines, offsets, sweeps, blends, screws, extrusions of other
+  curves) are refused, "no exact polynomial form". The window of a plane or a line extrusion holds every edge by certified
+  bounds of the edge's extent (exact for lines, circles and ellipses; control points subdivided until tight for splines);
+  an edge of another kind (conic, sinusoid, procedural) is refused, "no certified bound". Code
+  `crates/ck-ops/src/freeform_net.rs`; tests
+  `crates/ck-model/tests/freeform_net.rs`, `crates/ck-wasm/tests/net_queries.rs`; wrapper `freeformNet`
+  (packages/session/src/queries.ts).
 
 ## Local service
 

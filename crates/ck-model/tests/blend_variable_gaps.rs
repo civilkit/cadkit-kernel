@@ -550,8 +550,8 @@ fn leaning_end(r: &dyn Fn(f64) -> f64, a_deg: f64) -> f64 {
 /// slanted face (82.258 removed against 84.597 at 80 degrees, one face more), and the check, integrating over the tool's
 /// own extent, agreed. Now the check's sections run out to the end plane, found from the end face and the section alone,
 /// and the tool runs on at least that far: [3, 3] removes `k90 r^2 (40 + tan(a) c90 r)` (7 faces), [3, 1] the integral
-/// of its clipped sections, both to 1e-6 of the removed volume. (The constant fillet has the same notch, its run-on being
-/// r + 1 or 5% of the edge; it is left as it was here, see the branch notes.)
+/// of its clipped sections, both to 1e-6 of the removed volume. (The constant fillet had the same notch, its run-on being
+/// r + 1 or 5% of the edge; it now runs on as far, see `blend_constant_corner_lean.rs`.)
 #[test]
 fn a_far_leaning_end_face_is_run_through() {
     let c90 = (10.0 - 3.0 * std::f64::consts::PI) / (3.0 * (4.0 - std::f64::consts::PI));

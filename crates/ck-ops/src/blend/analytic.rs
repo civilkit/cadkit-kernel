@@ -989,6 +989,8 @@ fn blend_edge_hint_inner0(
     // to just inside the wall behind the original vertex
     let (mut m0, mut m1) = (margin, margin);
     let mut kink_clips: Vec<(Vec3, Vec3)> = vec![];
+    // (end, run-on, clip plane) of an end run on to a leaning end face, see below
+    let mut lean_clips: Vec<(usize, f64, Vec3, Vec3)> = vec![];
     if convex && circ.is_none() && !chamfer {
         // the tool pierces an end only if the body ends there; an end face that
         // leans toward the material (the edge runs into a reflex corner, e.g. a
@@ -1061,6 +1063,30 @@ fn blend_edge_hint_inner0(
             let m = 3.0 * r * tilt + 0.1 * r + (w.p - pe).dot(out).max(0.0);
             if which == 0 { m0 = m } else { m1 = m }
             kink_clips.push((w.p, w.n));
+        }
+        // an end face that leans from square (the body ends at one plane oblique to the edge): the tool runs on until that
+        // plane has cut all of its section, `-(w . n) / (o . n)` past the vertex for the section's corner and contacts `w`
+        // (`r tan(lean)` on a square edge: 17 mm for r 3 at 80 degrees). A run-on of `margin` (r + 1, or 5% of the edge) left
+        // a notch standing in front of a far-leaning face. The tool is cut by the end plane itself: the round ends there, and
+        // the run-on cannot take material the body has beyond that plane (a step that goes on past a short end face; a cut
+        // a twentieth of the radius past the plane carved that deep into it, and the plain run-on of main carved up to r + 1).
+        // At a corner of two rounds whose edges end on each other's walls, the second tool's run-on past the first's wall
+        // met the first round there and its boolean kept material of the second round (2.18 mm3 at a 60 degree corner,
+        // radii 2 and 2.001); ended at the plane it does not reach the first round's far side
+        for (v, pe, od, which) in [(ed.v0, p0, -dir, 0usize), (ed.v1, p1, dir, 1usize)] {
+            if (if which == 0 { m0 } else { m1 }) != margin || kink_clips.iter().any(|c| c.0.dist(pe) <= 1e-6 * (1.0 + pe.len())) {
+                continue;
+            }
+            let Some((pv, n)) = super::ends::oblique_end_plane(b, v, &faces, od).or_else(|| original_end_plane(b, &faces, pe, dir, od)) else { continue };
+            let on = od.dot(n);
+            // (how far past this end the plane through `pv` has cut the section's corner and each contact)
+            let reach = [Vec3::ZERO, ta - pm, tb - pm].iter().map(|w| ((pv - pe) - *w).dot(n) / on).fold(0.0f64, f64::max);
+            let m = margin.max(reach + 0.05 * r);
+            if super::diag::on() {
+                eprintln!("{}: the end face at {pv:?} leans: the tool runs on {m:.6} (margin {margin:.6}) and is cut at the end plane", name.id());
+            }
+            if which == 0 { m0 = m } else { m1 = m }
+            lean_clips.push((which, m, pv, -n));
         }
     } else if convex && circ.is_none() && !junc.flush.is_empty() {
         // chamfer: only the ends where a tangent chain goes on stop flush
@@ -1216,7 +1242,11 @@ fn blend_edge_hint_inner0(
                 continue;
             }
             if let Some((pv, ns)) = oblique_end_planes(b, v, &faces, od) {
-                let mm = r.max(len * 0.05) + 1.0;
+                // (far enough for the end planes to cut all of the section: `-(w . n) / (o . n)` past the vertex for its
+                // contacts `w`, `r tan(lean)` on a square edge; r + 1 stopped short of a rib end leaning more than about 53
+                // degrees and left the round short there)
+                let reach = ns.iter().flat_map(|&n| [ta - pm, tb - pm].map(|w| -w.dot(n) / od.dot(n))).fold(0.0f64, f64::max);
+                let mm = (r.max(len * 0.05) + 1.0).max(reach + 0.05 * r);
                 if which == 0 {
                     m0 = mm;
                 } else {
@@ -1478,6 +1508,16 @@ fn blend_edge_hint_inner0(
             wall_cut[1] = false;
             clips.retain(|&(q, _)| q.dist(p1) >= 1e-6);
         }
+    }
+    // (a leaning end's clip, while that end still runs on as far as the lean asked: a later condition, a partial edge or a
+    // flush end, ends the tool short of the end face and needs no clip)
+    for &(which, want, o, n) in &lean_clips {
+        if (if which == 0 { m0 } else { m1 }) == want {
+            clips.push((o, n));
+        }
+    }
+    if super::diag::on() && circ.is_none() {
+        eprintln!("{}: straight tool along {p0:?} -> {p1:?}, run-on {m0:.6} / {m1:.6}, clip planes {:?}", name.id(), clips);
     }
     let o = p0 - dir * m0;
     let fr = match circ {
@@ -2436,5 +2476,39 @@ fn picked_chain_goes_on(b: &Body, e: EdgeId, v: ck_topo::body::VertexId, sel_pts
         let ed = b.edge(x);
         away(x).is_some_and(|dx| (dx + de).len() < 1e-6)
             && sel_pts.iter().any(|&q| crate::boolean::imprint::dist_in_range(&ed.curve, (ed.t0.min(ed.t1), ed.t0.max(ed.t1)), q).1 <= 10.0 * tol * (1.0 + q.len()))
+    })
+}
+
+/// The end of a straight edge that an earlier round of this feature shortened (the edge now ends on that round's face):
+/// the plane of the face the edge ended on in the body the feature started from, when that is the one other face at the
+/// original vertex and leans from square, `(a point on it, its outward normal)`. Two rounds of two radii at an obtuse
+/// corner: the second edge is shortened to the first round's spring line, far from the corner (11.5 mm at 170 degrees,
+/// r 2), and a run-on of `margin` from there left a notch of the second round inside the union (5.1 mm3 at 170 degrees,
+/// radii 2 and 2.002); run on to the first edge's wall, the tool covers its round up to that wall.
+fn original_end_plane(b: &Body, faces: &[FaceId], pe: Vec3, dir: Vec3, od: Vec3) -> Option<(Vec3, Vec3)> {
+    ORIGINAL.with(|o| {
+        let ob = o.borrow();
+        let ob = ob.as_ref()?;
+        let name = |f: FaceId| {
+            let id = b.face_id_str(f);
+            ob.find_face(&id).or_else(|| ob.find_face(id.split('~').next().unwrap_or(&id)))
+        };
+        let of: Vec<FaceId> = faces.iter().map(|&f| name(f)).collect::<Option<_>>()?;
+        if of.len() != 2 || of[0] == of[1] {
+            return None;
+        }
+        let on_line = |q: Vec3| (q - pe).cross(dir).len() <= 1e-6 * (1.0 + q.len());
+        let oe = ob.edge_ids().find(|&x| {
+            let fs = ob.edge_faces(x);
+            let xe = ob.edge(x);
+            fs.len() == 2 && of.iter().all(|f| fs.contains(f)) && matches!(xe.curve, ck_geom::curve::Curve::Line { .. }) && on_line(ob.vertex(xe.v0).p) && on_line(ob.vertex(xe.v1).p)
+        })?;
+        let xe = ob.edge(oe);
+        let ov = if (ob.vertex(xe.v0).p - pe).dot(od) > (ob.vertex(xe.v1).p - pe).dot(od) { xe.v0 } else { xe.v1 };
+        // (only an end the earlier round moved: the original vertex lies beyond it along the edge)
+        if (ob.vertex(ov).p - pe).dot(od) <= 1e-6 * (1.0 + pe.len()) {
+            return None;
+        }
+        super::ends::oblique_end_plane(ob, ov, &of, od)
     })
 }

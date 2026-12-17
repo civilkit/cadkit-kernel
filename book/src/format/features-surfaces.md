@@ -541,11 +541,11 @@ Re-fits faces as B-spline surfaces and applies control-point edits.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `faces` | list of face names | required | The faces to rebuild. |
-| `degreeU`, `degreeV` | number | `3` | Degrees of the new surface. |
+| `degreeU`, `degreeV` | number | `3` | Degrees of the new surface (at most 25: `rebuildTooFine`). |
 | `spansU`, `spansV` | number | `2` | Spans in each direction (at most 50: `rebuildTooFine`). |
 | `edits` | list of objects | none | Control-point edits; they work on exactly one face (`freeformOneFace`). |
 
-The faces keep their names. The reply gains a marker for the feature with the control net of each face. Closed (periodic) faces such as a full cylinder wall are refused with `rebuildPeriodicFace`. The edits are not described further here.
+The faces keep their names. The reply gains a marker for the feature with the control net of each face. Faces on a surface that repeats (any cylinder, cone, sphere or torus face, whole or not) are refused with `rebuildPeriodicFace`. A refit is accepted only when a proved bound (Bezier patches of the face and the net on their merged knots) keeps it within 1e-6 mm of the face everywhere, else `rebuildFailed`; a high degree on few spans, which oscillates, and a net that misses a local bump are refused this way. Faces with no exact polynomial form (rational splines, offsets, sweeps, blends, screws) are refused. The `freeformNet` query answers the net the feature would build for a face and settings, without building it. The edits are not described further here.
 
 ## pipeCut
 

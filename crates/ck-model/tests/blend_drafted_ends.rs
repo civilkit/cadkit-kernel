@@ -66,23 +66,68 @@ fn valid(o: &Out, what: &str) -> f64 {
 }
 
 /// One top edge of the drafted boss, convex: it ends on the corner rounds (cones) on its side face. Valid, and no square
-/// cap of its tool is left standing (main 2392aebe leaves `F8.C0`, `F8.C1`). It removes less than its section
-/// r^2 (tan(psi / 2) - psi / 2) (psi = 87 degrees between the faces' normals) along the top edge between the two corner
-/// rounds' contacts (4.302 against 5.306): the ends are not exact yet, pinned here as measured.
+/// cap of its tool is left standing (main 2392aebe leaves `F8.C0`, `F8.C1`). The round's section, `r^2 (tan(psi / 2) -
+/// psi / 2)` (psi = 87 degrees between the faces' normals), runs the length of the edge, and past each end on to the corner
+/// round's spring line on the side face, which leans `tan 3` per unit of depth away from the vertex: the plane through the
+/// vertex and that spring line adds `tan 3 * integral of depth over the section` per end. So the round removes between the
+/// section times the edge's length (the line edge between the two corner arcs as built, 12.43599, not the 12.42777 the corner
+/// edge's foot gives) and that plus both lean wedges: 5.309288 <= removed <= 5.323389. It removes 5.322652; a point grid over
+/// both ends found it inside the section everywhere, ending at the leaning planes (0.000695 mm3 of the wedges kept, where the
+/// tool's end meets the corner round). Before the leaning-end run-on it removed 4.302 (0.72 mm3 of the section left
+/// standing at the ends), the value this test used to pin.
 #[test]
 fn convex_top_edge_ends_on_leaning_spring_lines() {
-    let base = valid(&run(&boss()), "boss");
+    let b0 = run(&boss());
+    let base = valid(&b0, "boss");
+    let b0 = b0.body.unwrap();
     let mut f = boss();
     let top = 15.0 * T3;
     f.push(format!(r#"{{"type":"fillet","id":"F8","radius":1.5,"edges":[{{"faces":["F5.S.e1","F5.C1"],"at":[30,{},25]}}]}}"#, 20.0 + top));
     let v = valid(&run(&f), "top edge");
+    let r = 1.5;
     let psi = 87f64.to_radians();
-    let area = 1.5 * 1.5 * ((0.5 * psi).tan() - 0.5 * psi);
-    // the corner rounds' contact on the side face is r tan(pi / 4) = 3 from the corner edge, square to it in the face
-    let len = (40.0 - 20.0 - 2.0 * top) - 2.0 * 3.0;
+    let area = r * r * ((0.5 * psi).tan() - 0.5 * psi);
+    // the top edge as built: the line between F5.S.e1 and F5.C1, ending where the corner rounds' arcs begin
+    let e = b0
+        .edge_ids()
+        .find(|&e| {
+            let n: Vec<String> = b0.edge_faces(e).iter().map(|&f| b0.face_id_str(f)).collect();
+            n.len() == 2 && n.contains(&"F5.S.e1".to_string()) && n.contains(&"F5.C1".to_string())
+        })
+        .expect("the top edge");
+    let len = b0.vertex(b0.edge(e).v0).p.dist(b0.vertex(b0.edge(e).v1).p);
+    // the integral of depth below the top over the section (the section square to the edge: the top z <= 0, the wall
+    // -cos3 y + sin3 z <= 0, the kite of the edge, the two contacts and the ball's centre, outside the ball), midpoint rule
+    let (s3, c3) = (3f64.to_radians().sin(), 3f64.to_radians().cos());
+    let (cy, cz) = ((r - r * s3) / c3, -r);
+    let t2 = (cy - r * c3, cz + r * s3);
+    let side = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+    let (o, t1, cc) = ((0.0, 0.0), (cy, 0.0), (cy, cz));
+    let n = 1500;
+    let (y0, z0) = (t2.0.min(0.0), t2.1);
+    let (dy, dz) = ((cy - y0) / n as f64, (0.0 - z0) / n as f64);
+    let (mut a, mut m) = (0.0, 0.0);
+    for i in 0..n {
+        for j in 0..n {
+            let p = (y0 + (i as f64 + 0.5) * dy, z0 + (j as f64 + 0.5) * dz);
+            let inside = -c3 * p.0 + s3 * p.1 <= 0.0
+                && (p.0 - cy).powi(2) + (p.1 - cz).powi(2) >= r * r
+                && side(p, o, t1) * side(cc, o, t1) >= 0.0
+                && side(p, t1, cc) * side(o, t1, cc) >= 0.0
+                && side(p, cc, t2) * side(o, cc, t2) >= 0.0
+                && side(p, t2, o) * side(cc, t2, o) >= 0.0;
+            if inside {
+                a += dy * dz;
+                m += -p.1 * dy * dz;
+            }
+        }
+    }
+    assert!((a - area).abs() < 1e-4 * area, "section by quadrature {a} against {area}");
+    let (lo, hi) = (area * len, area * len + 2.0 * T3 * m);
     let removed = base - v;
-    eprintln!("top edge removes {removed}, section x length {}", area * len);
-    assert!(removed < area * len && (removed - 4.302340).abs() < 1e-3, "removed {removed} against {}", area * len);
+    eprintln!("top edge removes {removed}; section x edge length {lo}, with the lean wedges {hi}");
+    assert!(removed > lo && removed < hi + 1e-6, "removed {removed} outside [{lo}, {hi}]");
+    assert!((removed - 5.322652).abs() < 1e-5, "removed {removed}, pinned 5.322652");
 }
 
 /// The whole top outline of the drafted boss (four lines and the four arcs of the corner rounds), a tangent chain. Not built

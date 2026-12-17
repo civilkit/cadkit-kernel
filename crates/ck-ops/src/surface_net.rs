@@ -56,11 +56,11 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    fn new(code: &'static str, detail: impl Into<String>, hint: impl Into<String>) -> Refusal {
+    pub(crate) fn new(code: &'static str, detail: impl Into<String>, hint: impl Into<String>) -> Refusal {
         Refusal { code, detail: detail.into(), hint: hint.into(), extra: vec![] }
     }
 
-    fn with(mut self, k: &str, v: impl Into<Json>) -> Refusal {
+    pub(crate) fn with(mut self, k: &str, v: impl Into<Json>) -> Refusal {
         self.extra.push((k.to_string(), v.into()));
         self
     }

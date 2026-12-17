@@ -105,6 +105,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("curvatureMap", curvature::curvature_map),
     // Extension: the control net of any face (exact, or a fit on request), checked against the face.
     ("surfaceNet", curvature::surface_net),
+    // Extension: the control net the Freeform feature would rebuild a face as (degree, spans), checked against the face.
+    ("freeformNet", curvature::freeform_net),
     // Extension: exact curvature of a bare control net on a grid (stateless, for net editing).
     ("netCurvature", curvature::net_curvature),
     ("comb", comb::comb),

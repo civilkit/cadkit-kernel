@@ -1822,7 +1822,7 @@ export interface SketchProblem {
 }
 
 /**
- * A B-spline control net, as the `surfaceNet` query answers it and the `netCurvature` query takes it. `points` is row by
+ * A B-spline control net, as the `surfaceNet` and `freeformNet` queries answer it and the `netCurvature` query takes it. `points` is row by
  * row: point `[i, j]` (i along u, j along v) is `points[i * size[1] + j]`. `knots[0]` has `size[0] + degree[0] + 1`
  * values, `knots[1]` likewise; `weights` (one per point, each above 0) is null for a polynomial net.
  */

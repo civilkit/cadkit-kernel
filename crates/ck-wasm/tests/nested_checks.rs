@@ -216,13 +216,15 @@ fn run(doc: &str, every: bool, hook: Hook) -> (String, u64, String) {
 }
 
 /// FNV-1a 64 of each case's reply (same order as [`cases`]), from the code before this change (every nested result judged),
-/// taken on the build machine.
+/// taken on the build machine. Cases 3 to 5 were taken again when an inserted part that fails to build kept its place: the third
+/// places the body its failing part reached (`shownFaces`, the component `partial`), the fourth and fifth refuse to place it (`notPlaced`: the
+/// corruption left the reached body open, or with a vertex off its curve); the other replies are unchanged.
 const GOLDEN: &[u64] = &[
     0x25f4a567f4d87bc9,
     0x31dfebc65a50ab20,
-    0xbaec29dcc80735a3,
-    0xc3c21e2744cc7c11,
-    0xc3c21e2744cc7c11,
+    0x68d6fef3ed948e08,
+    0x10bb369838a8e2ad,
+    0x708e59906435e499,
     0x86800ee4fd5b766d,
     0xf2a6cf6f50ee8e97,
     0x12c294cca09e38b3,

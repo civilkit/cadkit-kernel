@@ -1306,6 +1306,8 @@ export interface QueryRefusal {
   face?: string;
   /** surfaceNetNotExact: the face's surface kind */
   kind?: string;
+  /** invalidValue (freeformNet): the request field that is not a whole number of at least 1 */
+  field?: string;
   /** surfaceNetMismatch: the largest distance found between net and face (mm), where, and the tolerance */
   maxDeviation?: number | null;
   at?: [number, number, number];
@@ -1356,6 +1358,49 @@ export async function surfaceNet(
   if (opts.fit !== undefined) msg.fit = opts.fit;
   if (opts.tol !== undefined) msg.tol = opts.tol;
   return call<SurfaceNetReport | QueryRefusal>(kernel, msg);
+}
+
+/** The net the Freeform feature would rebuild a face as (`freeformNet`), checked against the face before it is returned. */
+export interface FreeformNetReport extends ControlNet {
+  face: string;
+  /** the surface body's id when the face is not on the solid */
+  body?: string;
+  /** the face's surface kind before the rebuild */
+  kind: string;
+  /** [spansU, spansV] */
+  spans: [number, number];
+  /** the refit is polynomial: always null */
+  weights: null;
+  /** [[0, spansU], [0, spansV]] */
+  domain: [[number, number], [number, number]];
+  /** the face's uv window in its surface's own parameters; net parameter t maps linearly onto it */
+  window: [[number, number], [number, number]];
+  /** the face's normal is the opposite of the net's Su x Sv */
+  reversed: boolean;
+  /** the face's boundary is not the window's rectangle */
+  trimmed: boolean;
+  /** the face's boundary loops as uv polylines in the net's parameters */
+  loops: Array<Array<[number, number]>>;
+  /** the rebuild's check: a proved bound on the distance between net and face over the window (mm), and the number of
+   *  Bezier cells it was proved on */
+  maxDeviation: number;
+  cells: number;
+  tol: number;
+}
+
+/** The control net a `freeform` feature with these settings would rebuild `face` as (defaults 3, 3, 2, 2), without
+ *  building it. Refused like the feature: rebuildTooFine, rebuildPeriodicFace, rebuildFailed; plus notFound and
+ *  invalidValue. */
+export async function freeformNet(
+  kernel: KernelTransport,
+  face: string,
+  opts: { tag?: string; degreeU?: number; degreeV?: number; spansU?: number; spansV?: number } = {},
+): Promise<FreeformNetReport | QueryRefusal> {
+  const msg: Record<string, unknown> = { type: 'freeformNet', tag: opts.tag ?? 'main', face };
+  for (const k of ['degreeU', 'degreeV', 'spansU', 'spansV'] as const) {
+    if (opts[k] !== undefined) msg[k] = opts[k];
+  }
+  return call<FreeformNetReport | QueryRefusal>(kernel, msg);
 }
 
 /** Exact curvature of a bare net on a grid (`netCurvature`); arrays are row by row, sample `[i, j]` at `i * size[1] + j`. */

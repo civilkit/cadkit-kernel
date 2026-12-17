@@ -86,6 +86,8 @@ pub struct Component {
     pub dof: u32,
     /// Local-space Mate Connectors defined on the inserted part: `(id, name, local_frame)`.
     pub connectors: Vec<(String, String, Frame)>,
+    /// A part that failed to build, placed as far as it builds (wire `partial: true`; see [`Brep::exec_insert`]).
+    pub partial: bool,
 }
 
 impl Component {
@@ -94,6 +96,9 @@ impl Component {
             .put("id", self.id.as_str())
             .put("dof", self.dof as f64)
             .put("place", regen::frame_json(&self.place.to_xform().to_frame()));
+        if self.partial {
+            o = o.put("partial", true);
+        }
         if !self.connectors.is_empty() {
             let mut cs: Vec<&(String, String, Frame)> = self.connectors.iter().collect();
             cs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -346,6 +351,17 @@ pub fn is_rebuild_gap(code: &str) -> bool {
     code == "notImplemented" || code == "blendUnsupported"
 }
 
+/// The part's first solid feature: the first one, not suppressed, that is not a sketch, plane, axis, connector or curve
+/// (when it fails, what the rest of the part built is not the part).
+/// None for an assembly (a part with inserts): its first component failing leaves the others, which are not a stand-in.
+fn base_feature(p: &Part) -> Option<&str> {
+    if p.features.iter().any(|f| f.type_name == "insertPart") {
+        return None;
+    }
+    const NOT_SOLID: &[&str] = &["sketch", "sketch3d", "plane", "axis", "connector", "helix", "editCurve", "projectCurve", "offsetCurve", "compositeCurve", "frame", "sheetRules", "mate", "hingeLine", "foldCheck"];
+    p.features.iter().find(|f| !f.suppressed && !NOT_SOLID.contains(&f.type_name.as_str())).map(|f| f.id.as_str())
+}
+
 /// Canonical text of a nested part (cache key).
 fn part_key(p: &Part) -> String {
     ck_json::to_string(&p.raw)
@@ -516,7 +532,58 @@ impl Brep {
         // so assemblies can be measured; the oracle never produces them.
         if let Some(e) = nested.errors.iter().find(|e| !is_rebuild_gap(&e.error.code)) {
             let detail = format!("{}: {}", e.feature, e.error.code);
-            return Err(FeatureError::new(INSERT_PART_ERRORS).with("detail", Json::Str(detail)));
+            let mut err = FeatureError::new(INSERT_PART_ERRORS).with("detail", Json::Str(detail));
+            // a failing part inserted in this part: the error inside it, one level per insert (`J1 > F4: missingSketch`)
+            if e.error.code == INSERT_PART_ERRORS {
+                let inner = ["innerDetail", "detail"].iter().find_map(|k| e.error.params.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_str().map(str::to_string)));
+                if let Some(inner) = inner {
+                    err = err.with("innerDetail", Json::Str(format!("{} > {inner}", e.feature)));
+                }
+            }
+            // A part that fails to build keeps its place: the body its own build reached (every feature that built, the
+            // failing ones left out, as the part shows when opened) is placed as the component, marked `partial`, so the
+            // part stays on screen, selectable and can be opened to fix; the error is still reported on this insert. It
+            // is not placed, and `notPlaced` says why in plain words (`notPlacedDetail` for developers), when
+            // - a feature of the part ran out of time (what it reached would depend on the machine);
+            // - the part's first solid feature failed (what is left is not the part, e.g. a small block standing in for it);
+            // - its place cannot be found;
+            // - the body does not pass every check of the central check, run in full under a work limit
+            //   (`central_validate::partial_part_fault`): the nested regen judges few of its results, and the insert's own
+            //   check runs only on a feature that succeeded.
+            if let Some(mut b) = nested.body.clone() {
+                let base = base_feature(p);
+                let placed = if let Some(t) = nested.errors.iter().find(|e| e.error.code.ends_with("BudgetExceeded")) {
+                    Err(("a feature of it ran out of time", format!("{}: {}", t.feature, t.error.code)))
+                } else if let Some(base) = base.filter(|id| nested.errors.iter().any(|e| e.feature == *id)) {
+                    Err(("its first solid feature did not build", format!("{base} failed, so what built is not the part")))
+                } else {
+                    placement(state, f, place).map_err(|pe| ("its place can't be found", pe.code.clone())).and_then(|x| {
+                        b.push_instance(&format!("{}.1", f.id));
+                        x.body(&mut b);
+                        match super::central_validate::partial_part_fault(&b) {
+                            Some(why) => Err((why.0, why.1)),
+                            None => Ok(x),
+                        }
+                    })
+                };
+                match placed {
+                    Ok(x) => {
+                        err = err.with("shownFaces", Json::Num(b.num_faces() as f64));
+                        let range = self.append_body(&b);
+                        self.asm.components.push(Component {
+                            id: f.id.clone(),
+                            fixed: *fixed,
+                            place: x,
+                            range,
+                            dof: if *fixed { 0 } else { 6 },
+                            connectors: nested.connectors.clone(),
+                            partial: true,
+                        });
+                    }
+                    Err((why, detail)) => err = err.with("notPlaced", Json::Str(why.into())).with("notPlacedDetail", Json::Str(detail)),
+                }
+            }
+            return Err(err);
         }
         let Some(mut b) = nested.body else {
             // features but no solid body: the part is empty (145 of SELENE's are empty by
@@ -535,6 +602,7 @@ impl Brep {
             range,
             dof: if *fixed { 0 } else { 6 },
             connectors: nested.connectors,
+            partial: false,
         };
         self.asm.components.push(c);
         Ok(())

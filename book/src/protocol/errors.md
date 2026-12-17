@@ -373,7 +373,7 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `freeformCrosses` | The edited surface would cross other faces. |
 | `freeformNotSymmetric` | A symmetric edit whose control net is not symmetric. |
 | `rebuildPeriodicFace` | `freeform` rebuild of a periodic face. |
-| `rebuildTooFine` | The rebuild asks for more than 50 spans. |
+| `rebuildTooFine` | The rebuild asks for more than 50 spans or a degree above 25. |
 | `rebuildFailed` | The rebuild could not fit a surface. |
 | `thickenFailed` | The thickened body is not closed. |
 | `thickenReach` | The thickening offset cannot reach across an edge. |

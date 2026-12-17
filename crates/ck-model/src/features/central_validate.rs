@@ -107,6 +107,33 @@ fn whole_check(b: &Body) -> Result<(Vec<ck_check::Issue>, bool, bool), Vec<&'sta
     Ok((issues, local, deep))
 }
 
+/// Work limit ([`ck_check::Ctl::work_limited`], loop polls) of the check of a failed part's reached body
+/// ([`partial_part_fault`]): far above what a part of a few thousand faces needs.
+pub const PARTIAL_CHECK_WORK: u64 = 200_000;
+
+/// Why the body an inserted part reached before its build failed may not be placed (see `Brep::exec_insert`), as `(the
+/// reason in plain words, the developer detail)`; `None`: it may be placed. It is placed only when every check of the
+/// central check, tier 2 included whatever the body's size, ran to the end and found nothing. The check runs under a work
+/// limit ([`PARTIAL_CHECK_WORK`]), never the clock, so the same document gives the same answer on every machine; a check
+/// cut short by that limit refuses. This is stricter than the check of a part that builds (which keeps a faulty result with
+/// a warning, and runs tier 2 only below [`DEEP_FACES`] faces and within [`LIMIT_MS`]). What it guarantees is what the
+/// checks look for (shell and loop topology, edges and vertices on their curves and faces within the model tolerance,
+/// loop crossings, closed lumps of positive volume), not that the body is what the part was meant to be.
+pub(super) fn partial_part_fault(part: &Body) -> Option<(&'static str, String)> {
+    if part.num_faces() == 0 {
+        return Some(("what it builds is not a valid solid", "it has no faces".into()));
+    }
+    // the solid checks measure volumes, which a regen time limit would cut short: none applies while it runs
+    let _clean = clean_budget();
+    let ctl = ck_check::Ctl::work_limited(PARTIAL_CHECK_WORK);
+    let (issues, _) = ck_check::validate_tier_local(part, super::TOL, true, &ctl);
+    if ctl.exceeded() || !ctl.not_run().is_empty() || !ctl.partial().is_empty() {
+        let missed: Vec<&str> = ctl.not_run().into_iter().chain(ctl.partial()).collect();
+        return Some(("what it builds is too big to check", format!("the checks {} did not finish within their work limit ({} faces)", missed.join(", "), part.num_faces())));
+    }
+    issues.first().map(|i| ("what it builds is not a valid solid", format!("{}: {}", i.code.to_lowercase(), i.detail)))
+}
+
 /// Has a time limit of the regen (the feature's or the document's) passed? Reads the clock (without counting work), so a
 /// limit that passed with no poll since counts. Checks run on such a budget read cut-short volumes as 0.
 fn limit_passed() -> bool {

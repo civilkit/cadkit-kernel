@@ -48,6 +48,19 @@ pub fn surface_net(cx: &mut Cx) -> Result<Json, String> {
     cx.query("surfaceNet")
 }
 
+/// `{type:"freeformNet", tag, face, degreeU?, degreeV?, spansU?, spansV?}` -> the control net the Freeform feature would
+/// rebuild the face as (docs/kernel-interface.md "freeformNet"). Empty state: `{"error":"notFound", ..}`.
+pub fn freeform_net(cx: &mut Cx) -> Result<Json, String> {
+    if !cx.state()?.has_body {
+        return Ok(Obj::new()
+            .put("error", "notFound")
+            .put("detail", "the document has no body, so it has no faces")
+            .put("hint", "build a solid or a surface first")
+            .build());
+    }
+    cx.query("freeformNet")
+}
+
 /// `{type:"netCurvature", degree, knots, points, weights?, size?, grid?}` -> exact curvature of a bare control net on a
 /// grid (stateless: no tag is read).
 pub fn net_curvature(cx: &mut Cx) -> Result<Json, String> {

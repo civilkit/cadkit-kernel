@@ -557,6 +557,13 @@ fn hull_opt(a: Option<V3>, b: V3) -> V3 {
 /// Point and first partials of a B-spline surface over `u x v`, plus the second partials
 /// `(uu, uv, vv)` when `second`.
 pub(crate) fn bspline_ideriv(s: &BSplineSurface, u: Iv, v: Iv, second: bool) -> Option<(IDerivs, Option<[V3; 3]>)> {
+    bspline_ideriv_from(s, u, v, second, None)
+}
+
+/// [`bspline_ideriv`] with the homogeneous net written relative to `origin` (default: the piece's first control
+/// point). Any origin gives an enclosure; one near the box makes the rational quotient rule `(A_u - P W_u) / W` far
+/// tighter on a small box, as `P` (relative to the origin) is then small.
+pub(crate) fn bspline_ideriv_from(s: &BSplineSurface, u: Iv, v: Iv, second: bool, origin: Option<Vec3>) -> Option<(IDerivs, Option<[V3; 3]>)> {
     let (pu, pv) = (s.deg_u, s.deg_v);
     let (tu, tv) = (&s.knots_u, &s.knots_v);
     let (pcu, out_u) = pieces(tu, pu, s.nu - 1, u)?;
@@ -564,7 +571,7 @@ pub(crate) fn bspline_ideriv(s: &BSplineSurface, u: Iv, v: Iv, second: bool) -> 
     if pcu.len() * pcv.len() > 64 {
         return None;
     }
-    let c = s.cp(pcu[0].1, pcv[0].1);
+    let c = origin.unwrap_or_else(|| s.cp(pcu[0].1, pcv[0].1));
     let (mut hp, mut hu, mut hv) = (None, None, None);
     let mut h2: [Option<V3>; 3] = [None; 3];
     for &(ui, ku) in &pcu {

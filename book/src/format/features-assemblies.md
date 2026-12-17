@@ -98,7 +98,7 @@ Errors and edge cases:
 | Situation | Result |
 |---|---|
 | No `part`, or an unreadable one | `insertPartMissing`. |
-| The part reports errors when regenerated | `insertPartErrors` with `params.detail` set to `"<feature id>: <code>"` of the first error (by feature id). The part is not inserted. |
+| The part reports errors when regenerated | `insertPartErrors` with `params.detail` set to `"<feature id>: <code>"` of the first error (by feature id), and `params.innerDetail` (`"J1 > F4: missingSketch"`) when that error is itself a failing inserted part. The body the part's own build reached (every feature that built, the failing ones left out, as the part shows when opened) is still placed as the component, marked `partial: true` in `components`, with `params.shownFaces` (its face count). It is not placed when a feature of the part ran out of time, when the part's first solid feature failed, when its place cannot be found, or when the body does not pass every check of the result check, run in full under a work limit; `params.notPlaced` then gives the reason in plain words. |
 | The part has no features, or builds no solid body | No error and no component. |
 
 ```json
@@ -125,7 +125,7 @@ Run result: errors `F1`: `insertPartMissing`; no solid body.
 }
 ```
 
-Run result: errors `F1`: `insertPartErrors` `{"detail":"E1: missingSketch"}`; no solid body.
+Run result: errors `F1`: `insertPartErrors` `{"detail":"E1: missingSketch"}`; no solid body (the part reached none, so there is nothing to place).
 
 
 ## mate

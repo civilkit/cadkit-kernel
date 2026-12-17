@@ -200,6 +200,35 @@ fn tiny_budget_stops_the_remaining_checks_and_names_them() {
     assert!(ctl.stats().len() + not_run.len() >= 4);
 }
 
+/// A clock that jumps 1000 ms per reading (a very slow machine).
+fn jumping() -> f64 {
+    NOW.with(|t| {
+        let v = t.get() + 1000.0;
+        t.set(v);
+        v
+    })
+}
+
+/// A work limit ignores the clock: a work limit that fits the box checks it in full on a clock of 10 or 1000 ms per
+/// reading, and a tiny one stops the same checks on both.
+#[test]
+fn a_work_limit_does_not_read_the_clock() {
+    let b = box_body();
+    let run = |units: u64, clock: fn() -> f64| {
+        ck_core::budget::set_clock(clock);
+        NOW.with(|t| t.set(0.0));
+        let ctl = Ctl::work_limited(units);
+        let issues = validate_tier(&b, 1e-7, true, &ctl);
+        (issues, ctl.exceeded(), ctl.not_run(), ctl.partial())
+    };
+    let full = run(10_000, jumping);
+    assert!(full.0.is_empty() && !full.1 && full.2.is_empty() && full.3.is_empty(), "{full:?}");
+    assert_eq!(full, run(10_000, ticking));
+    let cut = run(3, jumping);
+    assert!(cut.1, "{cut:?}");
+    assert_eq!(cut, run(3, ticking));
+}
+
 #[test]
 fn quick_leaves_out_crossings_and_solids() {
     let mut b = box_body();

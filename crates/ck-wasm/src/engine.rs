@@ -1496,6 +1496,11 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             let s = snapshot(cx)?;
             Ok(with_registry_text(ck_ops::surface_net::reply(&s.body, &s.surfaces, &cx.msg)))
         }
+        "freeformNet" => {
+            // the net the Freeform feature would rebuild a face as, run on the body as it is (not changed), checked
+            let s = snapshot(cx)?;
+            Ok(with_registry_text(ck_ops::freeform_net::reply(&s.body, &s.surfaces, &cx.msg)))
+        }
         "netCurvature" => Ok(with_registry_text(ck_ops::surface_net::net_curvature_reply(&cx.msg))),
         "curvatureAt" => {
             // a face of the solid answers as before; a face of a surface body is checked and carries `body`

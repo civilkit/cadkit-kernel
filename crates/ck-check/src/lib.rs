@@ -64,6 +64,9 @@ pub fn validate_cap(b: &Body, tol: f64, cap: f64) -> Vec<Issue> {
 /// native tests: no limit, all timings 0).
 pub struct Ctl {
     limit_ms: f64,
+    /// A work limit instead of the clock ([`Ctl::work_limited`]; 0: none): the number of loop polls the checks may make.
+    work_limit: u64,
+    work: Cell<u64>,
     start: Option<f64>,
     tick: Cell<u32>,
     hit: Cell<bool>,
@@ -78,6 +81,8 @@ impl Ctl {
         let limit_ms = limit_ms.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(0.0);
         Ctl {
             limit_ms,
+            work_limit: 0,
+            work: Cell::new(0),
             start: ck_core::budget::mark(),
             tick: Cell::new(0),
             hit: Cell::new(false),
@@ -89,6 +94,22 @@ impl Ctl {
     pub fn unlimited() -> Ctl {
         Ctl::new(None)
     }
+    /// A deterministic limit: the checks may poll ([`Ctl::poll`], [`Ctl::expired`]) `units` times in all, then the limit has
+    /// run out, whatever the host clock says (none is read for it). The same body takes the same course on every machine.
+    pub fn work_limited(units: u64) -> Ctl {
+        Ctl { work_limit: units.max(1), ..Ctl::new(None) }
+    }
+    /// One unit of work against the work limit; has it run out?
+    fn count(&self) -> bool {
+        if !self.hit.get() {
+            let w = self.work.get() + 1;
+            self.work.set(w);
+            if w > self.work_limit {
+                self.hit.set(true);
+            }
+        }
+        self.hit.get()
+    }
     /// The limit in ms (0: none).
     pub fn limit_ms(&self) -> f64 {
         self.limit_ms
@@ -99,6 +120,9 @@ impl Ctl {
     }
     /// Has the limit run out? Reads the clock.
     pub fn expired(&self) -> bool {
+        if self.work_limit > 0 {
+            return self.count();
+        }
         if self.limit_ms <= 0.0 || self.start.is_none() {
             return false;
         }
@@ -109,6 +133,9 @@ impl Ctl {
     }
     /// [`Ctl::expired`] for use inside a loop: the clock is read every 32nd call.
     pub fn poll(&self) -> bool {
+        if self.work_limit > 0 {
+            return self.count();
+        }
         if self.limit_ms <= 0.0 {
             return false;
         }

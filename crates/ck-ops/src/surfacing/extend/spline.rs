@@ -26,11 +26,14 @@
 //!   multiplicity leaves the surface less than C2 in its parameter, the two sides are compared geometrically at 17
 //!   points: normals within 1e-7 rad (G1) and, for `same` and `soft`, normal curvatures in three directions within 1e-6
 //!   relative (G2), judged on the shape, so a parameter-only C1 knot of a smooth shape passes;
-//! - the length across the side on the new surface, measured independently (chord sums with Richardson
-//!   extrapolation), is the distance (relative 1e-7);
-//! - over a 33 x 16 grid of the new strip the normal stays within 90 degrees of the old edge's normal at the same
-//!   place and is not zero, and the direction across the side stays within 90 degrees of its start (the strip does
-//!   not turn over or back);
+//! - the length across the side on the new surface, measured independently (chord sums, span by span, with two
+//!   levels of Richardson extrapolation), is the distance (relative 1e-7);
+//! - the new strip does not turn over or back: its normal stays within 90 degrees of the old edge's normal at the
+//!   same place and the direction across the side within 90 degrees of its start. A 33 x 16 grid finds a plain turn;
+//!   then it is proved on parameter boxes (each knot span of the strip, halved until it holds): interval hulls of the
+//!   derivatives over a box and over the edge beside it (narrowed by the centred form) bound the angles of both to the
+//!   edge's normal and direction across at the box's middle, which must add to less than 90 degrees. A box that
+//!   cannot be proved within the limits refuses ("could not be proved not to turn"), as does a point found turning;
 //! - clearance, proved ([`self_clearance`]): the new surface over the strip stays more than a clearance `gap` (100
 //!   times the model tolerance, at least twice the face's largest edge tolerance) from itself over the old face and
 //!   over the strip, except at neighbouring points, where it is shown to be one graph over a plane (so it cannot
@@ -135,8 +138,12 @@ fn frame(s: &BSplineSurface, side: Side, c: f64, tau: f64, along: f64) -> (Vec3,
 }
 
 /// Length across the side on `s` from the old side `c` to `tau`, along the iso-line at `along`: five-point
-/// Gauss-Legendre on 32 equal pieces of each knot span (the speed may jump at a knot, so no piece crosses one).
+/// Gauss-Legendre on `n` equal pieces of each knot span (the speed may jump at a knot, so no piece crosses one); 32
+/// for [`cross_len`].
 fn cross_len(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64) -> f64 {
+    cross_len_n(s, side, c, along, tau, 32)
+}
+fn cross_len_n(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64, n: usize) -> f64 {
     const X: [f64; 5] = [-0.906_179_845_938_664, -0.538_469_310_105_683, 0.0, 0.538_469_310_105_683, 0.906_179_845_938_664];
     const W: [f64; 5] = [0.236_926_885_056_189, 0.478_628_670_499_366, 0.568_888_888_888_889, 0.478_628_670_499_366, 0.236_926_885_056_189];
     let knots = if side.across_u() { &s.knots_u } else { &s.knots_v };
@@ -145,7 +152,6 @@ fn cross_len(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64) -> f6
     cuts.push(tau);
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
-    let n = 32;
     let mut sum = 0.0;
     for w2 in cuts.windows(2) {
         let h = (w2[1] - w2[0]) / n as f64;
@@ -161,17 +167,19 @@ fn cross_len(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64) -> f6
     sum
 }
 
-/// The same length measured another way: chord sums, extrapolated (Richardson, h^2), span by span (the expansion in
-/// h holds inside a polynomial piece, not across a knot): each knot span inside the strip in `m` and `2 m` chords, `m`
-/// at least 16 and enough for 1024 over the strip.
-fn chord_len(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64) -> f64 {
+/// The same length measured another way: chord sums, extrapolated (Richardson, h^2 then h^4), span by span (the
+/// expansion in even powers of h holds inside a polynomial piece, not across a knot): each knot span inside the strip
+/// in `m`, `2 m` and `4 m` chords (`m` at least 32 and enough for 1024 over the strip), then doubled while two
+/// successive extrapolations disagree (a span along which the speed or the bending changes much needs more), by more
+/// than 1e-11 of the span's length plus its share of `floor`. None when a span has not settled at 256 m chords.
+fn chord_len(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64, floor: f64) -> Option<f64> {
     let knots = if side.across_u() { &s.knots_u } else { &s.knots_v };
     let mut cuts: Vec<f64> = knots.iter().map(|&k| if side.low() { c - k } else { k - c }).filter(|&x| x > 0.0 && x < tau).collect();
     cuts.push(0.0);
     cuts.push(tau);
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
-    let m = (1024 / (cuts.len() - 1)).max(16);
+    let m = (1024 / (cuts.len() - 1)).max(32);
     let pt = |x: f64| {
         let (u, v) = uv(side, at(side, c, x), along);
         s.eval(u, v)
@@ -186,10 +194,28 @@ fn chord_len(s: &BSplineSurface, side: Side, c: f64, along: f64, tau: f64) -> f6
         }
         sum
     };
+    let spans = (cuts.len() - 1) as f64;
     cuts.windows(2)
         .map(|w| {
-            let (a, b) = (poly(w[0], w[1], m), poly(w[0], w[1], 2 * m));
-            b + (b - a) / 3.0
+            // Romberg on m, 2m, 4m chords, then on 2m, 4m, 8m, ... until two agree (to 256 m; None if they never do)
+            let romberg = |a: f64, b: f64, c4: f64| {
+                let (r1, r2) = (b + (b - a) / 3.0, c4 + (c4 - b) / 3.0);
+                r2 + (r2 - r1) / 15.0
+            };
+            let mut k = m;
+            let (mut a, mut b, mut c4) = (poly(w[0], w[1], k), poly(w[0], w[1], 2 * k), poly(w[0], w[1], 4 * k));
+            let mut r = romberg(a, b, c4);
+            while k < 64 * m {
+                k *= 2;
+                (a, b, c4) = (b, c4, poly(w[0], w[1], 4 * k));
+                let next = romberg(a, b, c4);
+                let settled = (next - r).abs() <= 1e-11 * next.abs() + floor / spans;
+                r = next;
+                if settled {
+                    return Some(r);
+                }
+            }
+            None
         })
         .sum()
 }
@@ -580,26 +606,48 @@ pub fn extend_bspline_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, e
     // increasing in t. `same` is then rebuilt for t (its continuation over [0, t] is the same for every longer ask); the
     // other shapes are planned for the bracket's ask (a mirror step depends on the ask), so that one surface is cut at t
     // (the bracket's lower end was measured on another plan for the mirrored shapes: on this surface only 0 is known short)
-    let (mut lo, mut hi) = (if shape == Shape::Same { lo_t } else { 0.0 }, hi_t);
-    let mut t = 0.5 * (lo + hi);
-    for _ in 0..200 {
-        let l = cross_len(&x, side, c, am, t);
-        let err = l - d;
-        if err.abs() <= 1e-13 * d {
-            break;
+    // The Gauss pieces per knot span start at 32; the solved length must have settled there: the same length with
+    // twice the pieces agrees to 1e-11. If not, the pieces are doubled and the solve run again, up to 2048 a span and
+    // 8192 over the strip; a length that has not settled then refuses (only a settled solve may return a strip). The
+    // test is at the solved parameter, so a strip that misbehaves only past the distance does not count.
+    let spans = {
+        let kn = if side.across_u() { &x.knots_u } else { &x.knots_v };
+        let mut k: Vec<f64> = kn.iter().map(|&k| if side.low() { c - k } else { k - c }).filter(|&y| y > 0.0 && y < hi_t).collect();
+        k.dedup();
+        k.len() + 1
+    };
+    let most = (8192 / spans).clamp(64, 2048);
+    let mut n = 32;
+    let t = loop {
+        let (mut lo, mut hi) = (if shape == Shape::Same { lo_t } else { 0.0 }, hi_t);
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..200 {
+            let l = cross_len_n(&x, side, c, am, t, n);
+            let err = l - d;
+            if err.abs() <= 1e-13 * d {
+                break;
+            }
+            if err > 0.0 {
+                hi = t;
+            } else {
+                lo = t;
+            }
+            let sp = frame(&x, side, c, t, am).1.len();
+            let nt = t - err / sp.max(1e-300);
+            t = if nt > lo && nt < hi { nt } else { 0.5 * (lo + hi) };
+            if hi - lo <= 1e-15 * width {
+                break;
+            }
         }
-        if err > 0.0 {
-            hi = t;
-        } else {
-            lo = t;
+        let (l1, l2) = (cross_len_n(&x, side, c, am, t, n), cross_len_n(&x, side, c, am, t, 2 * n));
+        if (l2 - l1).abs() <= 1e-11 * l2.abs() + 1e-15 * size {
+            break t;
         }
-        let sp = frame(&x, side, c, t, am).1.len();
-        let nt = t - err / sp.max(1e-300);
-        t = if nt > lo && nt < hi { nt } else { 0.5 * (lo + hi) };
-        if hi - lo <= 1e-15 * width {
-            break;
+        n *= 2;
+        if n > most {
+            return Err(unsupported("the length across the edge did not settle: the solve's quadrature still moved at its limit"));
         }
-    }
+    };
     let ext = if shape == Shape::Same {
         carrier(&s, side, c, t, shape).map_err(weight_refusal)?
     } else if hi_t - t <= 1e-15 * width {
@@ -637,6 +685,134 @@ pub fn extend_bspline_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, e
     let after = issue_kinds(out, tol);
     if let Some(k) = after.iter().find(|k| !before.contains(k)) {
         return Err(unsupported(format!("the extended face does not pass the body check ({k})")));
+    }
+    Ok(())
+}
+
+/// The strip of `ext` past the side `c` (out to `t`), over the along range, proved not to turn over or back: on every
+/// parameter box (to begin with, each pair of knot spans of the strip), the interval hulls of the derivatives across
+/// and along over the box and over the edge beside it (the same along range, at the edge) are each bounded in angle
+/// from the edge's normal and direction across at the middle of the along range, and the two angles add to less than
+/// 90 degrees (for the normals and for the directions across). A box not proved has its middle checked as a point (a
+/// turn there refuses as one) and is halved across or along, whichever halves leave the smaller bound; past 60
+/// halvings or 2^12 bounds past the first boxes it refuses as unproved.
+fn turn_proved(ext: &BSplineSurface, side: Side, c: f64, t: f64, (a0, a1): (f64, f64)) -> Result<(), ExtendError> {
+    use crate::intersect::certified::{bspline_ideriv_from, vcross, vdot, Iv, V3};
+    let new_c = at(side, c, t);
+    let (x0, x1) = (c.min(new_c), c.max(new_c));
+    let (ck, ak) = if side.across_u() { (&ext.knots_u, &ext.knots_v) } else { (&ext.knots_v, &ext.knots_u) };
+    let cells = |k: &[f64], lo: f64, hi: f64| {
+        let mut v: Vec<f64> = k.iter().copied().filter(|&x| x > lo && x < hi).collect();
+        v.push(lo);
+        v.push(hi);
+        v.sort_by(f64::total_cmp);
+        v.dedup();
+        v
+    };
+    let (xs, avs) = (cells(ck, x0, x1), cells(ak, a0, a1));
+    // (across, along) derivative hulls over a box
+    // over a box inside one knot span each way: the hull of the control net's derivatives, narrowed by the centred
+    // form (the derivatives at the box's middle, themselves an interval enclosure, plus the second-derivative hull
+    // times the half-widths: the mean value theorem on each coordinate). Both are taken with the homogeneous net
+    // relative to the box's middle point, which keeps the rational quotient rule tight on small boxes.
+    let hull = |x: Iv, a: Iv| -> Option<(V3, V3)> {
+        let (u, v) = if side.across_u() { (x, a) } else { (a, x) };
+        // the middle, kept in the box's own span: on a box a rounding wide, the middle can round up onto the knot
+        // that ends it, whose derivative (at a C0 knot) is the next span's
+        let mid = |x: Iv| {
+            let m = 0.5 * (x.lo + x.hi);
+            if m >= x.hi && x.hi > x.lo { x.lo } else { m }
+        };
+        let (um, vm) = (mid(u), mid(v));
+        let origin = Some(ext.eval(um, vm));
+        let plain = |d: &crate::intersect::certified::IDerivs| if side.across_u() { (d.du, d.dv) } else { (d.dv, d.du) };
+        let Some((d, Some([uu, uv, vv]))) = bspline_ideriv_from(ext, u, v, true, origin) else {
+            return bspline_ideriv_from(ext, u, v, false, origin).map(|(d, _)| plain(&d));
+        };
+        let Some((dm, _)) = bspline_ideriv_from(ext, Iv::pt(um), Iv::pt(vm), false, origin) else {
+            return Some(plain(&d));
+        };
+        let off = |x: Iv, m: f64| Iv::pt(x.lo).sub(Iv::pt(m)).hull(Iv::pt(x.hi).sub(Iv::pt(m)));
+        let (du_off, dv_off) = (off(u, um), off(v, vm));
+        let centred = |p: V3, a: V3, b: V3| -> V3 { core::array::from_fn(|k| p[k].add(a[k].mul(du_off)).add(b[k].mul(dv_off))) };
+        let meet = |a: V3, b: V3| -> V3 { core::array::from_fn(|k| Iv::new(a[k].lo.max(b[k].lo), a[k].hi.min(b[k].hi))) };
+        let su = meet(d.du, centred(dm.du, uu, uv));
+        let sv = meet(d.dv, centred(dm.dv, uv, vv));
+        // both are enclosures, so they meet; an empty meet would be a bug in one of them: no bound then
+        if su.iter().chain(&sv).any(|i| !(i.lo <= i.hi)) {
+            return None;
+        }
+        Some(if side.across_u() { (su, sv) } else { (sv, su) })
+    };
+    // the largest angle between a vector of the hull `x` and the unit vector `m` (None: 90 degrees or more, or unbounded)
+    let angle = |x: V3, m: Vec3| -> Option<f64> {
+        let dot = vdot(x, [Iv::pt(m.x), Iv::pt(m.y), Iv::pt(m.z)]).lo;
+        let len = vdot(x, x).sqrt()?.hi;
+        (dot > 0.0 && len > 0.0).then(|| (dot / len).min(1.0).acos())
+    };
+    // the bound of a box: through the edge's normal and direction across at the middle of its along range `m`, the
+    // angle from a vector of the box to one of the edge beside it is at most their angles to `m` added (the signs of
+    // the frame, a low side reversing the direction across, cancel); the larger of the two sums, infinite when unbounded
+    let bound = |xl: f64, xh: f64, al: f64, ah: f64| -> f64 {
+        let ai = Iv::new(al, ah);
+        let (_, tm, lm) = frame(ext, side, c, 0.0, 0.5 * (al + ah));
+        let sgn = if side.low() { -1.0 } else { 1.0 };
+        let (Some(nm), Some(tmu)) = ((tm.cross(lm) * sgn).try_normalize(), (tm * sgn).try_normalize()) else { return f64::INFINITY };
+        let (Some((t0, l0)), Some((tk, lk))) = (hull(Iv::pt(c), ai), hull(Iv::new(xl, xh), ai)) else { return f64::INFINITY };
+        let sum = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(f64::INFINITY, |(a, b)| a + b);
+        sum(angle(vcross(tk, lk), nm), angle(vcross(t0, l0), nm)).max(sum(angle(tk, tmu), angle(t0, tmu)))
+    };
+    let proved = |b: f64| b + 1e-9 < std::f64::consts::FRAC_PI_2;
+    let mut boxes = 0usize;
+    let mut stack: Vec<(f64, f64, f64, f64, u32)> = vec![];
+    for xw in xs.windows(2) {
+        for aw in avs.windows(2) {
+            boxes += 1;
+            if !proved(bound(xw[0], xw[1], aw[0], aw[1])) {
+                stack.push((xw[0], xw[1], aw[0], aw[1], 0));
+            }
+        }
+    }
+    // 2^12 bounds past the first boxes (a strip of many short spans starts with many)
+    let budget = boxes + (1 << 12);
+    while let Some((xl, xh, al, ah, depth)) = stack.pop() {
+        let (xm, am) = (0.5 * (xl + xh), 0.5 * (al + ah));
+        let (_, t0, l0) = frame(ext, side, c, 0.0, am);
+        let (_, tk, lk) = frame(ext, side, c, (xm - c).abs(), am);
+        if !(tk.cross(lk).dot(t0.cross(l0)) > 0.0) {
+            return Err(folds("the extension turns over: its normal turns by 90 degrees or more from the edge's"));
+        }
+        if !(tk.dot(t0) > 0.0) {
+            return Err(folds("the extension turns back: its direction across the edge turns by 90 degrees or more"));
+        }
+        if depth >= 60 || boxes >= budget {
+            return Err(folds("the extension could not be proved not to turn over or back: somewhere in the strip it turns so near 90 degrees from the edge that the bound cannot tell"));
+        }
+        // halved across or along, whichever leaves the smaller bound (the turn may depend on one direction only)
+        let across = [(xl, xm, al, ah), (xm, xh, al, ah)];
+        let along = [(xl, xh, al, am), (xl, xh, am, ah)];
+        let ba = across.map(|(a, b, c2, d2)| bound(a, b, c2, d2));
+        let bl = along.map(|(a, b, c2, d2)| bound(a, b, c2, d2));
+        boxes += 4;
+        // halve the side that bounds the turn better, or (neither bounds it) the side wider for its share of the strip
+        let (ma, ml) = (ba[0].max(ba[1]), bl[0].max(bl[1]));
+        // (by the bounds when one halving bounds the turn better, unless that side is already 64 times the narrower)
+        let (rx, ra) = ((xh - xl) / (x1 - x0), (ah - al) / (a1 - a0));
+        let take_across = if rx < ra / 64.0 {
+            false
+        } else if ra < rx / 64.0 {
+            true
+        } else if ma.is_finite() || ml.is_finite() {
+            ma <= ml
+        } else {
+            rx >= ra
+        };
+        let (kids, bs) = if take_across { (across, ba) } else { (along, bl) };
+        for (k, b) in kids.into_iter().zip(bs) {
+            if !proved(b) {
+                stack.push((k.0, k.1, k.2, k.3, depth + 1));
+            }
+        }
     }
     Ok(())
 }
@@ -697,10 +873,11 @@ fn check(s: &BSplineSurface, ext: &BSplineSurface, r: &Rect, t: f64, d: f64, (to
         }
     }
     // 3. the distance, measured another way. First the strip's speed across must stay within the face's own range
-    // behind the edge (a mirror step keeps those speeds): above a hundredth of its least and of a thousandth of the
-    // strip's own most, below a hundred times its most. Where the speed nearly vanishes the strip nearly stops (a
-    // corner or fold in the making, where both length measures misjudge the length); where it runs away the steps
-    // amplify the face's end (soft on a short end span).
+    // behind the edge (a mirror step keeps those speeds), both sampled per knot span: above a hundredth of the face's
+    // least, its least over its most above a thousandth of the face's (a near-stop the face itself has is carried by
+    // a mirror and allowed), below a hundred times the face's most. Where the speed nearly vanishes the strip nearly
+    // stops (a corner or fold in the making); where it runs away the steps amplify the face's end (soft on a short
+    // end span).
     let am = 0.5 * (a0 + a1);
     if shape != Shape::Same {
         // the face's speeds over the whole surface behind the edge (a mirror step may reach past a trimmed face)
@@ -711,17 +888,44 @@ fn check(s: &BSplineSurface, ext: &BSplineSurface, r: &Rect, t: f64, d: f64, (to
             Side::VLo => dv1 - c,
             Side::VHi => c - dv0,
         };
-        let face: Vec<f64> = (0..=64).map(|i| frame(s, side, c, -w * i as f64 / 64.0, am).1.len()).collect();
-        let (fmin, fmax) = face.iter().fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
-        let (smin, smax) = (0..=256).map(|i| frame(ext, side, c, t * i as f64 / 256.0, am).1.len()).fold((f64::MAX, 0.0f64), |(a, b), x| (a.min(x), b.max(x)));
-        if smin < 1e-2 * fmin || smin < 1e-3 * smax {
-            return Err(folds(format!("the extension breaks down: across the edge it nearly stops (its speed falls to {:.1e} of the face's least, {:.1e} of its own most)", smin / fmin, smin / smax)));
+        // sampled as densely as the strip (each knot span in at least 16 pieces, 256 over the face), so a near-stop
+        // of the face that a mirror carries into the strip is seen on both
+        let fk = if side.across_u() { &s.knots_u } else { &s.knots_v };
+        let mut fcuts: Vec<f64> = fk.iter().map(|&k| if side.low() { k - c } else { c - k }).filter(|&x| x > 0.0 && x < w).collect();
+        fcuts.push(0.0);
+        fcuts.push(w);
+        fcuts.sort_by(f64::total_cmp);
+        fcuts.dedup();
+        let fper = (256 / (fcuts.len() - 1)).max(16);
+        let (fmin, fmax) = fcuts
+            .windows(2)
+            .flat_map(|q| (0..=fper).map(move |i| q[0] + (q[1] - q[0]) * i as f64 / fper as f64))
+            .map(|x| frame(s, side, c, -x, am).1.len())
+            .fold((f64::MAX, 0.0f64), |(a, b), x| (a.min(x), b.max(x)));
+        // the strip's speeds: each knot span in at least 16 pieces and 256 over the strip, the span ends included (a
+        // near-stop at a knot is caught there)
+        let kn = if side.across_u() { &ext.knots_u } else { &ext.knots_v };
+        let mut cuts: Vec<f64> = kn.iter().map(|&k| if side.low() { c - k } else { k - c }).filter(|&x| x > 0.0 && x < t).collect();
+        cuts.push(0.0);
+        cuts.push(t);
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let per = (256 / (cuts.len() - 1)).max(16);
+        let (smin, smax) = cuts
+            .windows(2)
+            .flat_map(|w| (0..=per).map(move |i| w[0] + (w[1] - w[0]) * i as f64 / per as f64))
+            .map(|x| frame(ext, side, c, x, am).1.len())
+            .fold((f64::MAX, 0.0f64), |(a, b), x| (a.min(x), b.max(x)));
+        if smin < 1e-2 * fmin || smin / smax < 1e-3 * (fmin / fmax) {
+            return Err(folds(format!("the extension breaks down: across the edge it nearly stops (its speed falls to {:.1e} of the face's least, {:.1e} of its own most against the face's {:.1e})", smin / fmin, smin / smax, fmin / fmax)));
         }
         if smax > 1e2 * fmax {
             return Err(folds(format!("the extension breaks down: across the edge its speed grows to {:.1e} times the face's most (the shape's steps amplify the face's end)", smax / fmax)));
         }
     }
-    let len = chord_len(ext, side, c, am, t);
+    let Some(len) = chord_len(ext, side, c, am, t, 1e-11 * d + 1e-13 * size) else {
+        return Err(unsupported("the length across the edge did not settle: the chord re-measure still moved at its limit"));
+    };
     if !((len - d).abs() <= 1e-7 * d + 1e-9 * size) {
         return Err(unsupported(format!("the extension measures {len} across the edge, not {d}")));
     }
@@ -744,10 +948,18 @@ fn check(s: &BSplineSurface, ext: &BSplineSurface, r: &Rect, t: f64, d: f64, (to
             }
         }
     }
+    // 4b. proved: no point of the strip turns past 90 degrees between the samples above either. A point found turning
+    // refuses now; a bound that cannot tell refuses after the clearance, whose reason is the more specific one where
+    // both fail (a face that bends very sharply at the edge defeats both bounds)
+    let unproved_turn = match turn_proved(ext, side, c, t, (a0, a1)) {
+        Err(e) if e.detail.contains("proved not to turn") => Err(e),
+        Err(e) => return Err(e),
+        Ok(()) => Ok(()),
+    };
     // 5 (old, differential tests only): the F2a sampled rule, a strip point nearer the old face than half its distance
     // from the old edge refuses
     if SAMPLED_CLEARANCE.with(std::cell::Cell::get) {
-        return sampled_clearance(s, ext, r, t);
+        return sampled_clearance(s, ext, r, t).and(unproved_turn);
     }
     // 5. clearance, proved (`surf_distance::self_clearance`): the new surface over the strip stays more than `gap` from
     // itself over the old face and from itself over the strip, except at neighbouring points (where it is one graph
@@ -785,7 +997,7 @@ fn check(s: &BSplineSurface, ext: &BSplineSurface, r: &Rect, t: f64, d: f64, (to
             return Err(folds(format!("the extension could not be proved clear of the face: it comes so near the face, away from the edge, that a clearance of {gap:.1e} cannot be proved")));
         }
     }
-    Ok(())
+    unproved_turn
 }
 
 thread_local! {
@@ -1915,6 +2127,25 @@ mod tests {
         BSplineSurface::new(p, q, kv(nu, p, 2.0), kv(nv, q, 1.0), nu, nv, ctrl, None).unwrap()
     }
 
+    /// As [`wavy_patch`] with the inner knots given as fractions of each range (u over [0, 2], v over [0, 1]).
+    fn wavy_knots(p: usize, q: usize, ku: &[f64], kv: &[f64]) -> BSplineSurface {
+        let kvec = |d: usize, inner: &[f64], len: f64| {
+            let mut k = vec![0.0; d + 1];
+            k.extend(inner.iter().map(|x| x * len));
+            k.extend(vec![len; d + 1]);
+            k
+        };
+        let (nu, nv) = (p + 1 + ku.len(), q + 1 + kv.len());
+        let mut ctrl = vec![];
+        for i in 0..nu {
+            for j in 0..nv {
+                let (x, y) = (i as f64 / (nu - 1) as f64 * 6.0, j as f64 / (nv - 1) as f64 * 4.0);
+                ctrl.push(Vec3::new(x, y, 0.6 * (1.3 * x).sin() * (0.9 * y + 0.4).cos() + 0.15 * (i * j % 3) as f64));
+            }
+        }
+        BSplineSurface::new(p, q, kvec(p, ku, 2.0), kvec(q, kv, 1.0), nu, nv, ctrl, None).unwrap()
+    }
+
     /// A profile sheet extruded along y in [0, 5]: degree `p` in u through the xz points `cols`, clamped uniform knots.
     fn profile_surf(cols: &[(f64, f64)], p: usize) -> BSplineSurface {
         let n = cols.len();
@@ -2034,9 +2265,87 @@ mod tests {
                         // step budget is refused for that, and a shorter one whose steps run away for that
                         assert!(!e.detail.contains("measures"), "span {gapk} x{mult} d {d}: {e}");
                         if mult == 2 {
-                            assert!(e.detail.contains("end span is too short") || e.detail.contains("breaks down"), "span {gapk} x{mult} d {d}: {e}");
+                            assert!(e.detail.contains("end span is too short") || e.detail.contains("breaks down") || e.detail.contains("did not settle"), "span {gapk} x{mult} d {d}: {e}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_strips_on_a_rational_patch_are_proved_not_to_turn() {
+        // the turn proof's derivative bounds on a rational net are loose over a wide box; narrowed by the centred form
+        // they prove these short strips (an early version refused them as unproved)
+        let s0 = wavy_knots(2, 3, &[0.1, 0.85], &[0.2, 0.9]);
+        let ws: Vec<f64> = (0..s0.nu).flat_map(|i| (0..s0.nv).map(move |j| 0.6 + 1.2 * (0.5 + 0.5 * ((i * 7 + j * 13) as f64 * 1.7).sin()))).collect();
+        let s = BSplineSurface::new(s0.deg_u, s0.deg_v, s0.knots_u.clone(), s0.knots_v.clone(), s0.nu, s0.nv, s0.ctrl.clone(), Some(ws)).unwrap();
+        let sheet = patch_sheet("R", &s, None).unwrap();
+        let rect = ((0.0, 2.0), (0.0, 1.0));
+        for (side, c, at) in [(Side::UHi, 2.0, s.eval(2.0, 0.5)), (Side::VLo, 0.0, s.eval(1.0, 0.0))] {
+            for shape in [Shape::Linear, Shape::Reflective, Shape::Soft] {
+                for d in [0.4, 1.0] {
+                    let tag = format!("{side:?} {shape:?} d {d}");
+                    let out = extend(&sheet, &[edge_near(&sheet, at)], shape, &End::Distance(d), "F2", 1e-6).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                    remeasure(&s, &out, side, c, rect, d, shape, &tag);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soft_strips_the_two_length_measures_disagreed_on_answer_for_their_reason() {
+        // review of the length solve: on these faces the solve's Gauss rule (32 pieces a span) and the chord re-measure
+        // were each off by 1e-6 or more, so they disagreed and the result was refused as "measures". The solve now
+        // settles its rule on the bracket and the re-measure doubles its chords until it settles, so the length agrees
+        // and the strip is judged by the later checks: these turn over. Accepted, a strip is re-measured.
+        let nu = wavy_knots(3, 3, &[0.07, 0.15, 0.81, 0.93], &[0.12, 0.2, 0.95]);
+        let w1 = wavy_knots(1, 3, &[0.3, 0.6], &[0.5]);
+        let full = ((0.0, 2.0), (0.0, 1.0));
+        let sub = ((0.25, 1.7), (0.1, 0.85));
+        for (s, rect, side, c, d) in [(&nu, full, Side::VHi, 1.0, 2.2), (&nu, full, Side::VHi, 1.0, 3.0), (&w1, sub, Side::VLo, 0.1, 7.0), (&nu, full, Side::VLo, 0.0, 25.0)] {
+            let sheet = patch_sheet("M", s, if rect == full { None } else { Some(rect) }).unwrap();
+            let um = 0.5 * (rect.0 .0 + rect.0 .1);
+            let tag = format!("{side:?} soft d {d}");
+            match extend(&sheet, &[edge_near(&sheet, s.eval(um, c))], Shape::Soft, &End::Distance(d), "F2", 1e-6) {
+                Ok(out) => remeasure(s, &out, side, c, rect, d, Shape::Soft, &tag),
+                Err(e) => assert!(!e.detail.contains("measures") && e.detail.contains("turns"), "{tag}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_strip_turning_just_past_a_right_angle_between_samples_is_refused() {
+        // review FA1: the turn check sampled 16 points across, and these reflective strips turn by 92 to 93 degrees
+        // between two of them. Each must be refused for a turn (or, if accepted, a dense check finds no turn).
+        let near_cusp = |p: usize, eps: f64| {
+            let mut cols = vec![(0.0, 0.0), (1.0, 0.5), (2.0, 0.2), (2.0, 0.2), (3.0, 0.8), (4.0, 0.3), (5.0, 0.6)];
+            cols[3] = (2.0 + eps, 0.2 + eps);
+            profile_surf(&cols, p)
+        };
+        let mut cases = vec![(wavy_knots(2, 4, &[0.33, 0.67], &[0.5]), Side::UHi, 2.0, "wavy 2x4", 25.0)];
+        for eps in [1e-4, 1e-3, 1e-2] {
+            cases.push((near_cusp(3, eps), Side::UHi, 4.0, "near cusp 3", 30.0));
+        }
+        cases.push((near_cusp(2, 0.1), Side::ULo, 0.0, "near cusp 2", 30.0));
+        for (s, side, c, tag, d) in cases {
+            let sheet = patch_sheet("T", &s, None).unwrap();
+            match extend(&sheet, &[edge_near(&sheet, s.eval(c, 0.5))], Shape::Reflective, &End::Distance(d), "F2", 1e-6) {
+                Err(e) => assert!(e.detail.contains("turns") || e.detail.contains("proved not to turn"), "{tag}: {e}"),
+                Ok(out) => {
+                    let (_, ext) = only_face(&out);
+                    let ((u0, u1), _) = ext.domain();
+                    let far = if side == Side::UHi { u1 } else { u0 };
+                    let mut worst = f64::INFINITY;
+                    for i in 0..=32 {
+                        let a = i as f64 / 32.0;
+                        let (_, t0, l0) = frame(&ext, side, c, 0.0, a);
+                        for k in 1..=2000 {
+                            let (_, tk, lk) = frame(&ext, side, c, (far - c).abs() * k as f64 / 2000.0, a);
+                            worst = worst.min(tk.cross(lk).dot(t0.cross(l0))).min(tk.dot(t0));
+                        }
+                    }
+                    assert!(worst > 0.0, "{tag}: accepted, but turns past 90 degrees (dot {worst:e})");
                 }
             }
         }
