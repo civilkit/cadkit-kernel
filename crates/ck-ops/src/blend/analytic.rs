@@ -12,6 +12,17 @@ use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, P
 use super::{apply::*, diag::*, ends::*, model::*, rounds::*};
 
 thread_local! {
+    static NO_FLOOR_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leave out the cut of a convex round at the floor its edge stands on at a slant (per thread; for the test that the
+/// result check refuses the body that cut leaves wrong, never in the product).
+#[doc(hidden)]
+pub fn set_no_floor_cut(on: bool) {
+    NO_FLOOR_CUT.with(|c| c.set(on));
+}
+
+thread_local! {
     /// Edges of the selection an arc's tool swept over besides its own (the other arcs of a seam-split arc),
     /// as (curve, range) on the body they were found in: they are blended, whatever an earlier tool did to their faces.
     pub(super) static SWEPT: std::cell::RefCell<Vec<(Curve, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1038,6 +1049,36 @@ fn blend_edge_hint_inner0(
         if flush_end(ed.v1, dir) || smooth_run_on(ed.v1, dir) || junc.flush.iter().any(|&q| near(q, p1, p0)) {
             m1 = 0.0;
         }
+        // an end on a floor the edge stands on at a slant (a drafted boss's corner edge on the plate it stands on): the
+        // body goes on past that floor's plane, so a tool stopped flush at the vertex, square to the edge, dug its tilted
+        // cap into the floor on one side (0.156 deep for a 3 degree draft at r 3) and stood short of it on the other. The
+        // tool runs on until the plane has cut all of its section and is cut by the floor's plane, keeping the edge's side
+        for (v, pe, od, which, other) in [(ed.v0, p0, -dir, 0usize, p1), (ed.v1, p1, dir, 1usize, p0)] {
+            // (`junc.flush` holds such a vertex for the same reason, the one planar end face facing back along the edge; a
+            // vertex where picks meet, which it also holds, is left flush by the filter on `junc.shared` below)
+            if (if which == 0 { m0 } else { m1 }) != 0.0 || !flush_end(v, od) || smooth_run_on(v, od) || other.dist(pe) == 0.0 || NO_FLOOR_CUT.with(|c| c.get()) {
+                continue;
+            }
+            if b.vertex(v).p.dist(pe) > 1e-6 * (1.0 + pe.len()) {
+                continue;
+            }
+            // (a foot: every other edge at the vertex is concave, the edge's two faces meeting the floor, so the floor's
+            // material lies past its plane all round. The rim of a pocket's corner, the other wall's top edge convex, is not
+            // one: run on to that wall's plane, the round went 1.73 r past its edge at a 120 degree pocket corner)
+            let foot = b.edge_ids().filter(|&x| x != e && !b.edge_coedges(x).is_empty() && (b.edge(x).v0 == v || b.edge(x).v1 == v)).all(|x| super::validity::edge_info(b, x).is_some_and(|i| !i.convex && i.alpha > 1e-3));
+            if !foot {
+                continue;
+            }
+            let Some((pv, n)) = super::ends::oblique_floor_plane(b, v, &faces, od).filter(|(pv, _)| !junc.shared.iter().any(|q| q.dist(*pv) < 1e-6 * (1.0 + pv.len()))) else { continue };
+            let on = od.dot(n);
+            let reach = [Vec3::ZERO, ta - pm, tb - pm].iter().map(|w| ((pv - pe) - *w).dot(n) / on).fold(0.0f64, f64::max);
+            let m = margin.max(reach + 0.05 * r);
+            if super::diag::on() {
+                eprintln!("{}: the edge stands on the floor at {pv:?} at a slant: the tool runs on {m:.6} and is cut at the floor's plane", name.id());
+            }
+            if which == 0 { m0 = m } else { m1 = m }
+            kink_clips.push((pv, n));
+        }
         // an end on a face it stands on at a slant (CONVEX_END_ON_PLANE): run on, cut by the face's plane
         CONVEX_END_ON_PLANE.with(|c| {
             for &(v, o, n) in c.borrow().iter() {
@@ -1096,6 +1137,25 @@ fn blend_edge_hint_inner0(
         }
         if junc.flush.iter().any(|&q| near(q, p1, p0)) {
             m1 = 0.0;
+        }
+    }
+    // chamfer: an end face that leans away from square (the body ends at one plane oblique to the edge), as for the round
+    // above: the tool runs on until that plane has cut all of its section and is cut by the plane. Stopped `margin` past the
+    // vertex it left a notch in front of a face leaning 80 degrees (194.10 removed against 205.52 at d 3)
+    if convex && circ.is_none() && chamfer {
+        for (v, pe, od, which) in [(ed.v0, p0, -dir, 0usize), (ed.v1, p1, dir, 1usize)] {
+            if (if which == 0 { m0 } else { m1 }) != margin || kink_clips.iter().any(|c| c.0.dist(pe) <= 1e-6 * (1.0 + pe.len())) {
+                continue;
+            }
+            let Some((pv, n)) = super::ends::oblique_end_plane(b, v, &faces, od) else { continue };
+            let on = od.dot(n);
+            let reach = [Vec3::ZERO, ta - pm, tb - pm].iter().map(|w| ((pv - pe) - *w).dot(n) / on).fold(0.0f64, f64::max);
+            let m = margin.max(reach + 0.05 * r);
+            if super::diag::on() {
+                eprintln!("{}: the chamfer's end face at {pv:?} leans: the tool runs on {m:.6} (margin {margin:.6}) and is cut at the end plane", name.id());
+            }
+            if which == 0 { m0 = m } else { m1 = m }
+            lean_clips.push((which, m, pv, -n));
         }
     }
     // chamfer: an end whose only other face is a plane square to the edge that leans toward the material (a vertical edge that

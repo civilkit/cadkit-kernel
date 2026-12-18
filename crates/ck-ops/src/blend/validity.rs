@@ -975,27 +975,45 @@ fn beyond_end_faces(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
             let od = -away_dir(input, e, v);
             let n = input.planar_normal(g).normalize();
             let on = od.dot(n);
-            if on <= 1e-6 || on >= 1.0 - 1e-9 {
+            // (an end face the body ends at, leaning: `on` > 0, beyond its plane is outside; or a floor the edge stands on at
+            // a slant, the body going on past it: `on` < 0, beyond its plane is the floor's material. Square ends are flush)
+            if on.abs() <= 1e-6 || on.abs() >= 1.0 - 1e-9 {
                 continue;
             }
+            // (+1: past the plane is the side its normal points to; -1: the other side)
+            let past = on.signum();
             ends += 1;
             if ends > 16 {
                 return None;
             }
             let pv = input.vertex(v).p;
+            let len = input.vertex(if v == ed.v0 { ed.v1 } else { ed.v0 }).p.dist(pv);
             // (the contacts lie a setback from the edge on each face: the plane has cut all of the section that far past
             // the vertex)
             let reach = setback * [w0, w1].iter().map(|w| -w.dot(n) / on).fold(0.0f64, f64::max);
-            // (the grid steps across the section are a tenth of 1.5 setbacks: the tool takes at most the section's depth,
+            // (along the edge the samples crowd toward the plane, quadratically: a floor dug into by a tilted cap is cut only
+            // a little way past it, 0.156 deep at r 3 on a 3 degree draft)
+            // (the grid spans 1.5 setbacks across the section: the tool takes at most the section's depth,
             // `r - sqrt(r^2 - (r - y)^2)` at `y` from the edge, so a coarser grid stepped over a cut 0.5 r past the plane)
             let ext = 1.5 * setback;
             let others: Vec<(Vec3, Vec3)> = sel.iter().copied().filter(|&x| x != e).map(seg).collect();
             let eps = (1e3 * tol).max(1e-6 * (1.0 + pv.len()));
-            for i in 0..10 {
-                for j in 0..10 {
-                    for k in 1..=12 {
-                        let q = pv + w0 * (ext * (i as f64 + 0.5) / 10.0) + w1 * (ext * (j as f64 + 0.5) / 10.0) + od * ((reach + ext) * k as f64 / 12.0);
-                        if (q - pv).dot(n) <= eps || others.iter().any(|&sg| seg_dist(q, sg) < ext) {
+            // (across the section too the samples crowd toward each face, quadratically: a cut along a face, near the round's
+            // contact where its section is thin, was 0.05 to 0.15 from the face)
+            let sq = |i: usize, n: usize| ((i as f64 + 0.5) / n as f64).powi(2);
+            for i in 0..16 {
+                for j in 0..16 {
+                    for k in -24i32..=24 {
+                        if k == 0 {
+                            continue;
+                        }
+                        let f = k as f64 / 24.0;
+                        // (both ways along the edge: the section of a round on an edge leaning over its floor dips below the
+                        // floor's plane on the edge's own side of the vertex, so a square cap there digs in short of the
+                        // vertex; going back along the edge stops at half its length)
+                        let s = if k > 0 { (reach + ext) * f * f } else { -(0.5 * len).min(reach + ext) * f * f };
+                        let q = pv + w0 * (ext * sq(i, 16)) + w1 * (ext * sq(j, 16)) + od * s;
+                        if past * (q - pv).dot(n) <= eps || others.iter().any(|&sg| seg_dist(q, sg) < ext) {
                             continue;
                         }
                         let si = s_in.get_or_insert_with(|| Solid::new(input, tol));
@@ -1003,13 +1021,20 @@ fn beyond_end_faces(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
                             continue;
                         }
                         let so = s_out.get_or_insert_with(|| Solid::new(out, tol));
-                        if !matches!(so.classify(q, Vec3::Z), Class::In) {
-                            let d = (q - pv).dot(n);
+                        // (unless the majority of the classifier's rays say inside: the first decisive ray alone, up through
+                        // the foot of a round on a floor, read a point of the floor as outside. Rays that split still refuse:
+                        // a tool's faces left in the floor split them)
+                        let gone = !matches!(so.classify(q, Vec3::Z), Class::In) && {
+                            let (ins, outs) = so.ray_votes(q);
+                            !(ins > outs + 1 || (outs == 0 && ins > 0))
+                        };
+                        if gone {
+                            let d = past * (q - pv).dot(n);
                             super::diag::dbg(&format!("check: material beyond the end face taken at {q:?}, {d} past its plane"));
                             return Some(BlendError::detail(
                                 "blendUnsupported",
                                 &format!(
-                                    "the round would take material beyond the plane of the face its edge ends on, at ({:.3}, {:.3}, {:.3}), {d:.4} past it: the body goes on there beyond a leaning end face",
+                                    "the round would take material beyond the plane of the face its edge ends on, at ({:.3}, {:.3}, {:.3}), {d:.4} past it: the body goes on there, beyond a leaning end face or in the floor its edge stands on at a slant",
                                     q.x, q.y, q.z
                                 ),
                             ));

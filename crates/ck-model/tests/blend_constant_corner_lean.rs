@@ -772,3 +772,29 @@ fn a_twelve_gon_with_alternating_radii_is_the_same_both_ways() {
         (x, y) => panic!("one refused, one built: {x:?} / {y:?}"),
     }
 }
+
+/// The equal-distance chamfer at a leaning end face runs on until the plane has cut its whole section and is cut there:
+/// section `d^2 / 2`, centroid `d / 3` from each leg, so `d^2 / 2 (40 + ta d / 3)`. Stopped `d + 1` past the vertex it left
+/// a notch in front of the face leaning 80 degrees (194.10 removed against 205.52 at d 3).
+#[test]
+fn a_chamfer_runs_through_a_leaning_end_face() {
+    let mut bad = vec![];
+    for a in [30.0f64, 60.0, 80.0, 85.0] {
+        let (base, ta, _) = leaning_prism(a, 0.0);
+        let v0 = run(&base).built(&[]).expect("prism");
+        for d in [1.0f64, 3.0] {
+            let want = 0.5 * d * d * (40.0 + ta * d / 3.0);
+            let c = run(&with(base.clone(), format!(r#"{{"type":"chamfer","id":"F9","distance":{d},"edges":[{TOP_FRONT}]}}"#)));
+            match c.built(&[]).map(|x| v0 - x) {
+                Ok(got) => {
+                    eprintln!("chamfer lean {a} d {d}: removed {got:.9}, exact {want:.9}");
+                    if (got - want).abs() > 1e-6 * want {
+                        bad.push(format!("lean {a} d {d}: removed {got}, exact {want}"));
+                    }
+                }
+                Err(e) => bad.push(format!("lean {a} d {d}: {e}")),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

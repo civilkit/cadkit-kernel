@@ -1049,7 +1049,18 @@ fn lump_split(br: &Brep, none: bool, names: &[&String]) -> Option<Split> {
     if lumps.len() != 1 {
         return None;
     }
-    let mine = ck_topo::mass::lump_faces(body, lumps[0]);
+    lumps_split(br, &lumps)
+}
+
+/// The lumps `lumps` split from the other lumps, as (those lumps, the rest, their body name when they all carry the same one);
+/// `None` when they are every lump of the body (or none), the body has one lump, or an assembly indexes the body.
+fn lumps_split(br: &Brep, lumps: &[ck_topo::body::LumpId]) -> Option<Split> {
+    let body = br.body.as_ref()?;
+    let all = body.lump_ids().count();
+    if all < 2 || !br.asm.components.is_empty() || lumps.is_empty() || lumps.len() >= all || lumps.iter().any(|&l| !body.lump_ids().any(|x| x == l)) {
+        return None;
+    }
+    let mine: Vec<_> = lumps.iter().flat_map(|&l| ck_topo::mass::lump_faces(body, l)).collect();
     let rest: Vec<_> = body.face_ids().filter(|g| !mine.contains(g)).collect();
     let mut sub = ck_ops::boolean::assemble::rebuild_in_order(body, &mine);
     ck_topo::region::rebuild_lumps(&mut sub);
@@ -1064,26 +1075,47 @@ fn lump_split(br: &Brep, none: bool, names: &[&String]) -> Option<Split> {
             others.lumps[l.idx()].name = n;
         }
     }
-    let name = body.lump(lumps[0]).name.clone();
-    Some((sub, others, name))
+    let name = body.lump(lumps[0]).name.clone().filter(|n| lumps.iter().all(|&l| body.lump(l).name.as_deref() == Some(n.as_str())));
+    let sources = lumps.iter().map(|&l| (super::bodies::origin(body, l).unwrap_or_default().to_string(), body.lump(l).name.clone())).collect();
+    Some((sub, others, name, sources))
 }
 
-/// The lump that was split off, the other lumps, and the body name of the lump that was split off.
-type Split = (ck_topo::body::Body, ck_topo::body::Body, Option<String>);
+/// The lumps that were split off, the other lumps, the body name of the lumps that were split off (when they all carry the
+/// same one), and the origin (`bodies::origin`) and name of each of them.
+type Split = (ck_topo::body::Body, ck_topo::body::Body, Option<String>, Vec<(String, Option<String>)>);
 
 fn run_on_split(br: &mut Brep, split: Split, run: impl FnOnce(&mut Brep) -> Result<(), FeatureError>) -> Result<(), FeatureError> {
-    let (sub, others, name) = split;
+    let (sub, others, name, sources) = split;
+    let k = sources.len();
     let whole = br.body.replace(sub);
     match run(br) {
         Ok(()) => {
             let done = br.body.take();
             br.body = Some(others);
             if let Some(mut d) = done {
-                // the body keeps its name through the edit
-                if let (Some(n), 1) = (name, d.lump_ids().count()) {
+                // the body keeps its name through the edit. One lump out: it has it. Several: each lump left of the lumps that
+                // went in takes the name they had (by origin, when every lump that went in with that origin had the same
+                // name): the names' restore after the feature cannot tell several lumps of one origin and one name apart. A
+                // lump only the edit made (an added tool that met none of them) has another origin and is not named here. A
+                // part written before the rules for pieces leaves the pieces of one lump to the restore, which names one.
+                let n_out = d.lump_ids().count();
+                if let (Some(n), 1) = (name.as_ref(), n_out) {
                     let l = d.lump_ids().next().unwrap();
                     if d.lump(l).name.is_none() {
-                        d.lumps[l.idx()].name = Some(n);
+                        d.lumps[l.idx()].name = Some(n.clone());
+                    }
+                } else if n_out > 1 && (k > 1 || !br.legacy_bodies) {
+                    for l in d.lump_ids().collect::<Vec<_>>() {
+                        if d.lump(l).name.is_some() {
+                            continue;
+                        }
+                        let Some(o) = super::bodies::origin(&d, l) else { continue };
+                        let mut of: Vec<&Option<String>> = sources.iter().filter(|(so, _)| so == o).map(|(_, n)| n).collect();
+                        of.dedup();
+                        if let [Some(n)] = of.as_slice() {
+                            let n = n.clone();
+                            d.lumps[l.idx()].name = Some(n);
+                        }
                     }
                 }
                 br.append_body(&d);
@@ -1095,6 +1127,13 @@ fn run_on_split(br: &mut Brep, split: Split, run: impl FnOnce(&mut Brep) -> Resu
             Err(e)
         }
     }
+}
+
+/// Run `run` on the lumps `lumps` (all at once, as one body) while the other lumps stay as they are. `None` when that does not
+/// apply (see [`lumps_split`]): `run` has not been called then.
+pub fn on_lumps(br: &mut Brep, lumps: &[ck_topo::body::LumpId], run: impl FnOnce(&mut Brep) -> Result<(), FeatureError>) -> Option<Result<(), FeatureError>> {
+    let split = lumps_split(br, lumps)?;
+    Some(run_on_split(br, split, run))
 }
 
 /// Run `run` on the one lump that holds `face` while the other lumps stay as they are. `None` when that does not apply (see

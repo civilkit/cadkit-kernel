@@ -77,6 +77,7 @@ pub static TABLE: &[Msg] = &[
     m("booleanFailed", E, "These bodies can't be joined cleanly: their faces touch or nearly coincide.", "Overlap them by a small amount, or move one by about 0.01 mm."),
     m("booleanBudgetExceeded", E, "Joining these bodies took too long and was stopped.", "Unite the bodies that touch first, or move one by about 0.01 mm."),
     m("booleanTangent", E, "Two walls touch without crossing, so the result isn't a closed solid.", "Overlap the bodies slightly, or move one by about 0.01 mm."),
+    mw("booleanVolumeMismatch", E, "targeted add or cut", "The result's volume was outside what the part and the tool allow, so the feature was not applied.", "Check the target and where the tool sits; the body is left as it was."),
     m("booleanVolumeMismatch", E, "The combined body came out a different size than its parts allow.", "Move one body by about 0.01 mm and try again."),
     // ---- central result check (opts.validate) ----
     mw("resultInvalid", W, "shell_open", "This feature left an open gap, so the body is not a closed solid.", "Check the sketch for gaps or overlaps, or change the size."),
@@ -246,6 +247,7 @@ pub static TABLE: &[Msg] = &[
     m("subdInvalid", E, "The subdivision cage can't be converted.", "Check that every edge has one or two faces running opposite ways."),
     m("knurlBandInvalid", E, "A knurl band setting is out of range.", "Check the band's size and count."),
     m("bodyNameConflict", E, "Another body already has this name.", "Choose a different body name."),
+    mw("ambiguousBody", E, "smaller than a piece without the name", "An earlier cut split this body, and in this older document only a smaller piece kept the name.", "Pick the piece by one of its faces, or save the document with the newer body rules."),
     m("ambiguousBody", E, "The name matches more than one body.", "Pick the body in the model."),
     m("frameInvalid", E, "A frame setting is out of range.", "Check the profile size and the path."),
     // ---- patterns, mirror ----

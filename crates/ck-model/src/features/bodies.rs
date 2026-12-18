@@ -173,7 +173,12 @@ pub fn restore(b: &mut Body, prior: &[Prior], pieces_keep_name: bool) {
             continue;
         }
         let Some(o) = origin(b, l) else { continue };
-        let cands: Vec<usize> = (0..prior.len()).filter(|&i| prior[i].origin == o).collect();
+        let mut cands: Vec<usize> = (0..prior.len()).filter(|&i| prior[i].origin == o).collect();
+        // several lumps of one origin that all had the same name (the pieces of a body an earlier cut split) are one body:
+        // no halves to tell apart, the name is given as for one prior lump
+        if cands.len() > 1 && cands.iter().all(|&i| prior[i].name == prior[cands[0]].name) {
+            cands.truncate(1);
+        }
         match cands.as_slice() {
             [] => {}
             &[i] => {
@@ -292,6 +297,30 @@ pub fn lumps_named_or_absorbed(b: Option<&Body>, absorbed: &[(String, String)], 
         }
     }
     Err(e)
+}
+
+/// Under the rules before pieces ([`restore`] with `pieces_keep_name` false), a cut that split a named body gave the name to
+/// one piece, whichever came first, and left the others unnamed. When an unnamed lump of the same origin as one of `named`
+/// is larger than it, the name may sit on a chip of the body and not on the body: the named lumps and those larger unnamed
+/// ones (the candidates of an [`ambiguous`] refusal), else `None`.
+pub fn name_on_a_smaller_piece(b: &Body, named: &[LumpId]) -> Option<Vec<LumpId>> {
+    let vol = |l: LumpId| ck_topo::mass::signed_volume(b, &ck_topo::mass::lump_faces(b, l)).abs();
+    let mut out: Vec<LumpId> = vec![];
+    for &l in named {
+        let Some(o) = origin(b, l) else { continue };
+        let v = vol(l);
+        for x in b.lump_ids() {
+            if x != l && b.lump(x).name.is_none() && origin(b, x) == Some(o) && vol(x) > v * (1.0 + 1e-9) && !out.contains(&x) {
+                out.push(x);
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let mut c = named.to_vec();
+    c.extend(out);
+    Some(c)
 }
 
 /// `ambiguousBody {name, candidates}` for a name that must select one lump but selects several. Each candidate is

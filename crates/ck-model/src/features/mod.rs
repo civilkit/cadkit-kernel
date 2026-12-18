@@ -1560,10 +1560,13 @@ impl Brep {
         false
     }
 
-    /// The faces (one per lump) a `target` selects. A `{face}` or a face name selects the lump holding it, a `{body}` every lump with
-    /// that name (a body is the set of lumps that carry its name); a list selects each entry.
+    /// The lumps a `target` selects, in the order the selection names them (each once). A `{face}` or a face name selects the
+    /// lump holding it, a `{body}` every lump with that name (a body is the set of lumps that carry its name: the pieces an
+    /// earlier cut split it into are all of it); a list selects each entry.
     /// An unknown body name is `missingReference {name, nearest, bodies}`: `bodies` lists the names the part has.
-    fn target_faces(&self, t: &Json) -> Result<Vec<String>, crate::regen::FeatureError> {
+    ///
+    /// Lumps, not face names: the lumps are taken together by [`Brep::apply_to`], and a lump is not found again by a name.
+    pub(crate) fn target_lumps(&self, t: &Json) -> Result<Vec<ck_topo::body::LumpId>, crate::regen::FeatureError> {
         use crate::regen::FeatureError;
         let missing = || FeatureError::new(crate::regen::codes::MISSING_REFERENCE);
         let body = self.body.as_ref().ok_or_else(|| crate::messages::no_body())?;
@@ -1572,7 +1575,12 @@ impl Brep {
             Json::Arr(a) => a.as_slice(),
             one => std::slice::from_ref(one),
         };
-        let mut out: Vec<String> = vec![];
+        let mut out: Vec<ck_topo::body::LumpId> = vec![];
+        let mut add = |l: ck_topo::body::LumpId| {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        };
         for t in list {
             if let Some(n) = t.as_str().or_else(|| t.get_str("face")) {
                 // a name a later feature cut in pieces (a face the plane of a `split` crossed) selects each body holding a
@@ -1582,13 +1590,8 @@ impl Brep {
                 if pieces.is_empty() {
                     return Err(crate::refs::missing_face([body], n));
                 }
-                let mut seen = vec![];
                 for f in pieces {
-                    let l = body.face_lump(f);
-                    if !seen.contains(&l) {
-                        seen.push(l);
-                        out.push(body.face_id_str(f));
-                    }
+                    add(body.face_lump(f));
                 }
                 continue;
             }
@@ -1602,43 +1605,50 @@ impl Brep {
                 }).into_iter().map(Json::Str).collect();
                 e.with("bodies", Json::Arr(every)).with("hint", Json::Str("target names bodies made with newBody (or a body name); the bodies the part has are listed in bodies".into()))
             })?;
-            for l in lumps {
-                if let Some(&f) = ck_topo::mass::lump_faces(body, l).first() {
-                    out.push(body.face_id_str(f));
+            // a document written before the rules for pieces: a cut that split the body left the name on one piece, which
+            // need not be the body (a chip the cut left floating); the tool is not applied to it on a guess
+            if self.legacy_bodies {
+                if let Some(c) = bodies::name_on_a_smaller_piece(body, &lumps) {
+                    return Err(bodies::ambiguous(body, name, &c)
+                        .with("detail", Json::Str(format!("an earlier cut split the body {name} in pieces, and under the body rules this document was written with (no bodyRules 2) the name stayed on one piece only, which is smaller than a piece without the name: target cannot tell which piece is meant")))
+                        .with("hint", Json::Str("target the piece by one of its faces ({\"face\": ..}), or save the document with \"bodyRules\": 2, under which every piece of a body keeps its name".into())));
                 }
             }
+            for l in lumps {
+                add(l);
+            }
         }
-        out.dedup();
         if out.is_empty() {
             return Err(missing());
         }
         Ok(out)
     }
 
-    /// [`Brep::apply`] for a tool that acts on the lumps holding `faces` alone (the `target` field), one after the other. With several
-    /// targets one the tool misses is skipped; `cutNoEffect` only when it changes none. Nothing changes unless the whole feature works.
-    fn apply_to(&mut self, id: &str, tool: extrude::Tool, faces: &[String]) -> Result<(), crate::regen::FeatureError> {
+    /// [`Brep::apply`] for a tool that acts on the lumps `lumps` alone (the `target` field). They take the boolean together, as
+    /// one body, while the other lumps stay as they are: a cut cuts each lump it reaches (`cutNoEffect` only when it reaches
+    /// none), an add joins the tool once, to every target lump it meets (lumps it does not meet stay as they are; one that
+    /// meets none adds the tool as a lump of its own, as an add without a target does). Nothing changes unless the whole
+    /// feature works.
+    ///
+    /// The result is checked against the volumes before it, independently of how it was built: the whole part's volume must
+    /// lie in the window the boolean of the part with the tool allows (a cut removes at most the tool, an add adds at most
+    /// it); otherwise `booleanVolumeMismatch` and the body is put back.
+    fn apply_to(&mut self, id: &str, tool: extrude::Tool, lumps: &[ck_topo::body::LumpId]) -> Result<(), crate::regen::FeatureError> {
         let r = match tool.combine {
             extrude::Combine::Add | extrude::Combine::Cut => {
                 let before = self.body.clone();
                 let (tb, c) = (&tool.body, tool.combine);
-                let (mut changed, mut res) = (false, Ok(()));
-                for face in faces {
-                    let one = match blends::on_lump_of_face(self, face, |br| br.combine(tb, c, true)) {
-                        Some(r) => r,
-                        None => self.combine(tb, c, true),
-                    };
-                    match one {
-                        Ok(()) => changed = true,
-                        Err(e) if e.code == CUT_NO_EFFECT && faces.len() > 1 => {}
-                        Err(e) => {
-                            res = Err(e);
-                            break;
+                let mut res = match blends::on_lumps(self, lumps, |br| br.combine(tb, c, true)) {
+                    Some(r) => r,
+                    None => self.combine(tb, c, true),
+                };
+                if res.is_ok() {
+                    if let (Some(b0), Some(b1)) = (before.as_ref(), self.body.as_ref()) {
+                        let op = if c == extrude::Combine::Cut { ck_ops::boolean::Op::Cut } else { ck_ops::boolean::Op::Union };
+                        if let Some(m) = ck_ops::boolean::sanity::check_result(b0, tb, op, b1) {
+                            res = Err(volume_mismatch_targeted(&m));
                         }
                     }
-                }
-                if res.is_ok() && !changed {
-                    res = Err(crate::regen::FeatureError::new(CUT_NO_EFFECT));
                 }
                 if res.is_err() {
                     self.body = before;
@@ -1646,14 +1656,10 @@ impl Brep {
                 res
             }
             extrude::Combine::Intersect => {
-                let lumps: Vec<ck_topo::body::LumpId> = match self.body.as_ref() {
-                    Some(b) => faces.iter().filter_map(|n| b.find_face(n)).map(|f| b.face_lump(f)).collect(),
-                    None => vec![],
-                };
                 if self.body.is_none() {
                     Err(crate::messages::no_body())
                 } else {
-                    self.intersect_lumps(&tool.body, Some(&lumps), TOL)
+                    self.intersect_lumps(&tool.body, Some(lumps), TOL)
                 }
             }
             _ => self.combine(&tool.body, tool.combine, true),
@@ -1671,8 +1677,8 @@ impl Brep {
                         .with("detail", Json::Str("target names the bodies an add, cut or intersect acts on; a newBody feature has none".into()))
                         .with("hint", Json::Str("remove target, or set op to add, cut or intersect".into())));
                 }
-                let faces = self.target_faces(t)?;
-                self.apply_to(&f.id, tool, &faces)
+                let lumps = self.target_lumps(t)?;
+                self.apply_to(&f.id, tool, &lumps)
             }
             None => self.apply_on(&f.id, tool, on_face),
         }
@@ -1692,10 +1698,16 @@ impl Brep {
             return None;
         }
         let owner = face.and_then(|f| body.find_face(f)).map(|f| body.face_lump(f));
+        // each lump is found again by a face whose name no other face has (a name two faces share finds the first in face
+        // order, which may lie in another lump: that lump would be cut twice and this one not at all). A lump without such
+        // a face: the whole-body boolean does the cut.
+        let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for f in body.face_ids() {
+            *count.entry(body.face_id_str(f)).or_default() += 1;
+        }
         let mut order: Vec<(String, String)> = vec![];   // a face of the lump, and what to call the body
         for l in body.lump_ids() {
-            let Some(&f0) = lump_faces(body, l).first() else { continue };
-            let fname = body.face_id_str(f0);
+            let fname = lump_faces(body, l).into_iter().map(|f| body.face_id_str(f)).find(|n| count.get(n) == Some(&1))?;
             let label = body.lump(l).name.clone().unwrap_or_else(|| fname.clone());
             if Some(l) == owner { order.insert(0, (fname, label)) } else { order.push((fname, label)) }
         }
@@ -1709,6 +1721,11 @@ impl Brep {
         let before = self.body.clone();
         let (mut changed, mut real): (bool, Option<FeatureError>) = (false, None);
         for (name, label) in order {
+            // (the name is still one face's: the lumps done so far took only faces of their own and of the tool)
+            if self.body.as_ref().map_or(0, |b| b.face_ids().filter(|&f| b.face_id_str(f) == name).count()) != 1 {
+                self.body = before;
+                return None;
+            }
             match blends::on_lump_of_face(self, &name, |br| br.combine(&tool.body, c, true)) {
                 Some(Ok(())) => changed = true,
                 Some(Err(e)) if e.code == CUT_NO_EFFECT => {}
@@ -1966,6 +1983,23 @@ pub(crate) fn volume_mismatch(m: &ck_ops::boolean::sanity::VolumeMismatch) -> cr
                 "the boolean closed into a valid body whose volume is impossible for these operands, so material was dropped or added; the body was left as before this feature. A circle or edge of the tool lying exactly on the other solid's wall (tangent or coincident) is the usual cause: nudge the tool by 0.01, change the feature order, or split the tool".to_string(),
             ),
         )
+}
+
+/// [`volume_mismatch`] for an add or cut with a `target`: the whole part after it lies outside the window the part before
+/// and the tool allow (`ck_ops::boolean::sanity::check_result`). Same params, with a `detail` the registry matches and a hint
+/// that fits a targeted edit (the target or the tool placement, not a nudge of a tangent face).
+pub(crate) fn volume_mismatch_targeted(m: &ck_ops::boolean::sanity::VolumeMismatch) -> crate::regen::FeatureError {
+    use ck_json::Json;
+    let mut e = volume_mismatch(m);
+    e.params.retain(|(k, _)| k != "hint");
+    e.with(
+        "detail",
+        Json::Str("a targeted add or cut gave a part whose volume lies outside the window the part before it and the tool allow; the feature was not applied and the body is unchanged".into()),
+    )
+    .with(
+        "hint",
+        Json::Str("check that target names the body or face meant and that the tool sits where it should; the check is independent of how the result was built, so a nudge of the tool rarely helps here".into()),
+    )
 }
 
 /// Chord-height of the stand-in edge polylines relative to the body
@@ -2365,6 +2399,7 @@ impl crate::regen::FeatureExec for Brep {
         let prior = self.body.as_ref().map(bodies::named).unwrap_or_default();
         let central = self.central_before(state.validate, f);
         let n_components = self.asm.components.len();
+        let n_ranges = (self.asm.face_ranges.len(), self.asm.edge_ranges.len());
         // an insert only appends: the arena lengths before it, to take a refused partial part off again
         let lens_before = (f.type_name == "insertPart").then(|| self.body.as_ref().map(|b| b.lens()));
         let verdict_before = (self.validated, self.owed);
@@ -2379,7 +2414,15 @@ impl crate::regen::FeatureExec for Brep {
             hook(b);
         }
         let r = match r {
-            Ok(()) => self.central_check(state, f, central),
+            Ok(()) => {
+                let r = self.central_check(state, f, central);
+                if r.is_err() && f.type_name == "insertPart" {
+                    // an insert that built but that the check refuses (error mode): its body was put back, so its component
+                    // and the face and edge ranges of the body it appended go too (no component without geometry)
+                    self.take_off_insert(n_components, n_ranges);
+                }
+                r
+            }
             Err(e) if placed_failed => {
                 let n_warnings = state.result.warnings.len();
                 let refused = self.central_check(state, f, central).is_err();
@@ -2405,9 +2448,7 @@ impl crate::regen::FeatureExec for Brep {
                         state.result.warnings.truncate(n_warnings);
                     }
                     (self.validated, self.owed) = verdict_before;
-                    self.asm.components.truncate(n_components);
-                    self.asm.face_ranges.pop();
-                    self.asm.edge_ranges.pop();
+                    self.take_off_insert(n_components, n_ranges);
                     let mut e = e;
                     e.params.retain(|(k, _)| k != "shownFaces");
                     Err(e
@@ -2457,6 +2498,14 @@ impl crate::regen::FeatureExec for Brep {
 }
 
 impl Brep {
+    /// Take an insert that is not placed off the assembly: the components and the appended-body ranges it added (an insert
+    /// only appends, so they are the entries past the counts before it).
+    fn take_off_insert(&mut self, n_components: usize, n_ranges: (usize, usize)) {
+        self.asm.components.truncate(n_components);
+        self.asm.face_ranges.truncate(n_ranges.0);
+        self.asm.edge_ranges.truncate(n_ranges.1);
+    }
+
     /// After a feature: the lumps it created with `op: newBody` get the feature's `body` name, and the names the
     /// lumps had before it follow their origin (see `bodies.rs`). Features that name lumps themselves (`combine`,
     /// `moveBody` with `copy`) have done so already.

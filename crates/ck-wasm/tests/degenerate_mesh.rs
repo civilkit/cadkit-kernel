@@ -41,14 +41,25 @@ fn a_chamfer_wider_than_the_disc_it_cuts_is_refused_not_built_invalid() {
 }
 
 /// The same basin with exactly flat walls is read with planar walls (STEP analytic recognition): the analytic round used to refuse it, with
-/// the radius that builds, because its contact runs off the rim's face over the far edge. A round that runs off a face is built now (on the
-/// planes continued, cut from the body): no error, a valid body, and the feature warns `blendRanOffFace`.
+/// the radius that builds, because its contact runs off the rim's face over the far edge. A round that runs off a face is built (on the
+/// planes continued, cut from the body).
+///
+/// The round is refused now, by the check on material past the plane of the face an edge ends on. The front rim edge ends at (20, 1, 30)
+/// on the basin's left wall, which slopes in (x = 20 + (30 - z) / 2), and the body goes on past that wall's plane. A tool stopped flush at
+/// the vertex, with a cap square to the edge, takes the corner's material between x = 20 and the wall's plane. The check refuses at its
+/// first sample past the plane, (20.004, 1.013, 29.984), 0.0033 past it. Measured on a grid, the flush body takes 0.043 mm3 past that
+/// plane, up to 0.35 deep, and 0.24 mm3, up to 0.82 deep, at the right rim's far end (80, 50, 30).
+/// The cut at the floor's plane is made only at a foot (every other edge at the vertex concave), and these ends are not feet: their other
+/// rim edge is convex. Cut there too, the body was right (nothing past either plane, 0.289 mm3 less removed), but the wider rule failed an
+/// extent assertion at a 120 degree pocket rim corner (pocket_corners), not a measured over-cut: the reason for not widening the rule is
+/// unproven. Widening it after a grid check of that corner is queued; until then the refusal stands, since it names the place and the
+/// flush body cannot be kept.
 #[test]
-fn the_flat_walled_basin_round_runs_off_its_face_and_builds_valid() {
+fn the_flat_walled_basin_round_is_refused_where_it_would_take_the_corner_past_the_end_wall() {
     let part = include_str!("fixtures/round_off_surface_basin.json");
     let (r, _) = call(&format!(r#"{{"type":"regen","tag":"main","part":{part},"opts":{{"solveSketches":true}}}}"#));
     let res = r.get("result").unwrap();
-    assert!(res.get_arr("errors").is_some_and(|e| e.is_empty()), "{:?}", res.get_arr("errors"));
-    let (v, _) = call(r#"{"type":"validate","tag":"main"}"#);
-    assert!(v.get("result").and_then(|r| r.get_arr("issues")).is_some_and(|i| i.is_empty()), "{:?}", v);
+    let errs = res.get_arr("errors").expect("errors");
+    let text = ck_json::to_string(&Json::Arr(errs.to_vec()));
+    assert!(text.contains("F2") && text.contains("blendUnsupported") && text.contains("beyond the plane of the face its edge ends on"), "{text}");
 }

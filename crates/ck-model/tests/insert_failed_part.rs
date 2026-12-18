@@ -305,3 +305,60 @@ fn a_placed_part_that_does_not_check_clean_in_the_assembly_is_taken_off() {
         assert!(r.res.warnings.is_empty(), "{mode:?}: {}", r.reply());
     }
 }
+
+/// What a regen leaves in the assembly: (component ids, their face ranges, the appended-body face and edge ranges, the
+/// body's face count, the errors, the warnings).
+fn asm_state(src: &str, mode: ValidateMode, hook: Option<fn(&mut Body)>) -> (Vec<String>, Vec<(usize, usize)>, usize, usize, usize, Vec<String>, Vec<String>) {
+    let part = Part::parse(src).unwrap();
+    let mut brep = Brep::new();
+    brep.corrupt_for_test = hook;
+    let mut ex = Exec(brep);
+    let res = regen::regen(&part, &RegenOpts { validate: mode, ..RegenOpts::default() }, &mut ex);
+    let b = &ex.0;
+    (
+        b.asm.components.iter().map(|c| c.id.clone()).collect(),
+        b.asm.components.iter().map(|c| c.range.faces).collect(),
+        b.asm.face_ranges.len(),
+        b.asm.edge_ranges.len(),
+        b.body.as_ref().map_or(0, |x| x.faces.len()),
+        res.errors.iter().map(|e| format!("{}: {}", e.feature, e.error.code)).collect(),
+        res.warnings.iter().map(|e| format!("{}: {}", e.feature, e.error.code)).collect(),
+    )
+}
+
+/// Turns the last lump inside out: a topology (tier-1) fault, which error mode refuses (a dropped face alone reads as a
+/// tier-2 finding of the central check, a warning in either mode).
+fn last_lump_inside_out(b: &mut Body) {
+    let l = b.lump_ids().last().unwrap();
+    for f in ck_topo::mass::lump_faces(b, l) {
+        ck_topo::orient::flip_face(b, f);
+    }
+}
+
+/// An insert whose part builds but that the central check refuses in the assembly (error mode; a test hook turns the last
+/// lump of every result inside out) has its body put back, and its component and its appended ranges go with it: no component is left that
+/// points at faces the body does not have. Two such inserts leave nothing; the same document gives the same state again.
+/// In warn mode the body stays, with the warning, and so does its component.
+#[test]
+fn a_built_insert_the_check_refuses_leaves_no_component() {
+    let one = asm(&[ins("I1", &format!("{BOX}]}}"), "")]);
+    let two = asm(&[ins("I1", &format!("{BOX}]}}"), ""), ins("I2", &format!("{BOX}]}}"), r#","dx":50"#)]);
+    for doc in [&one, &two] {
+        let s = asm_state(doc, ValidateMode::Error, Some(last_lump_inside_out));
+        assert!(s.5.iter().all(|e| e.ends_with("resultInvalid")) && !s.5.is_empty(), "{:?} {:?}", s.5, s.6);
+        assert!(s.0.is_empty(), "no component without its body: {:?}", s.0);
+        assert_eq!((s.2, s.3, s.4), (0, 0, 0), "no ranges and no body: {s:?}");
+        assert_eq!(s, asm_state(doc, ValidateMode::Error, Some(last_lump_inside_out)), "the same again");
+    }
+    // the same document without the hook: both inserts are placed, with ranges inside the body
+    let s = asm_state(&two, ValidateMode::Error, None);
+    assert_eq!(s.0, vec!["I1".to_string(), "I2".to_string()]);
+    assert_eq!((s.2, s.3), (2, 2));
+    assert!(s.1.iter().all(|r| r.1 <= s.4), "{s:?}");
+    // warn mode: the faulty result stays, so does its component, and the ranges match the body
+    let s = asm_state(&one, ValidateMode::Warn, Some(last_lump_inside_out));
+    assert_eq!(s.0, vec!["I1".to_string()], "{s:?}");
+    assert!(s.6.iter().any(|w| w == "I1: resultInvalid"), "{:?}", s.6);
+    assert_eq!((s.2, s.3), (1, 1));
+    assert!(s.1[0].1 <= s.4, "{s:?}");
+}

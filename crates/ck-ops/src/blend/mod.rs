@@ -41,6 +41,8 @@
 //! of a prism at once (all top and bottom edges of a plate): two groups of picks, each built by the ordinary blend, intersected.
 
 mod analytic;
+#[doc(hidden)]
+pub use analytic::set_no_floor_cut;
 mod apply;
 pub mod build;
 pub mod chamfer_var;

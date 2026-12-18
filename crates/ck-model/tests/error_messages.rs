@@ -319,6 +319,20 @@ fn the_checker_catches_what_it_should() {
 }
 
 #[test]
+fn split_body_and_targeted_volume_rows_match_their_details() {
+    let cause = |fe: FeatureError| {
+        let p = fe.wire_params(Sev::Error);
+        p.iter().find(|(n, _)| n == "cause").and_then(|(_, v)| v.as_str().map(String::from)).unwrap()
+    };
+    let old_doc = FeatureError::new("ambiguousBody").with("detail", Json::Str("an earlier cut split the body wall in pieces, and under the body rules this document was written with (no bodyRules 2) the name stayed on one piece only, which is smaller than a piece without the name".into()));
+    assert!(cause(old_doc).starts_with("An earlier cut split this body"));
+    assert_eq!(cause(FeatureError::new("ambiguousBody")), "The name matches more than one body.");
+    let targeted = FeatureError::new("booleanVolumeMismatch").with("detail", Json::Str("a targeted add or cut gave a part whose volume lies outside the window".into()));
+    assert!(cause(targeted).starts_with("The result's volume was outside"));
+    assert_eq!(cause(FeatureError::new("booleanVolumeMismatch")), "The combined body came out a different size than its parts allow.");
+}
+
+#[test]
 fn a_wire_error_carries_cause_action_values_where_and_severity() {
     let fe = FeatureError::new("blendOverflow")
         .with("detail", Json::Str("F3.B0: spring leaves its face away from its edges".into()))

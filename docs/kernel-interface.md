@@ -186,6 +186,11 @@ text), when:
 - the placed part, judged by the central check like an insert that builds (so its verdict stays the baseline of the next
   feature), is refused (`error` mode) or gets `resultInvalid` / `resultSuspect` (`warn` mode): it is taken off again.
 
+An insert whose part builds but whose placed result the central check refuses (`error` mode, `resultInvalid`) has its
+body rolled back, and its entry in `components[]` and the face and edge ranges of the body it appended are taken off with
+it, as for a placed failed part: no component is left without its geometry. In `warn` mode the result is kept with the
+warning, and so is its component.
+
 A failure in a part inserted in the inserted part also carries `innerDetail`, the path down to the failing feature
 (`J1 > F4: missingSketch`). The kernel only marks the component. Drawing a partial component differently, and warning
 on export, mass properties or a BOM while one is present, is the client's job.
@@ -336,7 +341,13 @@ end face"). (The constant fillet's straight tool runs on as far too, `r tan(lean
 by the end plane itself; it used to stop r + 1 past it and leave a notch in front of a face leaning more than about 53
 degrees, or carve up to r + 1 into material the body has beyond a short end face. Such a round that takes material
 beyond its end face's plane is refused (`blendUnsupported`, detail "...beyond the plane of the face its edge ends
-on..."). Its exact volume check covers these ends, and two convex rounds at a corner of the face they share with the
+on..."). An edge that stands at a slant on a floor the body goes on past (a drafted boss's corner edge on its plate,
+where every other edge at the foot is concave) is run on the same way and cut by the floor's plane; it used to stop
+flush with a cap square to the edge that dug into the floor (0.156 deep at r 3 on a 3 degree draft). The same check
+refuses a round that takes the floor's material past its plane: at an end that is not such a foot (the corner of a
+basin's rim, whose other rim edge is convex) the round still stops flush, and where that takes material past the end
+wall's plane it is refused. An equal-distance chamfer runs on to a leaning end plane and is cut there like the round;
+chamfers have no check of material past their end planes, and curved floors are not checked. Its exact volume check covers these ends, and two convex rounds at a corner of the face they share with the
 third edge sharp, `A c90 r / tan(theta / 2)` less per edge; such a corner that is not square is built as the mitre of the
 two rounds on the bisector plane. Two rounds of two radii at such a corner are cut one after the other, each tool ending at the
 plane of the face its edge ends on: they are the union of the two rounds; run on past that plane, the second tool kept

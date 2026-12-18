@@ -57,26 +57,14 @@ pub fn exec_rib(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
     if br.body.is_none() {
         return Err(crate::messages::no_body());
     }
-    let faces = br.target_faces(t)?;
+    // the named lumps together, as one body (a body an earlier cut split in pieces is all of its pieces; a face name of one
+    // piece can stand for another, so lumps are picked, not face names); the other lumps stay as they are
+    let lumps = br.target_lumps(t)?;
     let before = br.body.clone();
-    let (mut changed, mut res) = (false, Ok(()));
-    for face in &faces {
-        let one = match super::blends::on_lump_of_face(br, face, |b| rib_on(b, state, f)) {
-            Some(r) => r,
-            None => rib_on(br, state, f),
-        };
-        match one {
-            Ok(()) => changed = true,
-            Err(e) if e.code == RIB_NO_CONTACT && faces.len() > 1 => {}
-            Err(e) => {
-                res = Err(e);
-                break;
-            }
-        }
-    }
-    if res.is_ok() && !changed {
-        res = Err(FeatureError::new(RIB_NO_CONTACT));
-    }
+    let res = match super::blends::on_lumps(br, &lumps, |b| rib_on(b, state, f)) {
+        Some(r) => r,
+        None => rib_on(br, state, f),
+    };
     if res.is_err() {
         br.body = before;
     }

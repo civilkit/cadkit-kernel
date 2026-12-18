@@ -8,6 +8,7 @@
       {"cause":"Pipe cut works on one body at a time.","action":"Select a single body."}
     ]},
     "ambiguousBody": {"severity": "error", "rows": [
+      {"when":"smaller than a piece without the name","cause":"An earlier cut split this body, and in this older document only a smaller piece kept the name.","action":"Pick the piece by one of its faces, or save the document with the newer body rules."},
       {"cause":"The name matches more than one body.","action":"Pick the body in the model."}
     ]},
     "autoFuzzy": {"severity": "warning", "rows": [
@@ -147,6 +148,7 @@
       {"cause":"Two walls touch without crossing, so the result isn't a closed solid.","action":"Overlap the bodies slightly, or move one by about 0.01 mm."}
     ]},
     "booleanVolumeMismatch": {"severity": "error", "rows": [
+      {"when":"targeted add or cut","cause":"The result's volume was outside what the part and the tool allow, so the feature was not applied.","action":"Check the target and where the tool sits; the body is left as it was."},
       {"cause":"The combined body came out a different size than its parts allow.","action":"Move one body by about 0.01 mm and try again."}
     ]},
     "boundarySurfaceContinuity": {"severity": "error", "rows": [
