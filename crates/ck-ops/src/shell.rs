@@ -25,6 +25,24 @@ use ck_geom::surface::Surface;
 use ck_geom::Vec3;
 use ck_topo::body::{Body, FaceId};
 
+pub use crate::shell_check::cavity_walls_hold;
+
+/// The points the checked hole-tube construction (a hole's tube merged with a wall beside it) has classified on this thread:
+/// a deterministic measure of its check's work, for tests that bound it without a clock.
+pub fn hole_check_classifications() -> u64 {
+    crate::shell_hole::check_classifications()
+}
+
+/// Of [`hole_check_classifications`], the points where the fast ray classifier disagreed with the closed form and the
+/// nearest-feature classifier was asked for a second opinion.
+pub fn hole_check_second_opinions() -> u64 {
+    crate::shell_hole::check_second_opinions()
+}
+
+/// The curve and surface evaluations the second opinions of one hole-tube check may spend before it fails (plus the one
+/// opinion that crosses the line).
+pub const HOLE_CHECK_SECOND_OPINION_EVALS: u64 = crate::shell_hole::SECOND_OPINION_EVALS;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellError {
     pub code: String,
@@ -131,8 +149,10 @@ pub fn shell(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f
     let first_try = ck_core::budget::mark();
     let mut first = shell_once(body, open, thickness, outward, tol);
     // a turned convex body whose cavity is empty, or closes below the opening, where the general shell refuses it:
-    // closed form (shell_turned.rs)
-    if first.is_err() && !outward {
+    // closed form (shell_turned.rs). Also after the general shell refused the opening itself (`shellUnsupported`): an
+    // opened chamfer cone whose cavity seals below it builds there exactly, and a cone side opened as loose plates comes
+    // out of the closed form as two lumps, which it refuses.
+    if first.as_ref().is_err_and(|e| e.code != "invalidValue") && !outward {
         if let Some(r) = crate::shell_turned::shell_turned(body, open, thickness, tol) {
             first = r;
         }
@@ -170,7 +190,26 @@ pub fn shell_per_face(body: &Body, open: &[FaceId], thickness: f64, over: &[(Fac
         }
     }
     let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(thickness, |&(_, v)| v);
+    // a hole's tube that crosses another wall's offset: the general cavity leaves the overlap out, and the checked merged wall
+    // is built for one wall only
+    if let Some(n) = crate::shell_hole::tube_near_wall(body, open, &wall, tol).filter(|n| n.crossing) {
+        return Err(tube_runs_into_wall(body, &n, false));
+    }
     checked_polyhedral(body, open, &wall, || shell_try(body, open, thickness, false, tol, 6.0, over))
+}
+
+/// The refusal for a hole whose tube (the wall left round it) crosses another wall's offset, where the merged wall is not built
+/// or not confirmed (`tried`: the checked construction was tried and did not confirm it).
+fn tube_runs_into_wall(body: &Body, n: &crate::shell_hole::TubeNear, tried: bool) -> ShellError {
+    let (h, g) = (body.face_id_str(n.hole), body.face_id_str(n.wall));
+    ShellError::detail(
+        "shellTooThick",
+        if tried {
+            format!("{WALLS_MEET} (the tube the wall leaves around the hole {h} runs into the wall {g}, and the merged wall could not be built and checked)")
+        } else {
+            format!("{WALLS_MEET} (the tube the wall leaves around the hole {h} runs into the wall {g}: the merged wall is built and checked only on a body of flat faces with through holes, and with one wall for every face)")
+        },
+    )
 }
 
 /// Wall-clock a failing first attempt may take (ms of the host clock) before the search for a wall that works is skipped.
@@ -242,7 +281,7 @@ pub const UNBUILT_NOTE: &str = "the hollowed body at this wall is not a valid so
 const INVALID_RESULT: &str = "the hollowed body is not valid (the offset surfaces do not close into a clean wall on this shape)";
 
 /// Detail of the refusal when two walls meet inside the cavity; `shell` appends the thickness that works.
-const WALLS_MEET: &str = "walls touch: two parts of the shape are too close for this wall, so the cavity would be pinched shut or its offset surfaces overlap";
+pub(crate) const WALLS_MEET: &str = "walls touch: two parts of the shape are too close for this wall, so the cavity would be pinched shut or its offset surfaces overlap";
 
 fn floor_hundredth(x: f64) -> f64 {
     (x * 100.0).floor() / 100.0
@@ -310,7 +349,23 @@ fn checked_polyhedral(body: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) -> f64
 fn shell_once_built(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol: f64) -> Result<Body, ShellError> {
     let cuts = if outward { vec![] } else { near_pole_cuts(body, thickness, 6.0 * thickness) };
     if cuts.is_empty() {
-        return shell_try(body, open, thickness, outward, tol, 6.0, &[]);
+        // a hole's tube that reaches another wall: the general cavity crosses itself (and can come out as a body that leaves
+        // out the overlap), so on a convex polyhedron with through holes the checked construction (shell_hole.rs) goes first;
+        // where the tube crosses the wall's offset and that construction is not confirmed, or the body is not one it covers,
+        // the shell is refused
+        let near = if outward { None } else { crate::shell_hole::tube_near_wall(body, open, &|_| thickness, tol) };
+        if let Some(n) = &near {
+            if n.checked {
+                if let Some(b) = crate::shell_hole::shell_through_holes(body, open, thickness, tol) {
+                    return Ok(b);
+                }
+            }
+            if n.crossing {
+                return Err(tube_runs_into_wall(body, n, n.checked));
+            }
+        }
+        let first = shell_try(body, open, thickness, outward, tol, 6.0, &[]);
+        return first;
     }
 
     // The cavity of a point-ended loft is cut off by a plane some wall thicknesses short of the
@@ -1041,6 +1096,17 @@ fn shell_try_ov(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol
                 i.code, i.entity, i.detail
             ),
         ));
+    }
+    // a hole whose tube comes near another wall: where the tube runs into that wall's offset the cavity built here leaves the
+    // overlap out (a body that holds the volume of the shell without the crossing); the hole-tube construction must agree
+    if !outward && near_poles.is_empty() {
+        let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(t, |&(_, v)| v);
+        if let Some(why) = crate::shell_hole::tube_construction_disagrees(body, open, &wall, tol, &b) {
+            return Err(ShellError::detail(
+                "shellTooThick",
+                format!("{WALLS_MEET} (the tube the wall leaves around a hole runs into another wall: {why}; the merged wall is built and checked only on a body of flat faces with through holes)"),
+            ));
+        }
     }
     Ok(b)
 }

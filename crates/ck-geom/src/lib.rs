@@ -12,12 +12,14 @@
 //!   Analytic parameterisations below follow ISO 10303-42 so the STEP writer
 //!   can emit them 1:1.
 
+pub mod alg;
 pub mod analysis;
 pub mod curvature_check;
 pub mod approx;
 pub mod convert;
 pub mod curve;
 pub mod curve2;
+pub mod exact_pred;
 pub mod fit;
 pub mod net_curvature;
 pub mod net_ties;

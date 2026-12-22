@@ -697,8 +697,8 @@ mod tests {
         }
     }
 
-    /// A valid 10 x 10 plate `t` thick at height `z`: far from the origin and thin, its per-face shares cancel to below
-    /// 1e-6 of their sum, so its volume is measured about the bounding-box centre of the whole body (not local).
+    /// A valid 10 x 10 plate `t` thick at height `z`: far from the origin and thin, its per-face shares from the origin cancel
+    /// below their rounding, so its volume is measured about the centre of its own box (`ck_topo::mass::signed_volume_sign`).
     fn far_thin_plate(z: f64, t: f64) -> Body {
         let fr = Frame { o: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
         let p = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)];
@@ -706,21 +706,27 @@ mod tests {
         extrude("F1", &Profile::new(fr, vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(t)).unwrap()
     }
 
+    /// The thin far plate used to be measured about the bounding-box centre of the whole body (not local), so the shortcut
+    /// had to decline. Measured about its own box it is local, and the shortcut's verdict is the whole body's, as a part
+    /// appended and as part of the body before. (A lump that is still measured about the whole body's centre, a component
+    /// split across lumps, keeps `local: false` and the whole-body check: the previous verdict test below.)
     #[test]
-    fn a_lump_measured_about_the_whole_body_centre_goes_to_the_whole_body_check() {
+    fn a_far_thin_plate_is_measured_from_its_own_faces_and_the_shortcut_agrees_with_the_whole_body() {
         let thin = far_thin_plate(1e5, 0.01);
         let v = verdict_of(&thin, true);
-        assert!(!v.local, "the thin far plate must take the centre-based volume");
+        assert!(v.local, "the thin far plate is measured about its own box");
+        assert_eq!(v.n1, 0, "the thin far plate is valid");
         for deep in [true, false] {
             // in the part
-            let (inc, _) = judge(&assembly(2), &thin, deep);
-            assert_eq!(inc, None, "a part measured about the centre, deep {deep}");
+            let (inc, full) = judge(&assembly(2), &thin, deep);
+            assert!(full.local);
+            assert_eq!(inc, Some(full), "a far thin part, deep {deep}");
             // in the body before
             let mut p = assembly(2);
             p.append(&thin);
             let (inc, full) = judge(&p, &plate(200.0, 0.0, 20.0), deep);
-            assert!(!full.local);
-            assert_eq!(inc, None, "a body before measured about the centre, deep {deep}");
+            assert!(full.local);
+            assert_eq!(inc, Some(full), "a far thin part in the body before, deep {deep}");
         }
     }
 
@@ -766,10 +772,11 @@ mod tests {
     //
     // `solid::check` measures a lump through `signed_volume_quick` (per-face shares from the origin), but it falls back to
     // `ck_topo::mass::signed_volume`, which integrates about `ref_point(b)` = the bounding-box centre of the WHOLE body, when
-    // (a) the lump's faces are not exactly the components whose first face lies in it (a closed component split across
-    // lumps), or (b) the quick sum cancels (|total| <= 1e-6 of the shares, zero shares, or a non-finite share). For a closed
-    // shell in one lump the integral does not depend on the reference point; for an open face set it does. Appending a part
-    // moves the bounding box, so a VOLUME_NONPOSITIVE of another lump can appear or vanish with no shared topology.
+    // the lump's faces are not exactly the components whose first face lies in it (a closed component split across
+    // lumps). For a closed shell in one lump the integral does not depend on the reference point; for an open face set it
+    // does. Appending a part moves the bounding box, so a VOLUME_NONPOSITIVE of another lump can appear or vanish with no
+    // shared topology. (A component whose quick sum is not clear of its rounding is measured about the centre of its own
+    // box, `ck_topo::mass::signed_volume_sign`: a function of its faces alone.)
 
     /// A `w` x `w` x `w` block with its corner at (x, y, z).
     fn block(x: f64, y: f64, z: f64, w: f64) -> Body {
@@ -854,9 +861,11 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_an_open_flat_patch_before_the_part_changes_its_volume_verdict() {
-        // the first part: a valid block and an open flat patch in the plane z = 0 (its share from the origin is zero, so it
-        // is measured about the bbox centre); the part: a valid block far below, which moves that centre below the patch
+    fn an_open_flat_patch_is_judged_by_its_own_faces() {
+        // the first part: a valid block and an open flat patch in the plane z = 0 (its share from the origin is zero). A
+        // valid block far below used to move the box centre the patch was measured about, and with it the patch's volume
+        // verdict; the patch is now measured about the centre of its own box, so its verdict (no volume) is its own: local,
+        // and the same beside any other part
         let mut patch = block(100.0, 0.0, 0.0, 10.0);
         keep_only_bottom(&mut patch);
         let mut p = block(0.0, 0.0, 0.0, 10.0);
@@ -864,8 +873,14 @@ mod tests {
         let a = block(0.0, 0.0, -1000.0, 10.0);
         let bad = violations("valid block appended below an open patch", &p, &a);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
-        assert!([true, false].iter().all(|&d| judge(&p, &a, d).0.is_none()), "the shortcut must decline");
-        // and the other way round: the block and the patch appended to a valid block far below
-        assert!([true, false].iter().all(|&d| judge(&block(0.0, 0.0, -1000.0, 10.0), &p, d).0.is_none()));
+        assert!(verdict_of(&p, true).local, "every lump is measured from its own faces");
+        let nonpositive = |b: &Body| ck_check::validate_tier(b, super::super::TOL, false, &ck_check::Ctl::unlimited()).iter().filter(|i| i.code == "VOLUME_NONPOSITIVE").count();
+        let mut below = p.clone();
+        below.append(&a);
+        let mut above = block(0.0, 0.0, -1000.0, 10.0);
+        above.append(&p);
+        assert_eq!(nonpositive(&p), 1, "the patch has no volume");
+        assert_eq!(nonpositive(&below), 1);
+        assert_eq!(nonpositive(&above), 1);
     }
 }

@@ -469,10 +469,7 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
 
 /// The boxes of `a` and `b` are clear of each other (by more than the tolerance).
 fn body_apart(a: &Body, b: &Body) -> bool {
-    let (alo, ahi) = super::body_box(a);
-    let (blo, bhi) = super::body_box(b);
-    let t = super::TOL;
-    alo.x > bhi.x + t || blo.x > ahi.x + t || alo.y > bhi.y + t || blo.y > ahi.y + t || alo.z > bhi.z + t || blo.z > ahi.z + t
+    boxes_apart(&super::body_box(a), &super::body_box(b))
 }
 
 /// Seeds of a pattern feature (`curvepattern` is not a typed kind: its seeds come from the raw DOM).
@@ -902,9 +899,23 @@ struct Acc {
     boxes: Vec<(Vec3, Vec3)>,
 }
 
-fn boxes_apart(a: &(Vec3, Vec3), b: &(Vec3, Vec3)) -> bool {
-    let e = super::TOL;
-    a.0.x > b.1.x + e || b.0.x > a.1.x + e || a.0.y > b.1.y + e || b.0.y > a.1.y + e || a.0.z > b.1.z + e || b.0.z > a.1.z + e
+/// Whether two boxes of [`super::body_box`] are clear of each other. Those boxes are sampled (64 points round an edge, a 33 x 33
+/// grid over a curved face) and fall short of a round piece: two holes of radius 0.05 whose centres are 0.09998 apart overlap
+/// by 2e-5, but their boxes came out 7e-6 apart, so the copies were appended without a union and the cut removed their common
+/// lens twice (a ring of six such holes left the middle joined to the rest). The shortfall along an axis is the sag of the
+/// sampling projected on it: at most r (1 - cos(pi / 32)), under 0.25 percent of a circle's extent 2 r along any axis it
+/// spans, and less for a smaller arc. So the boxes are clear along an axis only by more than the tolerance and 0.5 percent
+/// of the smaller of the two extents there (the pieces put together are copies of one tool or seed; the larger box, an
+/// accumulated tool, would grow the margin past the gaps of a grid of holes and send every hole through a union).
+pub(crate) fn boxes_apart(a: &(Vec3, Vec3), b: &(Vec3, Vec3)) -> bool {
+    let (ea, eb) = (a.1 - a.0, b.1 - b.0);
+    let m = |x: f64, y: f64| super::TOL + 0.005 * x.min(y).max(0.0);
+    a.0.x > b.1.x + m(ea.x, eb.x)
+        || b.0.x > a.1.x + m(ea.x, eb.x)
+        || a.0.y > b.1.y + m(ea.y, eb.y)
+        || b.0.y > a.1.y + m(ea.y, eb.y)
+        || a.0.z > b.1.z + m(ea.z, eb.z)
+        || b.0.z > a.1.z + m(ea.z, eb.z)
 }
 
 impl Acc {
@@ -932,11 +943,7 @@ impl Acc {
 }
 
 pub fn accumulate(br: &mut Brep, mut t: Body, b: Body) -> Result<Body, FeatureError> {
-    let (alo, ahi) = super::body_box(&t);
-    let (blo, bhi) = super::body_box(&b);
-    let e = super::TOL;
-    let apart = alo.x > bhi.x + e || blo.x > ahi.x + e || alo.y > bhi.y + e || blo.y > ahi.y + e || alo.z > bhi.z + e || blo.z > ahi.z + e;
-    if apart {
+    if boxes_apart(&super::body_box(&t), &super::body_box(&b)) {
         t.append(&b);
         return Ok(t);
     }

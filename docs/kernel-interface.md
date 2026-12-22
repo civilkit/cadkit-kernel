@@ -97,7 +97,8 @@ the edges, the silhouette and the display mesh. Optional keys follow when they h
 (regenerate only the first n features), `solveSketches`, `sketchStatus`, `featureTimeMs` (default 120 s),
 `regenTimeMs` (default 15 min), `featureTimes` (adds the per-feature build times `featureTimes:
 [{id, type, ms, reused?}]`; also added unasked when a time limit cut the run short), `autoHeal`, `noCache`, `noView`,
-`cacheStats` and `validate`. The complete field list is in `book/src/protocol/regen.md`.
+`cacheStats`, `validate` and `noEffectOk` (a cut proved to miss the body keeps it, with the warning `cutNoEffect`
+instead of the error). The complete field list is in `book/src/protocol/regen.md`.
 
 ### Regen cache and time limits
 
@@ -247,6 +248,34 @@ What it does not catch. It is a sampled search, not a proof of disjointness:
 - Unions are not checked, and neither is a cut or intersect that changed the body: the check judges only the no-op
   answers. A boolean that loses intersection curves can still return a wrong changed body; where such a body is invalid,
   the feature's central result check reports it (`resultInvalid` / `resultSuspect`), otherwise nothing does.
+
+### Small and far overlaps of analytic solids are built exactly: `issue: "overlapUnresolved"`
+
+The boolean loses shared parts that are small against the operands or their distance from the origin (a lens of two
+balls 2e-5 thick, a cone's tip 1e-4 into a block, coaxial tori overlapping by 0.01, balls 1e5 from the origin) and the
+sampled check above does not see them. So when an intersect finds nothing in common, a cut finds nothing removed or a
+split cannot be made, and both operands are analytic solids that reduce to a plane problem (`ck_ops::boolean::reduce`),
+the result is built exactly instead:
+- two solids of revolution about one axis (balls, ring tori, cylinders, cones, a box with a face square to the axis
+  whose sides stay clear of the result): the common part of their meridian sections, revolved;
+- two prisms along one direction (cylinders, boxes): the common part of their sections (or a cylinder's section less a
+  parallel cylinder's that spans its height), extruded over the heights both span;
+- a prism split square to its axis: its section extruded over each side of the plane.
+
+The solids are recognised from their faces alone and confirmed by their closed-form volumes; the result must have the
+closed-form volume of its plane region (Pappus' rule or area times height, to 1e-6), validate clean, mesh cleanly (the
+validate request's witness) and be one solid (two for a split), or it is not returned. Its faces carry the names of
+the operand faces they lie on. An intersect that finds nothing is refused as `intersectNoOverlap` ("share no volume")
+only when that is shown: by the exact reduction, by a plane between the operands (`ck_ops::separation`, bounds of each
+face's support function), or by faces of the two that nowhere meet with each boundary outside the other solid (a tool in
+a cavity; `ck_ops::boolean::apart`). Otherwise it is `booleanFailed` with `issue: "overlapUnresolved"`, `detail` (why it
+could not be shown) and `hint`. A lump the boolean never runs on (its box is clear of the tool's) is passed over only
+when a plane is proved between them from the faces' support bounds (both made of planes, balls, tori, cylinders and
+cones); with any other face, the box of the face grids decides, as for the tool. The reduction's own "nothing in common" is believed only after the boolean found nothing and
+with that proof too, never in place of a boolean error. One consequence: in a part of several bodies, a body with faces
+the proof cannot bound (screw, sweep, offset, blend or spline-revolution faces) whose box meets the tool's is not shown
+to be untouched, so such an intersect is refused as `overlapUnresolved` where it used to keep that body as it was.
+Tests: `crates/ck-model/tests/exact_small_overlaps.rs`.
 
 ## `cellGrid`: vents, grilles and perforations
 

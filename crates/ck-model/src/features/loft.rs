@@ -111,6 +111,27 @@ fn point_of(sk: &SketchResult) -> Option<Vec3> {
     Some(sk.frame.o + sk.frame.x * x + sk.frame.y * y)
 }
 
+/// Why a sketch with points finds no outline when its points all lie closer together than the sketch tells points apart
+/// where they are: the regions merge points within 1e-8 of their distance from the sketch origin (at least
+/// `CLOSE_GAP`), so a 2e-5 mm square 15000 mm from the origin is one point. None otherwise.
+fn below_resolution(sk: &SketchResult) -> Option<String> {
+    let pts = &sk.sketch.points;
+    if pts.len() < 2 {
+        return None;
+    }
+    let (mut lo, mut hi, mut far) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2], 0.0f64);
+    for p in pts {
+        lo = [lo[0].min(p.x), lo[1].min(p.y)];
+        hi = [hi[0].max(p.x), hi[1].max(p.y)];
+        far = far.max(p.x.abs()).max(p.y.abs());
+    }
+    let span = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+    let res = (1e-8 * far).max(crate::sketch::profile::CLOSE_GAP);
+    (span > 0.0 && span <= 2.0 * res).then(|| {
+        format!("the outline spans {span:.1e} mm, which is below what the sketch tells apart {far:.0} mm from its origin ({res:.1e} mm), so its corners merge into one point; draw it on a plane whose origin is near it, or larger")
+    })
+}
+
 /// The profile of one sketch (see the module header for the rules).
 fn profile_of(sk: &SketchResult, surface: bool) -> Result<(ProfileIn, Vec<Seg>), FeatureError> {
     super::extrude::finite_points(sk)?;
@@ -129,7 +150,11 @@ fn profile_of(sk: &SketchResult, surface: bool) -> Result<(ProfileIn, Vec<Seg>),
         return Ok((ProfileIn { frame: sk.frame, closed: true, segs: segs_in(sk, segs)? }, segs.clone()));
     }
     if !surface {
-        return Err(FeatureError::new(codes::NO_CLOSED_PROFILE));
+        let e = FeatureError::new(codes::NO_CLOSED_PROFILE);
+        return Err(match below_resolution(sk) {
+            Some(d) => e.with("detail", Json::Str(d)),
+            None => e,
+        });
     }
     let chain = open_chain(&sk.sketch).ok_or_else(|| FeatureError::new(LOFT_PROFILE))?;
     Ok((ProfileIn { frame: sk.frame, closed: false, segs: segs_in(sk, &chain)? }, chain))

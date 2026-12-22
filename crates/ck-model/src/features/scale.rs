@@ -15,8 +15,9 @@
 //! cylinder or cone stretched along its own axis (and by one factor across it) stays one; a sphere or torus under a
 //! uniform factor stays one; B-spline faces and edges map their control points; a circle becomes an ellipse where the
 //! section is stretched. What cannot be kept exact is refused as `invalidValue` with a `detail` and a `hint`, and
-//! the body is left as it was: a cylinder or cone stretched across its axis (an elliptic cylinder), a torus
-//! under a non-uniform factor, a sphere trimmed along a slanted curve under one, and a revolution, extrusion or screw surface (uniform or not, not yet), and an offset surface under a non-uniform factor.
+//! the body is left as it was: a sphere, torus, or a cylinder or cone stretched across its axis, trimmed along a curve
+//! that is not an iso line at a knot of its rational B-spline form (those faces become that patch with its control net
+//! mapped, exact under the affine map, and the result is checked: valid, volume times the product of the factors), and a revolution, extrusion or screw surface (uniform or not, not yet), and an offset surface under a non-uniform factor.
 
 use super::move_body::{select, vec3};
 use super::Brep;
@@ -249,35 +250,115 @@ fn map_surface(s: &Surface, m: &Map) -> Result<(Surface, Uv), FeatureError> {
     })
 }
 
-/// A sphere face under unequal factors becomes an ellipsoid: the sphere as its exact rational B-spline patch (poles kept,
-/// corner and knot parameters equal to the sphere's angles), then the control net is mapped. Only when every pcurve of the
-/// face is an iso line at a knot of the net (the seam, the equator, a pole, a cut along a knot circle), so the face's
-/// trims stay where they are; any other trim (a slanted cut) is refused rather than moved.
+/// A round face that unequal factors would stretch out of its kind (a sphere into an ellipsoid, a cylinder or cone across its
+/// axis into an elliptic one, a torus under any unequal factors) is written as its exact rational B-spline patch (poles kept,
+/// corner and knot parameters equal to the surface's angles; along a cylinder or cone the patch spans the face's own range),
+/// then the control net is mapped: a rational patch maps exactly under an affine map. Only when every pcurve of the face is an
+/// iso line at a knot of the net (a seam, a rim, an equator, a pole, a cut along a knot circle), so the face's trims stay where
+/// they are; any other trim (a slanted cut) is refused rather than moved. The scaled body is checked afterwards (valid, the
+/// volume times the product of the factors), see `exec_scale`.
 fn sphere_as_nurbs(b: &Body, f: FaceId, m: &Map) -> Result<Option<Surface>, FeatureError> {
     use std::f64::consts::{FRAC_PI_2, TAU};
     let sph = &b.face(f).surface;
-    if !matches!(sph, Surface::Sphere { .. }) || m.uniform.is_some() {
+    if m.uniform.is_some() {
         return Ok(None);
     }
-    let n = ck_geom::convert::surface_to_nurbs(sph, (0.0, TAU), (-FRAC_PI_2, FRAC_PI_2)).map_err(|e| refuse(&format!("a sphere face could not be written as a B-spline patch: {e}"), HINT_ACROSS))?;
+    // the pcurves' v range (a cylinder or cone patch spans the face, so its rims are the patch's end knots)
+    let v_range = || -> Option<(f64, f64)> {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &l in &b.face(f).loops {
+            for &c in &b.lp(l).coedges {
+                let Some(Curve2::Line { o, d }) = &b.coedge(c).pcurve else { return None };
+                let (t0, t1) = b.coedge_params(c);
+                for t in [t0, t1] {
+                    let y = o.y + d.y * t;
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+        }
+        (hi > lo + 1e-12).then_some((lo, hi))
+    };
+    let what = sph.kind();
+    // the patch's turn starts where the face's own parameters do (the smallest u its trims reach: a seam, or a side of a
+    // quarter round), so the recomputed pcurves keep the face's u values inside the patch's range and its meridian trims
+    // fall on knots wherever the surface's frame puts its zero angle
+    let mut u0 = f64::INFINITY;
+    for &l in &b.face(f).loops {
+        for &c in &b.lp(l).coedges {
+            if let Some(Curve2::Line { o, d }) = &b.coedge(c).pcurve {
+                let (t0, t1) = b.coedge_params(c);
+                u0 = u0.min(o.x + d.x * t0).min(o.x + d.x * t1);
+            }
+        }
+    }
+    let u0 = if u0.is_finite() { u0 } else { 0.0 };
+    // a torus is periodic in v as well: its patch starts at the smallest v of the face the same way
+    let v0 = v_range().map_or(0.0, |(lo, _)| lo);
+    let (u_dom, v_dom, v_period) = match sph {
+        Surface::Sphere { .. } => ((u0, u0 + TAU), (-FRAC_PI_2, FRAC_PI_2), None),
+        Surface::Torus { major, minor, .. } => {
+            // A tube that reaches the axis (a horn torus, minor = major; a spindle, minor > major) pinches to a point on it where
+            // major + minor cos v = 0. On the patch that point is a whole row of the net collapsed inside the domain, which the
+            // mesher cannot fill (the face gives no triangles, after a long search): refused when the face runs across it. A
+            // face that stays clear of it (a band on a spindle's outer part) goes on.
+            if *minor >= *major * (1.0 - 1e-12) {
+                let pinch = (-*major / *minor).clamp(-1.0, 1.0).acos();
+                if let Some((lo, hi)) = v_range() {
+                    let across = [pinch, -pinch].iter().any(|&s| (-2..=2).any(|k| {
+                        let v = s + k as f64 * TAU;
+                        v > lo + 1e-9 && v < hi - 1e-9
+                    }));
+                    if across {
+                        return Err(refuse(
+                            "a torus whose tube reaches its axis pinches to a point there, and stretched unevenly that point cannot be meshed",
+                            "scale it by one factor on all three axes, or cut the torus clear of its axis before the stretch",
+                        ));
+                    }
+                }
+            }
+            ((u0, u0 + TAU), (v0, v0 + TAU), Some(TAU))
+        }
+        Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
+            // only when the section would not stay round (otherwise the face stays a cylinder or cone)
+            let (x, y, z) = (m.v(frame.x), m.v(frame.y), m.v(frame.z));
+            if orthogonal(x, y) && orthogonal(x, z) && orthogonal(y, z) && same(x.len(), y.len()) {
+                return Ok(None);
+            }
+            let Some(vr) = v_range() else {
+                return Err(refuse(&format!("a {what} face stretched across its axis has a trim that is not a straight line in its parameters, so it cannot be carried to an elliptic {what}"), HINT_ACROSS));
+            };
+            ((u0, u0 + TAU), vr, None)
+        }
+        _ => return Ok(None),
+    };
+    let n = ck_geom::convert::surface_to_nurbs(sph, u_dom, v_dom).map_err(|e| refuse(&format!("a {what} face could not be written as a B-spline patch: {e}"), HINT_ACROSS))?;
     let on_knots = |knots: &[f64], v: f64, period: Option<f64>| {
-        let v = match period {
-            Some(p) => v.rem_euclid(p),
-            None => v,
-        };
-        knots.iter().any(|k| (k - v).abs() < 1e-9) || period.is_some_and(|p| (v - p).abs() < 1e-9)
+        knots.iter().any(|k| match period {
+            Some(p) => {
+                let d = (v - k).rem_euclid(p);
+                d < 1e-9 || p - d < 1e-9
+            }
+            None => (k - v).abs() < 1e-9,
+        })
     };
     for &l in &b.face(f).loops {
         for &c in &b.lp(l).coedges {
             let ok = match &b.coedge(c).pcurve {
                 Some(Curve2::Line { o, d }) if d.x.abs() < 1e-12 => on_knots(&n.knots_u, o.x, Some(TAU)),
-                Some(Curve2::Line { o, d }) if d.y.abs() < 1e-12 => on_knots(&n.knots_v, o.y, None),
+                Some(Curve2::Line { o, d }) if d.y.abs() < 1e-12 => on_knots(&n.knots_v, o.y, v_period),
                 _ => false,
             };
             if !ok {
+                let at = match &b.coedge(c).pcurve {
+                    Some(Curve2::Line { o, d }) => format!(" (a line through u = {:.6}, v = {:.6} along ({:.3}, {:.3}))", o.x, o.y, d.x, d.y),
+                    Some(_) => " (a curve)".to_string(),
+                    None => " (no pcurve)".to_string(),
+                };
                 return Err(refuse(
-                    "a sphere face is trimmed along a curve that is not a meridian or a parallel through a knot of its B-spline form, so the trim cannot be carried to an ellipsoid",
-                    "cut the sphere along its equator or a meridian a quarter turn apart before the non-uniform scale, or scale the ball first and cut afterwards",
+                    &format!("a {what} face is trimmed along a curve that is not a meridian or a parallel through a knot of its B-spline form{at}, so the trim cannot be carried through a non-uniform scale"),
+                    "cut the round face along an axis plane or a circle a quarter turn apart before the non-uniform scale, or scale first and cut afterwards",
                 ));
             }
         }
@@ -287,7 +368,7 @@ fn sphere_as_nurbs(b: &Body, f: FaceId, m: &Map) -> Result<Option<Surface>, Feat
 
 /// Scale the entities of whole lumps (every vertex, edge and face of `faces` belongs to them alone). All is checked
 /// before anything changes: a refused face leaves the body as it was.
-fn scale_faces(b: &mut Body, faces: &[FaceId], m: &Map) -> Result<(), FeatureError> {
+fn scale_faces(b: &mut Body, faces: &[FaceId], m: &Map) -> Result<bool, FeatureError> {
     let mut vs = vec![false; b.vertices.len()];
     let mut es: Vec<Option<(Curve, f64)>> = vec![None; b.edges.len()];
     let mut surfaces = Vec::with_capacity(faces.len());
@@ -328,11 +409,18 @@ fn scale_faces(b: &mut Body, faces: &[FaceId], m: &Map) -> Result<(), FeatureErr
                         let pc2 = ck_geom::pcurve::pcurve_of(sf, cv, a0, a1, 1e-9)
                             .map_err(|e| refuse(&format!("a trim of the sphere could not be found again on its B-spline form: {e}"), HINT_ACROSS))?;
                         // a seam is two coedges of one edge: each keeps its own turn of u (0 or 2 pi) from the old pcurve
-                        let u_old = pc.eval(a0 / lam).x;
-                        let turn = ((u_old - pc2.eval(a0).x) / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+                        let q_old = pc.eval(a0 / lam);
+                        let q_new = pc2.eval(a0);
+                        let turn = ((q_old.x - q_new.x) / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+                        // a torus is periodic in v too: its v seam keeps its own turn the same way
+                        let turn_v = if matches!(b.face(f).surface, Surface::Torus { .. }) {
+                            ((q_old.y - q_new.y) / std::f64::consts::TAU).round() * std::f64::consts::TAU
+                        } else {
+                            0.0
+                        };
                         let pc2 = match pc2 {
-                            Curve2::BSpline(sp) => Curve2::BSpline(sp.map(|q| Vec2::new(q.x + turn, q.y))),
-                            Curve2::Line { o, d } => Curve2::Line { o: Vec2::new(o.x + turn, o.y), d },
+                            Curve2::BSpline(sp) => Curve2::BSpline(sp.map(|q| Vec2::new(q.x + turn, q.y + turn_v))),
+                            Curve2::Line { o, d } => Curve2::Line { o: Vec2::new(o.x + turn, o.y + turn_v), d },
                             other => other,
                         };
                         coedges.push((c, f, pc2));
@@ -368,7 +456,54 @@ fn scale_faces(b: &mut Body, faces: &[FaceId], m: &Map) -> Result<(), FeatureErr
     for (&f, (s, _)) in faces.iter().zip(surfaces) {
         b.faces[f.idx()].surface = s;
     }
-    Ok(())
+    Ok(converted.iter().any(|&c| c))
+}
+
+/// Is every face of `faces` that became a rational patch (`b` before the scale, `c` after) the image of the round surface it
+/// had? Every vertex of its triangles in the result's own tessellation, mapped back by the inverse of the scale
+/// (`x -> at + (x - at) / f`), must lie on the old surface (its closest point, untrimmed, from the surface's closed form), and
+/// every such face must have triangles. Independent of the control net that built the patch; it says nothing about where the
+/// face is trimmed (the volume and the closed mesh judge that). The vertices are single precision, so each is first put back on
+/// the new patch in double precision (its closest point there); the bound is then 1e-7 of the old body's size, measured from
+/// the scale point, whatever the distance from the origin or the factors.
+fn maps_back(b: &Body, c: &Body, faces: &[FaceId], fac: [f64; 3], at: Vec3) -> bool {
+    let round = |f: FaceId| {
+        matches!(b.face(f).surface, Surface::Sphere { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Torus { .. })
+            && matches!(c.face(f).surface, Surface::BSpline(_))
+    };
+    let mine: Vec<FaceId> = faces.iter().copied().filter(|&f| round(f)).collect();
+    if mine.is_empty() {
+        return false;
+    }
+    let m = ck_tess::mesh::tessellate_memo(c).mesh;
+    let ids: Vec<FaceId> = c.face_ids().collect();
+    let (lo, hi) = b.bbox();
+    let size = (hi - lo).len();
+    let mut seen = vec![false; c.faces.len()];
+    let step = (m.tri_face.len() / 3000).max(1);
+    for (t, &fi) in m.tri_face.iter().enumerate() {
+        let Some(&f) = ids.get(fi as usize) else { continue };
+        if !mine.contains(&f) {
+            continue;
+        }
+        seen[f.idx()] = true;
+        // (one vertex per triangle, at most about 3000 triangles in all: the closest-point search on a patch is not free)
+        if t % step != 0 {
+            continue;
+        }
+        {
+            let k = t % 3;
+            let i = 9 * t + 3 * k;
+            let Some(xyz) = m.positions.get(i..i + 3) else { return false };
+            let (_, _, p) = c.face(f).surface.closest_point(Vec3::new(xyz[0] as f64, xyz[1] as f64, xyz[2] as f64));
+            let d = Vec3::new((p.x - at.x) / fac[0], (p.y - at.y) / fac[1], (p.z - at.z) / fac[2]);
+            let (_, _, s) = b.face(f).surface.closest_point(at + d);
+            if !((s - at - d).len() <= 1e-7 * size) {
+                return false;
+            }
+        }
+    }
+    mine.iter().all(|f| seen[f.idx()])
 }
 
 /// The fixed point when none is given (`about: "centroid"`, the default): the centre of mass of the selected solids, or
@@ -413,7 +548,7 @@ pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     let m = Map { x, uniform };
     // every selected body is checked before the first changes
     let mut trial: Vec<Body> = vec![];
-    let work = |b: &Body, faces: &[FaceId]| -> Result<Body, FeatureError> {
+    let work = |b: &Body, faces: &[FaceId], closed: bool| -> Result<Body, FeatureError> {
         // A factor that squashes the selection below the model tolerance along an axis (its edges collapse, its volume
         // goes to 0: a flat, rank-2 image), or blows it past any model size (the numbers overflow), gives no body worth
         // keeping: refused with the size it would have.
@@ -435,17 +570,45 @@ pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             }
         }
         let mut c = b.clone();
-        scale_faces(&mut c, faces, &m)?;
+        if scale_faces(&mut c, faces, &m)? {
+            // round faces were rewritten as B-spline patches: the result must be as valid as before, and a closed
+            // selection must hold its old volume times the product of the factors (measured on the new faces)
+            let before = ck_check::validate(b, super::TOL).len();
+            let issues = ck_check::validate(&c, super::TOL);
+            if issues.len() > before {
+                let i = &issues[0];
+                return Err(refuse(&format!("the stretched round faces do not close into a valid body ({} {})", i.code, i.entity), HINT_ACROSS));
+            }
+            let vol = |x: &Body| {
+                let mut l = ck_ops::boolean::assemble::rebuild_in_order(x, faces);
+                ck_topo::region::rebuild_lumps(&mut l);
+                ck_topo::mass::mass_props(&l).volume
+            };
+            let (v0, v1) = (vol(b), vol(&c));
+            let want = v0 * fac[0] * fac[1] * fac[2];
+            let off = (v1 - want).abs() / want.abs();
+            // (the mass integral of trimmed rational patches is good to about 1e-6: a torus cut on a meridian reads 2.3e-7 off,
+            // a quarter torus 1.1e-7. Past 1e-7 and within 1e-5 the body stands only when its shape checks out on its own.)
+            if closed && v0.is_finite() && v0.abs() > 0.0 && !(off <= 1e-7 || (off <= 1e-5 && maps_back(b, &c, faces, fac, at))) {
+                return Err(refuse(&format!("the stretched body measures {v1:.9e} instead of {want:.9e}"), HINT_ACROSS));
+            }
+            // and it must mesh as closed as it did: a stretched horn torus (its tube touching the axis) is valid and holds the
+            // right volume, yet its one face gives no triangles
+            let open = super::move_face::mesh_open(&c);
+            if open > 0 && open > super::move_face::mesh_open(b) {
+                return Err(refuse("the stretched round faces do not mesh into a closed surface (a face gives no triangles, or its triangles leave a gap)", HINT_ACROSS));
+            }
+        }
         Ok(c)
     };
     let solid = match (&br.body, solid_faces.is_empty()) {
-        (Some(b), false) => Some(work(b, &solid_faces)?),
+        (Some(b), false) => Some(work(b, &solid_faces, true)?),
         _ => None,
     };
     for &i in &surf_hit {
         let b = &br.surfs[i].1;
         let faces: Vec<FaceId> = b.face_ids().collect();
-        trial.push(work(b, &faces)?);
+        trial.push(work(b, &faces, false)?);
     }
     if let Some(s) = solid {
         br.body = Some(s);

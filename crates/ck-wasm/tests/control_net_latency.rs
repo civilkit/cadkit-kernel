@@ -199,7 +199,7 @@ fn run() {
         let t_parse = ms(t);
         let nf = pj.get("features").and_then(|f| f.as_arr()).map_or(0, |a| a.len());
         let t = Instant::now();
-        let _k = ck_wasm::regen_cache::chain_keys(&pj, &ck_wasm::regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false) }, nf);
+        let _k = ck_wasm::regen_cache::chain_keys(&pj, &ck_wasm::regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false), no_effect_ok: false }, nf);
         let t_keys = ms(t);
         out.line(format!(
             "{:30} trace (cache off): regen {regen_ms:.1} [{}], snapshot {snap_ms:.1} | tessellate {} bodies: fresh {t_full:.1} ({tris} triangles), face cache warm {t_memo:.1}, coarse {t_coarse:.1} ({ctris} triangles) | changed bodies only ({} of {}): fresh {t_changed:.1} ({ch_tris} triangles), coarse {t_changed_coarse:.1} ({ch_coarse} triangles) | parse request {t_parse:.2}, chain keys {t_keys:.2}",

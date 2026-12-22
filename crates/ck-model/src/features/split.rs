@@ -190,7 +190,25 @@ fn split_body(br: &Brep, body: &Body, pl: &Pl, f: &Feature) -> Result<Split, Fea
         }
     };
     let target = ck_ops::boolean::assemble::rebuild_in_order(body, &ck_topo::mass::lump_faces(body, lump));
-    let mut s = split_whole(br, &target, &tool)?;
+    let mut s = match split_whole(br, &target, &tool) {
+        Ok(s) => s,
+        // a prism crossed square to its axis (a block split 2e-5 under its top face, a slab the boolean merges away): the two
+        // pieces built exactly (`reduce::split_prism`, each checked there); the faces in the plane are named as the boolean
+        // names them, after the half-space's face in the plane
+        Err(e) if e.code == super::CUT_NO_EFFECT || e.code == "booleanFailed" => {
+            match ck_ops::boolean::reduce::split_prism(&target, pl.o, pl.n, super::TOL, &ck_topo::body::FaceName::cap(&f.id, 0, None)) {
+                Some((below, above)) => {
+                    let mut b = Body::new();
+                    b.append(&below);
+                    b.append(&above);
+                    super::renumber_duplicates(&mut b);
+                    Split { body: b, spans: vec![], tolerance_used: None, perturb_used: None }
+                }
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     // the other lumps stay as they are, ahead of the halves
     let rest: Vec<FaceId> = body.lump_ids().filter(|&l| l != lump).flat_map(|l| ck_topo::mass::lump_faces(body, l)).collect();
     if !rest.is_empty() {

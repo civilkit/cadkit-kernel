@@ -37,6 +37,8 @@ pub struct KeyOpts {
     pub auto_heal: Option<f64>,
     /// `opts.foldFraction` and `opts.foldUnion` (printed-hinge sheets fold to them); in the key only when given.
     pub fold: (Option<f64>, bool),
+    /// `opts.noEffectOk` (a cut that provably misses keeps the body as a success); in the key only when set.
+    pub no_effect_ok: bool,
 }
 
 /// Fingerprints (`name=<sha256 | missing>[^pin]`) of the fonts used by `text` entities anywhere in `j`.
@@ -149,6 +151,7 @@ pub fn chain_keys(part: &Json, o: &KeyOpts, n: usize) -> Vec<Key> {
         (None, false) => head,
         (f, u) => format!("{head}/fold={}/union={u}", f.map_or(String::from("-"), |v| format!("{:016x}", v.to_bits()))),
     };
+    let head = if o.no_effect_ok { format!("{head}/noEffectOk") } else { head };
     let mut keys = Vec::with_capacity(n + 1);
     keys.push(sha256(&[head.as_bytes()]));
     let feats = part.get("features").and_then(|f| f.as_arr()).unwrap_or(&[]);
@@ -533,7 +536,7 @@ mod tests {
     /// and the key the feature names is.
     #[test]
     fn import_step_keys_do_not_hash_the_blob_table() {
-        let o = KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false) };
+        let o = KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false), no_effect_ok: false };
         let part = |blobs: &str, key: &str| {
             ck_json::parse(&format!(r#"{{"format":"ck-part","version":1,"blobs":{{"k1":"{blobs}"}},"features":[{{"type":"importStep","id":"F1","blob":"{key}"}}]}}"#)).unwrap()
         };

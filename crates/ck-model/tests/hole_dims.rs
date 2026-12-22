@@ -60,8 +60,13 @@ fn run_full(src: &str) -> (Vec<String>, Vec<String>, f64, Vec<String>) {
 
 /// Box 40x20x10 with one M8 normal hole at (10,10); `extra` = more hole fields.
 fn hole(extra: &str) -> (Vec<String>, f64, Vec<String>) {
+    run(&hole_src(extra))
+}
+
+/// The part `hole` runs: a 40 x 20 x 10 block with an M8 hole at (10, 10) on its top, `extra` added to the hole.
+fn hole_src(extra: &str) -> String {
     let end = if extra.contains("\"end\"") { "" } else { r#","end":"through""# };
-    let src = format!(
+    format!(
         r#"{{"format":"ck-part","version":1,"features":[
         {{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"top"}},"points":[
           {{"id":"p1","x":0,"y":0}},{{"id":"p2","x":40,"y":0}},{{"id":"p3","x":40,"y":20}},{{"id":"p4","x":0,"y":20}}],
@@ -71,8 +76,7 @@ fn hole(extra: &str) -> (Vec<String>, f64, Vec<String>) {
         {{"type":"sketch","id":"F3","plane":{{"kind":"face","id":"F2.C1"}},"points":[{{"id":"O","x":0,"y":0,"fixed":true}},{{"id":"p0","x":10,"y":10}}],
          "entities":[{{"type":"point","id":"e2","p":"p0"}}],"constraints":[]}},
         {{"type":"hole","id":"F4","sketch":"F3","standard":"iso","size":"M8","fit":"normal"{end}{extra}}}]}}"#
-    );
-    run(&src)
+    )
 }
 const BOX: f64 = 8000.0;
 fn removed(extra: &str) -> f64 {
@@ -236,12 +240,36 @@ fn countersink_table_default() {
 #[test]
 fn csk_errors() {
     let code = |x: &str| hole(x).0.into_iter().next().unwrap_or_default();
-    assert!(code(r#","kind":"csink","cskDiameter":9"#).starts_with("F4:holeCskDiameter"));
+    // narrower than the hole (M8 normal fit: 9 mm)
+    assert!(code(r#","kind":"csink","cskDiameter":8.9"#).starts_with("F4:holeCskDiameter"));
     assert!(code(r#","kind":"countersink","cskDiameter":5"#).starts_with("F4:holeCskDiameter"));
     assert!(code(r#","kind":"countersink","cskAngle":0"#).starts_with("F4:holeCskDiameter"));
     assert!(code(r#","kind":"countersink","cskAngle":180"#).starts_with("F4:holeCskDiameter"));
+    // a head as wide as the hole is the plain bore, but only with a valid cone angle
+    assert!(code(r#","kind":"csink","cskDiameter":9,"cskAngle":0"#).starts_with("F4:holeCskDiameter"));
     // cone deeper than a blind hole
     assert!(code(r#","kind":"csink","cskDiameter":16,"end":"blind","depth":3"#).starts_with("F4:holeCskDiameter"));
     assert!(code(r#","kind":"csink","cskDiameter":16"#).is_empty());
-    assert!(code(r#","kind":"csink","cskDiameter":9"#).contains("hint"));
+    assert!(code(r#","kind":"csink","cskDiameter":8.9"#).contains("hint"));
+}
+
+#[test]
+fn csk_as_wide_as_the_hole_is_the_plain_bore() {
+    // a 90 degree cone of the hole's own diameter (M8 normal fit: 9 mm) has no size: the plain through bore, with the
+    // warning that says so (the corpus answer for a countersink of the hole's own diameter)
+    for kind in ["csink", "countersink"] {
+        let src = |extra: &str| {
+            let (e, w, v, _) = run_full(&hole_src(&format!(r#","kind":"{kind}"{extra}"#)));
+            (e, w, v)
+        };
+        let (errs, warns, v) = src(r#","cskDiameter":9"#);
+        assert!(errs.is_empty(), "{kind}: {errs:?}");
+        assert!(warns.iter().any(|w| w.starts_with("F4:holeDowngraded")), "{kind}: {warns:?}");
+        let bore = PI * 4.5 * 4.5 * 10.0;
+        assert!((BOX - v - bore).abs() < 1e-9 * BOX, "{kind}: removed {} want {bore}", BOX - v);
+        // within two tolerances of the hole diameter it is the same bore
+        let (errs, _, v) = src(r#","cskDiameter":9.000001"#);
+        assert!(errs.is_empty(), "{kind}: {errs:?}");
+        assert!((BOX - v - bore).abs() < 1e-9 * BOX, "{kind}: removed {} want {bore}", BOX - v);
+    }
 }

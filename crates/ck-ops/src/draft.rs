@@ -1147,7 +1147,117 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
             ruled_pcurves(&mut nb, x.face, tol)?;
         }
     }
+    collapse_knife_faces(&mut nb);
     Ok(nb)
+}
+
+/// A wall drafted until its outer face meets the inner one at the top (a shelled tub whose sides lean in by exactly the wall
+/// thickness) ends in a knife edge: the rim face between them is left with no width, its outer loop running back over its inner
+/// one edge for edge. Such a face has no area and its edges are doubled, so the body is degenerate. Each such plane face is
+/// removed: the face beyond each inner edge takes the coincident outer edge instead, the inner loop's vertices become the outer
+/// ones, and the face goes. A face is collapsed only when every one of its coedges pairs with a coedge of another of its loops
+/// over the same segment to rounding (both ends and the middle within 1e-12 of the face's size plus 64 units in the last
+/// place of its distance from the origin): the rim of no width only. A rim of any width left, even one under the draft's
+/// tolerance (5e-7 on a 0.6 mm tub), is a face the draft builds exactly; collapsing it within the draft's tolerance moved the
+/// inner walls onto edges that far away and lost a strip of that width (a volume 0.18 w / t short).
+fn collapse_knife_faces(nb: &mut Body) {
+    let pos = |b: &Body, v: VertexId| b.vertices[v.idx()].p;
+    let faces: Vec<FaceId> = nb.face_ids().filter(|&f| matches!(nb.face(f).surface, Surface::Plane { .. }) && nb.face(f).loops.len() >= 2).collect();
+    for f in faces {
+        let tol = {
+            let (lo, hi) = nb.bbox_of_faces(&[f]);
+            1e-12 * (hi - lo).len() + 64.0 * f64::EPSILON * lo.len().max(hi.len())
+        };
+        let loops = nb.face(f).loops.clone();
+        let lp_of: Vec<(ck_topo::body::CoedgeId, usize)> = {
+            let r: &Body = nb;
+            loops.iter().enumerate().flat_map(|(i, &l)| r.lp(l).coedges.iter().map(move |&c| (c, i))).collect()
+        };
+        let mut pairs: Vec<(ck_topo::body::CoedgeId, ck_topo::body::CoedgeId)> = vec![];
+        let mut used = vec![false; lp_of.len()];
+        let mut ok = true;
+        for i in 0..lp_of.len() {
+            if used[i] {
+                continue;
+            }
+            let (c, li) = lp_of[i];
+            let (s, e, m) = (pos(nb, nb.coedge_start(c)), pos(nb, nb.coedge_end(c)), nb.edge_mid(nb.coedges[c.idx()].edge));
+            // (the partner runs the other way along the same segment, in another loop of the face, on a different edge)
+            let found = (0..lp_of.len()).find(|&j| {
+                let (d, lj) = lp_of[j];
+                !used[j]
+                    && lj != li
+                    && nb.coedges[d.idx()].edge != nb.coedges[c.idx()].edge
+                    && pos(nb, nb.coedge_start(d)).dist(e) <= tol
+                    && pos(nb, nb.coedge_end(d)).dist(s) <= tol
+                    && nb.edge_mid(nb.coedges[d.idx()].edge).dist(m) <= tol
+            });
+            match found {
+                Some(j) => {
+                    used[i] = true;
+                    used[j] = true;
+                    pairs.push((c, lp_of[j].0));
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // every edge of the pairs bounds this face and one other face, each once
+        ok &= !pairs.is_empty()
+            && pairs.iter().all(|&(c, d)| {
+                [c, d].iter().all(|&x| {
+                    let cs = nb.edge_coedges(nb.coedges[x.idx()].edge);
+                    cs.len() == 2 && cs.iter().filter(|&&y| nb.coedge_face(y) == f).count() == 1
+                })
+            });
+        if !ok {
+            continue;
+        }
+        // the vertices of the dropped edges become those of the kept ones
+        let mut vmap: Vec<(VertexId, VertexId)> = vec![];
+        for &(c, d) in &pairs {
+            for (from, to) in [(nb.coedge_start(d), nb.coedge_end(c)), (nb.coedge_end(d), nb.coedge_start(c))] {
+                if from != to && !vmap.iter().any(|x| x.0 == from) {
+                    vmap.push((from, to));
+                }
+            }
+        }
+        for &(c, d) in &pairs {
+            let (keep, drop) = (nb.coedges[c.idx()].edge, nb.coedges[d.idx()].edge);
+            let Some(other) = nb.edge_coedges(drop).into_iter().find(|&y| y != d) else { continue };
+            // the other face's coedge ran opposite to `d`, so along `c`'s direction
+            let start_other = nb.coedge_start(other);
+            let start_other = vmap.iter().find(|x| x.0 == start_other).map_or(start_other, |x| x.1);
+            let rev = start_other != nb.edges[keep.idx()].v0;
+            nb.edges[keep.idx()].coedges.retain(|&y| y != c);
+            nb.edges[keep.idx()].coedges.push(other);
+            nb.edges[drop.idx()].coedges.retain(|&y| y != other);
+            let g = nb.coedge_face(other);
+            let pc = match &nb.faces[g.idx()].surface {
+                Surface::Plane { frame } => plane_pcurve(frame, &nb.edges[keep.idx()].curve),
+                _ => None,
+            };
+            let co = &mut nb.coedges[other.idx()];
+            co.edge = keep;
+            co.rev = rev;
+            co.pcurve = pc;
+            nb.coedges[c.idx()].alive = false;
+            nb.coedges[d.idx()].alive = false;
+        }
+        for i in 0..nb.edges.len() {
+            for (from, to) in &vmap {
+                if nb.edges[i].v0 == *from {
+                    nb.edges[i].v0 = *to;
+                }
+                if nb.edges[i].v1 == *from {
+                    nb.edges[i].v1 = *to;
+                }
+            }
+        }
+        ck_topo::edit::delete_face(nb, f);
+    }
 }
 
 /// The pcurves of every coedge of face `f` on its ruled B-spline: each edge projected (`pcurve_of`), the pieces of a

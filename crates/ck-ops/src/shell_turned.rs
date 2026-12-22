@@ -112,7 +112,9 @@ pub(crate) enum Decision {
     /// Nothing is hollowed: the body is the shell.
     Whole,
     /// The cavity, closed below the openings or running out through them; the shell is the body less it.
-    Cavity(Body),
+    /// With the volume of the part of the cavity inside the body (the polygon ended on the opened faces' planes, Pappus), the
+    /// closed form the result is checked against.
+    Cavity(Body, f64),
 }
 
 /// The cavity of an inward shell of a convex polyhedron (every face a plane, no vertex beyond a face's plane) with wall `wall(f)`
@@ -205,7 +207,7 @@ fn flat_polyhedral_cavity(body: &Body, open: &[FaceId], t: f64) -> bool {
 /// or there is no opening.
 pub(crate) fn decide(body: &Body, open: &[FaceId], t: f64) -> Option<Decision> {
     if open.is_empty() || body.num_faces() > 16 {
-        return None;
+        return turned_none("no opening or too many faces");
     }
     if flat_polyhedral_cavity(body, open, t) {
         return Some(Decision::Whole);
@@ -216,7 +218,7 @@ pub(crate) fn decide(body: &Body, open: &[FaceId], t: f64) -> Option<Decision> {
         _ => None,
     })?;
     let faces: Vec<FaceId> = body.face_ids().collect();
-    let lines: Vec<(Vec2, f64)> = faces.iter().map(|&f| face_line(body, f, o, z)).collect::<Option<_>>()?;
+    let lines: Vec<(Vec2, f64)> = faces.iter().map(|&f| face_line(body, f, o, z)).collect::<Option<_>>().or_else(|| turned_none("face_line"))?;
     let (lo, hi) = body.bbox();
     let ext = (hi - lo).len().max(1.0);
     let (r_big, h_big) = (4.0 * ext, 4.0 * ext);
@@ -237,12 +239,12 @@ pub(crate) fn decide(body: &Body, open: &[FaceId], t: f64) -> Option<Decision> {
         p_body = clip(&p_body, *n, *c, i);
     }
     if p_body.len() < 3 || p_body.iter().any(|&(p, tg)| tg == FREE && p.x > 1e-9) {
-        return None;
+        return turned_none("body section");
     }
     let (a, m) = area_and_moment(&p_body);
     let vol = ck_topo::mass::mass_props(body).volume;
     if !(a > 0.0) || (TAU * m - vol).abs() > 1e-6 * vol {
-        return None;
+        return turned_none("pappus volume");
     }
     // the cavity polygon: the kept faces' half-planes moved in by the wall
     let mut cav = frame;
@@ -261,18 +263,25 @@ pub(crate) fn decide(body: &Body, open: &[FaceId], t: f64) -> Option<Decision> {
     }
     // an opened face is pushed out by `ov`, so the cavity runs out through it (as the general shell's cavity does)
     let ov = 0.25 * t;
+    let mut flush = cav.clone();
+    for (i, &f) in faces.iter().enumerate() {
+        if open.contains(&f) {
+            flush = clip(&flush, lines[i].0, lines[i].1, i);
+        }
+    }
+    let inside = if flush.len() >= 3 { TAU * area_and_moment(&flush).1 } else { 0.0 };
     for (i, &f) in faces.iter().enumerate() {
         if open.contains(&f) {
             cav = clip(&cav, lines[i].0, lines[i].1 + ov, i);
         }
     }
     if cav.len() < 3 {
-        return None;
+        return turned_none("open clip");
     }
     // closed: the polygon turned about the axis, its faces named as the faces they move
     let m = cav.len();
     if (0..m).any(|i| cav[i].1 == FREE && (cav[i].0.x > 1e-9 || cav[(i + 1) % m].0.x > 1e-9)) {
-        return None;
+        return turned_none("free edge");
     }
     let mut segs: Vec<ProfileSeg> = vec![];
     for i in 0..m {
@@ -290,37 +299,59 @@ pub(crate) fn decide(body: &Body, open: &[FaceId], t: f64) -> Option<Decision> {
     };
     let pf = ck_geom::Frame { o, x, y: z, z: x.cross(z) };
     let profile = Profile::new(pf, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
-    let mut out = ck_topo::make::revolve::revolve("shell", &profile, o, z, 0.0, TAU).ok()?;
+    let mut out = ck_topo::make::revolve::revolve("shell", &profile, o, z, 0.0, TAU).ok().or_else(|| turned_none("revolve"))?;
     for g in out.face_ids().collect::<Vec<_>>() {
         let Role::Side(tag) = &out.face(g).name.role else { return None };
         let idx: usize = tag.strip_prefix('S')?.parse().ok()?;
         let name = body.face(*faces.get(idx)?).name.clone();
         out.faces[g.idx()].name = name;
     }
-    Some(Decision::Cavity(out))
+    Some(Decision::Cavity(out, inside))
 }
 
-/// The shell by the closed form, or `None` to leave it to the general builder.
+/// The shell by the closed form, a refusal when the wall leaves no cavity, or `None` to leave it to the general builder.
 pub(crate) fn shell_turned(body: &Body, open: &[FaceId], t: f64, tol: f64) -> Option<Result<Body, ShellError>> {
     match decide(body, open, t)? {
-        Decision::Whole => Some(Ok(body.clone())),
-        Decision::Cavity(cavity) => {
+        // a wall that fills the whole body hollows nothing: returning the body unchanged would report a shell that was not
+        // made (a wall as thick as a cylinder's radius, a box shelled to half its width), so it is refused; `shell` adds the
+        // largest wall that builds
+        Decision::Whole => Some(Err(ShellError {
+            code: "shellTooThick".into(),
+            detail: Some(format!(
+                "{} (a wall of {t} mm fills the whole body: the walls from opposite sides meet or pass through each other, so nothing would be hollowed)",
+                crate::shell::WALLS_MEET
+            )),
+            limit: None,
+        })),
+        Decision::Cavity(cavity, inside) => {
             let out = match boolean(body, &cavity, Op::Cut, tol) {
                 Ok(o) => o,
-                Err(_) => return None,
+                Err(_) => return turned_none("cut failed"),
             };
             if out.no_effect || out.body.num_faces() == 0 {
-                return None;
+                return turned_none("cut no effect");
             }
             let mut b = out.body;
             b.number_split_faces();
-            let want = ck_topo::mass::mass_props(body).volume - ck_topo::mass::mass_props(&cavity).volume;
+            // (the cavity runs out through the openings: only its part inside the body is taken from it)
+            let want = ck_topo::mass::mass_props(body).volume - inside;
             let got = ck_topo::mass::mass_props(&b).volume;
             let issues = ck_check::validate(&b, 1e-6);
-            if (got - want).abs() > 1e-6 * want.abs() || (!issues.is_empty() && issues.len() > ck_check::validate(body, 1e-6).len()) {
-                return None;
+            if b.lump_ids().count() != 1 || (got - want).abs() > 1e-6 * want.abs() || (!issues.is_empty() && issues.len() > ck_check::validate(body, 1e-6).len()) {
+                if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
+                    eprintln!("shell (turned closed form): volume {got} want {want}, {} issues {:?}", issues.len(), issues.first().map(|i| (i.code, i.detail.clone())));
+                }
+                return turned_none("check failed");
             }
             Some(Ok(b))
         }
     }
+}
+
+/// `None`, saying why under `CK_OFFSET_DEBUG`.
+fn turned_none<T>(why: &str) -> Option<T> {
+    if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
+        eprintln!("shell (turned closed form): not used: {why}");
+    }
+    None
 }

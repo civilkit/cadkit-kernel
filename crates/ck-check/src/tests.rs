@@ -147,6 +147,38 @@ fn two_disjoint_solids_are_valid_per_lump() {
     assert!(!v.iter().any(|i| i.entity == "lump#0"), "{v:?}");
 }
 
+/// A thin tube (outer radius 0.1, wall 2e-5, 0.15 long) 2.3e5 from the origin is valid, and turned inside out it is
+/// reported; an ordinary part next to the origin keeps the quick sum. (Built by booleans, such far bodies had quick
+/// shares from the origin that summed to -0.2 for +4.7e-3, or -4.5e-5 for +3.4e-8: `ck-model` `far_sign`.)
+#[test]
+fn far_thin_solids_have_the_sign_of_their_volume() {
+    let far = Vec3::new(100000.0, -200000.0, 50000.0);
+    let fr = Frame { o: far, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+    let tube = {
+        let outer = ProfileLoop::new(vec![ProfileSeg::circle("o", Vec2::new(0.0, 0.0), 0.1)]);
+        let hole = ProfileLoop::new(vec![ProfileSeg::circle("h", Vec2::new(0.0, 0.0), 0.09998)]);
+        extrude("F2", &Profile::new(fr.clone(), vec![ProfileRegion { outer, holes: vec![hole] }]).normalized(), ExtrudeOpts::blind(0.15)).unwrap()
+    };
+    let pi = std::f64::consts::PI;
+    let want = pi * (0.01 - 0.09998f64 * 0.09998) * 0.15;
+    let v = ck_topo::mass::mass_props(&tube).volume;
+    assert!(((v - want) / want).abs() < 1e-6, "tube volume {v}, want {want}");
+    let faces: Vec<FaceId> = tube.face_ids().collect();
+    assert!(validate(&tube, 1e-6).is_empty(), "{:?}", validate(&tube, 1e-6));
+    let s = ck_topo::mass::signed_volume_sign(&tube, &faces);
+    assert!(((s - want) / want).abs() < 1e-6, "sign volume {s}, want {want}");
+    // injected: the same tube inside out is still reported
+    let mut bad = tube.clone();
+    for f in faces.clone() {
+        ck_topo::orient::flip_face(&mut bad, f);
+    }
+    assert_eq!(codes(&bad), vec!["VOLUME_NONPOSITIVE"]);
+    // an ordinary box next to the origin: the quick sum, as before
+    let b = box_body();
+    let bf: Vec<FaceId> = b.face_ids().collect();
+    assert_eq!(ck_topo::mass::signed_volume_sign(&b, &bf), ck_topo::mass::signed_volume_quick(&b, &bf));
+}
+
 /// Two outer shells in one lump are two solids: flagged.
 #[test]
 fn two_outer_shells_in_one_lump_are_flagged() {
@@ -347,4 +379,80 @@ fn edge_tolerance_widens_acceptance_for_that_edge_only() {
     let mut b2 = b.clone();
     b2.edges[e.idx()].tol = 0.0;
     assert!(codes(&b2).contains(&"EDGE_OFF_SURFACE"));
+}
+
+/// A half cylinder (a D extruded 5): closed, its faces' vector areas sum to rounding, there and 2.3e5 from the origin. Its
+/// curved face's vector area is 2 r h, so a radius grown by `d` (the edges left where they were) opens the sum by 10 d and
+/// leaves the volume undefined by 10 d L / 3 V across the body: grown to half the bound it passes, to twice it the
+/// `validate` request reports `VECTOR_AREA_OPEN` (the plain checks do not measure it), and the same 2.3e5 from the origin.
+#[test]
+fn closure_of_a_half_cylinder() {
+    let outer = ProfileLoop::new(vec![
+        ProfileSeg::arc("a", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(-10.0, 0.0)),
+        ProfileSeg::line("l", Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)),
+    ]);
+    let b = extrude("F2", &Profile::new(xz_frame(), vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(5.0)).unwrap();
+    let faces: Vec<FaceId> = b.face_ids().collect();
+    let c = closure::closure(&b, &faces).unwrap();
+    assert!(c.open <= 1e-12 * c.area && c.volume_shift() < 1e-12 && !c.fails(), "{c:?}");
+    assert!((c.volume - 0.5 * std::f64::consts::PI * 100.0 * 5.0).abs() < 1e-9, "{c:?}");
+    assert!(validate_strict(&b, 1e-7).is_empty(), "{:?}", validate_strict(&b, 1e-7));
+    let mut far = b.clone();
+    far.transform(&ck_core::xform::Xform::translation(Vec3::new(1e5, -2e5, 5e4)));
+    let cf = closure::closure(&far, &faces).unwrap();
+    assert!(!cf.fails(), "{cf:?}");
+    let curved = faces.iter().copied().find(|&f| matches!(b.face(f).surface, ck_geom::surface::Surface::Cylinder { .. })).unwrap();
+    let grown = |grow: f64| {
+        let mut x = b.clone();
+        if let ck_geom::surface::Surface::Cylinder { r, .. } = &mut x.faces[curved.idx()].surface {
+            *r += grow;
+        }
+        for l in x.face(curved).loops.clone() {
+            for c in x.lp(l).coedges.clone() {
+                x.coedges[c.idx()].pcurve = None;
+            }
+        }
+        x
+    };
+    // the radius that moves the volume by the bound: 10 d L / (3 V) = CLOSURE_VOL
+    let d = closure::CLOSURE_VOL * 3.0 * c.volume / (10.0 * c.size);
+    for (k, want) in [(0.5, false), (2.0, true)] {
+        let x = grown(k * d);
+        let cx = closure::closure(&x, &faces).unwrap();
+        assert!(((cx.volume_shift() / closure::CLOSURE_VOL) - k).abs() < 0.1 * k, "{k}: {cx:?}");
+        assert_eq!(validate_strict(&x, 1e-7).iter().any(|i| i.code == "VECTOR_AREA_OPEN"), want, "{k}: {:?}", validate_strict(&x, 1e-7));
+        assert!(!validate(&x, 1e-7).iter().any(|i| i.code == "VECTOR_AREA_OPEN"));
+        // (a pure translation changes neither the measure nor the verdict)
+        let mut xf = x.clone();
+        xf.transform(&ck_core::xform::Xform::translation(Vec3::new(1e5, -2e5, 5e4)));
+        let cxf = closure::closure(&xf, &faces).unwrap();
+        assert!((cxf.volume_shift() / cx.volume_shift() - 1.0).abs() < 1e-6, "{k}: {cx:?} {cxf:?}");
+        assert_eq!(validate_strict(&xf, 1e-7).iter().any(|i| i.code == "VECTOR_AREA_OPEN"), want, "{k} far");
+    }
+}
+
+/// A D (half disc of radius 10) extruded 1e-3: its flat side is a face 20 long and 1e-3 wide. Slid 2e-5 along its normal (its
+/// edges left where they were, a fiftieth of its width off it) it passes the plain bound (10 tol (1 + |p|) = 1.1e-4 at 10
+/// from the origin); the `validate` request holds the edges of so narrow a face to 2e-4 of its width and reports it.
+/// The plain checks and the central check of a regen do not.
+#[test]
+fn narrow_face_holds_its_edges_to_its_width() {
+    let outer = ProfileLoop::new(vec![
+        ProfileSeg::arc("a", Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(-10.0, 0.0)),
+        ProfileSeg::line("l", Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)),
+    ]);
+    let b = extrude("F2", &Profile::new(xz_frame(), vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(1e-3)).unwrap();
+    assert!(validate_strict(&b, 1e-6).is_empty(), "{:?}", validate_strict(&b, 1e-6));
+    let widths: Vec<(FaceId, f64)> = b.face_ids().filter(|&f| matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. })).map(|f| (f, crate::face_width(&b, f))).collect();
+    let &(side, w) = widths.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    assert!((w - 1e-3).abs() < 1e-4, "{widths:?}");
+    let mut x = b.clone();
+    if let ck_geom::surface::Surface::Plane { frame } = &mut x.faces[side.idx()].surface {
+        frame.o = frame.o + frame.z * 2e-5;
+    }
+    let iss = validate_strict(&x, 1e-6);
+    assert!(iss.iter().any(|i| i.code == "EDGE_OFF_SURFACE" && i.detail.contains("width")), "{iss:?}");
+    assert!(!validate(&x, 1e-6).iter().any(|i| i.code == "EDGE_OFF_SURFACE"));
+    let tier = validate_tier(&x, 1e-6, true, &Ctl::unlimited());
+    assert!(!tier.iter().any(|i| i.code == "EDGE_OFF_SURFACE"), "{tier:?}");
 }

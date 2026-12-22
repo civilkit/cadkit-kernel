@@ -2,9 +2,10 @@
 //! (MIT OR Apache-2.0), crates/check/src/validate/{shell,wire,edge,solid}.rs,
 //! re-expressed over ck-topo bodies and ck-geom evaluation.
 
+pub mod closure;
 mod edge;
 pub mod fold;
-pub use edge::{face_deviation, vertex_deviation};
+pub use edge::{face_deviation, face_width, vertex_deviation};
 mod shell;
 mod solid;
 pub mod tessellation;
@@ -178,6 +179,18 @@ impl Ctl {
     pub fn exceeded(&self) -> bool {
         self.hit.get()
     }
+    /// Runs `f` under a clock limit of the time this validation has left ([`ck_core::budget::Scope`]), so that loops which
+    /// poll the budget rather than this `Ctl` (the tessellator's refinement) stop when it runs out; the limit counts as hit
+    /// if it ran out inside.
+    pub fn within<T>(&self, f: impl FnOnce() -> T) -> T {
+        let left = (self.limit_ms > 0.0 && self.start.is_some()).then(|| (self.limit_ms - self.elapsed_ms()).max(1e-3));
+        let _s = ck_core::budget::Scope::start(ck_core::budget::Which::Feature, left);
+        let r = f();
+        if left.is_some() && ck_core::budget::ran_out() {
+            self.hit.set(true);
+        }
+        r
+    }
 }
 
 /// Only the planar-face loop checks (`LOOP_CROSS`, `LOOP_SELF_INTERSECT`, loop closure): a cheap test
@@ -242,6 +255,31 @@ pub fn validate_ctl(b: &Body, tol: f64, cap: f64, quick: bool, ctl: &Ctl) -> Vec
         ctl.stage("solids", || solid::check(b, &mut out));
     }
     out
+}
+
+/// The checks of the `validate` request, the independent witness that a returned body is what it claims: [`validate_ctl`],
+/// and besides it an edge held to a hundredth of the width of each narrow analytic face it bounds (`edge::check_with`) and
+/// the faces of each closed shell of analytic faces required to close (`closure`, left out by `quick`). The features that
+/// judge their own results with [`validate`] keep the plain checks.
+pub fn validate_strict_ctl(b: &Body, tol: f64, cap: f64, quick: bool, ctl: &Ctl) -> Vec<Issue> {
+    let mut out = vec![];
+    ctl.stage("shell", || shell::check(b, &mut out));
+    ctl.stage("loops", || wire::check(b, tol, !quick, ctl, &mut out));
+    ctl.stage("edges", || edge::check_with(b, tol, cap, true, ctl, &mut out));
+    if quick {
+        ctl.skip("loopCrossings");
+        ctl.skip("solids");
+        ctl.skip("closure");
+    } else {
+        ctl.stage("solids", || solid::check(b, &mut out));
+        ctl.stage("closure", || closure::check(b, ctl, &mut out));
+    }
+    out
+}
+
+/// [`validate_strict_ctl`] without a limit: what the `validate` request reports of the B-rep (its mesh checks aside).
+pub fn validate_strict(b: &Body, tol: f64) -> Vec<Issue> {
+    validate_strict_ctl(b, tol, DEFAULT_TOL_CAP, false, &Ctl::unlimited())
 }
 
 #[cfg(test)]

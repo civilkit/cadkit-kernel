@@ -81,18 +81,21 @@ fn walls_that_touch_are_refused() {
     assert!((vol(&ok) - 6331.503297).abs() < 1e-3, "{}", vol(&ok));
 }
 
-/// A hole whose offset crosses the side wall's offset by 0.01 mm: the offset cylinder and the wall
-/// plane overlap in a sliver. Refused (not a body with overlapping faces), the suggested wall builds.
+/// A hole whose offset crosses the side wall's offset by 0.01 mm: the tube the wall leaves around the
+/// hole (radius 3.5) runs 0.01 into the side wall's offset, so the two walls merge along a strip. Built
+/// (the cavity is the inner box less the tube, shell_hole.rs), with the closed-form volume; thinner
+/// walls build as before.
 #[test]
-fn offsets_that_cross_are_refused() {
+fn offsets_that_cross_merge_the_walls() {
     let b = plate(40.0, 40.0, 10.0, vec![hole("h", 4.99, 20.0, 2.0)]);
     let open = face_facing(&b, Vec3::Z);
-    let e = shell(&b, &[open], 1.5, false, 1e-6).err().expect("crossing offsets must be refused");
-    assert_eq!(e.code, "shellTooThick", "{e:?}");
-    assert!(e.detail.clone().unwrap_or_default().contains("walls touch"), "{e:?}");
-    let max = e.limit.as_ref().expect("limit").max_thickness;
-    assert!(max > 0.5 && max < 1.49, "{max}");
-    for t in [1.4, max] {
+    let ok = shell(&b, &[open], 1.5, false, 1e-6).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(ck_check::validate(&ok, 1e-6).is_empty());
+    let (rr, d) = (3.5f64, 0.01f64);
+    let seg = rr * rr * ((rr - d) / rr).acos() - (rr - d) * (2.0 * rr * d - d * d).sqrt();
+    let want = 16000.0 - PI * 4.0 * 10.0 - 8.5 * (37.0 * 37.0 - (PI * rr * rr - seg));
+    assert!((vol(&ok) - want).abs() < 1e-8 * want, "{} vs {want}", vol(&ok));
+    for t in [1.4, 1.0] {
         let ok = shell(&b, &[open], t, false, 1e-6).unwrap_or_else(|e| panic!("t={t}: {e:?}"));
         assert!(ck_check::validate(&ok, 1e-6).is_empty(), "t={t}");
     }

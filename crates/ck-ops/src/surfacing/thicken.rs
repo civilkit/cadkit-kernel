@@ -607,6 +607,9 @@ fn thicken_built(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f
     if let Some(r) = revolved::thicken_revolved(sheet, feature, thickness, side) {
         return r;
     }
+    if let Some(r) = revolved::thicken_cylinder_to_axis(sheet, feature, thickness, side, tol) {
+        return r;
+    }
     if let Some(r) = turned::thicken_turned(sheet, feature, thickness, side) {
         return r;
     }

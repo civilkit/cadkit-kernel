@@ -11,6 +11,7 @@
 //!   ranges such as [4, 4+2π]) — returned parameters are mapped into it.
 //! - `tol` is a model-space distance (points closer than `tol` coincide).
 
+pub mod along;
 pub mod cc;
 pub mod certified;
 pub mod cs;

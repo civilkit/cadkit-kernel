@@ -923,6 +923,67 @@ impl Body {
         }
     }
 
+    /// Uniformly scale the whole body about the origin by `k > 0`.
+    /// Returns `false` (leaving `self` unchanged) if any face, edge or pcurve
+    /// has a procedural form whose scaling is not supported.
+    pub fn scale_uniform(&mut self, k: f64) -> bool {
+        if !(k > 0.0) || !k.is_finite() {
+            return false;
+        }
+        if (k - 1.0).abs() <= 1e-15 {
+            return true;
+        }
+        let mut new_edges: Vec<(Curve, f64)> = Vec::with_capacity(self.edges.len());
+        for e in &self.edges {
+            let Some(mapped) = scale_curve_uniform(&e.curve, k) else {
+                return false;
+            };
+            new_edges.push(mapped);
+        }
+        let mut new_faces: Vec<(Surface, (f64, f64))> = Vec::with_capacity(self.faces.len());
+        for f in &self.faces {
+            let Some(mapped) = scale_surface_uniform(&f.surface, k) else {
+                return false;
+            };
+            new_faces.push(mapped);
+        }
+        let mut new_pcurves: Vec<(usize, Curve2)> = Vec::new();
+        for (fi, f) in self.faces.iter().enumerate() {
+            let (su, sv) = new_faces[fi].1;
+            for &l in &f.loops {
+                for &c in &self.loops[l.idx()].coedges {
+                    let ce = &self.coedges[c.idx()];
+                    let Some(pc) = &ce.pcurve else { continue };
+                    let lam = new_edges[ce.edge.idx()].1;
+                    if (su - 1.0).abs() <= 1e-15 && (sv - 1.0).abs() <= 1e-15 && (lam - 1.0).abs() <= 1e-15 {
+                        continue;
+                    }
+                    let Some(pc2) = scale_pcurve_uniform(pc, su, sv, lam) else {
+                        return false;
+                    };
+                    new_pcurves.push((c.idx(), pc2));
+                }
+            }
+        }
+        for v in &mut self.vertices {
+            v.p = v.p * k;
+            v.tol *= k;
+        }
+        for (e, (curve, lam)) in self.edges.iter_mut().zip(new_edges) {
+            e.curve = curve;
+            e.t0 *= lam;
+            e.t1 *= lam;
+            e.tol *= k;
+        }
+        for (ci, pc) in new_pcurves {
+            self.coedges[ci].pcurve = Some(pc);
+        }
+        for (f, (surf, _)) in self.faces.iter_mut().zip(new_faces) {
+            f.surface = surf;
+        }
+        true
+    }
+
     // ---- wire export
     /// `body.faces[]` in the oracle wire shape:
     /// `{id, kind, planar, meta:{feature[,entity]}[, normal][, lump]}`.
@@ -1335,6 +1396,81 @@ pub fn transform_surface(s: &Surface, x: &Xform) -> Surface {
         Surface::Sweep(_) | Surface::Blend(_) => s.transform_dyn(&|p| x.apply_point(p), &|d| x.apply_vec(d)),
     }
 
+}
+
+fn scale_curve_uniform(c: &Curve, k: f64) -> Option<(Curve, f64)> {
+    let sf = |f: &Frame| Frame { o: f.o * k, x: f.x, y: f.y, z: f.z };
+    Some(match c {
+        Curve::Line { o, d } => (Curve::Line { o: *o * k, d: *d }, k),
+        Curve::Circle { frame, r } => (Curve::Circle { frame: sf(frame), r: r * k }, 1.0),
+        Curve::Ellipse { frame, a, b } => (Curve::Ellipse { frame: sf(frame), a: a * k, b: b * k }, 1.0),
+        Curve::BSpline(s) => (Curve::BSpline(s.map(|q| q * k)), 1.0),
+        Curve::Conic { .. } => (c.transform(|q| q * k, |d| d * k), 1.0),
+        Curve::Sinusoid { .. } => (c.transform(|q| q * k, |d| d * k), k),
+        _ => return None,
+    })
+}
+
+fn scale_surface_uniform(s: &Surface, k: f64) -> Option<(Surface, (f64, f64))> {
+    let sf = |f: &Frame| Frame { o: f.o * k, x: f.x, y: f.y, z: f.z };
+    Some(match s {
+        Surface::Plane { frame } => (Surface::Plane { frame: sf(frame) }, (k, k)),
+        Surface::Cylinder { frame, r } => (Surface::Cylinder { frame: sf(frame), r: r * k }, (1.0, k)),
+        Surface::Cone { frame, r, semi_angle } => (Surface::Cone { frame: sf(frame), r: r * k, semi_angle: *semi_angle }, (1.0, k)),
+        Surface::Sphere { frame, r } => (Surface::Sphere { frame: sf(frame), r: r * k }, (1.0, 1.0)),
+        Surface::Torus { frame, major, minor } => (Surface::Torus { frame: sf(frame), major: major * k, minor: minor * k }, (1.0, 1.0)),
+        Surface::BSpline(b) => {
+            let mut b = b.clone();
+            b.ctrl.iter_mut().for_each(|q| *q = *q * k);
+            (Surface::BSpline(b), (1.0, 1.0))
+        }
+        Surface::Offset { base, dist } => {
+            let (b, uv) = scale_surface_uniform(base, k)?;
+            (Surface::Offset { base: Box::new(b), dist: dist * k }, uv)
+        }
+        Surface::Revolution { profile, axis_o, axis } => {
+            let (prof, lam) = scale_curve_uniform(profile, k)?;
+            (Surface::Revolution { profile: Box::new(prof), axis_o: *axis_o * k, axis: *axis }, (1.0, lam))
+        }
+        Surface::Extrusion { profile, dir } => {
+            let (prof, lam) = scale_curve_uniform(profile, k)?;
+            (Surface::Extrusion { profile: Box::new(prof), dir: *dir }, (lam, k))
+        }
+        Surface::Screw { .. } | Surface::Sweep(_) | Surface::Blend(_) => return None,
+    })
+}
+
+fn scale_pcurve_uniform(c: &Curve2, su: f64, sv: f64, lam: f64) -> Option<Curve2> {
+    let map = |q: Vec2| Vec2::new(q.x * su, q.y * sv);
+    let same = (su - sv).abs() <= 1e-12 * su.abs().max(sv.abs()).max(1.0);
+    Some(match c {
+        Curve2::Line { o, d } => Curve2::Line { o: map(*o), d: map(*d) * (1.0 / lam) },
+        Curve2::BSpline(s) => {
+            let mut sp = s.map(map);
+            if (lam - 1.0).abs() > 1e-15 {
+                for u in &mut sp.knots {
+                    *u *= lam;
+                }
+            }
+            Curve2::BSpline(sp)
+        }
+        Curve2::Circle { c, x, r, ccw } if (lam - 1.0).abs() <= 1e-15 => {
+            if same {
+                Curve2::Circle { c: map(*c), x: *x, r: r * su, ccw: *ccw }
+            } else {
+                let y = if *ccw { x.perp() } else { -x.perp() };
+                let (xi, yi) = (map(*x), map(y));
+                if xi.dot(yi).abs() > 1e-9 * xi.len() * yi.len() {
+                    return None;
+                }
+                Curve2::Ellipse { c: map(*c), x: xi * (1.0 / xi.len()), a: r * xi.len(), b: r * yi.len(), ccw: *ccw }
+            }
+        }
+        Curve2::Ellipse { c, x, a, b, ccw } if (lam - 1.0).abs() <= 1e-15 && same => {
+            Curve2::Ellipse { c: map(*c), x: *x, a: a * su, b: b * su, ccw: *ccw }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

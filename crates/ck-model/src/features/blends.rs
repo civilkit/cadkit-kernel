@@ -621,7 +621,405 @@ fn corner_style_smooth(f: &Feature) -> Result<bool, FeatureError> {
 /// `chamfer`. Oracle (box probes): `equal` (also the default) is the only
 /// supported edge chamfer; `distanceDistance` / `angleDistance` / unknown
 /// types fail `unsupported {what:"chamfer <type>"}` before anything else.
+fn json_has_numeric_or_expr(v: &Json, vars: &crate::expr::Vars) -> bool {
+    match v {
+        Json::Null | Json::Bool(_) => false,
+        Json::Num(_) => true,
+        Json::Str(s) => {
+            s.trim_start().starts_with('=')
+                || s.trim().parse::<f64>().is_ok()
+                || crate::expr::eval_field(Some(v), vars, f64::NAN).is_ok_and(|x| x.is_finite())
+        }
+        Json::Arr(a) => a.iter().any(|x| json_has_numeric_or_expr(x, vars)),
+        Json::Obj(m) => m.iter().any(|(_, x)| json_has_numeric_or_expr(x, vars)),
+    }
+}
+
+fn scale_len_json(val: &Json, k: f64, vars: &crate::expr::Vars) -> Option<Json> {
+    if matches!(val, Json::Null) {
+        return Some(Json::Null);
+    }
+    if k == 1.0 {
+        return Some(val.clone());
+    }
+    let v = crate::expr::eval_field(Some(val), vars, f64::NAN).ok()?;
+    v.is_finite().then(|| Json::Num(v * k))
+}
+
+fn map_point_json(val: &Json, shift: Vec3, k: f64) -> Option<Json> {
+    if matches!(val, Json::Null) {
+        return Some(Json::Null);
+    }
+    let arr = val.as_arr()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    let (x, y, z) = (arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?);
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return None;
+    }
+    let p = (Vec3::new(x, y, z) - shift) * k;
+    Some(Json::Arr(vec![Json::Num(p.x), Json::Num(p.y), Json::Num(p.z)]))
+}
+
+fn map_len_array_json(val: &Json, k: f64, vars: &crate::expr::Vars) -> Option<Json> {
+    if matches!(val, Json::Null) {
+        return Some(Json::Null);
+    }
+    let arr = val.as_arr()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            Json::Num(_) | Json::Str(_) => out.push(scale_len_json(item, k, vars)?),
+            Json::Obj(m) => {
+                let mut om = Vec::with_capacity(m.len());
+                for (key, v) in m {
+                    let nv = match key.as_str() {
+                        "radius" => scale_len_json(v, k, vars)?,
+                        _ if !json_has_numeric_or_expr(v, vars) => v.clone(),
+                        _ => return None,
+                    };
+                    om.push((key.clone(), nv));
+                }
+                out.push(Json::Obj(om));
+            }
+            _ => return None,
+        }
+    }
+    Some(Json::Arr(out))
+}
+
+/// Map `points: [{at: fraction, radius: length}]` (unitless `at`, length `radius`).
+/// Fail-closed on any unknown numeric/expression field.
+fn map_radius_points_json(val: &Json, k: f64, vars: &crate::expr::Vars) -> Option<Json> {
+    if matches!(val, Json::Null) {
+        return Some(Json::Null);
+    }
+    let arr = val.as_arr()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Json::Obj(m) = item else { return None };
+        let mut om = Vec::with_capacity(m.len());
+        for (key, v) in m {
+            let nv = match key.as_str() {
+                "at" => v.clone(), // unitless edge fraction in (0, 1)
+                "radius" => scale_len_json(v, k, vars)?,
+                _ if !json_has_numeric_or_expr(v, vars) => v.clone(),
+                _ => return None,
+            };
+            om.push((key.clone(), nv));
+        }
+        out.push(Json::Obj(om));
+    }
+    Some(Json::Arr(out))
+}
+
+fn map_edge_pick_json(val: &Json, shift: Vec3, k: f64, vars: &crate::expr::Vars) -> Option<Json> {
+    let Json::Obj(m) = val else { return None };
+    let mut om = Vec::with_capacity(m.len());
+    for (key, v) in m {
+        let nv = match key.as_str() {
+            "at" => map_point_json(v, shift, k)?,
+            "radius" | "startDistance" | "endDistance" | "startDistance2" | "endDistance2" | "startRadius" | "endRadius" => {
+                scale_len_json(v, k, vars)?
+            }
+            "radii" => map_len_array_json(v, k, vars)?,
+            "points" => map_radius_points_json(v, k, vars)?,
+            "faces" | "id" | "edge" | "key" | "body" | "flip" => v.clone(),
+            _ if !json_has_numeric_or_expr(v, vars) => v.clone(),
+            _ => return None,
+        };
+        om.push((key.clone(), nv));
+    }
+    Some(Json::Obj(om))
+}
+
+/// Fail-closed mapping of a blend (`fillet` or `chamfer`) feature JSON into the normalized frame.
+/// Every known field is classified by kind (length / point / unitless / reference); any unknown
+/// numeric or expression field returns `None` so the caller runs un-normalized in world coordinates.
+/// Rebuilds the typed `Feature` via `Feature::from_json` so typed and raw views cannot disagree.
+fn normalize_blend_feature(f: &Feature, vars: &crate::expr::Vars, shift: Vec3, k: f64) -> Option<Feature> {
+    let Json::Obj(m) = &f.raw else { return None };
+    let mut out = Vec::with_capacity(m.len());
+    for (key, v) in m {
+        let nv = match key.as_str() {
+            // Length fields
+            "radius"
+            | "distance"
+            | "distance1"
+            | "distance2"
+            | "distance3"
+            | "startDistance"
+            | "endDistance"
+            | "startDistance2"
+            | "endDistance2"
+            | "startOffset"
+            | "start_offset"
+            | "endOffset"
+            | "end_offset"
+            | "setback" => scale_len_json(v, k, vars)?,
+            // Feature-level 3D point (vertex chamfer)
+            "at" => map_point_json(v, shift, k)?,
+            // Variable fillet radii array
+            "radii" => map_len_array_json(v, k, vars)?,
+            // Variable fillet inner radius points [{at: frac, radius: len}]
+            "points" => map_radius_points_json(v, k, vars)?,
+            // Edge picks array
+            "edges" => match v {
+                Json::Null => Json::Null,
+                Json::Arr(arr) => {
+                    let mut ea = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        ea.push(map_edge_pick_json(item, shift, k, vars)?);
+                    }
+                    Json::Arr(ea)
+                }
+                _ => return None,
+            },
+            // Known envelope / metadata / unitless / reference fields
+            "id"
+            | "num"
+            | "name"
+            | "type"
+            | "suppressed"
+            | "visible"
+            | "frozen"
+            | "filletType"
+            | "chamferType"
+            | "profile"
+            | "cornerStyle"
+            | "radiusLaw"
+            | "propagate"
+            | "flip"
+            | "angle"
+            | "rho"
+            | "rhos"
+            | "shape"
+            | "side1"
+            | "center"
+            | "side2"
+            | "face"
+            | "target"
+            | "body"
+            | "autoFuzzy"
+            | "retryPerturb"
+            | "color"
+            | "appearance" => v.clone(),
+            // Fail closed on any unknown numeric or expression field (e.g. `tolerance` or future length fields)
+            _ if !json_has_numeric_or_expr(v, vars) => v.clone(),
+            _ => return None,
+        };
+        out.push((key.clone(), nv));
+    }
+    Some(Feature::from_json(&Json::Obj(out)))
+}
+
+/// Map length-valued warning parameters emitted in the normalized frame back to world units (`1/k`).
+/// Fails closed (`false`) if an unknown warning carries numeric parameters when `k != 1.0`.
+fn unscale_blend_warnings(warnings: &mut [crate::regen::RegenError], k: f64) -> bool {
+    if k == 1.0 {
+        return true;
+    }
+    let inv = 1.0 / k;
+    let round6 = |x: f64| (x * 1e6).round() / 1e6;
+    let unscale_num = |v: &mut Json| -> bool {
+        if let Json::Num(x) = v {
+            *x = round6(*x * inv);
+            true
+        } else {
+            false
+        }
+    };
+    let unscale_arr = |v: &mut Json| -> bool {
+        if let Json::Arr(a) = v {
+            for item in a.iter_mut() {
+                if !unscale_num(item) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+    for w in warnings.iter_mut() {
+        match w.error.code.as_str() {
+            "cornerNotTangent" | "blendRanOffFace" => {}
+            "blendSetbackUnused" => {
+                for (pk, pv) in &mut w.error.params {
+                    if pk == "requested" && !unscale_num(pv) {
+                        return false;
+                    }
+                }
+            }
+            "blendSetbackAdjusted" => {
+                for (pk, pv) in &mut w.error.params {
+                    if matches!(pk.as_str(), "requested" | "applied" | "min" | "max") && !unscale_num(pv) {
+                        return false;
+                    }
+                }
+            }
+            "blendRoundsCross" => {
+                for (pk, pv) in &mut w.error.params {
+                    match pk.as_str() {
+                        "width" | "meetRadius" => {
+                            if !unscale_num(pv) {
+                                return false;
+                            }
+                        }
+                        "radii" | "meetRadii" => {
+                            if !unscale_arr(pv) {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                if w.error.params.iter().any(|(_, pv)| matches!(pv, Json::Num(_) | Json::Arr(_))) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Rescale numeric arguments inside `Fillet(...)` / `Chamfer(...)` trace labels back to world units.
+fn unscale_blend_spans(spans: &mut [Span], k: f64) {
+    if k == 1.0 {
+        return;
+    }
+    let inv = 1.0 / k;
+    for sp in spans.iter_mut() {
+        if let (Some(open), Some(close)) = (sp.label.find('('), sp.label.find(')')) {
+            if open < close {
+                let prefix = &sp.label[..=open];
+                let inner = &sp.label[open + 1..close];
+                let suffix = &sp.label[close..];
+                let mut rebuilt = String::with_capacity(inner.len() + 8);
+                let mut i = 0;
+                let bytes = inner.as_bytes();
+                while i < bytes.len() {
+                    if bytes[i].is_ascii_digit() {
+                        let start = i;
+                        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'e' || bytes[i] == b'E' || ((bytes[i] == b'+' || bytes[i] == b'-') && i > start && (bytes[i - 1] == b'e' || bytes[i - 1] == b'E'))) {
+                            // Stop before `..` range separator in variable chamfers (`1.0..2.0`)
+                            if bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        let tok = &inner[start..i];
+                        if let Ok(v) = tok.parse::<f64>() {
+                            rebuilt.push_str(&format!("{:?}", v * inv));
+                        } else {
+                            rebuilt.push_str(tok);
+                        }
+                    } else {
+                        let ch = inner[i..].chars().next().unwrap();
+                        rebuilt.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                sp.label = format!("{prefix}{rebuilt}{suffix}");
+            }
+        }
+    }
+}
+
+/// Full world-frame validity check matching the `validate` request (B-rep `validate_ctl` + display mesh witness).
+fn world_validation_issues(b: &ck_topo::body::Body) -> Vec<(String, String)> {
+    let ctl = ck_check::Ctl::unlimited();
+    let mut iss = ck_check::validate_ctl(b, super::TOL, ck_check::DEFAULT_TOL_CAP, false, &ctl);
+    let m = ck_tess::mesh::tessellate_memo(b).mesh;
+    iss.extend(ck_check::tessellation::check_mesh_why(b, &m.positions, &m.tri_face, &m.failed, &m.failed_why));
+    iss.into_iter().map(|i| (i.code.to_string(), i.entity)).collect()
+}
+
+/// Normalize a far-pose or small-scale (`diag < 5`) body ONCE at feature entry so every blend
+/// sub-builder (`fillet_mixed`, `polytope`, `spline_rim`, `full_round`, `blend_edges`, `chamfer_mixed`,
+/// guards, and thread-locals) runs in one consistent nominal frame.
+/// Large parts (`diag >= 5`) are shift-only (`k = 1.0`) so small world features never shrink near
+/// kernel tolerance. Feature JSON is mapped fail-closed via `normalize_blend_feature`; after mapping
+/// back to world coordinates, compares full B-rep + mesh validation issue sets before/after and maps
+/// warning/span lengths back to world units. On any unmapped field, refusal, or new issue, falls back
+/// to the un-normalized world-frame run.
+fn with_normalized_blend_feature<F>(br: &mut Brep, state: &mut RegenState, f: &Feature, run: F) -> Result<(), FeatureError>
+where
+    F: Fn(&mut Brep, &mut RegenState, &Feature) -> Result<(), FeatureError>,
+{
+    let Some(orig_body) = br.body.as_ref() else {
+        return run(br, state, f);
+    };
+    let (lo, hi) = orig_body.bbox();
+    let diag = (hi - lo).len();
+    let center = (lo + hi) * 0.5;
+    if !diag.is_finite() || diag <= 0.0 || !center.x.is_finite() || !center.y.is_finite() || !center.z.is_finite() {
+        return run(br, state, f);
+    }
+    // Scale UP only for tiny parts (`diag < 5`). Never scale DOWN large parts (`diag >= 5`),
+    // because shrinking a large body can push small world features (e.g. a 0.01 mm ring) near TOL.
+    let need_scale = diag < 5.0;
+    let need_shift = need_scale || (center.len() > 1000.0 && center.len() > 2.0 * diag);
+    if !need_shift && !need_scale {
+        return run(br, state, f);
+    }
+    let shift = if need_shift { center } else { Vec3::ZERO };
+    let mut b_norm = orig_body.clone();
+    if need_shift {
+        b_norm.transform(&ck_core::xform::Xform::translation(-shift));
+    }
+    let k = if need_scale {
+        let target = 100.0 / diag;
+        if b_norm.scale_uniform(target) { target } else { 1.0 }
+    } else {
+        1.0
+    };
+    let Some(f_norm) = normalize_blend_feature(f, &state.vars, shift, k) else {
+        return run(br, state, f);
+    };
+    let orig_body = orig_body.clone();
+    let orig_spans = br.spans.len();
+    let orig_warnings = state.result.warnings.len();
+    br.body = Some(b_norm);
+    let res = run(br, state, &f_norm);
+    if res.is_ok() {
+        if let Some(mut out) = br.body.take() {
+            let unscaled_ok = k == 1.0 || out.scale_uniform(1.0 / k);
+            if unscaled_ok {
+                if need_shift {
+                    out.transform(&ck_core::xform::Xform::translation(shift));
+                }
+                let out_iss = world_validation_issues(&out);
+                let world_ok = if out_iss.is_empty() {
+                    true
+                } else {
+                    let orig_iss = world_validation_issues(&orig_body);
+                    out_iss.len() <= orig_iss.len() && out_iss.iter().all(|x| orig_iss.contains(x))
+                };
+                if world_ok && unscale_blend_warnings(&mut state.result.warnings[orig_warnings..], k) {
+                    unscale_blend_spans(&mut br.spans[orig_spans..], k);
+                    br.body = Some(out);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // Fall back to the un-normalized feature run in world coordinates (preserves main's valid
+    // small-scale results and world-unit refusal messages).
+    br.body = Some(orig_body);
+    br.spans.truncate(orig_spans);
+    state.result.warnings.truncate(orig_warnings);
+    run(br, state, f)
+}
+
 pub fn exec_chamfer(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    with_normalized_blend_feature(br, state, f, exec_chamfer_inner)
+}
+
+fn exec_chamfer_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Chamfer { chamfer_type, edges, .. } = &f.kind else { unreachable!() };
     let flat_corners = f.raw.get("cornerStyle").and_then(|v| v.as_str()) == Some("flat");
     if !flat_corners && corner_style_smooth(f)? {
@@ -1150,7 +1548,7 @@ pub fn on_lump_of_face(br: &mut Brep, face: &str, run: impl FnOnce(&mut Brep) ->
 /// `missingEdge`; none of these open the `Fillet(..)` span.
 pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let smooth = corner_style_smooth(f)?;
-    let res = exec_fillet_inner(br, state, f);
+    let res = with_normalized_blend_feature(br, state, f, exec_fillet_inner);
     if res.is_ok() && smooth {
         corner_style_ignored_warning(state, &f.id, br.body.as_ref());
     }

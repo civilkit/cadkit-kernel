@@ -697,7 +697,9 @@ fn procedural_curve_kinds() {
     // structure is not known, so it is refused rather than checked at even samples only
     let path = seg("SW", [0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
     let prof = on_frame("PF", [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &[point("a", 0.0, 0.0), point("b", 10.0, 0.0)], &[line("e1", "a", "b")]);
-    let sweep = r#"{"type":"sweepSurface","id":"W1","profile":"PF","path":"SW"}"#;
+    // (`up` z keeps the sheet procedural: a profile along `up` over a straight path is built as an exact plane, whose
+    // edges are lines)
+    let sweep = r#"{"type":"sweepSurface","id":"W1","profile":"PF","path":"SW","up":[0,0,1]}"#;
     let edge = |x: f64, y: f64| format!(r#"{{"kind":"edge","faces":["W1.W"],"at":[{x},{y},0]}}"#);
     let b = format!("[{},{},{},{}]", edge(5.0, 0.0), edge(10.0, 5.0), edge(5.0, 10.0), edge(0.0, 5.0));
     let o = timed("sweep sheet edges", &doc(&[&path, &prof, sweep, &boundary("", &b)]));
@@ -750,4 +752,95 @@ fn splines_with_many_control_points() {
     o.ok();
     let o = timed("5001 spans", &doc(&[&cv_quad(&straight(5001), 1, None, &[(100.0, 100.0), (0.0, 100.0)]), &boundary("", &quad_refs())]));
     assert_eq!(o.refused(), "boundarySurfaceTooDetailed");
+}
+
+// ---- two profiles: the sides are built by the kernel ----------------------------------------------------------
+
+fn angle_at(o: &Out, k: usize) -> Option<f64> {
+    let m = o.marker("B1");
+    let a = m.get("angles").unwrap().as_arr().unwrap();
+    assert_eq!(a.len(), 2, "one angle per profile");
+    a[k].as_f64()
+}
+
+/// A point of the patch halfway along it, `v` of the way from the first profile to the second.
+fn across_at(b: &Body, v: f64) -> Vec3 {
+    let s = bsurf(b);
+    let ((u0, u1), (v0, v1)) = s.domain();
+    s.eval((u0 + u1) * 0.5, v0 + (v1 - v0) * v)
+}
+
+#[test]
+fn two_equal_arcs_give_the_cylinder_between_them() {
+    // arcs of chord 40 and height 8 in the planes y = 0 and y = 30
+    let a = bulge("S1", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 40.0, 8.0);
+    let b = bulge("S2", [0.0, 30.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 40.0, 8.0);
+    let o = run(&doc(&[&a, &b, r#"{"type":"boundarySurface","id":"B1","boundaries":["S1","S2"]}"#]));
+    o.ok();
+    let s = bsurf(o.sheet("B1"));
+    // circle through (0, 0), (20, 8), (40, 0) in x-z: centre (20, -21), radius 29
+    for p in grid(&s, 8) {
+        let r = ((p.x - 20.0).powi(2) + (p.z + 21.0).powi(2)).sqrt();
+        assert!((r - 29.0).abs() < 2e-3, "{p:?} radius {r}");
+        assert!(p.y >= -1e-6 && p.y <= 30.0 + 1e-6, "{p:?}");
+    }
+    validate(o.sheet("B1"));
+}
+
+/// The box of `g1_inputs` and the arc S3 (plane y = -10) as the second profile.
+fn two_profile(extra: &str) -> Out {
+    let far = bulge("S3", [0.0, -10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 40.0, 3.0);
+    let b = format!(r#"{{"type":"boundarySurface","id":"B1","boundaries":[{},"S3"]{extra}}}"#, top_edge(1));
+    run(&doc(&[&box_features(), &far, &b]))
+}
+
+#[test]
+fn two_profiles_tangent_on_one() {
+    let o0 = two_profile("");
+    o0.ok();
+    assert!(tilt_along_edge(o0.sheet("B1")) > 2.0);
+    let o1 = two_profile(r#","continuity":["G1","G0"],"neighbours":["F2.C1",null]"#);
+    o1.ok();
+    let t1 = tilt_along_edge(o1.sheet("B1"));
+    assert!(t1 < 0.1, "G1: {t1} degrees");
+    assert!(angle_at(&o1, 0).unwrap() <= 0.1);
+    assert!(angle_at(&o1, 1).is_none());
+    validate(o1.sheet("B1"));
+}
+
+#[test]
+fn magnitude_holds_the_tangent_further() {
+    // the patch leaves the box's top (z = 10) level and falls to the arc at z = 0..3: the larger the magnitude, the
+    // higher it still is a quarter of the way across
+    let z = |m: f64| {
+        let o = two_profile(&format!(r#","continuity":["G1","G0"],"neighbours":["F2.C1",null],"magnitude":[{m},1]"#));
+        o.ok();
+        assert!(tilt_along_edge(o.sheet("B1")) < 0.1, "magnitude {m}");
+        let v = bsurf(o.sheet("B1"));
+        // the side of the patch on the box's edge is at v = 0 in the patch (boundary 0)
+        let _ = v;
+        across_at(o.sheet("B1"), 0.25).z
+    };
+    let (low, one, high) = (z(0.4), z(1.0), z(1.8));
+    assert!(low < one - 0.1 && one < high - 0.1, "{low} {one} {high}");
+}
+
+#[test]
+fn two_profiles_that_are_not_parallel_tangent_to_a_sheet() {
+    // a sheet extruded from an arc, and a second arc in a plane turned 90 degrees to it and lower down
+    let a = bulge("S1", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 40.0, 12.0);
+    let w = r#"{"type":"surfaceExtrude","id":"W","sketch":"S1","end":"blind","depth":15,"reverse":true}"#;
+    let b = bulge("S2", [50.0, 10.0, -15.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 36.0, 9.0);
+    let f = r#"{"type":"boundarySurface","id":"B1","boundaries":[{"kind":"sketchCurve","sketch":"S1","entity":"e1"},"S2"],"continuity":["G1","G0"],"neighbours":["W.S.e1",null]}"#;
+    let o = run(&doc(&[&a, w, &b, f]));
+    o.ok();
+    assert!(angle_at(&o, 0).unwrap() <= 0.1);
+    validate(o.sheet("B1"));
+}
+
+#[test]
+fn a_magnitude_that_is_not_above_zero_is_refused() {
+    let o = two_profile(r#","magnitude":0"#);
+    assert_eq!(o.refused(), "invalidValue");
+    assert_eq!(o.param("field").as_str(), Some("magnitude"));
 }

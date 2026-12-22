@@ -15,8 +15,12 @@
 //!   their normal, cylinders / cones / spheres / tori change radius
 //!   (a hole wall with a positive distance shrinks the hole).
 //! * `mode: "translate"`: the faces move rigidly by `translate:[x,y,z]` (numbers or
-//!   `"=expr"`). Only planar faces are supported: a plane moves by the component of
-//!   the vector along its outward normal (the sliding part changes nothing).
+//!   `"=expr"`). Planar faces: a plane moves by the component of the vector along its
+//!   outward normal (the sliding part changes nothing). The wall of a round through hole
+//!   (cylinder pieces on one axis, every neighbour a plane square to the axis) moves square
+//!   to its axis: the hole is closed and cut again at the moved place, in its own body only
+//!   (`translate_hole`), so it may break out through a side; a move that would leave it ending
+//!   inside material, or not cutting its body at all, is refused. Other curved faces are refused.
 //! * The unselected neighbours keep their surfaces and are extended (or trimmed) to
 //!   meet the moved faces: vertices are re-solved on the incident surfaces, edges follow
 //!   (ck-ops `offset_body` with distance 0 for the unselected faces). Topology, face
@@ -92,10 +96,214 @@ fn face_distance(b: &Body, f: FaceId, translate: Option<ck_geom::Vec3>, offset: 
             let n = if face.sense { frame.z } else { -frame.z };
             Ok(t.dot(n))
         }
-        (_, Some(_)) => Err(unsupported(format!("translate mode moves planar faces only; {name} is a {} (use mode offset)", face.surface.kind()))),
+        (_, Some(_)) => Err(unsupported(format!("translate mode moves planar faces and the walls of round through holes; {name} is a {} (use mode offset)", face.surface.kind()))),
         (Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. } | Surface::Extrusion { .. }, None) => Ok(offset),
         (s, None) => Err(unsupported(format!("{name} is a {} face; planes, cylinders, cones, spheres, tori and extruded walls can be moved", s.kind()))),
     }
+}
+
+/// Translate mode on the wall of a round through hole: `ids` are the cylinder pieces of one hole (one axis, one radius, the
+/// material outside), every unselected neighbour a plane square to the axis at one of two heights. The neighbours keep their
+/// planes, so moving the wall is exactly: close the hole (its loops dropped from the end planes, `deleteFace` heal), then cut a
+/// cylinder of the same radius between the same two planes at the moved axis (the part of `t` along the axis changes nothing).
+/// The close and the cut act on the hole's own lump alone (the other lumps of the part go back as they were), so a hole moved past
+/// the end of its body cannot cut into another body. The checks are independent of the construction: closing must add exactly
+/// pi r^2 h, the cut must remove more than nothing and at most pi r^2 h (exactly pi r^2 h when the moved wall lies wholly inside
+/// the closed body), the moved hole must open at both end planes wherever it reaches (judged by points of the result just past
+/// them, not by face names: a cap of the cutter left inside material may have merged into a coplanar face), and the result must
+/// be valid, closed and in as many lumps as before. The moved wall keeps the name of the wall it replaces and every name that
+/// wall answered to (`absorbed`, the other selected pieces). `Ok(None)` when the faces are not such a hole (the caller refuses
+/// as before).
+fn translate_hole(body: &Body, ids: &[FaceId], t: ck_geom::Vec3, fid: &str) -> Result<Option<Body>, FeatureError> {
+    use ck_ops::boolean::{boolean, Op};
+    let cyl = |f: FaceId| match &body.face(f).surface {
+        Surface::Cylinder { frame, r } => Some((*frame, *r)),
+        _ => None,
+    };
+    let Some((fr0, r)) = ids.first().and_then(|&f| cyl(f)) else { return Ok(None) };
+    let a = fr0.z.normalize();
+    let scale = r.max(1.0);
+    for &f in ids {
+        let Some((fr, rf)) = cyl(f) else { return Ok(None) };
+        let off = fr.o - fr0.o;
+        if fr.z.normalize().cross(a).len() > 1e-9 || (rf - r).abs() > 1e-9 * scale || (off - a.scale(off.dot(a))).len() > 1e-9 * scale {
+            return Ok(None);
+        }
+        // a hole: the body's outward normal points at the axis
+        let Some(&e0) = body.face_edges(f).first() else { return Ok(None) };
+        let (u, v) = body.face(f).surface.closest_param(body.edge_mid(e0));
+        let p = body.face(f).surface.eval(u, v);
+        let radial = (p - fr0.o) - a.scale((p - fr0.o).dot(a));
+        if body.outward_normal(f, u, v).dot(radial) >= 0.0 {
+            return Ok(None);
+        }
+    }
+    // the end planes: every neighbour across a boundary edge is a plane square to the axis; exactly two heights
+    let mut heights: Vec<f64> = vec![];
+    for &f in ids {
+        for e in body.face_edges(f) {
+            for g in body.edge_faces(e) {
+                if ids.contains(&g) {
+                    continue;
+                }
+                let Surface::Plane { frame } = &body.face(g).surface else { return Ok(None) };
+                if frame.z.normalize().cross(a).len() > 1e-9 {
+                    return Ok(None);
+                }
+                let h = (frame.o - fr0.o).dot(a);
+                if !heights.iter().any(|&x| (x - h).abs() <= 1e-9 * scale) {
+                    heights.push(h);
+                }
+            }
+        }
+    }
+    if heights.len() != 2 {
+        return Ok(None);
+    }
+    // the pieces of one hole lie in one lump (the body of the part they belong to)
+    let lump = body.face_lump(ids[0]);
+    if ids.iter().any(|&f| body.face_lump(f) != lump) {
+        return Ok(None);
+    }
+    let (h0, h1) = (heights[0].min(heights[1]), heights[0].max(heights[1]));
+    let shown = body.face_id_str(ids[0]);
+    let shift = t - a.scale(t.dot(a));
+    if shift.len() <= 1e-12 * scale {
+        return Ok(Some(body.clone()));
+    }
+    // The hole's own lump on its own (face ids kept): the hole is closed and cut again in it alone, so a hole moved past the end
+    // of its body neither fills in nor cuts any other body of the part. The other lumps are copied back unchanged at the end.
+    let several = body.lump_ids().count() > 1;
+    let own = if several { ck_ops::interference::extract_lump(body, lump) } else { body.clone() };
+    let v0 = volume(&own);
+    let full = std::f64::consts::PI * r * r * (h1 - h0);
+    let slack = 1e-9 * (v0.abs() + full);
+    let closed = super::delete_face_heal::heal_faces(&own, ids).map_err(|e| unsupported(format!("the hole of {shown} cannot be closed to move it ({})", e.detail)))?;
+    let vc = volume(&closed);
+    if (vc - v0 - full).abs() > slack {
+        return Err(failed(format!("closing the hole of {shown} added {:.6} instead of {full:.6}", vc - v0)));
+    }
+    // the cutter: the hole's cylinder between the two end planes, moved square to the axis
+    let fr = ck_geom::Frame::from_normal(fr0.o + a.scale(h0) + shift, a);
+    let profile = ck_topo::make::Profile::new(
+        fr,
+        vec![ck_topo::make::ProfileRegion {
+            outer: ck_topo::make::ProfileLoop::new(vec![ck_topo::make::ProfileSeg::circle("w", ck_geom::Vec2::new(0.0, 0.0), r)]),
+            holes: vec![],
+        }],
+    )
+    .normalized();
+    let tool = ck_topo::make::extrude(fid, &profile, ck_topo::make::ExtrudeOpts { s0: 0.0, s1: h1 - h0, dir: None, draft: 0.0 })
+        .map_err(|e| failed(format!("the moved hole of {shown} could not be built ({e:?})")))?;
+    let res = boolean(&closed, &tool, Op::Cut, TOL).map_err(|e| failed(format!("the moved hole of {shown} could not be cut ({e})")))?;
+    if res.mismatch.is_some() || res.no_effect {
+        return Err(failed(format!("the moved hole of {shown} does not cut the body as a hole would")));
+    }
+    let mut nb = res.body;
+    let removed = vc - volume(&nb);
+    if !(removed > slack) || removed > full + slack {
+        return Err(failed(format!("the moved hole of {shown} removed {removed:.6}, outside 0..{full:.6}")));
+    }
+    // every cutter face left must be its wall: a cap left over is a hole ending inside material
+    let ends_inside = || failed(format!("{shown} moved this far would end inside material: its end planes do not reach the new place"));
+    if nb.face_ids().any(|g| nb.face(g).name.feature == fid && matches!(nb.face(g).name.role, ck_topo::body::Role::Cap(_))) {
+        return Err(ends_inside());
+    }
+    // The same by place: the hole it replaces opened at both end planes, so the moved one must too, wherever it reaches. Just past
+    // each end plane, over the whole moved disc, the result holds no material; material there means a cap of the cutter was left
+    // inside the body (the moved hole ends blind), which the boolean may have merged into a coplanar face under that face's name,
+    // where the check by name above cannot see it. The cut removes only what lies inside the cutter, so outside it (past its caps)
+    // the result has exactly the material of the closed body: the points are judged in that, which has no moved rim near them to
+    // make the judgement fragile (a moved hole that touches another hole along a line).
+    let past = (1e-4 * r).max(100.0 * TOL);
+    let mut disc: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+    for (k, rel) in [0.3, 0.6, 0.85, 0.97].into_iter().enumerate() {
+        let m = 8 * (k + 1);
+        for i in 0..m {
+            let ang = (i as f64 + 0.5 * (k % 2) as f64) * std::f64::consts::TAU / m as f64;
+            disc.push((rel * r * ang.cos(), rel * r * ang.sin()));
+        }
+    }
+    for &(x, y) in &disc {
+        for h in [-past, (h1 - h0) + past] {
+            let q = fr.o + fr.x.scale(x) + fr.y.scale(y) + a.scale(h);
+            if matches!(ck_topo::region::classify(&closed, q, TOL), ck_topo::region::Containment::Inside) {
+                return Err(ends_inside());
+            }
+        }
+    }
+    // The points miss a cap thinner than their outer ring (a crescent of the rim under material), so the same is judged by faces
+    // as well: a cap of the cutter left over is a plane face on an end plane that faces into the hole (its material past the
+    // plane). Cutting only takes material away, so it never adds such area; the result's area of such faces on each end plane
+    // (merged into a coplanar face or not) must be what the closed body had there. Areas from the faces' own pcurves (exact).
+    let facing_area = |b: &Body, h: f64, toward: f64| -> f64 {
+        b.face_ids()
+            .filter(|&g| match &b.face(g).surface {
+                Surface::Plane { frame } => b.planar_normal(g).dot(a) * toward > 1.0 - 1e-9 && ((frame.o - fr0.o).dot(a) - h).abs() <= 1e-9 * scale,
+                _ => false,
+            })
+            .map(|g| b.face(g).loops.iter().map(|&l| ck_topo::orient::loop_uv_area(b, l)).sum::<f64>().abs())
+            .sum()
+    };
+    let room = 1e-9 * (std::f64::consts::PI * r * r + scale * scale);
+    for (h, toward) in [(h1, -1.0), (h0, 1.0)] {
+        if facing_area(&nb, h, toward) > facing_area(&closed, h, toward) + room {
+            return Err(ends_inside());
+        }
+    }
+    // a moved wall wholly inside the closed body: the cut is the whole cylinder
+    let inside = (0..16).all(|k| {
+        let ang = k as f64 * std::f64::consts::PI / 8.0;
+        let q = fr.o + fr.x.scale(r * 1.000001 * ang.cos()) + fr.y.scale(r * 1.000001 * ang.sin()) + a.scale(0.5 * (h1 - h0));
+        matches!(ck_topo::region::classify(&closed, q, TOL), ck_topo::region::Containment::Inside)
+    });
+    if inside && (removed - full).abs() > slack.max(1e-7 * full) {
+        return Err(failed(format!("the moved hole of {shown} removed {removed:.6} instead of {full:.6}")));
+    }
+    // the new wall takes the old wall's name and every name the selected pieces answered to (a hole cut in two goes is one face
+    // that also answers to the second cut's name; a later feature may name either)
+    let old = body.face(ids[0]).name.clone();
+    let mut aka: Vec<String> = vec![];
+    for &g in ids {
+        let id = body.face_id_str(g);
+        let more = std::iter::once(id).filter(|n| *n != old.id()).chain(body.face(g).absorbed.iter().cloned());
+        for n in more {
+            if !aka.contains(&n) {
+                aka.push(n);
+            }
+        }
+    }
+    let walls: Vec<FaceId> = nb.face_ids().filter(|&g| nb.face(g).name.feature == fid).collect();
+    for g in walls {
+        nb.faces[g.idx()].name = old.clone();
+        nb.faces[g.idx()].absorbed = aka.clone();
+    }
+    // the other lumps of the part go back as they were, in their order, each with its body name
+    if several {
+        let mut whole = Body::new();
+        for l in body.lump_ids().collect::<Vec<_>>() {
+            let added = if l == lump { whole.append(&nb) } else { whole.append(&ck_ops::boolean::assemble::rebuild_in_order(body, &ck_topo::mass::lump_faces(body, l))) };
+            for k in added {
+                whole.lumps[k.idx()].name = body.lump(l).name.clone();
+            }
+        }
+        nb = whole;
+    }
+    super::renumber_duplicates(&mut nb);
+    let before = ck_check::validate(body, TOL).len();
+    let issues = ck_check::validate(&nb, TOL);
+    if issues.len() > before {
+        let i = &issues[0];
+        return Err(failed(format!("the result is not valid ({} {})", i.code, i.entity)));
+    }
+    if nb.lump_ids().count() != body.lump_ids().count() {
+        return Err(failed(format!("moving {shown} this far splits the body in pieces")));
+    }
+    let open = mesh_open(&nb);
+    if open > 0 && open > mesh_open(body) {
+        return Err(failed("the result is not a closed solid (its faces do not meet along every edge)"));
+    }
+    Ok(Some(nb))
 }
 
 /// A selected plane that moves while an unselected plane lies flush with it across a shared edge (the other piece of a split face,
@@ -534,6 +742,14 @@ pub fn exec_move_face(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Res
     }
     let ids = resolve(br, &names)?;
     let body = br.body.as_ref().unwrap();
+    if let Some(t) = translate {
+        if ids.iter().all(|&g| matches!(body.face(g).surface, Surface::Cylinder { .. })) {
+            if let Some(nb) = translate_hole(body, &ids, t, &f.id)? {
+                br.body = Some(nb);
+                return Ok(());
+            }
+        }
+    }
     let dist: Vec<f64> = ids.iter().map(|&g| face_distance(body, g, translate, offset)).collect::<Result<_, _>>()?;
     if dist.iter().all(|&d| d.abs() < 1e-12) {
         return Ok(());

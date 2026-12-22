@@ -2231,6 +2231,22 @@ pub(crate) fn edge_pcurve(b: &Body, e: EdgeId, surf: &Surface) -> Option<Curve2>
     pcurve_of_dense(surf, &ed.curve, ed.t0, ed.t1, 1e-6, 2e-6).ok()
 }
 
+/// Two (u, v) points of a B-spline patch that a loop may pass between with no coedge: the same point (within `tol`), or two
+/// points of one iso row that is a single point of space (a pole).
+fn uv_joins(bs: &BSplineSurface, p: Vec2, q: Vec2, tol: f64, scale: f64) -> bool {
+    if p.dist(q) <= tol {
+        return true;
+    }
+    if (p.x - q.x).abs() > tol && (p.y - q.y).abs() > tol {
+        return false;
+    }
+    let a = bs.eval(p.x, p.y);
+    (1..8).all(|k| {
+        let m = p + (q - p) * (k as f64 / 8.0);
+        bs.eval(m.x, m.y).dist(a) <= 1e-9 * scale
+    })
+}
+
 impl Rd<'_> {
     /// Groups of faces that together cover a whole sphere / torus (STEP
     /// writers split them in halves) -> one face with the seam structure
@@ -2419,6 +2435,31 @@ impl Rd<'_> {
             }
             self.close_spline_pole_cap(&mut loops, &surface, sense);
             self.join_spline_rings(&mut loops, &surface, sense, rest);
+            // A patch closed in u, in v or in both (a ball or a torus stretched by a non-uniform scale, a band round one): the
+            // bound of a face on it must enclose the face's own side. A seam leg, or a rim on a closing row, may have been put on
+            // the wrong side of the patch (projection cannot tell the two apart; the fixes above take one closed direction and
+            // three or more coedges): the loop is placed again by whole periods. A face whose bounds still enclose nothing, or
+            // the other side, is refused: it would give no triangles, or the band's complement and a negative volume.
+            // (A loop whose pieces do not join up in (u, v), other than across a pole, is no bound at all, whatever area its
+            // jumps happen to enclose: a band's rim put on the far closing row bounds the rest of the tube with the right sign.)
+            let (cu, cv) = ck_geom::pcurve::closed_periods(&surface);
+            if cu.is_some() || cv.is_some() {
+                let bad = |rd: &Self, loops: &[Vec<Co>]| {
+                    rd.spline_loops_enclose(loops, &surface, sense) == Some(false) || loops.iter().any(|l| rd.spline_loop_chained(l, &surface) == Some(false))
+                };
+                if loops.len() == 1 && bad(self, &loops) {
+                    if let Some(l) = self.place_closed_spline_loop(&loops[0], &surface, sense) {
+                        loops[0] = l;
+                    }
+                }
+                if bad(self, &loops) {
+                    return Err(ImportError::new(
+                        "topology",
+                        Some(id),
+                        "the bounds of a face on a closed B-spline surface do not enclose the face's side of the surface (its seam legs could not be placed on the two ends of the patch), so the face cannot be meshed or measured",
+                    ));
+                }
+            }
         }
         if periodic {
             if loops.iter().flatten().any(|c| c.pc.is_none()) {
@@ -2597,6 +2638,136 @@ impl Rd<'_> {
                 l.clone_from_slice(&t);
                 return;
             }
+        }
+    }
+
+    /// Do the loops of a face on a B-spline patch enclose, together, an area of the sign the face sense asks for (an outer bound
+    /// counter-clockwise in (u, v) for `sense`, holes against it)? On a patch that closes on itself a bound whose seam legs sit
+    /// on one side of the patch encloses nothing (the face gives no triangles), and one that runs the other way bounds the rest
+    /// of the surface (the band's complement: a negative volume). `None` when a pcurve is missing (nothing to judge by).
+    fn spline_loops_enclose(&self, loops: &[Vec<Co>], surf: &Surface, sense: bool) -> Option<bool> {
+        let Surface::BSpline(bs) = surf else { return None };
+        if loops.is_empty() || loops.iter().flatten().any(|c| c.pc.is_none()) {
+            return None;
+        }
+        let ((u0, u1), (v0, v1)) = bs.domain();
+        let net: f64 = loops.iter().map(|l| self.loop_area(l)).sum();
+        let want = if sense { 1.0 } else { -1.0 };
+        Some(net * want > 1e-12 * (u1 - u0).abs() * (v1 - v0).abs())
+    }
+
+    /// Does every coedge of a loop on a B-spline patch start where the one before it ends in (u, v), or on the same pole row (the
+    /// jump across a pole)? `None` when a pcurve is missing.
+    fn spline_loop_chained(&self, l: &[Co], surf: &Surface) -> Option<bool> {
+        let Surface::BSpline(bs) = surf else { return None };
+        if l.is_empty() || l.iter().any(|c| c.pc.is_none()) {
+            return None;
+        }
+        let ((u0, u1), (v0, v1)) = bs.domain();
+        let tol = 1e-5 * (u1 - u0).abs().max((v1 - v0).abs());
+        let scale = 1.0 + bs.eval(u0, v0).len();
+        let n = l.len();
+        for k in 0..n {
+            let (e, s) = (self.co_uv(&l[k], false)?, self.co_uv(&l[(k + 1) % n], true)?);
+            if !uv_joins(bs, e, s, tol, scale) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// The pcurves of a loop on a B-spline patch closed in u, in v or in both (a ball stretched into an ellipsoid: its seam from
+    /// pole to pole and back; a stretched torus: both seams, `[R, S, R^-1, S^-1]`; a band round one), moved by whole periods so
+    /// the loop runs inside the patch's domain, every coedge starting where the one before it ends (or on the same pole row,
+    /// which is one point: the jump across a pole), and the loop encloses an area of the sign the face sense asks for.
+    /// Projection cannot tell the two sides of a closing iso-line apart (they are the same points), so a seam leg or a rim on
+    /// a closing row may come out on either side; moving a pcurve by a period on such a patch leaves every point of it where it
+    /// is, so only the placement changes. Every placement is tried (a pcurve that touches no closing row has one); `None` when
+    /// none does all that, or more than one does.
+    fn place_closed_spline_loop(&self, l: &[Co], surf: &Surface, sense: bool) -> Option<Vec<Co>> {
+        let Surface::BSpline(bs) = surf else { return None };
+        let n = l.len();
+        if n == 0 || n > 16 || l.iter().any(|c| c.pc.is_none()) {
+            return None;
+        }
+        let (cu, cv) = ck_geom::pcurve::closed_periods(surf);
+        if cu.is_none() && cv.is_none() {
+            return None;
+        }
+        let ((u0, u1), (v0, v1)) = bs.domain();
+        let tol = 1e-5 * (u1 - u0).abs().max((v1 - v0).abs());
+        let scale = 1.0 + bs.eval(u0, v0).len();
+        let shifts = |p: Option<f64>| match p {
+            Some(p) => vec![0.0, -p, p],
+            None => vec![0.0],
+        };
+        let (su, sv) = (shifts(cu), shifts(cv));
+        // each coedge's placements inside the domain, with their (start, end) in (u, v)
+        let mut cands: Vec<Vec<(Co, Vec2, Vec2)>> = Vec::with_capacity(n);
+        for c in l {
+            let pc = c.pc.as_ref()?;
+            let (a, z) = self.co_ts(c);
+            let pts: Vec<Vec2> = (0..=8).map(|k| pc.eval(a + (z - a) * k as f64 / 8.0)).collect();
+            let mut mine = vec![];
+            for &du in &su {
+                for &dv in &sv {
+                    let fits = pts.iter().all(|q| q.x + du >= u0 - tol && q.x + du <= u1 + tol && q.y + dv >= v0 - tol && q.y + dv <= v1 + tol);
+                    if fits {
+                        let mut o = c.clone();
+                        o.pc = Some(translate(pc, Vec2::new(du, dv)));
+                        let (s, e) = (self.co_uv(&o, true)?, self.co_uv(&o, false)?);
+                        mine.push((o, s, e));
+                    }
+                }
+            }
+            if mine.is_empty() {
+                return None;
+            }
+            cands.push(mine);
+        }
+        // the end of one coedge and the start of the next: the same point, or two points of a row that is one point (a pole)
+        let joins = |p: Vec2, q: Vec2| uv_joins(bs, p, q, tol, scale);
+        // depth first over the coedges in order, each placement starting where the one before ends
+        #[allow(clippy::too_many_arguments)]
+        fn walk(k: usize, prev: Vec2, first: Vec2, pick: &mut [usize], ends: &[Vec<(Vec2, Vec2)>], joins: &dyn Fn(Vec2, Vec2) -> bool, out: &mut Vec<Vec<usize>>, budget: &mut usize) {
+            if *budget == 0 || out.len() > 64 {
+                return;
+            }
+            *budget -= 1;
+            if k == ends.len() {
+                if joins(prev, first) {
+                    out.push(pick.to_vec());
+                }
+                return;
+            }
+            for i in 0..ends[k].len() {
+                if joins(prev, ends[k][i].0) {
+                    pick[k] = i;
+                    walk(k + 1, ends[k][i].1, first, pick, ends, joins, out, budget);
+                }
+            }
+        }
+        let ends: Vec<Vec<(Vec2, Vec2)>> = cands.iter().map(|cs| cs.iter().map(|(_, s, e)| (*s, *e)).collect()).collect();
+        let mut picks: Vec<Vec<usize>> = vec![];
+        let mut pick = vec![0usize; n];
+        let mut budget = 20_000usize;
+        for i0 in 0..ends[0].len() {
+            pick[0] = i0;
+            walk(1, ends[0][i0].1, ends[0][i0].0, &mut pick, &ends, &joins, &mut picks, &mut budget);
+        }
+        let want = if sense { 1.0 } else { -1.0 };
+        let least = 1e-12 * (u1 - u0).abs() * (v1 - v0).abs();
+        let mut good: Vec<Vec<Co>> = vec![];
+        for p in &picks {
+            let lp: Vec<Co> = p.iter().enumerate().map(|(k, &i)| cands[k][i].0.clone()).collect();
+            if self.loop_area(&lp) * want > least {
+                good.push(lp);
+            }
+        }
+        if good.len() == 1 {
+            good.pop()
+        } else {
+            None
         }
     }
 

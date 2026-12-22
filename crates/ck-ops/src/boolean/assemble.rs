@@ -223,6 +223,19 @@ pub fn group(arr: &Arrangement, s: &Surface, sense: bool, cycles: Vec<Vec<He>>) 
             outer_of.push(i);
         }
     }
+    // On a surface closed in neither direction a point outside an outer polygon's box is outside the polygon: the box test
+    // goes first (a plate's face holding the 10000 holes of a 100 x 100 pattern ran the polygon test of every hole against
+    // every one of the 10000 hole discs, a quadratic 150 s).
+    let flat = s.periods() == (None, None) && super::classify::closed_u_span(s).is_none() && super::classify::closed_v_span(s).is_none();
+    let boxes: Vec<(Vec2, Vec2)> = polys
+        .iter()
+        .map(|p| p.iter().fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), q| (Vec2::new(lo.x.min(q.x), lo.y.min(q.y)), Vec2::new(hi.x.max(q.x), hi.y.max(q.y)))))
+        .collect();
+    let in_box = |o: usize, q: Vec2| {
+        let (lo, hi) = boxes[o];
+        // (a NaN box or point keeps the polygon test)
+        !flat || !(q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y)
+    };
     for (i, c) in cycles.iter().enumerate() {
         if areas[i] > 0.0 {
             continue;
@@ -237,7 +250,7 @@ pub fn group(arr: &Arrangement, s: &Surface, sense: bool, cycles: Vec<Vec<He>>) 
         let host = outer_of
             .iter()
             .enumerate()
-            .filter(|(_, &o)| in_polygon(s, probe, &polys[o]))
+            .filter(|(_, &o)| in_box(o, probe) && in_polygon(s, probe, &polys[o]))
             .min_by(|a, b| areas[*a.1].total_cmp(&areas[*b.1]))
             .map(|(k, _)| k);
         match host {
@@ -599,8 +612,8 @@ pub fn select(arr: &Arrangement, bodies: [&Body; 2], op: Op) -> Result<Vec<OutFa
 /// sliver fragment near a contact as lying ON the tool.
 pub fn select_class_tol(arr: &Arrangement, bodies: [&Body; 2], op: Op, tol: f64) -> Result<Vec<OutFace>, String> {
     let solids = [Solid::new(bodies[0], tol), Solid::new(bodies[1], tol)];
-    select_with(arr, true, None, |side, _fi, q, n| {
-        let c = solids[1 - side].classify(q, n);
+    select_with(arr, true, None, |side, fi, q, n| {
+        let c = solids[1 - side].classify_on(q, n, super::classify::exact_surface(&arr.faces[fi].surface));
         (c, keep(op, side, c))
     })
 }
@@ -610,8 +623,8 @@ pub fn select_class_tol(arr: &Arrangement, bodies: [&Body; 2], op: Op, tol: f64)
 pub fn select_class_tol_ring(arr: &Arrangement, bodies: [&Body; 2], op: Op, tol: f64, band: f64) -> Result<Vec<OutFace>, String> {
     let mut solids = [Solid::new(bodies[0], tol), Solid::new(bodies[1], tol)];
     solids[1].ray_band = band;
-    select_with(arr, true, None, |side, _fi, q, n| {
-        let c = solids[1 - side].classify(q, n);
+    select_with(arr, true, None, |side, fi, q, n| {
+        let c = solids[1 - side].classify_on(q, n, super::classify::exact_surface(&arr.faces[fi].surface));
         (c, keep(op, side, c))
     })
 }
@@ -621,8 +634,8 @@ pub fn select_class_tol_ring(arr: &Arrangement, bodies: [&Body; 2], op: Op, tol:
 /// two faces; re-fusing them leaves a degenerate face and drops material).
 pub(crate) fn select_split(arr: &Arrangement, bodies: [&Body; 2], op: Op) -> Result<Vec<OutFace>, String> {
     let solids = [Solid::new(bodies[0], arr.tol), Solid::new(bodies[1], arr.tol)];
-    select_with(arr, false, None, |side, _fi, q, n| {
-        let c = solids[1 - side].classify(q, n);
+    select_with(arr, false, None, |side, fi, q, n| {
+        let c = solids[1 - side].classify_on(q, n, super::classify::exact_surface(&arr.faces[fi].surface));
         (c, keep(op, side, c))
     })
 }
@@ -1376,6 +1389,15 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
     b
 }
 
+/// How far (relative to the curve's distance from the origin, as `pcurve_of_dense` takes it) a dense pcurve fit may stray:
+/// 1e-6, or the welding tolerance in space where that is less. 1e-6 of the distance is 0.2 mm on a part 2e5 from the
+/// origin: a Viviani curve on a ball 1e4 in radius left the ball's volume, integrated along its pcurves, 5e4 mm³ off (the
+/// oracle's band is 1e4), and the circles where a ball on a cone's axis meets the cone 0.13 mm³ off a volume of 2.5e4.
+fn dense_rel(c: &Curve, t0: f64, tol: f64) -> f64 {
+    let d = c.eval(t0).len();
+    if d > 100.0 { (tol / (1.0 + d)).min(1e-6) } else { 1e-6 }
+}
+
 /// The pcurve of edge curve `c` over `[t0, t1]` on surface `s` (before any period shift), memoised by the exact
 /// inputs: a boolean chain rebuilds every coedge of every result, and the pcurve fits of the edges it did not
 /// touch were the bulk of `build` (a pure function of these inputs, so a repeat returns the same curve).
@@ -1396,13 +1418,14 @@ fn edge_pcurve(s: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<Cur
                 // 32-sample cubic fit at the tip: refine until it reproduces the curve)
                 pcurve_of_dense(s, c, t0, t1, tol, 1e-5).ok()
             } else if matches!(s, Surface::Cone { .. } | Surface::Cylinder { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) && matches!(c, Curve::BSpline(_)) {
-                // (a fitted offset edge between two drafted cones is ~1.5e-4 off its 32-sample pcurve)
-                pcurve_of_dense(s, c, t0, t1, tol, 1e-6).ok()
+                // (a fitted offset edge between two drafted cones is ~1.5e-4 off its 32-sample pcurve.) To the welding
+                // tolerance in space where the samples allow (`dense_rel`).
+                pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
             } else if conic && !matches!(s, Surface::Plane { .. }) {
                 // a great circle on a sphere that does not pass through its poles (a
                 // rotated sphere cut by an axis plane) has no exact uv line: the
                 // 32-sample fit deviates ~1e-4, more than the validator's tolerance
-                pcurve_of_dense(s, c, t0, t1, tol, 1e-6).ok()
+                pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
             } else {
                 pcurve_of(s, c, t0, t1, tol).ok()
             }

@@ -10,7 +10,7 @@
 
 use crate::Issue;
 use ck_topo::body::{Body, FaceId};
-use ck_topo::mass::{lump_faces, signed_volume, signed_volume_quick_how};
+use ck_topo::mass::{lump_faces, signed_volume, signed_volume_sign};
 
 pub fn check(b: &Body, out: &mut Vec<Issue>) {
     check_local(b, out, &mut true);
@@ -28,16 +28,9 @@ pub fn check_local(b: &Body, out: &mut Vec<Issue>, local: &mut bool) {
         }
         let ent = format!("lump#{}", b.lump_index(l));
         // one quadrature per connected component: the lump's volume is their sum
-        // (a free-form face costs ~10 ms to integrate, a big import has hundreds)
-        let mine: Vec<(&Vec<FaceId>, f64)> = comps
-            .iter()
-            .filter(|c| b.face_lump(c[0]) == l)
-            .map(|c| {
-                let (v, own) = signed_volume_quick_how(b, c);
-                *local &= own;
-                (c, v)
-            })
-            .collect();
+        // (a free-form face costs ~10 ms to integrate, a big import has hundreds); each is measured from its own faces
+        // alone, about its own box centre where the quick shares from the origin could not be trusted for the sign
+        let mine: Vec<(&Vec<FaceId>, f64)> = comps.iter().filter(|c| b.face_lump(c[0]) == l).map(|c| (c, signed_volume_sign(b, c))).collect();
         let covered: usize = mine.iter().map(|(c, _)| c.len()).sum();
         let v = if covered == fs.len() {
             mine.iter().map(|m| m.1).sum()

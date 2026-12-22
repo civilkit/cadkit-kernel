@@ -99,7 +99,7 @@ Some metrics compare the two builds' replies (`wire`, `regen.*`, `mass.*`, `vol.
 | Metric | Kind | Committed count | What it counts |
 |---|---|---|---|
 | analytic-reference metric | hard | 59 / 59 | Volume, area, centre and bounding box against closed-form values derived from the feature parameters (1e-6) |
-| `valid.brep` | hard | 280 / 319 | No feature error, positive volume, every edge bounds two faces, `validate` clean |
+| `valid.brep` | hard | 280 / 319 | No feature error, positive volume, every edge bounds two faces, `validate` clean. `shellCylTooThick` (a cylinder of radius 10 shelled 10 with its top open) is not counted: the wall fills the whole body, so the shell is refused (`shellTooThick`), as the last-stand corpus requires of a box shelled to exactly half its width; ci/main from 4796548a to 3651f9f5 counted it at 281 because it returned the cylinder unchanged |
 | `heal.repair` | hard | 1740 / 1745 | Damaged copies of the valid bodies (seven damage kinds) healed back to `validate` clean with the volume within 1e-6 |
 | `import.roundtrip` | hard | 258 / 259 | STEP export then `importStep`: volume and area 1e-6, same face and edge counts, clean `validate` |
 | `import.heal.noop` | hard | 258 / 258 | Healing an already valid import changes nothing |

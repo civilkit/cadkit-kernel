@@ -91,6 +91,32 @@ fn closed(b: &Body) -> bool {
     b.num_faces() == 0 || !b.edge_ids().any(|e| b.edge_coedges(e).len() != 2)
 }
 
+/// The volume `result` is missing against the answer "the operands share no volume" (a cut: the target's volume; a union:
+/// their sum), when that is within 1e-7 of the operands: the result says they are apart. `None` otherwise, for an
+/// intersect, or when a volume cannot be integrated (open bodies). Cheap tier: the face integrals are memoised, and a
+/// result that kept the operands' faces reuses theirs.
+pub(crate) fn volume_unchanged(a: &Body, b: &Body, op: Op, result: &Body) -> Option<f64> {
+    if op == Op::Intersect || a.num_faces() == 0 || b.num_faces() == 0 || result.num_faces() == 0 {
+        return None;
+    }
+    // A cut that actually transferred at least one face from the tool into the result did cut the target
+    // (e.g. a small hole/void or shallow bezel cut in a large block): never treat it as "no overlap".
+    if op == Op::Cut && result.face_ids().any(|f| b.find_face(&result.face_id_str(f)).is_some()) {
+        return None;
+    }
+    // (a union of pieces kept apart has at least as many lumps as the operands: skip the integrals otherwise)
+    if op == Op::Union && result.num_lumps() < a.num_lumps() + b.num_lumps() {
+        return None;
+    }
+    let (va, vb, vr) = (solid_volume(a, true)?, solid_volume(b, true)?, solid_volume(result, true)?);
+    if !(va > 0.0 && vb > 0.0) {
+        return None;
+    }
+    let (apart, ref_vol) = if op == Op::Cut { (va, va) } else { (va + vb, va.min(vb)) };
+    let missing = apart - vr;
+    (missing.abs() <= 1e-7 * ref_vol).then_some(missing.max(0.0))
+}
+
 /// Volume tolerance: face integrals of curved and spline faces are good to
 /// about 1e-5; allow 1e-3 of the operands.
 fn tolerance(va: f64, vb: f64) -> f64 {

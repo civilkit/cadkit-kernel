@@ -242,11 +242,15 @@ fn analytic(s1: &Surface, s2: &Surface, tol: f64) -> Option<SsResult> {
         (Plane { frame: p }, Extrusion { profile, dir }) => plane_extrusion_perp(p, profile, *dir, tol).or_else(|| plane_extrusion_parallel(p, profile, *dir, tol)),
         (Cylinder { frame, r }, Extrusion { profile, dir }) => cylinder_extrusion_parallel(frame, *r, profile, *dir, tol),
         (Cylinder { frame: a, r: ra }, Cylinder { frame: b, r: rb }) => cyl_cyl(a, *ra, b, *rb, tol).or_else(|| {
-            // tangent tubes (a node where two branches cross): the closed form, which ends both on the node
-            super::family::cylinder_cylinder((a, *ra), (b, *rb), s1, s2, tol).map(SsResult::Curves)
+            // tangent tubes (node) via closed form, else near-tangent closed-loop bridge via Sturm-Tarski AlongCurve
+            super::family::cylinder_cylinder((a, *ra), (b, *rb), s1, s2, tol)
+                .or_else(|| super::along::solve_ss_curves(s1, s2, tol))
+                .map(SsResult::Curves)
         }),
         (Cylinder { frame: c, r: rc }, Sphere { frame: s, r: rs }) => coaxial(s1, s2, tol).or_else(|| {
-            super::family::cylinder_sphere((c, *rc), (s, *rs), s1, s2, tol).map(SsResult::Curves)
+            super::family::cylinder_sphere((c, *rc), (s, *rs), s1, s2, tol)
+                .or_else(|| super::along::solve_ss_curves(s1, s2, tol))
+                .map(SsResult::Curves)
         }),
         (Sphere { frame: a, r: ra }, Sphere { frame: b, r: rb }) => Some(sphere_sphere(a.o, *ra, b.o, *rb, tol)),
         (Cone { frame: a, r: ra, semi_angle: sa }, Cone { frame: b, r: rb, semi_angle: sb }) => {
@@ -901,6 +905,11 @@ fn plane_torus(p: &Frame, tf: &Frame, big: f64, small: f64, tol: f64) -> Option<
         ];
         return Some(curves(out));
     }
+    if c.abs() < 1e-12 {
+        if let Some(r) = plane_torus_parallel(p, tf, big, small, tol) {
+            return Some(r);
+        }
+    }
     // Villarceau plane: through the torus centre and bitangent to the tube. With the plane
     // tilted by t from the equatorial plane (sin t = sqrt(1 - c^2)), the section is two circles
     // of radius `big`, centred at +-small along the line where the plane meets the equator.
@@ -918,6 +927,97 @@ fn plane_torus(p: &Frame, tf: &Frame, big: f64, small: f64, tol: f64) -> Option<
         }
     }
     None
+}
+
+thread_local! {
+    static MARCH_PLANE_TORUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLOSED_FORM_PLANE_TORUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with the closed form of [`plane_torus_parallel`] off: the section is marched within the bounds given. For a face
+/// pair that holds only a piece of a closed-form loop (see `imprint`), whose marched open piece the imprint trims and
+/// extends to the faces' boundaries. (Restored on unwind too, so a panic cannot leave the thread marching.)
+pub fn with_plane_torus_marched<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MARCH_PLANE_TORUS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(MARCH_PLANE_TORUS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether the last [`intersect`] on this thread gave the closed-form loops of [`plane_torus_parallel`] (cleared by the
+/// read). The imprint checks those loops against the faces; marched and other fitted loops go through as they are.
+pub fn take_plane_torus_closed_form() -> bool {
+    CLOSED_FORM_PLANE_TORUS.with(|c| c.replace(false))
+}
+
+/// A plane parallel to the torus axis at distance `d` from it, nearer than the tube's inner rim (`|d| < big - small`):
+/// the section is two closed loops, one on each side of the axis (spiric sections). In the plane, with `w` the
+/// horizontal in-plane direction and `h` the height, the loop points are, for the tube angle `v`,
+/// `rho = big + small cos v`, `h = small sin v`, `s = +-sqrt(rho^2 - d^2)` along `w`, which is smooth because `rho`
+/// never falls below `big - small > |d|`. Each loop is fitted from that closed form (uniform in `v`, end tangents
+/// exact) by doubling the samples until the spline holds 1e-9 of the torus size between them. Marched, these loops
+/// were only good to about 1e-6: a plane 1e-5 from the torus seam then left a sliver face between the seam and the
+/// loop whose area was 20 percent off and which could not be meshed. Planes nearer the rim (one loop, or a node on
+/// the rim) are left to the marcher.
+fn plane_torus_parallel(p: &Frame, tf: &Frame, big: f64, small: f64, tol: f64) -> Option<SsResult> {
+    use ck_geom::fit::{interpolate_cubic_tangents, Param};
+    use std::f64::consts::TAU;
+    if MARCH_PLANE_TORUS.with(|c| c.get()) {
+        return None;
+    }
+    let n = p.z.normalize();
+    let z = tf.z.normalize();
+    let d = (p.o - tf.o).dot(n);
+    if d.abs() <= tol || !(small > 0.0) || !(big > small) || d.abs() >= big - small - 10.0 * tol {
+        return None;
+    }
+    let w = z.cross(n).normalize();
+    let foot = tf.o + n * d;
+    let lim = 1e-9 * (big + small);
+    let mut out = vec![];
+    for side in [1.0, -1.0] {
+        // the point at tube angle v and its derivative in v
+        let at = |v: f64| -> (Vec3, Vec3) {
+            let (sn, cs) = v.sin_cos();
+            let rho = big + small * cs;
+            let s = (rho * rho - d * d).sqrt();
+            let ds = rho * (-small * sn) / s;
+            (foot + w * (side * s) + z * (small * sn), w * (side * ds) + z * (small * cs))
+        };
+        let mut fit = None;
+        let mut m = 64usize;
+        while m <= 4096 {
+            let pts: Vec<Vec3> = (0..=m).map(|k| if k == m { at(0.0).0 } else { at(TAU * k as f64 / m as f64).0 }).collect();
+            let t0 = at(0.0).1 * TAU;
+            let bs = interpolate_cubic_tangents(&pts, t0, t0, Param::Uniform).ok()?;
+            let (lo, hi) = (bs.knots[0], *bs.knots.last()?);
+            let worst = (0..m)
+                .map(|k| {
+                    let s = (k as f64 + 0.5) / m as f64;
+                    bs.eval(lo + (hi - lo) * s).dist(at(TAU * s).0)
+                })
+                .fold(0.0, f64::max);
+            let done = worst <= lim;
+            fit = Some((pts, bs, worst));
+            if done {
+                break;
+            }
+            m *= 2;
+        }
+        let (pts, bs, worst) = fit?;
+        // (held to the same 1e-9 of the size the samples were doubled for: a plane 12 from the axis of a torus R 30 r 8
+        // fits to 1.3e-8 at 256 samples, which a bound of 1e-2 of the tolerance refused)
+        if worst > lim {
+            return None;
+        }
+        out.push(SsCurve::Fitted { pts, curve: Curve::BSpline(bs), closed: true });
+    }
+    CLOSED_FORM_PLANE_TORUS.with(|c| c.set(true));
+    Some(SsResult::Curves(out))
 }
 
 fn cyl_cyl(a: &Frame, ra: f64, b: &Frame, rb: f64, tol: f64) -> Option<SsResult> {
@@ -2079,6 +2179,31 @@ mod tests {
 
     use ck_geom::Frame;
     use std::f64::consts::TAU;
+
+    /// A plane parallel to a torus's axis and 1e-5 from it (near the seam meridian) cuts two closed loops, each on the
+    /// plane and on the torus to 1e-9 of the torus size everywhere along it (marched they were about 1e-6 off).
+    #[test]
+    fn plane_parallel_to_torus_axis_gives_two_exact_loops() {
+        let tor = Surface::Torus { frame: Frame::identity(), major: 30.0, minor: 8.0 };
+        for d in [1e-5, -1e-5, 0.01, 12.0] {
+            let pl = Surface::Plane { frame: frame_from(Vec3::new(0.0, d, 0.0), Vec3::Y, Vec3::X) };
+            let r = intersect(&pl, &tor, None, 1e-6);
+            let cs = r.curves();
+            assert_eq!(cs.len(), 2, "d {d}");
+            for c in cs {
+                let cv = c.curve();
+                let (t0, t1) = cv.range();
+                assert!(cv.eval(t0).dist(cv.eval(t1)) < 1e-12, "d {d}: closed");
+                for k in 0..=5000 {
+                    let p = cv.eval(t0 + (t1 - t0) * k as f64 / 5000.0);
+                    let off_torus = ((p.x * p.x + p.y * p.y).sqrt() - 30.0).hypot(p.z) - 8.0;
+                    assert!((p.y - d).abs() < 1e-12 && off_torus.abs() < 4e-8, "d {d}: {p:?} off the torus by {off_torus:e}");
+                }
+            }
+        }
+        // past the inner rim (one loop) the closed form is not used
+        assert!(plane_torus_parallel(&frame_from(Vec3::new(0.0, 25.0, 0.0), Vec3::Y, Vec3::X), &Frame::identity(), 30.0, 8.0, 1e-6).is_none());
+    }
 
     /// A wall and a blend tool's face on it that turn about their shared end line by 1.6e-12 rad (NIST CTC 02 Fillet2) are
     /// one plane over the faces' box; turned by 1e-6 rad they cross in that line as before, and so do planes 1e-12 apart.

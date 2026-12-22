@@ -205,7 +205,7 @@ fn run(part: &Part, hit: Option<regen_cache::Hit>, light: bool) -> Run {
 /// The cached state of the prefix both documents share (so neither has to rebuild it), when there is one.
 /// `None` (a cold or evicted prefix, `noCache`): both are regenerated from the start.
 fn shared_prefix(base: &Part, base_json: &Json, part: &Part, part_json: &Json) -> Option<(usize, regen_cache::Hit, regen_cache::Hit)> {
-    let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false) };
+    let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false), no_effect_ok: false };
     let o = RegenOpts::default();
     let (na, nb) = (regen::run_len(base, &o), regen::run_len(part, &o));
     let (ka, kb) = (regen_cache::chain_keys(base_json, &ko, na), regen_cache::chain_keys(part_json, &ko, nb));

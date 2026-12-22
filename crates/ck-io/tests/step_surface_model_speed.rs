@@ -86,10 +86,14 @@ fn offset_surface_model(nu: usize, strips: usize) -> String {
     write_step(&b, "synthetic offset sheet", &StepOpts::default())
 }
 
-/// The plain sum of the faces' boundary integrals, as `signed_volume` computed it before it kept them.
-fn direct_signed_volume(b: &Body, faces: &[FaceId]) -> f64 {
+/// The plain uncached sum of the faces' volume shares, and each face's closed-form share beside its quadrature share.
+fn direct_signed_volume(b: &Body, faces: &[FaceId]) -> (f64, Vec<(FaceId, f64, f64)>) {
     let r = ck_topo::mass::ref_point_of(b);
-    faces.iter().map(|&f| ck_topo::mass::face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0]).sum()
+    let per: Vec<(FaceId, f64, f64)> = faces
+        .iter()
+        .map(|&f| (f, ck_topo::mass::face_volume_about_uncached(b, f, r), ck_topo::mass::face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0]))
+        .collect();
+    (per.iter().map(|x| x.1).sum(), per)
 }
 
 /// What `rebuild_lumps` leaves, as text (every field, floats exact).
@@ -231,7 +235,12 @@ fn kept_face_volumes_equal_the_direct_integrals_on_step_fixtures() {
         for l in b.lump_ids() {
             for &s in &b.lump(l).shells {
                 let faces: Vec<FaceId> = b.shell(s).faces.clone();
-                let want = direct_signed_volume(b, &faces);
+                let (want, per) = direct_signed_volume(b, &faces);
+                // each face against its own quadrature share, scaled by the sum of |shares| (a total could hide errors that cancel)
+                let scale: f64 = per.iter().map(|x| x.2.abs()).sum::<f64>() + 1e-9;
+                for &(f, closed, quad) in &per {
+                    assert!((closed - quad).abs() <= 1e-11 * scale, "{name}: shell {s:?} face {f:?}: closed form {closed} vs quad {quad} (scale {scale})");
+                }
                 for pass in 0..2 {
                     let got = ck_topo::mass::signed_volume(b, &faces);
                     assert_eq!(got.to_bits(), want.to_bits(), "{name}: shell {s:?} pass {pass}: {got} against {want}");

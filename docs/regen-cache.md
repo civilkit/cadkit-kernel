@@ -48,6 +48,7 @@ on. The regen tag (`main`, `preview`, ...) is NOT part of the key: a
 * a format number and the kernel crate version,
 * the effective regen options that change results: `sketchStatus`,
   `solveSketches` (which implies `sketchStatus`), `autoHeal` + `healTol`,
+  `foldFraction` / `foldUnion` and `noEffectOk` (these three only when given),
 * the document-level fields the engine reads: `format`, `version`, `kind`,
   `variables` (raw JSON). Nothing else of the part object is read
   by regen (checked by grep), so `name`, `material` (a label; the parser stores

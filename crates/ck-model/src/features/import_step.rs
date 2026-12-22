@@ -179,6 +179,37 @@ pub fn sort_step(imp: ck_io::step::Imported, rename: Option<&str>, heal: Option<
             PartIn { label, faces: p.faces.clone(), faces_total: p.faces_total, reasons }
         })
         .collect();
+    // A part with a face on a B-spline patch that closes on itself (a stretched ball or torus, a revolved or swept closed spline)
+    // is meshed before it may count as a solid: the reader places such a face's bounds on the patch itself, and a placement that
+    // encloses the wrong area can still give a valid body of a wrong volume, or one with a face that gives no triangles. Its
+    // mesh must close; otherwise the part comes in as a surface body with the reason. (Other parts are not meshed here.)
+    let mut parts = parts;
+    for p in parts.iter_mut() {
+        let alive: Vec<ck_topo::body::FaceId> = p.faces.iter().copied().filter(|f| f.idx() < body.faces.len() && body.face(*f).alive).collect();
+        let closed_patch = alive.iter().any(|&f| {
+            let s = &body.face(f).surface;
+            matches!(s, ck_geom::surface::Surface::BSpline(_)) && {
+                let (cu, cv) = ck_geom::pcurve::closed_periods(s);
+                cu.is_some() || cv.is_some()
+            }
+        });
+        if !closed_patch {
+            continue;
+        }
+        let sub = honest::extract_faces(&body, &alive);
+        let m = ck_tess::mesh::tessellate_memo(&sub).mesh;
+        let open = ck_check::tessellation::check_mesh_why(&sub, &m.positions, &m.tri_face, &m.failed, &m.failed_why);
+        if !open.is_empty() {
+            let mut faces: Vec<String> = open.iter().map(|i| i.entity.clone()).filter(|e| !e.is_empty()).collect();
+            faces.sort();
+            faces.dedup();
+            p.reasons.push(honest::Reason {
+                code: "TESSELLATION_OPEN".into(),
+                faces,
+                message: format!("the part's mesh does not close ({}): a face on a closed B-spline surface was read with bounds that do not enclose its own area", open[0].detail),
+            });
+        }
+    }
     let left_out = imp
         .parts
         .iter()

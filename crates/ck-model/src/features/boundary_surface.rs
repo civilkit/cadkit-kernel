@@ -1,10 +1,12 @@
 //! `boundarySurface` (ck-model/src/features/boundary_surface.rs): one four-sided Coons patch on four boundary curves.
 //!
-//! Input: `boundaries`, four curve inputs in order round the loop, each as `sweepSurface` reads its profile and path (a
+//! Input: `boundaries`, four curve inputs in order round the loop, or two profiles (opposite sides; the other two are
+//! built between their ends: square to a G1 profile in its face's tangent plane, straight where neither is G1), each as `sweepSurface` reads its profile and path (a
 //! string: an earlier curve feature, else a sketch whose curves form one chain; an object: one curve reference
 //! `{kind: sketchCurve | edge | curve}`; an array: curve references in chain order). Each boundary is turned to run
 //! from the end of the one before it. `continuity`: `"G0"` (default) or `"G1"`, one value for every boundary or an
-//! array of four; a G1 boundary is made tangent to its neighbouring face, `neighbours[k]` (a face name), else the one
+//! array of one per boundary; `magnitude` (1, above 0 up to 10, or one per boundary): how strongly a G1 boundary's
+//! tangent is held; a G1 boundary is made tangent to its neighbouring face, `neighbours[k]` (a face name), else the one
 //! face of an edge reference `{kind: "edge", faces: [face]}` (a sheet's free edge). `tolerance` (0.001 mm): the largest
 //! distance of the patch's sides from the boundary curves; `gapTolerance` (1e-5 mm): how far apart the ends of two
 //! boundaries may be at a corner; `angleTolerance` (0.1 degrees): the largest angle between the patch and a G1
@@ -195,8 +197,8 @@ fn angle_deg(a: Vec3, b: Vec3) -> f64 {
     (a.dot(b) / (la * lb)).clamp(-1.0, 1.0).acos() * DEG
 }
 
-/// `continuity`: one level for every boundary or four.
-fn continuity(f: &Feature) -> Result<[bool; 4], FeatureError> {
+/// `continuity`: one level for every boundary given, or one each.
+fn continuity(f: &Feature, count: usize) -> Result<Vec<bool>, FeatureError> {
     let one = |j: &Json| -> Result<bool, FeatureError> {
         match j.as_str() {
             Some("G0") => Ok(false),
@@ -211,32 +213,26 @@ fn continuity(f: &Feature) -> Result<[bool; 4], FeatureError> {
         }
     };
     match f.raw.get("continuity") {
-        None | Some(Json::Null) => Ok([false; 4]),
-        Some(Json::Arr(a)) if a.len() == 4 => Ok([one(&a[0])?, one(&a[1])?, one(&a[2])?, one(&a[3])?]),
-        Some(Json::Arr(_)) => Err(invalid("continuity", "continuity as an array has one value per boundary: four", "give one value for all boundaries, or four")),
-        Some(j) => {
-            let g = one(j)?;
-            Ok([g; 4])
-        }
+        None | Some(Json::Null) => Ok(vec![false; count]),
+        Some(Json::Arr(a)) if a.len() == count => a.iter().map(one).collect(),
+        Some(Json::Arr(_)) => Err(invalid("continuity", "continuity as an array has one value per boundary", "give one value for all boundaries, or one each")),
+        Some(j) => Ok(vec![one(j)?; count]),
     }
 }
 
-/// `neighbours`: four face names or nulls.
-fn neighbours(f: &Feature) -> Result<[Option<String>; 4], FeatureError> {
-    let bad = || invalid("neighbours", "neighbours is an array of four entries, each a face name or null", "name the face each G1 boundary is tangent to, null for the others");
+/// `neighbours`: a face name or null per boundary given.
+fn neighbours(f: &Feature, count: usize) -> Result<Vec<Option<String>>, FeatureError> {
+    let bad = || invalid("neighbours", "neighbours is an array with one entry per boundary, each a face name or null", "name the face each G1 boundary is tangent to, null for the others");
     match f.raw.get("neighbours") {
-        None | Some(Json::Null) => Ok([None, None, None, None]),
-        Some(Json::Arr(a)) if a.len() == 4 => {
-            let mut out: [Option<String>; 4] = [None, None, None, None];
-            for (k, j) in a.iter().enumerate() {
-                out[k] = match j {
-                    Json::Null => None,
-                    Json::Str(s) if !s.is_empty() => Some(s.clone()),
-                    _ => return Err(bad()),
-                };
-            }
-            Ok(out)
-        }
+        None | Some(Json::Null) => Ok(vec![None; count]),
+        Some(Json::Arr(a)) if a.len() == count => a
+            .iter()
+            .map(|j| match j {
+                Json::Null => Ok(None),
+                Json::Str(s) if !s.is_empty() => Ok(Some(s.clone())),
+                _ => Err(bad()),
+            })
+            .collect(),
         Some(_) => Err(bad()),
     }
 }
@@ -363,7 +359,60 @@ fn crossing(sides: &[Side], tol: f64) -> Option<(usize, usize, Vec3, f64)> {
     None
 }
 
-/// `boundarySurface`: one Coons patch on four boundary curves (module docs).
+/// `magnitude`: how strongly the patch holds each boundary's tangent, one number for every boundary given or one each.
+fn magnitudes(state: &mut RegenState, f: &Feature, count: usize) -> Result<Vec<f64>, FeatureError> {
+    let bad = || invalid("magnitude", "magnitude is a number above 0 (at most 10), or one per boundary", "leave it out for 1");
+    let out = match f.raw.get("magnitude") {
+        None | Some(Json::Null) => vec![1.0; count],
+        Some(Json::Arr(a)) if a.len() == count => a.iter().map(|j| j.as_f64().ok_or_else(bad)).collect::<Result<_, _>>()?,
+        Some(Json::Arr(_)) => return Err(bad()),
+        Some(_) => vec![num_field(state, f, "magnitude", 1.0)?; count],
+    };
+    if out.iter().all(|m| *m > 0.0 && *m <= 10.0) {
+        Ok(out)
+    } else {
+        Err(bad())
+    }
+}
+
+/// The face a G1 boundary is tangent to: `neighbours[k]`, else the one face of an edge reference.
+fn neighbour_name(named: &Option<String>, input: &Json) -> Option<String> {
+    named.clone().or_else(|| {
+        let faces = input.get("faces").and_then(|a| a.as_arr())?;
+        (input.get_str("kind") == Some("edge") && faces.len() == 1).then(|| faces[0].as_str().map(str::to_string)).flatten()
+    })
+}
+
+/// One of the two sides built between two profiles: a cubic from corner `from` to corner `to`. At a G1 profile (`at`:
+/// its face) the side leaves the corner square to the profile in the face's tangent plane, away from the face, over a
+/// handle of a third of the chord times the profile's magnitude; a free end has no curvature; two free ends give the
+/// straight line.
+fn built_side(from: (&Side, f64, Option<&Neighbour>, f64), to: (&Side, f64, Option<&Neighbour>, f64), reach: f64) -> Curve {
+    let (p, q) = (from.0.at(from.1), to.0.at(to.1));
+    let chord = q - p;
+    // the control point next to a tangent corner
+    let held = |(side, f, nb, mag): (&Side, f64, Option<&Neighbour>, f64), at: Vec3, other: Vec3| -> Option<Vec3> {
+        let n = nb?;
+        let (nn, _) = normal_at(n, at);
+        let mut d = nn.cross(side.dir(f)?).try_normalize()?;
+        let inward = into_face(n, side.at(0.5), reach).map(|i| d.dot(i)).unwrap_or(0.0);
+        if inward > 0.0 || (inward == 0.0 && d.dot(other - at) < 0.0) {
+            d = -d;
+        }
+        Some(at + d * (mag * chord.len() / 3.0))
+    };
+    let (a, b) = (held(from, p, q), held(to, q, p));
+    let (b1, b2) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, (a + q) * 0.5),
+        (None, Some(b)) => ((p + b) * 0.5, b),
+        (None, None) => (p + chord * (1.0 / 3.0), p + chord * (2.0 / 3.0)),
+    };
+    Curve::BSpline(ck_geom::nurbs::bspline::BSplineCurve { degree: 3, ctrl: vec![p, b1, b2, q], knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: None })
+}
+
+/// `boundarySurface`: one Coons patch on four boundary curves, or on two profiles with the sides between them built
+/// (module docs).
 pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let no_input = || {
         hint(
@@ -377,12 +426,12 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         Some(Json::Arr(a)) => a.clone(),
         Some(_) => return Err(invalid("boundaries", "boundaries is an array of four curve inputs", "list the four boundary curves in order round the loop")),
     };
-    if arr.len() != 4 {
+    if arr.len() != 4 && arr.len() != 2 {
         return Err(hint(
             FeatureError::new("boundarySurfaceSides")
                 .with("count", Json::Num(arr.len() as f64))
-                .with("detail", Json::Str(format!("{} boundaries were given; a boundary surface has four sides", arr.len()))),
-            "give four boundaries; join curves that make one side into one boundary (an array of curve references), or use fill with patch nSided for another number of sides",
+                .with("detail", Json::Str(format!("{} boundaries were given; a boundary surface takes four sides, or two profiles", arr.len()))),
+            "give four boundaries or two profiles; join curves that make one side into one boundary (an array of curve references), or use fill with patch nSided for another number of sides",
         ));
     }
     let gap = num_field(state, f, "gapTolerance", DEFAULT_GAP)?;
@@ -397,8 +446,10 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
     if !(angle_tol.is_finite() && angle_tol > 0.0 && angle_tol < 90.0) {
         return Err(invalid("angleTolerance", "angleTolerance is the largest angle (degrees) between the patch and a G1 neighbour, above 0 and below 90", "leave it out for 0.1 degrees"));
     }
-    let g1 = continuity(f)?;
-    let named = neighbours(f)?;
+    let count = arr.len();
+    let g1 = continuity(f, count)?;
+    let named = neighbours(f, count)?;
+    let mags = magnitudes(state, f, count)?;
 
     // ---- the curves, turned into one loop
     let mut raw: Vec<(Curve, f64, f64)> = Vec::with_capacity(4);
@@ -410,6 +461,30 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
             ));
         };
         raw.push((c, t0, t1));
+    }
+    // two profiles: run the second back toward where the first started, and build the two sides between their ends
+    let (mut arr, mut g1, mut named, mut mags) = (arr, g1, named, mags);
+    if count == 2 {
+        let a = Side { curve: raw[0].0.clone(), t0: raw[0].1, t1: raw[0].2, rev: false };
+        let way = |rev: bool| Side { curve: raw[1].0.clone(), t0: raw[1].1, t1: raw[1].2, rev };
+        let total = |b: &Side| a.end().dist(b.start()) + b.end().dist(a.start());
+        let b = if total(&way(true)) < total(&way(false)) { way(true) } else { way(false) };
+        let mut face: [Option<Neighbour>; 2] = [None, None];
+        for (i, slot) in face.iter_mut().enumerate() {
+            if g1[i] {
+                if let Some(name) = neighbour_name(&named[i], &arr[i]) {
+                    *slot = Some(neighbour(br, &name)?);
+                }
+            }
+        }
+        let reach = 10.0 * tol + 1e-9;
+        let out = built_side((&a, 1.0, face[0].as_ref(), mags[0]), (&b, 0.0, face[1].as_ref(), mags[1]), reach);
+        let back = built_side((&b, 1.0, face[1].as_ref(), mags[1]), (&a, 0.0, face[0].as_ref(), mags[0]), reach);
+        raw = vec![raw[0].clone(), (out, 0.0, 1.0), raw[1].clone(), (back, 0.0, 1.0)];
+        arr = vec![arr[0].clone(), Json::Null, arr[1].clone(), Json::Null];
+        g1 = vec![g1[0], false, g1[1], false];
+        named = vec![named[0].clone(), None, named[1].clone(), None];
+        mags = vec![mags[0], 1.0, mags[1], 1.0];
     }
     let mk = |k: usize, rev: bool| Side { curve: raw[k].0.clone(), t0: raw[k].1, t1: raw[k].2, rev };
     let mut best: Option<(f64, Vec<Side>)> = None;
@@ -523,11 +598,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         if !g1[k] {
             continue;
         }
-        let name = named[k].clone().or_else(|| {
-            let r = &arr[k];
-            let faces = r.get("faces").and_then(|a| a.as_arr())?;
-            (r.get_str("kind") == Some("edge") && faces.len() == 1).then(|| faces[0].as_str().map(str::to_string)).flatten()
-        });
+        let name = neighbour_name(&named[k], &arr[k]);
         let Some(name) = name else {
             return Err(coded("Continuity", format!("boundary {k} is G1 but has no neighbouring face to be tangent to"), "name the face in neighbours (one entry per boundary), or pick a free edge of a sheet as the boundary")
                 .with("boundary", Json::Num(k as f64)));
@@ -575,7 +646,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
             None => NSidedSide::new(c),
             Some(n) => {
                 let across = mids[k].dist(mids[(k + 2) % 4]);
-                let cross = cross_from_normals(&c, &|t: f64| normal_at(n, c.eval(t)).0, across.max(1e-9), Some(centroid))
+                let cross = cross_from_normals(&c, &|t: f64| normal_at(n, c.eval(t)).0, (across * mags[k]).max(1e-9), Some(centroid))
                     .map_err(|e| coded("Continuity", format!("no tangent direction across boundary {k} on face {}: {e}", n.name), "check that the boundary lies on the face and crosses no point where the face has no normal"))?;
                 NSidedSide::with_cross(c, cross)
             }
@@ -637,10 +708,12 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
     if let Some(i) = issues.first() {
         return Err(coded("Failed", format!("the sheet is not valid ({} at {}: {})", i.code, i.entity, i.detail), "check that the four boundaries form a simple loop with real corners"));
     }
+    // the marker speaks of the boundaries given
+    let given: &[usize] = if count == 2 { &[0, 2] } else { &[0, 1, 2, 3] };
     let extra = vec![
-        ("continuity".to_string(), Json::Arr(g1.iter().map(|&g| Json::Str(if g { "G1" } else { "G0" }.into())).collect())),
+        ("continuity".to_string(), Json::Arr(given.iter().map(|&k| Json::Str(if g1[k] { "G1" } else { "G0" }.into())).collect())),
         ("boundaryDeviation".into(), Json::Num(dev)),
-        ("angles".into(), Json::Arr(angles)),
+        ("angles".into(), Json::Arr(given.iter().map(|&k| angles[k].clone()).collect())),
         ("cornerAngles".into(), Json::Arr(corner_deg.iter().map(|&d| Json::Num(d)).collect())),
         ("samples".into(), Json::Num(cp.samples as f64)),
     ];

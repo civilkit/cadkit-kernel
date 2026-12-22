@@ -293,7 +293,15 @@ impl Surface {
             return false;
         }
         let (a, b) = (self.eval(u, v), self.eval(u + 0.5 * per, v));
-        a.dist(b) <= 1e-5 * (1.0 + a.len())
+        // Relative to the surface's own frame, not the world origin: a cylinder of radius 0.5 at 2e5 from the origin had
+        // every point within 1e-5 of |a| = 2.2 of its opposite, so all of it passed for a pole, its uv loops collapsed onto
+        // the seam and a union with another such cylinder came out as the two side by side. (Never looser than before.)
+        let own = match self {
+            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } | Surface::Sphere { frame, .. } | Surface::Torus { frame, .. } => (a - frame.o).len(),
+            _ => a.len(),
+        };
+        let tol = if matches!(self, Surface::Cone { .. }) { 1e-8 } else { 1e-5 };
+        a.dist(b) <= tol * (1.0 + own.min(a.len()))
     }
 
     /// A cheap sufficient condition for [`Surface::is_pole`] to be false on a cylinder, cone, sphere or torus, without its two
@@ -1471,7 +1479,12 @@ mod tests {
         let plain = |s: &Surface, u: f64, v: f64| {
             let per = s.periods().0.unwrap();
             let (a, b) = (s.eval(u, v), s.eval(u + 0.5 * per, v));
-            a.dist(b) <= 1e-5 * (1.0 + a.len())
+            let own = match s {
+                Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } | Surface::Sphere { frame, .. } | Surface::Torus { frame, .. } => (a - frame.o).len(),
+                _ => a.len(),
+            };
+            let tol = if matches!(s, Surface::Cone { .. }) { 1e-8 } else { 1e-5 };
+            a.dist(b) <= tol * (1.0 + own.min(a.len()))
         };
         let skew = Frame { o: Vec3::new(3.0, -1.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.9, 0.1, 0.0), z: Vec3::new(0.0, 0.0, 1.0) };
         let mut surfs = vec![];

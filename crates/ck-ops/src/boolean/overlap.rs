@@ -11,7 +11,7 @@
 //! overlap and the no-op answer is wrong. Points that only touch (a tool flush on a face, a point contact, a tool in a
 //! hollow, an overlap thinner than the welding tolerances) never pass the margin.
 
-use super::classify::{face_loops_uv, in_loops, Solid};
+use super::classify::{face_loops_uv_fine, in_loops, Solid};
 use crate::bvh::Aabb;
 use ck_geom::Vec3;
 use ck_topo::body::{Body, FaceId};
@@ -51,6 +51,17 @@ pub fn witness(a: &Body, b: &Body, tol: f64) -> Option<(Vec3, f64)> {
 /// [`witness`] and the work it did (for tests that bound the cost).
 #[doc(hidden)]
 pub fn witness_counted(a: &Body, b: &Body, tol: f64) -> (Option<(Vec3, f64)>, WitnessStats) {
+    witness_impl(a, b, tol, false)
+}
+
+/// [`witness`] that screens every candidate first and confirms them deepest first: the deepest confirmed point. For a
+/// verdict that weighs the depth (an answer that changed no volume although the operands overlap by more than its
+/// rounding), where the first point found may lie a hair inside a large overlap. The same bounded work as [`witness`].
+pub fn witness_deepest(a: &Body, b: &Body, tol: f64) -> Option<(Vec3, f64)> {
+    witness_impl(a, b, tol, true).0
+}
+
+fn witness_impl(a: &Body, b: &Body, tol: f64, deepest: bool) -> (Option<(Vec3, f64)>, WitnessStats) {
     let mut st = WitnessStats::default();
     if a.num_faces() == 0 || b.num_faces() == 0 || !closed(a) || !closed(b) {
         return (None, st);
@@ -98,6 +109,8 @@ pub fn witness_counted(a: &Body, b: &Body, tol: f64) -> (Option<(Vec3, f64)>, Wi
         // in six fixed directions: at least three rays must say inside and none outside.
         let mut confirms = 0;
         let mut order: Vec<(f64, FaceId)> = Vec::with_capacity(other_boxes.len());
+        // (deepest first: the screened points and their depths, confirmed after the screen)
+        let mut deep: Vec<(f64, Vec3)> = vec![];
         for p in cand.iter().step_by(step) {
             // (a point the first ray already sees outside can never be confirmed: the confirmation wants no outside vote)
             if solid.first_ray_vote(*p) == Some(false) {
@@ -122,6 +135,10 @@ pub fn witness_counted(a: &Body, b: &Body, tol: f64) -> (Option<(Vec3, f64)>, Wi
             if d <= margin || side >= 0.0 {
                 continue;
             }
+            if deepest {
+                deep.push((d, *p));
+                continue;
+            }
             if confirms >= MAX_CONFIRMS {
                 break;
             }
@@ -130,6 +147,14 @@ pub fn witness_counted(a: &Body, b: &Body, tol: f64) -> (Option<(Vec3, f64)>, Wi
             let (ins, outs) = solid.ray_votes(*p);
             if ins >= 3 && outs == 0 {
                 return (Some((*p, d)), st);
+            }
+        }
+        deep.sort_by(|x, y| y.0.total_cmp(&x.0));
+        for &(d, p) in deep.iter().take(MAX_CONFIRMS) {
+            st.confirmed += 1;
+            let (ins, outs) = solid.ray_votes(p);
+            if ins >= 3 && outs == 0 {
+                return (Some((p, d)), st);
             }
         }
     }
@@ -156,7 +181,7 @@ fn samples(b: &Body, faces: &[(FaceId, Aabb)], near: &Aabb, st: &mut WitnessStat
     let n = ((MAX_SAMPLES as f64 / near_faces.len().max(1) as f64).sqrt() as usize).clamp(4, GRID);
     for f in near_faces {
         let s = &b.face(f).surface;
-        let loops = face_loops_uv(b, f);
+        let loops = face_loops_uv_fine(b, f);
         let pts: Vec<_> = loops.iter().flatten().filter(|p| p.x.is_finite() && p.y.is_finite()).copied().collect();
         let open = loops.iter().all(|l| l.len() < 3);
         let ((u0, u1), (v0, v1)) = if open {

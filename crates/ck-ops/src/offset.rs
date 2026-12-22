@@ -2092,8 +2092,34 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
     for f in src.face_ids() {
         out.faces[f.idx()].surface = moved[f.idx()].take().unwrap();
     }
-    for c in out.coedges.iter_mut() {
-        c.pcurve = None;
+    // A pcurve still holds where the face's surface keeps the parameters of its points under the offset (a plane slid along
+    // its normal; a cylinder, sphere or torus given a new radius about its own frame) and the edge moved with the face along
+    // its normals over the same range: a free edge of a sheet, such as the rim and the seam of a revolved dome. It is kept
+    // when the moved surface at the pcurve's points is the moved edge (to 1e-9 of the distance from the origin, at nine
+    // points). Every other pcurve is dropped and the edge projected onto the moved surface; at a sphere's pole that
+    // projection cannot tell the two sides of the seam apart, and the offset of a dome sheet had a face of no area (its
+    // loop ran up and back down one side of the seam).
+    let keep: Vec<bool> = (0..out.coedges.len())
+        .map(|i| {
+            let c = &out.coedges[i];
+            let Some(pc) = c.pcurve.as_ref().filter(|_| c.alive) else { return false };
+            let (old, new) = (&src.edges[c.edge.idx()], &out.edges[c.edge.idx()]);
+            let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + a.abs());
+            if !same(old.t0, new.t0) || !same(old.t1, new.t1) {
+                return false;
+            }
+            let s = &out.faces[src.lp(c.lp).face.idx()].surface;
+            (0..=8).all(|k| {
+                let t = new.t0 + (new.t1 - new.t0) * k as f64 / 8.0;
+                let (p, uv) = (new.curve.eval(t), pc.eval(t));
+                s.eval(uv.x, uv.y).dist(p) <= 1e-9 * (1.0 + p.len())
+            })
+        })
+        .collect();
+    for (c, k) in out.coedges.iter_mut().zip(keep) {
+        if !k {
+            c.pcurve = None;
+        }
     }
     Ok(out)
 }

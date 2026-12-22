@@ -33,6 +33,7 @@
 | `cacheStats` | boolean | `false` | Add a `cacheStats` object to the result. |
 | `noView` | boolean | `false` | Skip the display step: the reply has `body: null` and `surfaces: []`, while the tag still stores the body for later queries. For a client that already holds the view of this document and only needs the errors and the state. |
 | `dofReport` | boolean | `false` | Always add the `assembly` block, even when no mate needs it. |
+| `noEffectOk` | boolean | `false` | A cut (`extrude`, `revolve`, `sweep`, `pipe`, `coil`, `box`, `sphere`, `torus`, `subd`, `surfacePatch` (closed) or a dome or dimple with `op: "cut"`, or a `hole`) whose tool provably does not reach the body keeps the body as it was and succeeds, with the warning `cutNoEffect` (`unchanged: true`, and `clearance`, or `depth` and `removedAtMost`) instead of the error `cutNoEffect`. Proved from the faces' geometry, not from the boolean: a plane between the body and the tool, or an overlap no deeper than ten tolerances that can hold no more of the body than its tolerance times its area. Without a proof the error stands. Intersects (`intersectNoOverlap`), `split` and `combine` keep their errors. Not passed to inserted parts. For batch runs that want the literal result of a cut that misses; the app leaves it off. |
 
 The budgets need a real clock from the host (`ck_now`); with a constant clock they never expire. A few more boolean options are test switches for the intersection code and are not part of the interface.
 

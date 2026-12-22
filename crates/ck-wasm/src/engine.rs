@@ -170,7 +170,7 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
         let mut rec = None;
         let mut run_opts = opts.clone();
         if use_cache && run_n > 0 {
-            let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal, fold: (opts.fold_fraction, opts.fold_union) };
+            let ko = regen_cache::KeyOpts { sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, auto_heal, fold: (opts.fold_fraction, opts.fold_union), no_effect_ok: opts.no_effect_ok };
             let keys = regen_cache::chain_keys(part_json, &ko, run_n);
             final_key = keys.last().copied();
             // a stored state is served only to a request whose time limits its build would have met (docs/kernel-interface.md)
@@ -1215,7 +1215,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             let limit = vo.and_then(|o| o.get_f64("validateTimeMs")).unwrap_or(DEFAULT_VALIDATE_MS);
             let quick = vo.and_then(|o| o.get_bool("quick")).unwrap_or(false);
             let ctl = ck_check::Ctl::new(Some(limit));
-            let mut iss = ck_check::validate_ctl(body, tol, cap, quick, &ctl);
+            let mut iss = ck_check::validate_strict_ctl(body, tol, cap, quick, &ctl);
             let mut mesh_notes: Vec<String> = vec![];
             // an independent witness that the B-rep claim holds: the display mesh of a valid solid is watertight (the
             // validate request only, never regen; `mesh:false` skips it). Since the tessellator's periodic-face and
@@ -1225,7 +1225,8 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
                     ctl.skip(n);
                 }
             } else if cx.msg.get_bool("mesh") != Some(false) {
-                if let Some(mesh) = ctl.stage("tessellation", || ck_tess::mesh::tessellate(body).mesh) {
+                // (faces narrower than the display chord meshed at their own width: `tessellate_check`)
+                if let Some(mesh) = ctl.stage("tessellation", || ctl.within(|| ck_tess::mesh::tessellate_check(body).mesh)) {
                     let (mi, hairline) = ck_check::tessellation::check_mesh_ctl_notes(body, &mesh.positions, &mesh.tri_face, &mesh.failed, &mesh.failed_why, &ctl);
                     iss.extend(mi);
                     let ids: Vec<_> = body.face_ids().collect();
@@ -1279,6 +1280,25 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             }
             if !overlap.is_empty() {
                 o = o.put("info", Json::Arr(overlap));
+            }
+            // opt-in: the closure of every closed shell of analytic faces (the measure behind `VECTOR_AREA_OPEN`)
+            if vo.and_then(|o| o.get_bool("closureDetail")) == Some(true) {
+                let rows = ck_topo::region::components(body)
+                    .iter()
+                    .filter_map(|comp| ck_check::closure::closure(body, comp))
+                    .map(|c| {
+                        Obj::new()
+                            .put("faces", c.faces as f64)
+                            .put("open", c.open)
+                            .put("area", c.area)
+                            .put("volume", c.volume)
+                            .put("size", c.size)
+                            .put("volumeShift", c.volume_shift())
+                            .put("fails", c.fails())
+                            .build()
+                    })
+                    .collect();
+                o = o.put("closure", Json::Arr(rows));
             }
             if used > 0.0 {
                 let note = format!("body carries edge/vertex tolerances up to {used:.3e} mm (cap {cap:.3e})");
@@ -1741,7 +1761,7 @@ fn match_edges_hook(part_json: &Json, cx: &mut Cx) -> Result<Json, String> {
         let mut resume = None;
         let run_n = regen::run_len(&part, &opts);
         if use_cache && run_n > 0 {
-            let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false) };
+            let ko = regen_cache::KeyOpts { sketch_status: false, solve_sketches: false, auto_heal: None, fold: (None, false), no_effect_ok: false };
             let keys = regen_cache::chain_keys(part_json, &ko, run_n);
             if let Some(h) = regen_cache::with(|c| c.lookup(&keys)) {
                 ex.brep.load(&h.snap);

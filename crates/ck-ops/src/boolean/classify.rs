@@ -146,16 +146,29 @@ fn local_project(bs: &ck_geom::nurbs::bsurf::BSplineSurface, p: Vec3, q: Vec2) -
 /// ~1e-4 (24 chords sag 0.9% of the radius: a ray hit 0.4 inside the
 /// r = 49 hole of an annulus read as inside the face), capped at 720.
 fn samples_fine(c: &Curve, ta: f64, tb: f64) -> usize {
-    let r = match c {
-        Curve::Circle { r, .. } => *r,
-        Curve::Ellipse { a, b, .. } => a.max(*b),
-        _ => return samples_for(c),
-    };
-    let alpha = (2.0e-4 / r.max(1e-6)).sqrt().max(1e-6);
-    let full = ((std::f64::consts::PI / alpha).ceil() as usize).clamp(samples_for(c), 720);
+    let Some((_, full)) = fine_turn(c) else { return samples_for(c) };
     // pieces shorter than a full turn need proportionally fewer
     let frac = ((tb - ta).abs() / std::f64::consts::TAU).min(1.0);
     ((full as f64 * frac).ceil() as usize).max(8)
+}
+
+/// The (largest) radius of a circle or ellipse and the chords [`samples_fine`] gives a full turn of it (`None` for any
+/// other curve): a sag of about 1e-4, 24 chords at the least and 720 at the most.
+fn fine_turn(c: &Curve) -> Option<(f64, usize)> {
+    let r = match c {
+        Curve::Circle { r, .. } => *r,
+        Curve::Ellipse { a, b, .. } => a.max(*b),
+        _ => return None,
+    };
+    let alpha = (2.0e-4 / r.max(1e-6)).sqrt().max(1e-6);
+    Some((r, ((std::f64::consts::PI / alpha).ceil() as usize).clamp(samples_for(c), 720)))
+}
+
+/// Twice the largest sag of the fine polygon of a circle or ellipse rim ([`samples_fine`]): a point nearer the rim than
+/// this may lie on the wrong side of the polygon. `None` for any other curve.
+fn rim_band(c: &Curve) -> Option<f64> {
+    let (r, full) = fine_turn(c)?;
+    Some(2.0 * r * (1.0 - (std::f64::consts::PI / full as f64).cos()) + 1e-9)
 }
 
 /// uv polygon of a loop given as directed curve pieces `(curve, ta, tb)`.
@@ -265,6 +278,18 @@ pub(crate) fn opens_unanchored(s: &Surface, pieces: &[(&Curve, f64, f64)], force
 /// spike on it means the loop bounds a region that wraps the seam, and its two
 /// traversals must be one period apart or the uv polygon is a zero-width spike
 /// (see [`loop_polygon_with`]).
+/// [`Surface::is_pole`] at the pole itself: the two points half a period apart on the iso-v circle coincide to rounding
+/// (`is_pole` reaches 1e-5 of the distance from the origin, 4e-4 on a cone 40 from it, where a circle cut 1e-4 below the
+/// apex still has a u of its own at every point).
+fn strict_pole(s: &Surface, u: f64, v: f64) -> bool {
+    if !s.is_pole(u, v) {
+        return false;
+    }
+    let per = s.periods().0.unwrap_or(std::f64::consts::TAU);
+    let (a, b) = (s.eval(u, v), s.eval(u + 0.5 * per, v));
+    a.dist(b) <= 1e-12 * (1.0 + a.len())
+}
+
 pub(crate) fn seam_spike_u(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -> Vec<Option<f64>> {
     let mut forced = vec![None; pieces.len()];
     // a surface periodic in both directions (a torus) may wrap either seam, and the
@@ -284,8 +309,9 @@ pub(crate) fn seam_spike_u(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bo
         let mut checked = false;
         for t in [ta, 0.5 * (ta + tb), tb] {
             let (u, v) = s.closest_param(c.eval(t));
-            // u is arbitrary at a pole: there the seam test says nothing
-            if s.is_pole(u, v) {
+            // u is arbitrary at a pole: there the seam test says nothing (the pole itself: a seam piece 1.25e-4 long up to
+            // a cone's apex, all of it inside `is_pole`'s reach, is still a seam spike)
+            if strict_pole(s, u, v) {
                 continue;
             }
             checked = true;
@@ -420,6 +446,11 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
     let forced_v = seam_spike_v(s, pieces, sense);
     for (i, &(c, ta, tb)) in pieces.iter().enumerate() {
         let mut n = nfun(c, ta, tb);
+        // A coaxial circle's points each have their own u (the circle's angle), however near the pole: the pole test's
+        // threshold is 1e-5 of the distance from the origin, and a cone's tip poking 1e-4 into a plate is cut off on a
+        // circle 7.5e-5 in radius, all of whose samples passed for the apex. Carried through them, the u stayed at the
+        // seam, the tip's loop had no area, and the tip was dropped: the union came out as two bodies.
+        let own_u = coaxial_circle(s, c) && matches!(c, Curve::Circle { r, frame } if *r > 1e-9 * (1.0 + frame.o.len()));
         if coaxial_circle(s, c) {
             // a circle coaxial with a cylinder / cone / torus is a straight iso-line in uv: the fine
             // chords are collinear, a quarter-turn step keeps the u unwrapping unambiguous
@@ -432,7 +463,7 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
             // u is arbitrary at a pole: carry the previous u through it so the
             // samples after the pole are not unwrapped against junk
             if let Some(q) = prev {
-                if s.is_pole(uv.x, uv.y) {
+                if !own_u && s.is_pole(uv.x, uv.y) {
                     uv.x = q.x;
                 }
             }
@@ -453,6 +484,7 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
             let q = out[start..]
                 .iter()
                 .find(|q| !s.is_pole(q.x, q.y))
+                .or_else(|| out[start..].iter().find(|q| !strict_pole(s, q.x, q.y)))
                 .copied()
                 // a straight seam piece is sampled once, at its start: when that is a pole
                 // (a cone face's whole-domain loop: apex, base circle, apex) take the piece's
@@ -867,51 +899,88 @@ pub fn point_in_face(b: &Body, f: FaceId, p: Vec3, tol: f64) -> Where {
 }
 
 /// Which side of its nearest boundary `p` (a point on face `f`'s surface, at parameters `(u, v)`) lies, decided from
-/// the one circle or ellipse edge within the sampling error of the face's uv polygons: `Some(true)` for inside the
-/// face. A polygon test is off by the chord sag of the rim (up to ~1e-4 on a large circle), so a point nearer to a rim
-/// than that, such as the 2e-4 stretch of a tool's edge left between its corner and the rim it crosses, is placed on
-/// the wrong side. `None` when no such edge is within reach, when the point is near the end of the edge (a corner:
-/// the neighbour edge takes part) or when two edges are in reach: the polygon test decides.
+/// the exact edges when `p` is within the sampling error of the face's uv polygons from a circle or ellipse rim:
+/// `Some(true)` for inside the face. A polygon test is off by the chord sag of the rim (about 1e-4 at any radius, see
+/// [`samples_fine`]), so a point nearer to a rim than that, such as the 2e-4 stretch of a tool's edge left between its
+/// corner and the rim it crosses, or the floor of a hole that bites 1e-4 into a wall, is placed on the wrong side.
+/// Then the nearest point of the face's boundary decides (the closest-feature rule: the segment from `p` to it meets
+/// no other boundary point, so `p` lies on the side of that edge where its inward normal points). `None` when no rim
+/// is that near, when the nearest boundary point is at or near an end of its edge (a corner: the polygon test
+/// decides), when it lies on a seam, or when two edges are equally near.
 pub(crate) fn rim_side(b: &Body, f: FaceId, p: Vec3, u: f64, v: f64) -> Option<bool> {
     let face = b.face(f);
-    let mut best: Option<(f64, Vec3, Vec3)> = None; // (distance, foot, travel direction)
-    let mut n_near = 0;
+    // how near the rims must be looked at: the band of every circle or ellipse rim that `p` lies within
+    let mut reach = 0.0f64;
     for &l in &face.loops {
         for &c in &b.lp(l).coedges {
             let ed = b.edge(b.coedge(c).edge);
-            let rad = match &ed.curve {
-                Curve::Circle { r, .. } => *r,
-                Curve::Ellipse { a, b, .. } => a.max(*b),
-                _ => continue,
-            };
-            // the sag of the finest sampling used for the polygons (720 chords round a full circle)
-            let band = 2.0 * rad * (1.0 - (std::f64::consts::PI / 720.0).cos()) + 1e-9;
+            let Some(band) = rim_band(&ed.curve) else { continue };
             if !ed.curve.may_be_within(p, band) {
                 continue;
             }
             let (ta, tb) = b.coedge_params(c);
-            let (t, d) = super::imprint::dist_in_range(&ed.curve, (ta.min(tb), ta.max(tb)), p);
-            if d > band {
-                continue;
-            }
-            // not at an end of the piece: the foot must be more than the band from both ends
-            if ed.curve.eval(t).dist(ed.curve.eval(ta)) <= 2.0 * band || ed.curve.eval(t).dist(ed.curve.eval(tb)) <= 2.0 * band {
-                return None;
-            }
-            n_near += 1;
-            let dir = ed.curve.tangent(t) * (tb - ta).signum();
-            if best.map_or(true, |x| d < x.0) {
-                best = Some((d, ed.curve.eval(t), dir));
+            if super::imprint::dist_in_range(&ed.curve, (ta.min(tb), ta.max(tb)), p).1 <= band {
+                reach = reach.max(band);
             }
         }
     }
-    let (_, foot, dir) = best?;
-    if n_near != 1 {
+    if !(reach > 0.0) {
+        return None;
+    }
+    // the nearest boundary point within that reach, over every edge of the face (a line wall next to a hole's rim
+    // takes part): (distance, foot, travel direction, edge, whether the foot is at a corner)
+    let mut near: Vec<(f64, Vec3, Vec3, ck_topo::body::EdgeId, bool)> = vec![];
+    for &l in &face.loops {
+        for &c in &b.lp(l).coedges {
+            let e = b.coedge(c).edge;
+            let ed = b.edge(e);
+            if near.iter().any(|x| x.3 == e) || !ed.curve.may_be_within(p, reach) {
+                continue;
+            }
+            let (ta, tb) = b.coedge_params(c);
+            let (t, d) = super::imprint::dist_in_range(&ed.curve, (ta.min(tb), ta.max(tb)), p);
+            if d > reach {
+                continue;
+            }
+            let foot = ed.curve.eval(t);
+            // a corner: the foot at (or within twice the reach of) an end of the piece, where the neighbour takes part
+            let corner = foot.dist(ed.curve.eval(ta)) <= 2.0 * reach || foot.dist(ed.curve.eval(tb)) <= 2.0 * reach;
+            near.push((d, foot, ed.curve.tangent(t) * (tb - ta).signum(), e, corner));
+        }
+    }
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let &(d, foot, dir, e, corner) = near.first()?;
+    // a corner, a seam (no boundary) or two edges equally near leave the side to the polygon
+    if corner || b.is_seam(e) || near.get(1).is_some_and(|x| x.0 - d <= 1e-12 * (1.0 + p.len())) {
         return None;
     }
     let inward = b.outward_normal(f, u, v).cross(dir);
     let side = inward.dot(p - foot);
     (side.abs() > 1e-12).then_some(side > 0.0)
+}
+
+/// The smallest radius of curvature of an exact surface at its point `p`, or a lower bound of it: infinite for a plane,
+/// the radius of a cylinder or sphere, the distance from the axis for a cone (its circumferential radius is that over the
+/// cosine of its half angle), the smaller of the tube radius and the distance from the axis for a torus. Zero for any
+/// other surface.
+fn min_curvature_radius(s: &Surface, p: Vec3) -> f64 {
+    let from_axis = |o: Vec3, z: Vec3| {
+        let w = p - o;
+        let z = z.normalize();
+        (w - z * w.dot(z)).len()
+    };
+    match s {
+        Surface::Plane { .. } => f64::INFINITY,
+        Surface::Cylinder { r, .. } | Surface::Sphere { r, .. } => *r,
+        Surface::Cone { frame, .. } => from_axis(frame.o, frame.z),
+        Surface::Torus { frame, minor, .. } => minor.min(from_axis(frame.o, frame.z)),
+        _ => 0.0,
+    }
+}
+
+/// A plane, cylinder, cone, sphere or torus: a surface given exactly, not fitted.
+pub(crate) fn exact_surface(s: &Surface) -> bool {
+    matches!(s, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })
 }
 
 /// uv-loop cache of [`point_in_face_cached`], keyed by (body address, face).
@@ -1019,6 +1088,10 @@ const RAYS: [[f64; 3]; 6] = [
 impl<'a> Solid<'a> {
     pub fn new(body: &'a Body, tol: f64) -> Solid<'a> {
         let faces: Vec<FaceId> = body.face_ids().collect();
+        Self::from_faces(body, faces, tol)
+    }
+
+    pub(crate) fn from_faces(body: &'a Body, faces: Vec<FaceId>, tol: f64) -> Solid<'a> {
         let loops = faces.iter().map(|_| std::cell::OnceCell::new()).collect();
         let edges = faces.iter().map(|&f| body.face_edges(f)).collect();
         let boxes: Vec<crate::bvh::Aabb> = faces
@@ -1068,6 +1141,12 @@ impl<'a> Solid<'a> {
     /// Classify point `q` (with outward normal `n` of the fragment it
     /// samples).
     pub fn classify(&self, q: Vec3, n: Vec3) -> Class {
+        self.classify_on(q, n, true)
+    }
+
+    /// [`Self::classify`] for a sample of a fragment whose surface is exact (`frag_exact`: a plane, cylinder, cone, sphere
+    /// or torus) or a fit.
+    pub fn classify_on(&self, q: Vec3, n: Vec3, frag_exact: bool) -> Class {
         let (b, tol) = (self.body, self.tol);
         if self.faces.is_empty() {
             return Class::Out;
@@ -1084,6 +1163,10 @@ impl<'a> Solid<'a> {
         // with opposite outward normals (two lumps that touch along a face, or a zero-width slit) have
         // material on both sides: the point is inside the solid, whichever face the search meets first.
         let mut on: Option<Vec3> = None;
+        // (the faces a point crossing them at a clear angle lies measurably off, with the side of each it lies on: true =
+        // inside the solid; and whether any other face lies within the band)
+        let mut crossed: Vec<bool> = vec![];
+        let mut other_near = false;
         for i in self.bvh.query_box(&near) {
             let g = self.faces[i];
             let (u, v, cp) = b.face(g).surface.closest_point(q);
@@ -1092,9 +1175,30 @@ impl<'a> Solid<'a> {
                 continue;
             }
             if self.in_face(i, q) == Where::Out {
+                other_near = true;
                 continue;
             }
             let ng = b.outward_normal(g, u, v);
+            // The band of ten tolerances finds a fragment lying on a face of the solid. A fragment that crosses the face at
+            // a clear angle cannot lie on it: a point of it measurably off the face (more than the tolerance) is only near
+            // it, as the sample of a fragment as thin as the band is (the 2e-5 cone of a countersink 2e-5 wider than its
+            // hole, sampled 7e-6 below the top face it meets at 45 degrees, read as on that face and dropped). Rays decide.
+            // "Measurably" needs both surfaces exact: a fit (a B-spline, sweep, rolling-ball or offset face) stands only
+            // within its fit of the shape it models, so a point a few tolerances from it is not shown to be off it (a blend
+            // tool built at a loose tolerance meets the body's faces along its contact curves within that fit).
+            if d > tol && n.dot(ng).abs() < 0.99 && frag_exact && exact_surface(&b.face(g).surface) {
+                // (the side test needs the face flat over the distance judged: its smallest radius of curvature at the
+                // foot at least ten times that distance and the band; a cone near its apex or a small sphere is not)
+                if min_curvature_radius(&b.face(g).surface, cp) >= 10.0 * d.max(tol * 10.0) {
+                    // (the exact side test, tried here once, changed the verdict of far-pose contact cases: the established
+                    // foot-normal test stands)
+                    crossed.push((q - cp).dot(ng) < 0.0);
+                } else {
+                    other_near = true;
+                }
+                continue;
+            }
+            other_near = true;
             match on {
                 None => on = Some(ng),
                 Some(n0) => {
@@ -1106,6 +1210,14 @@ impl<'a> Solid<'a> {
         }
         if let Some(ng) = on {
             return if ng.dot(n) > 0.0 { Class::OnSame } else { Class::OnOpp };
+        }
+        // Measurably off one face of the solid, within the band of no other, its foot inside that face, the face flat over
+        // ten times the distance judged and the band: the solid there is that face's side the point is on. Rays from a
+        // point a tolerance or two off a face can miss that face's crossing, and the side is exact where the face is
+        // flat over that reach. Several such faces that agree decide too; otherwise (another face near, a face curved
+        // tighter than that, as a cone near its apex) the rays decide.
+        if !crossed.is_empty() && !other_near && crossed.iter().all(|&x| x == crossed[0]) {
+            return if crossed[0] { Class::In } else { Class::Out };
         }
         // Not on any face: In/Out by ray parity. In a robust retry take the majority of all rays and the
         // winding number on a tie, rather than trusting the first decisive ray: a single ray can miss a

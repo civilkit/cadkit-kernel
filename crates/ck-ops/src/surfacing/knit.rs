@@ -132,15 +132,74 @@ fn edges_match(b: &Body, a: EdgeId, b2: EdgeId, tol: f64) -> Option<bool> {
     // sample of each lies within that distance of the other curve.
     let loose = tol * 100.0;
     let r = sa[0].dist(sb[0]) > sa[0].dist(*sb.last()?);
+    // on the other EDGE, not just on its carrier: the two halves of one circle share both ends and their curve
     let on = |pts: &[ck_geom::Vec3], other: EdgeId| {
-        let c = &b.edge(other).curve;
-        pts.iter().all(|p| c.closest_point(*p).1.dist(*p) <= loose)
+        let ed = b.edge(other);
+        pts.iter().all(|p| crate::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), *p).1 <= loose)
     };
     (on(&sa, b2) && on(&sb, a)).then_some(r)
 }
 
+/// Split each open edge at the ends of other faces' open edges that lie inside it, so the merge can pair the pieces
+/// (a disc's full circle against the two half arcs of a lofted wall, a seam vertex elsewhere on the circle).
+fn split_at_foreign_vertices(b: &mut Body, tol: f64) {
+    let edges: Vec<EdgeId> = b.edge_ids().filter(|&e| b.edge_coedges(e).len() == 1).collect();
+    let mut ends: Vec<(VertexId, FaceId)> = vec![];
+    for &e in &edges {
+        let f = b.coedge_face(b.edge_coedges(e)[0]);
+        for v in [b.edge(e).v0, b.edge(e).v1] {
+            if !ends.contains(&(v, f)) {
+                ends.push((v, f));
+            }
+        }
+    }
+    for e in edges {
+        let f = b.coedge_face(b.edge_coedges(e)[0]);
+        let (curve, t0, t1, v0, v1) = {
+            let ed = b.edge(e);
+            (ed.curve.clone(), ed.t0, ed.t1, ed.v0, ed.v1)
+        };
+        let (p0, p1) = (b.vertex(v0).p, b.vertex(v1).p);
+        let mut ts: Vec<f64> = vec![];
+        for &(v, g) in &ends {
+            let p = b.vertex(v).p;
+            if g == f || v == v0 || v == v1 || p.dist(p0) <= tol || p.dist(p1) <= tol {
+                continue;
+            }
+            let (t, d) = crate::boolean::imprint::dist_in_range(&curve, (t0, t1), p);
+            if d <= tol && t > t0 && t < t1 && !ts.iter().any(|&s| curve.eval(s).dist(p) <= tol) {
+                ts.push(t);
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        // from the far end back: each split keeps the head [t0, t] on `e`
+        for &t in ts.iter().rev() {
+            ck_topo::edit::split_edge(b, e, t);
+        }
+    }
+}
+
 /// Sew bodies into one. `tol` is the coincidence tolerance.
+///
+/// A solid knit that leaves open boundaries is tried once more with each open edge split at the ends of the other
+/// faces' open edges that lie inside it (a circle closed at one point against arcs that meet at others), when every face
+/// is analytic; that result is kept only when it closes, validates clean and has a positive volume, else the first error
+/// stands.
 pub fn knit(bodies: &[Body], solid: bool, tol: f64) -> Result<Body, KnitError> {
+    // (analytic faces only: a swept tube's procedural face closed this way validated with a quarter of its volume)
+    let analytic = bodies.iter().all(|b| {
+        b.face_ids().all(|f| matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. } | ck_geom::surface::Surface::Cylinder { .. } | ck_geom::surface::Surface::Cone { .. } | ck_geom::surface::Surface::Sphere { .. } | ck_geom::surface::Surface::Torus { .. }))
+    });
+    match knit_pass(bodies, solid, tol, false) {
+        Err(e) if solid && analytic && e.code == "knitNotClosed" => match knit_pass(bodies, true, tol, true) {
+            Ok(b) if ck_check::validate(&b, tol).is_empty() && ck_topo::mass::mass_props(&b).volume > 0.0 => Ok(b),
+            _ => Err(e),
+        },
+        r => r,
+    }
+}
+
+fn knit_pass(bodies: &[Body], solid: bool, tol: f64, split: bool) -> Result<Body, KnitError> {
     let mut b = Body::new();
     let mut vmap = std::collections::HashMap::new();
     let mut emap = std::collections::HashMap::new();
@@ -172,6 +231,9 @@ pub fn knit(bodies: &[Body], solid: bool, tol: f64) -> Result<Body, KnitError> {
         }
     }
 
+    if split {
+        split_at_foreign_vertices(&mut b, tol);
+    }
     // merge coincident edges
     let all: Vec<EdgeId> = b.edge_ids().collect();
     let mut killed = std::collections::HashSet::new();
@@ -215,6 +277,16 @@ pub fn knit(bodies: &[Body], solid: bool, tol: f64) -> Result<Body, KnitError> {
                     // legitimately different edges, not a near miss.
                     let fa: Vec<FaceId> = b.edge_coedges(ea).iter().map(|&c| b.coedge_face(c)).collect();
                     if b.edge_coedges(eb).iter().any(|&c| fa.contains(&b.coedge_face(c))) {
+                        continue;
+                    }
+                    // Two pieces of one closed carrier between the same two points (the halves of a circle): each one's
+                    // middle lies on the other's curve but outside its range. Different edges, not a near miss.
+                    let elsewhere = |x: EdgeId, y: EdgeId| {
+                        let m = mid_point(&b, x);
+                        let ey = b.edge(y);
+                        ey.curve.closest_point(m).1.dist(m) <= tol && crate::boolean::imprint::dist_in_range(&ey.curve, (ey.t0, ey.t1), m).1 > tol * 100.0
+                    };
+                    if elsewhere(ea, eb) && elsewhere(eb, ea) {
                         continue;
                     }
                     let mid_a = mid_point(&b, ea);

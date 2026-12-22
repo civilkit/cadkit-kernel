@@ -1046,6 +1046,11 @@ impl Brep {
                     Ok(out) => {
                         self.spans.push(boolean_span(op, b.num_faces(), tool.num_faces(), out.body.num_faces()));
                         if let Some(m) = &out.mismatch {
+                            // two solids of revolution about one axis: their profiles' boolean, checked
+                            if let Some(nb) = coaxial_fallback(b, tool, op) {
+                                self.body = Some(nb);
+                                return Ok(());
+                            }
                             // wrong but valid: do not commit it, report it
                             return Err(volume_mismatch(m));
                         }
@@ -1068,15 +1073,37 @@ impl Brep {
                                 return Ok(());
                             }
                         }
+                        // a cut the boolean found to remove nothing, of a pair of analytic solids that reduces to the plane (a
+                        // cylinder bitten 2e-5 deep by a parallel one): the exact result instead (`reduce`, checked there)
+                        if out.no_effect && op == BOp::Cut {
+                            if let ck_ops::boolean::reduce::Reduced::Built(mut nb) = ck_ops::boolean::reduce::cut(b, tool, tol) {
+                                renumber_duplicates(&mut nb);
+                                self.body = Some(nb);
+                                return Ok(());
+                            }
+                        }
                         if out.no_effect && op == BOp::Cut && warn_no_effect {
                             // pinned: body unchanged (original edge order)
                             return Err(no_effect_error(b, tool, tol));
                         }
                         if !out.no_effect && op == BOp::Cut && warn_no_effect && cut_left_nothing(b, &out.body) {
+                            // a remnant thinner than the boolean's welding band, between solids of revolution about one axis
+                            if let Some(nb) = coaxial_fallback(b, tool, op) {
+                                self.body = Some(nb);
+                                return Ok(());
+                            }
                             // wrong but valid-looking: an empty body is not a result, keep the body as it was
                             return Err(removed_body_error(b, tool));
                         }
                         if !out.no_effect {
+                            // between solids of revolution about one axis, a result that does not validate gives way to the
+                            // profiles' boolean (checked there); anything else is kept as it was
+                            if ck_ops::boolean::coaxial::shares_axis(b, tool, TOL) && !ck_check::validate(&out.body, TOL).is_empty() {
+                                if let Some(nb) = coaxial_fallback(b, tool, op) {
+                                    self.body = Some(nb);
+                                    return Ok(());
+                                }
+                            }
                             let mut nb = out.body;
                             // a re-split piece keeps its old `~k`: re-rank the family
                             renumber_duplicates(&mut nb);
@@ -1087,7 +1114,21 @@ impl Brep {
                     Err(e) => {
                         // GUESS: failed boolean span label keeps the input counts
                         self.spans.push(boolean_span(op, b.num_faces(), tool.num_faces(), b.num_faces()));
+                        if let Some(nb) = coaxial_fallback(b, tool, op) {
+                            self.body = Some(nb);
+                            return Ok(());
+                        }
                         let several = self.asm.components.is_empty() && lumps_touch(b);
+                        // a cut the boolean refused because it removed nothing while an independent witness found the
+                        // operands overlapping (`overlapMissed`): a pair of analytic solids that reduces to the plane gets
+                        // the exact result instead (`reduce`, checked there), as for a cut found to remove nothing
+                        if op == BOp::Cut && ck_ops::boolean::perturb::is_overlap_refusal(&e) {
+                            if let ck_ops::boolean::reduce::Reduced::Built(mut nb) = ck_ops::boolean::reduce::cut(b, tool, tol) {
+                                renumber_duplicates(&mut nb);
+                                self.body = Some(nb);
+                                return Ok(());
+                            }
+                        }
                         // several lumps and an add that fails against all of them at once (a tool that spans bodies which only
                         // touch each other): unite the tool with the lumps it reaches one after the other
                         if op == BOp::Union {
@@ -1187,14 +1228,35 @@ impl Brep {
         let Some(b) = self.body.clone() else { return Err(crate::messages::no_body()) };
         let (tlo, thi) = body_box(tool);
         let t = TOL;
+        use ck_ops::boolean::reduce::{self, Reduced};
         let mut out = ck_topo::body::Body::new();
         let mut met = false;
+        // why a lump the boolean found nothing in common with could not be shown to be apart from the tool: then the refusal
+        // must not say that they share no volume
+        let mut unproven: Option<String> = None;
         for l in b.lump_ids().collect::<Vec<_>>() {
             let faces = ck_topo::mass::lump_faces(&b, l);
             let name = b.lump(l).name.clone();
             let mut sub = ck_ops::boolean::assemble::rebuild_in_order(&b, &faces);
             let (lo, hi) = b.bbox_of_faces(&faces);
-            let apart = lo.x > thi.x + t || tlo.x > hi.x + t || lo.y > thi.y + t || tlo.y > hi.y + t || lo.z > thi.z + t || tlo.z > hi.z + t;
+            let boxes_apart = |lo: ck_core::linalg::Vec3, hi: ck_core::linalg::Vec3| lo.x > thi.x + t || tlo.x > hi.x + t || lo.y > thi.y + t || tlo.y > hi.y + t || lo.z > thi.z + t || tlo.z > hi.z + t;
+            // a lump is passed over only when it is shown to be apart: the box of its vertices and edges misses the top of a
+            // curved face between them (a torus leaning 1e-8, a ball turned off its seam). When both are made of planes,
+            // balls, tori, cylinders and cones, whose support bounds are tight, a proved plane between them decides
+            // (`separation`); otherwise (spline hulls are loose) the box of the face grids, as for the tool
+            let analytic = |x: &ck_topo::body::Body| {
+                x.face_ids().all(|f| {
+                    use ck_geom::surface::Surface as S;
+                    matches!(x.face(f).surface, S::Plane { .. } | S::Sphere { .. } | S::Torus { .. } | S::Cylinder { .. } | S::Cone { .. })
+                })
+            };
+            let apart = boxes_apart(lo, hi)
+                && if analytic(&sub) && analytic(tool) {
+                    ck_ops::separation::separation(&sub, tool).map_or(false, |s| s.gap > 0.0)
+                } else {
+                    let (lo, hi) = body_box(&sub);
+                    boxes_apart(lo, hi)
+                };
             let wanted = only.map_or(true, |o| o.contains(&l));
             let v0 = ck_topo::mass::mass_props(&sub).volume;
             if wanted && !apart && v0 > 0.0 {
@@ -1209,7 +1271,22 @@ impl Brep {
                     Ok(o) => o,
                     Err(e) => {
                         self.spans.push(boolean_span(BOp::Intersect, sub.num_faces(), tool.num_faces(), sub.num_faces()));
-                        return Err(FeatureError::new(&e));
+                        // a pair of analytic solids that reduces to the plane is decided exactly instead (`reduce`, checked
+                        // there): built, or shown to share nothing
+                        // (only a built result replaces the error: "nothing in common" is not taken from the reduction
+                        // where the boolean itself failed)
+                        match reduce::intersect(&sub, tool, tol) {
+                            Reduced::Built(x) => {
+                                met = true;
+                                sub = x;
+                            }
+                            _ => return Err(FeatureError::new(&e)),
+                        }
+                        for k in sub.lump_ids().collect::<Vec<_>>() {
+                            sub.lumps[k.idx()].name = name.clone();
+                        }
+                        out.append(&sub);
+                        continue;
                     }
                 };
                 self.spans.push(boolean_span(BOp::Intersect, sub.num_faces(), tool.num_faces(), o.body.num_faces()));
@@ -1228,12 +1305,45 @@ impl Brep {
                 if !empty {
                     met = true;
                     sub = o.body;
+                } else {
+                    // The boolean found nothing in common, which it can also say when it loses a small or far shared part
+                    // (a lens 2e-5 thick, a cone tip 1e-4 into a plate, coaxial tori 1e5 from the origin). A pair of
+                    // analytic solids that reduces to the plane is decided exactly; for any other the refusal says that
+                    // nothing is shared only when the geometry shows it (`apart`).
+                    match reduce::intersect(&sub, tool, tol) {
+                        Reduced::Built(x) => {
+                            met = true;
+                            sub = x;
+                        }
+                        Reduced::Empty => {
+                            // the plane problem says nothing is shared; believed only with a proof of its own
+                            if !ck_ops::boolean::apart::proven_apart(&sub, tool, tol) {
+                                unproven.get_or_insert_with(|| "the exact reduction found nothing shared, but no plane separates them and their faces could not be shown not to meet".to_string());
+                            }
+                        }
+                        Reduced::Unbuildable(why) => {
+                            unproven.get_or_insert(why);
+                        }
+                        Reduced::NotReducible => {
+                            if !ck_ops::boolean::apart::proven_apart(&sub, tool, tol) {
+                                unproven.get_or_insert_with(|| "no plane separates them and their faces could not be shown not to meet".to_string());
+                            }
+                        }
+                    }
                 }
             }
             for k in sub.lump_ids().collect::<Vec<_>>() {
                 sub.lumps[k.idx()].name = name.clone();
             }
             out.append(&sub);
+        }
+        // (also when another lump was met: a lump left as it was must be one the tool does not meet)
+        if let Some(why) = unproven {
+            // (built directly: `FeatureError::new` would add the generic booleanFailed hint ahead of this one)
+            return Err(FeatureError { code: "booleanFailed".into(), params: Vec::new() }
+                .with("issue", Json::Str("overlapUnresolved".into()))
+                .with("detail", Json::Str(format!("the boolean found no shared volume, but the tool and the body could not be shown to share none ({why}): the shared part could not be computed")))
+                .with("hint", Json::Str("the boolean resolves an overlap down to about 1e-5 mm near the origin and less far from it: make the overlap larger, build the parts near the origin and move them afterwards, or build the shared shape directly".into())));
         }
         if !met {
             return Err(FeatureError::new(INTERSECT_NO_OVERLAP)
@@ -1880,6 +1990,23 @@ fn join_added(a: &ck_topo::body::Body, b: &ck_topo::body::Body, r: &ck_topo::bod
     let ((alo, ahi), (blo, bhi)) = (body_box(a), body_box(b));
     let gap = [blo.x - ahi.x, alo.x - bhi.x, blo.y - ahi.y, alo.y - bhi.y, blo.z - ahi.z, alo.z - bhi.z].into_iter().fold(f64::NEG_INFINITY, f64::max);
     Some((added, (gap > 0.0).then_some(gap)))
+}
+
+/// The boolean of two solids of revolution about one axis done on their meridian profiles
+/// ([`ck_ops::boolean::coaxial`]), for the cases the general boolean refused, left empty or put outside its volume
+/// bounds; checked there independently of the construction. Faces split by it are numbered `~k` as the boolean's are.
+fn coaxial_fallback(b: &ck_topo::body::Body, tool: &ck_topo::body::Body, op: ck_ops::boolean::Op) -> Option<ck_topo::body::Body> {
+    let mut nb = match ck_ops::boolean::coaxial::coaxial_why(b, tool, op, TOL) {
+        Ok(nb) => nb,
+        Err(why) => {
+            if std::env::var_os("CK_COAXIAL_DEBUG").is_some() {
+                eprintln!("coaxial fallback: {why}");
+            }
+            return None;
+        }
+    };
+    renumber_duplicates(&mut nb);
+    Some(nb)
 }
 
 /// `cutRemovedBody` for a cut of `tool` that left nothing of `b`. When the body's box reaches out of the tool's box by a
@@ -2652,6 +2779,11 @@ impl Brep {
         // something, so it says so. One measurement for both: the body's volume before and after the boolean, independent of it.
         let probe = self.no_effect_probe(&tool);
         let r = self.apply_feature(f, tool, on_face.as_deref());
+        // (`opts.noEffectOk`: a cut proved to miss keeps the body, with a warning)
+        let r = match r {
+            Err(e) if e.code == CUT_NO_EFFECT && state.no_effect_ok => self.keep_unchanged(state, f, e),
+            r => r,
+        };
         if let (Ok(()), Some(p)) = (&r, probe) {
             let v1 = self.body.as_ref().map_or(f64::NAN, |b| ck_topo::mass::mass_props(b).volume);
             if p.unchanged(v1) {
@@ -2662,6 +2794,61 @@ impl Brep {
             Err(e) if e.code == CUT_NO_EFFECT && !e.params.iter().any(|(k, _)| k == "detail") => Err(self.other_way_hint(state, f).unwrap_or_else(|| self.no_material_reason(e, tool_box))),
             r => r,
         }
+    }
+
+    /// With `opts.noEffectOk` ([`crate::regen::RegenOpts::no_effect_ok`]): the cut `f` that removed nothing (`err`, its
+    /// `cutNoEffect`) succeeds with the body as it was and the warning `cutNoEffect {unchanged: true, ..}`, when the
+    /// geometry alone proves that its tool does not reach the body (not the boolean's own verdict):
+    /// - a plane between the body and the tool ([`ck_ops::separation`], bounds of every face's support function): the
+    ///   warning's `clearance` is the gap it proves;
+    /// - or a slab across which the two may overlap that is no deeper than ten tolerances (what the boolean resolves,
+    ///   `depth`) and holds no more of the body than its volume tolerance (the tolerance times the body's area):
+    ///   `removedAtMost` bounds the material the cut could have taken.
+    ///
+    /// Otherwise (no proof, the option off, another error) `err` stands. The tool is the one `f` registered.
+    pub(crate) fn keep_unchanged(&self, state: &mut crate::regen::RegenState, f: &crate::Feature, err: crate::regen::FeatureError) -> Result<(), crate::regen::FeatureError> {
+        if !state.no_effect_ok || err.code != CUT_NO_EFFECT {
+            return Err(err);
+        }
+        let (Some(body), Some(tool)) = (self.body.as_ref(), self.tool(&f.id)) else { return Err(err) };
+        if tool.combine != extrude::Combine::Cut {
+            return Err(err);
+        }
+        let Some(s) = ck_ops::separation::separation(body, &tool.body) else { return Err(err) };
+        let mut w = crate::regen::FeatureError::new(CUT_NO_EFFECT).with("unchanged", Json::Bool(true));
+        if s.gap >= 0.0 {
+            w = w.with("clearance", Json::Num(s.gap)).with(
+                "detail",
+                Json::Str(format!(
+                    "the tool is at least {:.3e} mm clear of the body (a plane between them is proved from their faces), so the cut removes nothing; the body is kept as it was (regen option noEffectOk)",
+                    s.gap
+                )),
+            );
+        } else {
+            let depth = -s.gap;
+            if !(depth <= 10.0 * TOL) {
+                return Err(err);
+            }
+            let Some(at_most) = ck_ops::separation::slab_volume_bound(body, &s) else { return Err(err) };
+            let area = ck_topo::mass::mass_props(body).area.abs();
+            if !(at_most <= TOL * area) {
+                return Err(err);
+            }
+            w = w.with("depth", Json::Num(depth)).with("removedAtMost", Json::Num(at_most)).with(
+                "detail",
+                Json::Str(format!(
+                    "the tool reaches at most {depth:.2e} mm into the body, below what the boolean resolves, and could take at most {at_most:.2e} mm3 of it, within the body's volume tolerance, so the cut removes nothing; the body is kept as it was (regen option noEffectOk)"
+                )),
+            );
+        }
+        // the error's own hint when it has one (the other-way trial already ran for it); the trial boolean only otherwise
+        let hint = match err.params.iter().find(|(k, _)| k == "hint") {
+            Some((_, v)) => Some(v.clone()),
+            None => self.other_way_hint(state, f).and_then(|h| h.params.iter().find(|(k, _)| k == "hint").map(|(_, v)| v.clone())),
+        };
+        w = w.with("hint", hint.unwrap_or_else(|| Json::Str("move the tool onto the body if it should cut it".into())));
+        state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+        Ok(())
     }
 
     /// A `cutNoEffect` with no reason yet, for a tool whose box runs well into the body's box (not a miss, not a graze): the

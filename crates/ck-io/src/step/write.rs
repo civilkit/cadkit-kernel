@@ -930,7 +930,9 @@ fn face_pieces(body: &Body, f: FaceId) -> Vec<Vec<CoedgeId>> {
     if out.is_empty() && matches!(body.face(f).surface, Surface::Torus { major, minor, .. } if minor >= major) {
         return pieces_of(body, f, false);
     }
-    if matches!(body.face(f).surface, Surface::BSpline(_)) && out.len() >= 2 {
+    // a whole closed B-spline face (an ellipsoid: a ball's patch under a non-uniform scale, bounded only by its seam from
+    // pole to pole) would be written with no bound at all, which a reader takes as no face: it keeps its seam too
+    if matches!(body.face(f).surface, Surface::BSpline(_)) && (out.len() >= 2 || (out.is_empty() && !body.face(f).loops.is_empty())) {
         return pieces_of(body, f, false);
     }
     let planar = matches!(body.face(f).surface, Surface::Plane { .. });

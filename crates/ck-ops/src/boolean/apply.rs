@@ -146,6 +146,16 @@ fn boolean_untoleranced(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut,
             if let Some((p, depth)) = w {
                 return Err(format!("booleanFailed;overlapMissed={:.4}|{:.4}|{:.4}|{depth:.4e}", p.x, p.y, p.z));
             }
+        } else if let Some(missing) = super::sanity::volume_unchanged(a, b, op, &o.body) {
+            // A cut whose result keeps the target's whole volume with no tool face in the result, or a union
+            // whose result is the two operands side by side: verify with the deepest overlap witness.
+            let w = super::overlap::witness_deepest(a, b, tol);
+            super::bool_dbg!("stage overlap witness for an unchanged volume ({op:?}, missing {missing:e}): {w:?}");
+            if let Some((p, depth)) = w {
+                if missing < 0.01 * 4.0 / 3.0 * std::f64::consts::PI * depth.powi(3) {
+                    return Err(format!("booleanFailed;overlapMissed={:.4}|{:.4}|{:.4}|{depth:.4e}", p.x, p.y, p.z));
+                }
+            }
         }
     }
     out.map_err(|e| {
@@ -342,6 +352,7 @@ fn near_coincident_within(a: &Body, b: &Body, min_gap: f64, limit: impl Fn(f64) 
 /// sliver-tolerant machinery of [`super::robust`] switched on. Results of operations that already succeed are
 /// therefore untouched (same bits, same speed); the robust mode only ever turns a `booleanFailed` into a result.
 fn boolean_inner(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String> {
+    let _base = BaseTolGuard(BASE_TOL.with(|t| t.replace(tol)));
     let (e0, limit) = CALL.with(|c| c.get()).unwrap_or_else(|| (effort(), retry_effort(a, b)));
     let r = boolean_plain(a, b, op, tol);
     if !matches!(&r, Err(e) if e == "booleanFailed") {
@@ -875,7 +886,109 @@ fn boolean_at_merge(a: &Body, b: &Body, op: Op, tol: f64, merge: bool) -> Result
             "booleanTangent;euler={chi}{at};hint=the operands touch tangentially (a wall grazes the other with no crossing); move one operand by a small amount (0.01) or widen the model tolerance"
         ));
     }
+    // A union of two single-lump solids is one solid: lumps that pass into each other are not (a cone whose apex pierces a
+    // block's floor by 1e-5, its tip's section dropped at a raised welding tolerance, came back as the cone and the block
+    // overlapping, each a valid shell). A vertex or edge midpoint of one lump inside another and farther from every surface
+    // of it than three of the caller's tolerances refuses this attempt.
+    if op == Op::Union && body.num_lumps() > 1 && a.num_lumps() == 1 && b.num_lumps() == 1 {
+        let base_tol = BASE_TOL.with(|t| t.get()).max(1e-12);
+        if let Some(p) = lumps_overlap(&body, 3.0 * base_tol, base_tol) {
+            super::bool_dbg!("union: lumps overlap at {p:?}");
+            FAIL_DIAG.with(|d| *d.borrow_mut() = Some(format!("issue=lumpsOverlap;at={:.4}|{:.4}|{:.4}", p.x, p.y, p.z)));
+            return Err("booleanFailed".into());
+        }
+    }
     Ok(BoolOut { body, no_effect: false, mismatch: None, disjoint: false })
+}
+
+thread_local! {
+    /// The welding tolerance the caller asked of the boolean in progress (its ladder raises the attempt's own).
+    static BASE_TOL: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+struct BaseTolGuard(f64);
+impl Drop for BaseTolGuard {
+    fn drop(&mut self) {
+        BASE_TOL.with(|t| t.set(self.0));
+    }
+}
+
+/// A point of one lump (a vertex or an edge's midpoint) inside another lump and farther than `depth` from every surface of
+/// it, if any: the lumps pass into each other. Uses exact BVH ray parity (`Solid::from_faces`) rather than coarse quadrature
+/// `winding_number`, so points close outside a large planar face (e.g. a bezel 0.1 mm above a panel) are never falsely
+/// reported inside, and stays fast on complex curved bodies.
+fn lumps_overlap(b: &Body, depth: f64, tol: f64) -> Option<Vec3> {
+    let lumps: Vec<_> = b.lump_ids().collect();
+    if lumps.len() < 2 || lumps.len() > 8 {
+        return None;
+    }
+    let faces: Vec<Vec<ck_topo::body::FaceId>> = lumps.iter().map(|&l| ck_topo::mass::lump_faces(b, l)).collect();
+    let fboxes: Vec<Vec<crate::bvh::Aabb>> = faces
+        .iter()
+        .map(|fs| fs.iter().map(|&f| crate::bvh::face_box(b, f)).collect())
+        .collect();
+    let boxes: Vec<crate::bvh::Aabb> = fboxes
+        .iter()
+        .map(|fbs| fbs.iter().fold(crate::bvh::Aabb::EMPTY, |bb, fb| bb.union(fb)))
+        .collect();
+    let mut solids: Vec<Option<super::classify::Solid<'_>>> = (0..lumps.len()).map(|_| None).collect();
+    for i in 0..lumps.len() {
+        let mut seen_v = std::collections::HashSet::new();
+        let mut seen_e = std::collections::HashSet::new();
+        let mut verts: Vec<Vec3> = vec![];
+        let mut mids: Vec<Vec3> = vec![];
+        for &f in &faces[i] {
+            for e in b.face_edges(f) {
+                if !seen_e.insert(e) {
+                    continue;
+                }
+                let ed = b.edge(e);
+                if seen_v.insert(ed.v0) {
+                    verts.push(b.vertex(ed.v0).p);
+                }
+                if seen_v.insert(ed.v1) {
+                    verts.push(b.vertex(ed.v1).p);
+                }
+                mids.push(ed.curve.eval(0.5 * (ed.t0 + ed.t1)));
+            }
+        }
+        for j in 0..lumps.len() {
+            if i == j || !boxes[i].overlaps(&boxes[j].padded(depth)) {
+                continue;
+            }
+            let inner = boxes[j].padded(-depth);
+            // Vertices first (e.g. a piercing cone apex or corner), then edge midpoints.
+            let cand: Vec<Vec3> = verts
+                .iter()
+                .chain(mids.iter())
+                .copied()
+                .filter(|&p| inner.contains(p))
+                .collect();
+            if cand.is_empty() {
+                continue;
+            }
+            let solid_j = solids[j].get_or_insert_with(|| super::classify::Solid::from_faces(b, faces[j].clone(), tol));
+            for &p in &cand {
+                if ck_core::budget::expired() {
+                    break;
+                }
+                if solid_j.first_ray_vote(p) == Some(false) {
+                    continue;
+                }
+                let far = faces[j]
+                    .iter()
+                    .zip(&fboxes[j])
+                    .all(|(&f, fb)| !fb.padded(depth).contains(p) || b.face(f).surface.distance(p) > depth);
+                if !far {
+                    continue;
+                }
+                let (ins, outs) = solid_j.ray_votes(p);
+                if ins >= 3 && outs == 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The first loop that runs through one vertex twice along non-seam edges (two
@@ -993,6 +1106,42 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
     let mut out = b.clone();
     let solid = Solid::new(other, tol);
     let (t0, _) = super::imprint::closed_start(TAU);
+    // Edge ends by position (cells of 10 tol, a query reads the 27 around it) and edges by vertex: the tests below ask, per
+    // circle, which edges end at its start. Over every edge of the body that was quadratic in the edges (a 100 x 100 pattern
+    // of holes cut at once: 20000 circles times 50000 edges, minutes).
+    let cell = (10.0 * tol).max(1e-12);
+    let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
+    let mut ends: std::collections::HashMap<(i64, i64, i64), Vec<ck_topo::body::EdgeId>> = Default::default();
+    let mut by_vertex: std::collections::HashMap<ck_topo::body::VertexId, Vec<ck_topo::body::EdgeId>> = Default::default();
+    for e in b.edge_ids() {
+        let x = b.edge(e);
+        for v in [x.v0, x.v1] {
+            let list = ends.entry(key(b.vertex(v).p)).or_default();
+            if !list.contains(&e) {
+                list.push(e);
+            }
+            let list = by_vertex.entry(v).or_default();
+            if !list.contains(&e) {
+                list.push(e);
+            }
+        }
+    }
+    let near_edges = |p: Vec3| -> Vec<ck_topo::body::EdgeId> {
+        let (i, j, k) = key(p);
+        let mut v = vec![];
+        for di in -1..=1 {
+            for dj in -1..=1 {
+                for dk in -1..=1 {
+                    if let Some(l) = ends.get(&(i + di, j + dj, k + dk)) {
+                        v.extend(l.iter().copied());
+                    }
+                }
+            }
+        }
+        v.sort();
+        v.dedup();
+        v
+    };
     let candidate = |f: ck_topo::body::FaceId| -> Option<(ck_geom::Frame, Vec<ck_topo::body::EdgeId>, Vec<ck_topo::body::EdgeId>)> {
         let face = b.face(f);
         let frame = match &face.surface {
@@ -1033,7 +1182,7 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
             let ed = b.edge(e);
             let Curve::Circle { frame: cf, .. } = &ed.curve else { return None };
             let start = b.vertex(ed.v0).p;
-            for e2 in b.edge_ids() {
+            for e2 in near_edges(start) {
                 let x = b.edge(e2);
                 // (the seam of a cylinder or cone moves with the start; a bridge edge of a plane face is also "a seam"
                 // to the topology, one edge twice in one loop, and does not)
@@ -1066,7 +1215,7 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
         Some((frame, seams, circles))
     };
     let cands: Vec<_> = b.face_ids().filter_map(|f| candidate(f).map(|c| (f, c))).collect();
-    let ids: Vec<ck_topo::body::FaceId> = cands.iter().map(|c| c.0).collect();
+    let ids: std::collections::HashMap<ck_topo::body::FaceId, usize> = cands.iter().enumerate().map(|(k, c)| (c.0, k)).collect();
     // a face sharing a circle (so its seam end vertex) with a seamed
     // cylinder / cone that keeps its seam cannot move its circle starts
     let mut ok: Vec<bool> = vec![true; cands.len()];
@@ -1078,7 +1227,7 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
             }
             let blocked = c.2.iter().any(|&e| {
                 b.edge_faces(e).into_iter().any(|g| {
-                    g != *f && matches!(b.face(g).surface, Surface::Cylinder { .. } | Surface::Cone { .. }) && ids.iter().position(|&x| x == g).map_or(true, |k| !ok[k])
+                    g != *f && matches!(b.face(g).surface, Surface::Cylinder { .. } | Surface::Cone { .. }) && ids.get(&g).map_or(true, |&k| !ok[k])
                 })
             });
             if blocked {
@@ -1110,7 +1259,7 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
             // a revolved disc cap) turns with it, or the cap's boundary no longer
             // closes: its uv polygon loses a wedge and point classification against
             // this body goes wrong (a hose cone cut read a point outside as inside)
-            for e2 in b.edge_ids() {
+            for &e2 in by_vertex.get(&ed.v0).map_or(&[][..], |v| &v[..]) {
                 let x = b.edge(e2);
                 if e2 == e || e2 == s || circles.contains(&e2) || !matches!(x.curve, Curve::Line { .. }) {
                     continue;

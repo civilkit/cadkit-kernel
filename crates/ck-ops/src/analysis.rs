@@ -661,6 +661,34 @@ fn ent_label(spec: Option<&Json>) -> Json {
 
 // ---------------------------------------------------------------- distance
 
+/// The lump a `lump:N` / `{lump: N}` spec names, or `None` for any other spec.
+fn lump_spec(body: &Body, spec: &Json) -> Option<ck_topo::body::LumpId> {
+    let n = match spec {
+        Json::Str(s) => s.strip_prefix("lump:")?.parse::<usize>().ok()?,
+        Json::Obj(_) => match spec.get("lump")? {
+            Json::Num(x) if *x >= 0.0 && x.fract() == 0.0 => *x as usize,
+            Json::Str(s) => s.parse::<usize>().ok()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    body.lump_ids().nth(n)
+}
+
+/// True when lumps `la` and `lb` of `body` certainly share volume: a point of the boundary of one (the closest pair `h`
+/// found by the minimiser, its midpoint, and samples of the two closest faces) classifies strictly inside the other lump.
+#[allow(clippy::too_many_arguments)]
+fn lumps_overlap(body: &Body, la: ck_topo::body::LumpId, lb: ck_topo::body::LumpId, ea: &Ent, eb: &Ent, h: Hit, i: usize, j: usize, n: usize) -> bool {
+    let (ba, bb) = (crate::interference::extract_lump(body, la), crate::interference::extract_lump(body, lb));
+    let (ka, kb) = (Containment::new(&ba, TOL), Containment::new(&bb, TOL));
+    let inside = |c: &Containment, p: Vec3| c.classify_point(p, TOL) == Loc::In;
+    let mid = (h.a + h.b) * 0.5;
+    if inside(&kb, h.a) || inside(&ka, h.b) || (inside(&ka, mid) && inside(&kb, mid)) {
+        return true;
+    }
+    prim_samples(ea.ctx, ea.prims[i], n).into_iter().any(|p| inside(&kb, p)) || prim_samples(eb.ctx, eb.prims[j], n).into_iter().any(|p| inside(&ka, p))
+}
+
 fn other_ctx_body<'a>(body: &'a Body, other: Option<&'a Body>) -> &'a Body {
     other.unwrap_or(body)
 }
@@ -715,6 +743,18 @@ fn distance_inner(body: &Body, other: Option<&Body>, msg: &Json) -> Result<Json,
         if ina || inb {
             intersects = true;
             kind = Some("containment");
+            o = o.put("boundaryDistance", h.d);
+            dist = 0.0;
+        }
+    } else if let (None, Some(la), Some(lb)) = (other, lump_spec(body, sa), lump_spec(body, sb)) {
+        // two lumps of one body whose boundaries were not found to touch: they still share volume when a boundary point
+        // of one is strictly inside the other (one inside the other, or a crossing too small for the sampled minimiser,
+        // e.g. two balls overlapping by 1e-4). Each lump is classified on its own (the body's classifier would count a
+        // point inside the lump itself). Sound: a boundary point of B strictly inside solid A has a neighbourhood in A
+        // that holds interior points of B.
+        if la != lb && lumps_overlap(body, la, lb, &ea, &eb, h, i, j, n) {
+            intersects = true;
+            kind = Some("overlap");
             o = o.put("boundaryDistance", h.d);
             dist = 0.0;
         }

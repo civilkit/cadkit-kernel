@@ -182,11 +182,17 @@ fn snap_axis_arcs(profile: &Profile, axis_o: Vec3, a: Vec3) -> Profile {
                 }
                 let c2 = c - radial;
                 let (pa, pb) = (s.curve.eval(s.t0), s.curve.eval(s.t1));
-                // an end on the axis (the pole) stays exactly where it is
+                // an end on the axis (the pole) stays exactly where it is;
+                // only snap a near-axis arc centre onto the axis when at least one
+                // endpoint is actually on the axis (a profile deliberately offset
+                // from the axis by e.g. 2e-5 mm is a spindle/torus, not a sphere).
                 let on_axis = |p: Vec2| {
                     let q = p - o2;
-                    (q - d2 * q.dot(d2)).len() < 1e-9
+                    (q - d2 * q.dot(d2)).len() < 1e-7
                 };
+                if !on_axis(pa) && !on_axis(pb) {
+                    continue;
+                }
                 let r2 = match (on_axis(pa), on_axis(pb)) {
                     (true, _) => pa.dist(c2),
                     (_, true) => pb.dist(c2),
@@ -335,9 +341,11 @@ fn side_geom(ax: &Axis, c: &Curve, t0: f64, t1: f64, sweep: f64, v_t0: &VertGeom
             let cc = cf.o;
             let rc = ax.radial(cc);
             // an arc centred on the axis up to sketch precision (relative 1e-4)
-            // is a sphere, not a torus of vanishing major radius (whose
-            // degenerate pole breaks tessellation and booleans)
-            let on_axis = rc.len() < TOL || rc.len() < 1e-4 * *r;
+            // is a sphere only when an endpoint also meets the axis (a solved
+            // sketch pole); a profile deliberately offset off the axis stays a
+            // torus so its bore and volume are preserved
+            let end_on_axis = ax.radial(c.eval(t0)).len() < 1e-7 || ax.radial(c.eval(t1)).len() < 1e-7;
+            let on_axis = rc.len() < TOL || (end_on_axis && rc.len() < 1e-4 * *r);
             let (o, x, major) = if on_axis { (ax.foot(cc), xr, 0.0) } else { (ax.foot(cc), rc.normalize(), rc.len()) };
             let fr = ax.frame_at(o, x);
             // φ(p) = atan2(z, ρ - major) about the circle centre

@@ -6,6 +6,7 @@ pub mod exactness;
 pub mod facekey;
 pub mod make;
 pub mod mass;
+pub mod mass_exact;
 pub mod orient;
 pub mod region;
 pub mod trig;

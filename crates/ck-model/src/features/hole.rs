@@ -48,8 +48,9 @@ use ck_topo::make::{Profile, ProfileLoop, ProfileRegion, ProfileSeg};
 /// `holeInvalid {detail, hint}`: no usable size (the hint names size vs diameter).
 pub const HOLE_INVALID: &str = "holeInvalid";
 pub const HOLE_NO_POINTS: &str = "holeNoPoints";
-/// `holeCskDiameter {cskDiameter, holeDiameter, hint}`: countersink head diameter / angle impossible; a cone deeper
-/// than the hole also carries `maxSize` (cskDiameter).
+/// `holeCskDiameter {cskDiameter, holeDiameter, hint}`: countersink head diameter / angle impossible (a head narrower
+/// than the hole); a cone deeper than the hole also carries `maxSize` (cskDiameter). A head exactly as wide as the hole
+/// (within 2 tolerances) is a cone of no size: the plain bore is drilled with a `holeDowngraded` warning.
 pub const HOLE_CSK_DIAMETER: &str = "holeCskDiameter";
 /// `holeCboreInvalid {hint, ..}`: counterbore diameter / depth impossible; a step as deep as the hole also carries
 /// `maxSize` (cboreDepth).
@@ -319,16 +320,28 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     } else if *kind == HoleKind::Countersink || (*kind == HoleKind::Csink && given(f, "cskDiameter")) {
         let head = if given(f, "cskDiameter") { state.num(f, "cskDiameter", 0.0)? } else { row[6] };
         let ang = if given(f, "cskAngle") { state.num(f, "cskAngle", 90.0)? } else { 90.0 };
-        if head <= d + 1e-9 {
+        if !(ang > 0.0 && ang < 180.0) {
+            return Err(hint(FeatureError::new(HOLE_CSK_DIAMETER).with("cskAngle", num(ang)), "cskAngle is the included cone angle in degrees, between 0 and 180 (typically 90 or 82)"));
+        }
+        if (head - d).abs() <= 2.0 * super::TOL {
+            // a cone as wide as the hole has no size: the countersink removes nothing the bore does not, so the hole is
+            // the plain bore (no `csk`), and the warning says why
+            let w = FeatureError::new(HOLE_DOWNGRADED)
+                .with("requested", ck_json::Json::Str("countersink".into()))
+                .with("built", ck_json::Json::Str("simple".into()))
+                .with("cskDiameter", num(head))
+                .with("holeDiameter", num(d))
+                .with("detail", ck_json::Json::Str("the countersink is as wide as the hole, so its cone has no size: a plain hole of the given diameter was drilled".into()));
+            state.result.warnings.retain(|x| x.feature != f.id);
+            state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: hint(w, "give a cskDiameter larger than the hole diameter to get a countersink") });
+        } else if head <= d + 1e-9 {
             return Err(hint(
                 FeatureError::new(HOLE_CSK_DIAMETER).with("cskDiameter", num(head)).with("holeDiameter", num(d)),
                 "the countersink head diameter must be larger than the hole diameter; set cskDiameter (for a plain hole use kind simple)",
             ));
+        } else {
+            csk = Some((head / 2.0, (ang / 2.0).to_radians()));
         }
-        if !(ang > 0.0 && ang < 180.0) {
-            return Err(hint(FeatureError::new(HOLE_CSK_DIAMETER).with("cskAngle", num(ang)), "cskAngle is the included cone angle in degrees, between 0 and 180 (typically 90 or 82)"));
-        }
-        csk = Some((head / 2.0, (ang / 2.0).to_radians()));
     }
     let depth = state.num(f, "depth", 0.0)?;
     // the drilling locations: (world centre, drilling direction, section frame, offset of the axis in that frame)
@@ -537,8 +550,8 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         let mut acc = b;
         loop {
             let (alo, ahi) = super::body_box(&acc);
-            let e = super::TOL;
-            let hit = parts.iter().position(|(_, (lo, hi))| !(alo.x > hi.x + e || lo.x > ahi.x + e || alo.y > hi.y + e || lo.y > ahi.y + e || alo.z > hi.z + e || lo.z > ahi.z + e));
+            // (clear by more than the shortfall of the sampled boxes, `pattern::boxes_apart`: holes that overlap by 2e-5 meet)
+            let hit = parts.iter().position(|(_, bx)| !super::pattern::boxes_apart(&(alo, ahi), bx));
             match hit {
                 Some(i) => {
                     let (t, _) = parts.remove(i);
@@ -570,10 +583,11 @@ pub fn exec_hole(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
             &format!("make {field} smaller, or the part larger: the {what} must leave material"),
         )
     };
+    // (`opts.noEffectOk`: a hole proved to miss the body keeps it, with a warning, see `Brep::keep_unchanged`)
     if f.raw.get("target").is_some_and(|t| !matches!(t, ck_json::Json::Null)) {
-        return br.apply_feature(f, tool, None).map_err(named);
+        return br.apply_feature(f, tool, None).map_err(named).or_else(|e| br.keep_unchanged(state, f, e));
     }
     let r = br.combine(&tool.body, Combine::Cut, true).map_err(named);
     br.tools.push((f.id.clone(), std::rc::Rc::new(tool)));
-    r
+    r.or_else(|e| br.keep_unchanged(state, f, e))
 }

@@ -16,6 +16,13 @@
 //! - extend `end:"surface"` to a target plane (probe ext3b): the face
 //!   grows exactly to the target plane y=−7 (see `reach`).
 //!
+//! - a face on a cylinder or a cone bounded by circles about its axis and
+//!   lines along its rulings, closed round the axis by a seam or not (the wall
+//!   of an extruded circle, a revolved line): a circular edge moves along the
+//!   ruling by the distance (the cone's radius follows; the apex is refused), a
+//!   cylinder's straight edge turns about the axis by distance / radius (a full
+//!   turn is refused); checked by the face's area against the closed form (see
+//!   extend/revolved.rs).
 //! - a B-spline face bounded by four edges along the sides of a rectangle of
 //!   its surface's parameters: end `distance` only; shape `same` continues
 //!   the surface naturally across the picked side (untrimmed, then the end
@@ -41,6 +48,7 @@
 
 pub mod natural;
 mod reach;
+mod revolved;
 pub mod shape;
 mod shaped;
 mod spline;
@@ -139,6 +147,10 @@ fn face_loop(b: &Body, f: FaceId) -> Vec<(EdgeId, bool)> {
 
 /// Rebuild `f` extended across `e`.
 fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, tol: f64) -> Result<(), ExtendError> {
+    // a cylinder or cone face closed round its axis, any cone face, a cylinder's straight side (see revolved.rs)
+    if let Some(r) = revolved::try_extend(out, f, e, end, tol) {
+        return r;
+    }
     let loop0 = face_loop(out, f);
     if loop0.iter().any(|&(x, _)| out.edge_coedges(x).len() > 1) {
         // shared edges would need splitting in neighbours — single-face

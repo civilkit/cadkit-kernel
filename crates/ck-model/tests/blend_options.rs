@@ -201,10 +201,25 @@ fn feature(opt: &str, picks: &str, full: &Option<[String; 3]>) -> String {
     }
 }
 
+/// The most effort (curve and surface evaluations plus polled work, `ck_core::budget`) one combination's build may take: a
+/// deterministic bound in place of the 5 s it had, which measured the load of the test machine as much as the build (a box
+/// round of four edges took 6.2 s on a busy box). Measured: the most is the box's four top edges, chordal 7.3e6 and circular
+/// 6.9e6 (0.9 s alone), then the D's rim 4.2e6; the rest under 1e6. The limit leaves about 4x that; a pathological build (the
+/// 8 to 25 s spline refusals) costs tens of times more.
+const MAX_EFFORT: u64 = 30_000_000;
+/// Only a hang guard: the effort above is the real bound.
+const HANG_SECS: f64 = 60.0;
+
+/// The deterministic effort of this thread so far (see [`MAX_EFFORT`]).
+fn effort() -> u64 {
+    ck_core::budget::work() + ck_core::budget::evals()
+}
+
 #[test]
 fn table_agrees_with_real_builds() {
     let mut checked = 0;
     let mut slow: Vec<String> = vec![];
+    let mut most = (0u64, String::new());
     for c in cases() {
         let r = query(&c.body, &c.picks);
         let full = r.get("fillet").and_then(|f| f.get("fullRound")).filter(|f| f.get("ok") == Some(&Json::Bool(true))).map(|f| {
@@ -221,12 +236,18 @@ fn table_agrees_with_real_builds() {
             let mut feats = c.feats.clone();
             feats.push(feature(opt, &picks, &full));
             let t = std::time::Instant::now();
+            let e0 = effort();
             let (b, errs) = regen_doc(&feats);
+            let spent = effort() - e0;
             let secs = t.elapsed().as_secs_f64();
             let built = errs.is_empty() && b.is_some_and(|b| ck_check::validate(&b, 1e-6).is_empty());
             let tag = format!("{} {opt}", c.name);
-            if secs > 5.0 {
-                slow.push(format!("{tag}: {secs:.1}s"));
+            eprintln!("{tag}: effort {spent}, {secs:.2}s");
+            if spent > most.0 {
+                most = (spent, tag.clone());
+            }
+            if spent > MAX_EFFORT || secs > HANG_SECS {
+                slow.push(format!("{tag}: effort {spent}, {secs:.1}s"));
             }
             assert!(!built || table_ok, "{tag}: builds, but the table says unsupported ({})", reason(&r, g, k));
             if table_ok && !built {
@@ -236,7 +257,8 @@ fn table_agrees_with_real_builds() {
         }
     }
     assert!(checked >= 40, "{checked} combinations checked");
-    assert!(slow.is_empty(), "slow combinations: {slow:?}");
+    eprintln!("most effort: {} ({}), limit {MAX_EFFORT}", most.0, most.1);
+    assert!(slow.is_empty(), "slow combinations (effort limit {MAX_EFFORT}, hang guard {HANG_SECS} s): {slow:?}");
 }
 
 /// The coordinator's slow case: ONE closed spline through six points, extruded, ONE of its two top-rim edges picked, conic /

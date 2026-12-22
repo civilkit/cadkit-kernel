@@ -151,7 +151,8 @@ fn thread_cut_otherwise(turns: f64) -> (rebuild::Verify, usize, usize) {
     assert!(!v.exact);
     // (the limit is checked between samples: one sample may search every face of the other body twice past it)
     assert!(work > 0 && work <= limit + 2 * (one.num_faces() + two.num_faces()), "work {work}, limit {limit}");
-    assert!(ms < 20_000, "{ms} ms to verify");
+    // only a hang guard (the 20 s it had flaked on a busy box): the work bound above is the real check
+    assert!(ms < 200_000, "{ms} ms to verify");
     (v, work, limit)
 }
 

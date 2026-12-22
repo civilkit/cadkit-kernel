@@ -25,7 +25,7 @@ use ck_topo::body::{Body, FaceId};
 use std::collections::HashMap;
 
 /// Sagitta tolerance of refined curved sections, relative to the body diagonal.
-pub const SAG: f64 = 2e-5;
+pub const SAG: f64 = 2e-6;
 /// Largest number of points / rays per probe request, and of positions per `sections` request.
 pub const MAX_PROBES: usize = 2000;
 pub const MAX_SECTIONS: usize = 1000;
@@ -423,7 +423,7 @@ pub fn section(body: &Body, tess: &Tess, o: Vec3, n: Vec3) -> Section {
             let s = &body.face(faces[f]).surface;
             if !is_plane(s) {
                 let mut mid = vec![];
-                refine(s, pts[k], pts[(k + 1) % m], ch[k].2, ch[k].3, &fr, diag, tol, 7, &mut mid);
+                refine(s, pts[k], pts[(k + 1) % m], ch[k].2, ch[k].3, &fr, diag, tol, 9, &mut mid);
                 for q in mid {
                     rp.push((q, f));
                 }

@@ -9,5 +9,6 @@ pub mod match_surface;
 pub mod n_sided;
 pub mod rebuild;
 pub mod sheet;
+pub mod sweep_extrusion;
 pub mod thicken;
 pub mod trim;

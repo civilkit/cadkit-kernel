@@ -314,6 +314,15 @@ pub fn exec_sweep_surface(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
         SweepLaw::Up(up)
     };
     let law_copy = law.clone();
+    // a straight profile along `up` over a plane path of lines and arcs: the exact plane and cylinder faces, checked
+    // against the definition (ck_ops::surfacing::sweep_extrusion); anything else is the procedural face below
+    if let SweepLaw::Up(up) = &law_copy {
+        if !crate::sketch::jtruthy(f.raw.get("caps")) {
+            if let Some(body) = ck_ops::surfacing::sweep_extrusion::build(&f.id, &path, (u0, u1), &profile, (v0, v1), *up, super::TOL) {
+                return publish_exact_sweep(br, state, f, body, &path, (u0, u1), *up);
+            }
+        }
+    }
     let sw = SweepSurface::new(profile.clone(), path.clone(), law, (u0, u1), (v0, v1)).map_err(|e| {
         let at = (0..=32).map(|i| u0 + (u1 - u0) * i as f64 / 32.0).find(|&u| matches!(&law_copy, SweepLaw::Up(up) if up.normalize().cross(path.tangent(u)).len() < 1e-6));
         let mut fe = FeatureError::new("sweepSurfaceFrame").with("detail", Json::Str(e));
@@ -423,6 +432,30 @@ pub fn exec_sweep_surface(br: &mut Brep, state: &mut RegenState, f: &Feature) ->
     }
     let main = p.face;
     publish(br, state, f, p.body, main, "sweepSurface", tol, extra)
+}
+
+/// Publish the exact sheet of a sweep (plane and cylinder faces): its marker has the procedural one's fields but no
+/// B-spline (`exact: true`; nothing was converted, so no `degree`, `count` or `deviation`).
+fn publish_exact_sweep(br: &mut Brep, state: &mut RegenState, f: &Feature, body: Body, path: &Curve, (u0, u1): (f64, f64), up: Vec3) -> Result<(), FeatureError> {
+    let closed = path.eval(u0).dist(path.eval(u1)) <= super::TOL;
+    let faces: Vec<Json> = body.face_ids().map(|x| Json::Str(body.face_id_str(x))).collect();
+    let area: f64 = body.face_ids().map(|x| face_area(&body, x).abs()).sum();
+    let m = vec![
+        ("kind".to_string(), Json::Str("sweep".into())),
+        ("faces".into(), Json::Arr(faces)),
+        ("area".into(), Json::Num(area)),
+        ("frame".into(), Json::Str("tangent".into())),
+        ("closed".into(), Json::Arr(vec![Json::Bool(closed), Json::Bool(false)])),
+        ("caps".into(), Json::Bool(false)),
+        ("pathLength".into(), Json::Num(path.length_between(u0, u1))),
+        ("up".into(), v3(up.normalize())),
+        ("exact".into(), Json::Bool(true)),
+    ];
+    let id = f.id.clone();
+    state.result.markers.retain(|x| x.as_arr().and_then(|a| a.first()).and_then(|x| x.as_str()) != Some(id.as_str()));
+    state.result.markers.push(Json::Arr(vec![Json::Str(id.clone()), Json::Obj(m)]));
+    br.set_surface(&id, body);
+    Ok(())
 }
 
 /// Plane faces on the start (`left`) and end (`right`) loops of a sweep closed across its profile.

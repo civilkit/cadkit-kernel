@@ -86,6 +86,12 @@ pub fn exec_draft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         Ok(b) => b,
         // a face that shrinks to nothing or turns over: the largest angle that drafts (same sign as asked)
         Err(e) if e.code == "draftTooLarge" => {
+            // drafted planes that close exactly over a face (the top of a box drafted into a ridge or an apex): the convex
+            // body under the planes, checked on its own (see `exact_close`)
+            if let Some(out) = exact_close(body, fr.o, dir, &ids, angle.to_radians()) {
+                br.body = Some(out);
+                return Ok(());
+            }
             // `closing: true`: a convex body of planes drafted until faces close over each other is what lies under all the
             // drafted planes (a face that is consumed is gone); lifted from cadrs convex_chamfer.rs a257230, see ck-ops heal_polytope
             // (opt-in). A body of planes that is not convex (an L, a T) is the union of its convex pieces, each drafted that
@@ -124,6 +130,64 @@ pub fn exec_draft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     }
     br.body = Some(out);
     Ok(())
+}
+
+/// A convex body of planes whose drafted faces close exactly over the faces they take away (`draft_convex_exact`: every
+/// face left without an area still touches the result in a point or a line), as the polytope of the planes. Accepted only
+/// when it is valid, in one piece, and every vertex lies on or under every drafted and kept plane: checks on the result
+/// itself, independent of the half-space enumeration that built it. `None` otherwise (the caller refuses as before).
+pub(super) fn exact_close(body: &Body, neutral: Vec3, dir: Vec3, ids: &[FaceId], angle: f64) -> Option<Body> {
+    let out = ck_ops::heal_polytope::draft_convex_exact(body, neutral, dir, ids, angle)?;
+    if !ck_check::validate(&out, super::TOL).is_empty() || out.num_lumps() != 1 {
+        return None;
+    }
+    let (lo, hi) = out.bbox();
+    let slack = 1e-9 * (hi - lo).len().max(1.0) + 1e-9 * lo.len().max(hi.len());
+    // every face of the result is one of the planes (drafted or kept), and every vertex lies under all of them
+    let planes: Vec<(Vec3, f64)> = out
+        .face_ids()
+        .filter_map(|f| match &out.face(f).surface {
+            ck_geom::surface::Surface::Plane { .. } => {
+                let n = out.planar_normal(f);
+                let c0 = *out.lp(out.face(f).loops[0]).coedges.first()?;
+                Some((n, n.dot(out.vertex(out.coedge_start(c0)).p)))
+            }
+            _ => None,
+        })
+        .collect();
+    if planes.len() != out.face_ids().count() {
+        return None;
+    }
+    if out.vertex_ids().any(|v| planes.iter().any(|(n, d)| n.dot(out.vertex(v).p) > d + slack)) {
+        return None;
+    }
+    // each face lies on its source plane (a kept face) or on the source plane turned by the angle about the line where it
+    // meets the neutral plane (a drafted face)
+    let pull = dir.normalize();
+    let dn = pull.dot(neutral);
+    for (k, f) in out.face_ids().enumerate() {
+        let src = body.find_face(&out.face_id_str(f))?;
+        let n0 = body.planar_normal(src);
+        let c0 = *body.lp(body.face(src).loops[0]).coedges.first()?;
+        let d0 = n0.dot(body.vertex(body.coedge_start(c0)).p);
+        let (n, d) = planes[k];
+        if !ids.contains(&src) {
+            if (n - n0).len() > 1e-9 || (d - d0).abs() > slack {
+                return None;
+            }
+            continue;
+        }
+        let u = n0.cross(pull);
+        if u.len() < 1e-6 {
+            return None;
+        }
+        let hinge = (pull.cross(u).scale(d0) + u.cross(n0).scale(dn)).scale(1.0 / u.dot(u));
+        let turned = n.dot(n0).clamp(-1.0, 1.0).acos();
+        if (turned - angle.abs()).abs() > 1e-9 || (n.dot(hinge) - d).abs() > slack {
+            return None;
+        }
+    }
+    (ck_topo::mass::mass_props(&out).volume > 0.0).then_some(out)
 }
 
 /// The feature error of a failed draft. `offset` is the distance from the neutral plane to where the
@@ -247,8 +311,19 @@ fn drafted_extrude_once(
     let sides: Vec<FaceId> =
         straight.face_ids().filter(|&f| matches!(straight.face(f).name.role, Role::Side(_))).collect();
     let pull = if s1 <= 1e-12 { -d } else { d };
-    let body = ck_ops::draft::draft(&straight, fr.o, pull, &sides, o.draft, super::TOL).map_err(|e| draft_error(e, start_offset(&o)))?;
+    let body = match ck_ops::draft::draft(&straight, fr.o, pull, &sides, o.draft, super::TOL) {
+        Ok(b) => b,
+        // a polygon whose tapered walls close exactly at the far end (a square into an apex, a rectangle into a ridge)
+        Err(e) if e.code == "draftTooLarge" && e.tip.is_none() => match exact_close(&straight, fr.o, pull, &sides, o.draft) {
+            Some(b) => return Ok(b),
+            None => return Err(draft_error(e, start_offset(&o))),
+        },
+        Err(e) => return Err(draft_error(e, start_offset(&o))),
+    };
     if let Some(what) = cap_folds(&body) {
+        if let Some(b) = exact_close(&straight, fr.o, pull, &sides, o.draft) {
+            return Ok(b);
+        }
         return Err(FeatureError::new("draftTooLarge").with("detail", Json::Str(what)));
     }
     Ok(body)
@@ -264,8 +339,9 @@ fn cap_folds(b: &Body) -> Option<String> {
         if !matches!(b.face(f).name.role, Role::Cap(_)) {
             continue;
         }
-        // (start, end, loop, position in the loop)
+        // (start, end, loop, position in the loop); `straight[i]`: the segment is a whole line edge (exact, not a chord)
         let mut segs: Vec<(Vec3, Vec3, usize, usize)> = vec![];
+        let mut straight: Vec<bool> = vec![];
         let mut loop_len: Vec<usize> = vec![];
         for (li, &l) in b.face(f).loops.iter().enumerate() {
             let mut k = 0;
@@ -275,14 +351,21 @@ fn cap_folds(b: &Body) -> Option<String> {
                 if ce.rev {
                     pts.reverse();
                 }
+                let line = matches!(b.edge(ce.edge).curve, ck_geom::curve::Curve::Line { .. });
                 for w in pts.windows(2) {
                     segs.push((w[0], w[1], li, k));
+                    straight.push(line);
                     k += 1;
                 }
             }
             loop_len.push(k);
         }
         let eps = 1e-6 * segs.iter().map(|s| (s.1 - s.0).len()).fold(1.0_f64, f64::max);
+        // two exact line edges cross only where their distance is round-off: a narrow cap (a rectangle tapered to a strip
+        // 2e-5 wide) is not a fold. But two walls closer than the model tolerance are one wall to every later operation (a
+        // slit tapered to 1e-8 reads as touching), so the bound never drops below it. Chords of curves keep the coarse bound
+        // (they stand off their curves). (`eps` is at least the tolerance: its longest segment counts as at least 1.)
+        let eps_lines = (1e-12 * segs.iter().map(|s| s.0.len().max(s.1.len())).fold(1.0_f64, f64::max)).max(super::TOL).min(eps);
         let lo = |s: &(Vec3, Vec3, usize, usize)| [s.0.x.min(s.1.x), s.0.y.min(s.1.y), s.0.z.min(s.1.z)];
         let hi = |s: &(Vec3, Vec3, usize, usize)| [s.0.x.max(s.1.x), s.0.y.max(s.1.y), s.0.z.max(s.1.z)];
         for i in 0..segs.len() {
@@ -299,7 +382,8 @@ fn cap_folds(b: &Body) -> Option<String> {
                 if (0..3).any(|k| lo_a[k] > hi_b[k] + eps || lo_b[k] > hi_a[k] + eps) {
                     continue;
                 }
-                if seg_dist(segs[i].0, segs[i].1, segs[j].0, segs[j].1) < eps {
+                let e = if straight[i] && straight[j] { eps_lines } else { eps };
+                if seg_dist(segs[i].0, segs[i].1, segs[j].0, segs[j].1) < e {
                     return Some(format!("the taper folds the profile over itself on {}: walls that meet vanish there", b.face_id_str(f)));
                 }
             }

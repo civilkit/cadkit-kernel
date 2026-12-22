@@ -52,7 +52,8 @@ fn polytope(halves: &[(Vec3, f64)], scale: f64) -> Option<Poly> {
     for (n, d) in halves {
         let mut ids: Vec<usize> = (0..verts.len()).filter(|&v| (n.dot(verts[v]) - d).abs() <= merge).collect();
         if ids.len() < 3 {
-            faces.push(vec![]);
+            // no face: the plane misses the polytope (no vertex) or touches it in a point or an edge
+            faces.push(ids);
             continue;
         }
         let c = ids.iter().fold(Vec3::ZERO, |a, &v| a + verts[v]) / ids.len() as f64;
@@ -112,11 +113,47 @@ pub fn close_convex(src: &Body, del: &[FaceId]) -> Option<Body> {
     Some(polyhedron(&polys))
 }
 
+/// Does the draft turn an edge of `body` over? `after[k]` is the outward normal of face `ids[k]` after the draft (a kept
+/// face keeps its own). An edge between faces f and g keeps its turn (convex stays convex, reflex stays reflex) exactly when
+/// `n_f' x n_g'` points the way `n_f x n_g` did. A convex edge that turns reflex (a wall drafted past a kept slanted face it
+/// meets, its hinge on that face's plane) makes the true draft non-convex there, so the half-space intersection of the planes
+/// would cut away material on both sides of the edge; a reflex edge that turns convex makes a union of convex pieces add
+/// material. Tangent edges (the faces' normals within 1e-9 of each other) say nothing. `None` when an edge does not have two
+/// faces among `ids`.
+fn turns_reflex(body: &Body, ids: &[FaceId], after: &[Vec3]) -> Option<bool> {
+    for e in body.edge_ids() {
+        let fs = body.edge_faces(e);
+        if fs.len() != 2 {
+            return None;
+        }
+        let (i, j) = (ids.iter().position(|&x| x == fs[0])?, ids.iter().position(|&x| x == fs[1])?);
+        let c0 = body.planar_normal(fs[0]).cross(body.planar_normal(fs[1]));
+        let c1 = after[i].cross(after[j]);
+        if c0.len() > 1e-9 && c0.dot(c1) < 0.0 {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// A convex polytope of planar faces drafted past the angle at which its faces close over each other (`draft` with
 /// `closing: true`): the solid is what lies under all the drafted planes and the planes left alone, so a face that is
 /// consumed (the top of a box whose long sides meet below it) has no face in the result. `None` when a face is not a
-/// plane, the body is not convex, or no face is left over to bound the result.
+/// plane, the body is not convex, an edge turns over (the true draft is then not convex: see `turns_reflex`), or no face
+/// is left over to bound the result.
 pub fn draft_convex(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], angle: f64) -> Option<Body> {
+    draft_convex_with(body, neutral, dir, faces, angle).map(|(b, _)| b)
+}
+
+/// [`draft_convex`] when the drafted planes close EXACTLY over the faces they take away: every face left without an area
+/// still touches the result in a point or a line (the top of a box drafted until it is a ridge or an apex), so no material of
+/// the body is lost that any smaller angle keeps; the result is the limit of the drafts that build. `None` when a face is
+/// consumed (its plane no longer touches the result), or as [`draft_convex`].
+pub fn draft_convex_exact(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], angle: f64) -> Option<Body> {
+    draft_convex_with(body, neutral, dir, faces, angle).and_then(|(b, touch)| touch.then_some(b))
+}
+
+fn draft_convex_with(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], angle: f64) -> Option<(Body, bool)> {
     if body.num_lumps() != 1 {
         return None;
     }
@@ -152,10 +189,18 @@ pub fn draft_convex(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], ang
             }
         }
     }
+    // and so must the true draft: no edge may turn over (`keep` is in face order)
+    let ids: Vec<FaceId> = body.face_ids().collect();
+    let after: Vec<Vec3> = keep.iter().map(|(n, _, _)| *n).collect();
+    if turns_reflex(body, &ids, &after)? {
+        return None;
+    }
     let halves: Vec<(Vec3, f64)> = keep.iter().map(|(n, d, _)| (*n, *d)).collect();
     let poly = polytope(&halves, scale)?;
     let polys: Vec<_> = poly.faces.iter().enumerate().filter(|(_, ids)| ids.len() >= 3).map(|(i, ids)| (ids.iter().map(|&v| poly.verts[v]).collect::<Vec<_>>(), keep[i].2.clone())).collect();
-    (polys.len() >= 4).then(|| polyhedron(&polys))
+    // a plane without a face still touches the polytope (a vertex or an edge on it): it closed exactly
+    let touch = poly.faces.iter().all(|ids| !ids.is_empty());
+    (polys.len() >= 4).then(|| (polyhedron(&polys), touch))
 }
 
 /// A body of planar faces that is not convex (an L or a T prism) drafted past the angle at which its faces close over
@@ -211,6 +256,11 @@ pub fn draft_planar_union(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId
         }
     }
     if concave.is_empty() || concave.len() > 4 {
+        return None;
+    }
+    // every piece is drafted as a convex polytope: an edge that turns over makes the pieces wrong (see `turns_reflex`)
+    let after_n: Vec<Vec3> = after.iter().map(|(n, _)| *n).collect();
+    if turns_reflex(body, &ids, &after_n)? {
         return None;
     }
     let pieces = |planes: &[(Vec3, f64)]| -> Option<Vec<Body>> {

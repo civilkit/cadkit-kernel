@@ -232,8 +232,10 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
 
 /// The convex rounds turned about an axis (a quarter torus round on the rim of a puck or a frustum) that an inward wall of
 /// at least their tube radius consumes: the torus moved in by the wall turns inside out, and the faces it runs tangent into,
-/// turned about the same axis (planes square to it, cylinders and cones on it), run on to meet sharply.
-fn vanishing_ring_rounds(src: &Body, wall: &dyn Fn(ck_topo::body::FaceId) -> f64) -> Vec<ck_topo::body::FaceId> {
+/// turned about the same axis (planes square to it, cylinders and cones on it), run on to meet sharply. A neighbour in `also`
+/// (a straight round consumed with it: the torus is the corner where the round of a top edge turns round a vertical round)
+/// goes with it and is not counted.
+fn vanishing_ring_rounds(src: &Body, wall: &dyn Fn(ck_topo::body::FaceId) -> f64, also: &[ck_topo::body::FaceId]) -> Vec<ck_topo::body::FaceId> {
     use ck_geom::surface::Surface;
     src.face_ids()
         .filter(|&f| {
@@ -243,15 +245,19 @@ fn vanishing_ring_rounds(src: &Body, wall: &dyn Fn(ck_topo::body::FaceId) -> f64
                 return false;
             }
             if let Surface::Torus { frame, minor, major } = &face.surface {
-                if !face.sense || w + 1e-9 < *minor || *major <= *minor {
+                if !face.sense || w + 1e-9 < *minor {
                     return false;
                 }
                 let (o, z) = (frame.o, frame.z);
-                let mut n = 0;
+                let (mut n, mut with_also) = (0, false);
                 for e in src.face_edges(f) {
                     let fs = src.edge_faces(e);
                     // (the round's own seam)
                     let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+                    if also.contains(&g) {
+                        with_also = true;
+                        continue;
+                    }
                     let ok = match &src.face(g).surface {
                         Surface::Plane { frame: pf } => pf.z.cross(z).len() < 1e-9,
                         Surface::Cylinder { frame: cf, .. } | Surface::Cone { frame: cf, .. } => cf.z.cross(z).len() < 1e-9 && (cf.o - o).cross(z).len() < 1e-9 * (1.0 + major),
@@ -262,7 +268,25 @@ fn vanishing_ring_rounds(src: &Body, wall: &dyn Fn(ck_topo::body::FaceId) -> f64
                     }
                     n += 1;
                 }
-                return n >= 2;
+                // (a corner torus between consumed rounds may be a spindle, its tube wider than its ring: it goes with them)
+                return if with_also { n >= 1 } else { n >= 2 && *major > *minor };
+            }
+            // the ball corner where three consumed rounds meet (a block with every edge rounded, or a vertical round as wide as
+            // the top rounds): consumed with them
+            if let Surface::Sphere { r, .. } = &face.surface {
+                if !face.sense || w + 1e-9 < *r || also.is_empty() {
+                    return false;
+                }
+                let mut any = false;
+                for e in src.face_edges(f) {
+                    let fs = src.edge_faces(e);
+                    let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+                    if !also.contains(&g) && !matches!(src.face(g).surface, Surface::Plane { .. }) {
+                        return false;
+                    }
+                    any |= also.contains(&g);
+                }
+                return any;
             }
             if matches!(face.surface, Surface::BSpline(_)) && matches!(face.name.role, ck_topo::body::Role::Blend(_)) {
                 let Some(r) = ck_ops::offset::face_min_radius(src, f, -w) else { return false };
@@ -456,7 +480,8 @@ fn consumed_rounds_shell(target: &Body, open: &[ck_topo::body::FaceId], t: f64, 
     use ck_topo::body::FaceId;
     let wall = |f: FaceId| over.iter().find(|(g, _)| *g == f).map_or(t, |&(_, v)| v);
     let mut rounds = ck_ops::offset::vanishing_rounds(target, &|f| if open.contains(&f) { 0.0 } else { -wall(f) });
-    rounds.extend(vanishing_ring_rounds(target, &|f| if open.contains(&f) { 0.0 } else { wall(f) }));
+    let straight = rounds.clone();
+    rounds.extend(vanishing_ring_rounds(target, &|f| if open.contains(&f) { 0.0 } else { wall(f) }, &straight));
     if rounds.is_empty() {
         return None;
     }
@@ -500,6 +525,14 @@ fn consumed_rounds_shell(target: &Body, open: &[ck_topo::body::FaceId], t: f64, 
                 ))));
             }
         }
+    }
+    // The healed body's cavity is the right one only where a consumed round has the same wall as every face it runs tangent
+    // into and every consumed round it touches: a ball of that wall rolled inside the body then reaches into no corner a round
+    // cut off (the rounded body is the sharp one opened by a ball no larger than the wall). Where the walls differ the thinner
+    // neighbour's offset passes inside the round's circle, and the healed cavity would leave a wall thinner than any asked
+    // behind the round (a crown's lid at 1.5 and its top rounds of 3 at the default 4 leave 1.2): refused.
+    if let Some(e) = consumed_round_walls_differ(target, open, &rounds, &wall) {
+        return Some(Err(e));
     }
     let sharp = match super::delete_face_heal::heal_faces(target, &rounds) {
         Ok(b) => b,
@@ -562,7 +595,62 @@ fn consumed_rounds_shell(target: &Body, open: &[ck_topo::body::FaceId], t: f64, 
             names()
         ))));
     }
+    // The check above compares the cavity with the healed body's own shell, so it cannot see the wall a deleted round had.
+    // Independent of the heal and of the offset: every sampled point of the cavity's walls is at least its wall from each
+    // kept face of the body as it is (the rounds included) and its wall from one of them.
+    if let Err(why) = ck_ops::shell::cavity_walls_hold(target, &out, open, &wall, super::TOL) {
+        return Some(Err(consumed_failed(format!(
+            "the wall consumes the rounds {}; the hollowed body's walls do not hold the thickness asked: {why}; so the result is not returned",
+            names()
+        ))));
+    }
     Some(Ok(out))
+}
+
+/// The refusal for a consumed round whose wall differs from that of a face it runs tangent into, or of another consumed round
+/// it touches (along an edge or at a corner); `None` when the walls agree (always, with one wall for every face).
+fn consumed_round_walls_differ(target: &Body, open: &[ck_topo::body::FaceId], rounds: &[ck_topo::body::FaceId], wall: &dyn Fn(ck_topo::body::FaceId) -> f64) -> Option<ck_ops::shell::ShellError> {
+    use ck_topo::body::FaceId;
+    let differ = |a: f64, b: f64| (a - b).abs() > 1e-12 * (1.0 + a.abs().max(b.abs()));
+    let refuse = |f: FaceId, g: FaceId, how: &str| ck_ops::shell::ShellError {
+        code: "shellFaceUnsupported".into(),
+        detail: Some(format!(
+            "the wall ({}) consumes the round {} (its radius is at most the wall), but {}, {how}, has a wall of {}: where the walls differ across a round the wall consumes, the thinner wall's cavity runs inside the round and would leave a wall thinner than any asked behind it, so the shell is not built; give the round and the faces beside it the same wall, or give the round a wall thinner than its radius",
+            wall(f),
+            target.face_id_str(f),
+            target.face_id_str(g),
+            wall(g)
+        )),
+        limit: None,
+    };
+    let verts = |f: FaceId| -> Vec<ck_topo::body::VertexId> {
+        let mut v: Vec<_> = target.face_edges(f).into_iter().flat_map(|e| [target.edge(e).v0, target.edge(e).v1]).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    for &f in rounds {
+        let wf = wall(f);
+        for e in target.face_edges(f) {
+            let fs = target.edge_faces(e);
+            let Some(&g) = fs.iter().find(|&&g| g != f) else { continue };
+            if open.contains(&g) {
+                continue;
+            }
+            let m = target.edge_mid(e);
+            let tangent = super::offset_body::normal_at(target, f, m).dot(super::offset_body::normal_at(target, g, m)) > 1.0 - 1e-6;
+            if (tangent || rounds.contains(&g)) && differ(wall(g), wf) {
+                return Some(refuse(f, g, if tangent { "which it runs tangent into" } else { "a consumed round beside it" }));
+            }
+        }
+        let vf = verts(f);
+        for &g in rounds {
+            if g != f && differ(wall(g), wf) && verts(g).iter().any(|v| vf.binary_search(v).is_ok()) {
+                return Some(refuse(f, g, "a consumed round that meets it at a corner"));
+            }
+        }
+    }
+    None
 }
 
 /// `f` is a B-spline blend face of `b` (a fitted round) whose tangent neighbours other than its own patches are all analytic

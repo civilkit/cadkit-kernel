@@ -22,18 +22,20 @@ const hole = (o) => ({ type: 'hole', id: 'F4', sketch: 'F3', standard: 'iso', si
 const R = 4.5, BOX = 8000, P = Math.PI;
 const frustum = (h, a, b) => P * h / 3 * (a * a + a * b + b * b);
 let bad = 0;
-function run(name, o, want) {
+function run(name, o, want, wantWarn) {
   const k = new Kernel(mod);
   const part = { format: 'ck-part', version: 1, features: [sk1, ext, sk3, hole(o)] };
   const r = JSON.parse(k.request(JSON.stringify({ id: 1, msg: { type: 'regen', tag: 'main', part } })).json);
   const errs = (r.result?.errors ?? []).map(([id, e]) => `${id}:${e.code}${e.params?.hint ? ' (hint)' : ''}`);
+  const warns = (r.result?.warnings ?? []).map(([id, w]) => `${id}:${w.code}`);
   const m = JSON.parse(k.request(JSON.stringify({ id: 2, msg: { type: 'massProps', tag: 'main' } })).json);
   const vol = m.ok ? m.result?.volume ?? null : null;
   let ok;
   if (typeof want === 'string') ok = errs.length === 1 && errs[0].startsWith(want) && errs[0].endsWith('(hint)');
   else ok = errs.length === 0 && vol != null && Math.abs((BOX - vol) - want) <= 1e-3 * want;
+  if (wantWarn && !warns.includes(wantWarn)) ok = false;
   if (!ok) bad++;
-  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}: ${errs.length ? errs.join(' ') : (BOX - vol).toFixed(3)}${typeof want === 'number' ? ` (want ${want.toFixed(3)})` : ''}`);
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}: ${errs.length ? errs.join(' ') : (BOX - vol).toFixed(3)}${typeof want === 'number' ? ` (want ${want.toFixed(3)})` : ''}${wantWarn ? ` warnings [${warns.join(' ')}]` : ''}`);
 }
 run('cbore table', { kind: 'cbore' }, P * (7.5 * 7.5 * 8.6 + R * R * 1.4));
 run('cbore custom', { kind: 'cbore', cboreDiameter: 14, cboreDepth: 4 }, P * (49 * 4 + R * R * 6));
@@ -47,7 +49,9 @@ run('blind countersink + tip', { kind: 'countersink', cskDiameter: 16, end: 'bli
   frustum(3.5, 8, R) + P * R * R * 2.5 + P * R * R * (R / Math.tan(59 * P / 180)) / 3);
 run('cbore diameter <= hole', { kind: 'cbore', cboreDiameter: 9 }, 'F4:holeCboreInvalid');
 run('cbore deeper than blind hole', { kind: 'cbore', end: 'blind', depth: 5, cboreDepth: 5 }, 'F4:holeCboreInvalid');
-run('csk head <= hole', { kind: 'csink', cskDiameter: 9 }, 'F4:holeCskDiameter');
+run('csk head narrower than hole', { kind: 'csink', cskDiameter: 8 }, 'F4:holeCskDiameter');
+// a head as wide as the hole (M8 normal fit: 9 mm) is a cone of no size: the plain bore, with a warning
+run('csk head as wide as hole', { kind: 'csink', cskDiameter: 9 }, P * R * R * 10, 'F4:holeDowngraded');
 run('csk cone deeper than blind hole', { kind: 'countersink', cskDiameter: 16, end: 'blind', depth: 3 }, 'F4:holeCskDiameter');
 console.log(bad ? `hole_dims_check: ${bad} FAILED` : 'hole_dims_check: ok');
 process.exit(bad ? 1 : 0);

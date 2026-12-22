@@ -175,6 +175,66 @@ pub(super) fn thicken_revolved(sheet: &Body, feature: &str, thickness: f64, side
     Some(finish(sheet, feature, face, &layers, segs, pf, frame, u0, du))
 }
 
+/// A cylinder face closed round its axis (a seam) over a whole height range, thickened toward the axis by exactly its
+/// radius: the inner layer collapses onto the axis and the result is the solid cylinder, the sheet face for its wall and
+/// the two end discs for walls (named as the general path names layers and walls). `None` for any other case (a
+/// thickness short of the radius goes the general way; past it stays `offsetTooLarge`). The result is checked against
+/// the closed-form volume `pi r^2 h` and must validate clean.
+pub(super) fn thicken_cylinder_to_axis(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64) -> Option<Result<Body, ThickenError>> {
+    let faces: Vec<FaceId> = sheet.face_ids().collect();
+    let [f] = faces[..] else { return None };
+    let face = sheet.face(f);
+    let Surface::Cylinder { frame, r } = &face.surface else { return None };
+    let (frame, r) = (*frame, *r);
+    // a cylinder thickens along its radius (front: outward, back: toward the axis), whatever the face's sense
+    if side != Side::Back || !(r > tol && (thickness - r).abs() <= tol) {
+        return None;
+    }
+    if !sheet.face_edges(f).iter().any(|&e| sheet.is_seam(e)) {
+        return None;
+    }
+    let mut vs: Vec<f64> = vec![];
+    for e in sheet.face_edges(f) {
+        let ed = sheet.edge(e);
+        for k in 0..=32 {
+            vs.push((ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 32.0) - frame.o).dot(frame.z));
+        }
+    }
+    let (v0, v1) = (vs.iter().copied().fold(f64::INFINITY, f64::min), vs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    if !(v1 - v0 > tol) {
+        return None;
+    }
+    // the face must be the whole band between the two heights
+    let band = TAU * r * (v1 - v0);
+    let area = ck_topo::mass::face_integral_vpoly::<1>(sheet, f, 1, &|_, n| [n.len()])[0].abs();
+    if !((area - band).abs() <= 1e-6 * band) {
+        return None;
+    }
+    let layers: Vec<(f64, bool)> = vec![(0.0, true), (-thickness, false)];
+    // the wall profile in the meridian plane through frame.x: the sheet's line, the two radii to the axis, the axis
+    let pf = Frame { o: frame.o, x: frame.x, y: frame.z, z: frame.x.cross(frame.z) };
+    let (a0, a1, c1, c0) = (Vec2::new(r, v0), Vec2::new(r, v1), Vec2::new(0.0, v1), Vec2::new(0.0, v0));
+    let segs = vec![ProfileSeg::line("L0", a0, a1), ProfileSeg::line("w1", a1, c1), ProfileSeg::line("axis", c1, c0), ProfileSeg::line("w0", c0, a0)];
+    let out = match finish(sheet, feature, face, &layers, segs, pf, frame, 0.0, TAU) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let want = PI * r * r * (v1 - v0);
+    let got = ck_topo::mass::mass_props(&out).volume;
+    let issues = ck_check::validate(&out, tol);
+    if !((got - want).abs() <= 1e-9 * want) || !issues.is_empty() || out.num_faces() != 3 {
+        return Some(Err(ThickenError::detail(
+            "thickenFailed",
+            format!(
+                "the cylinder thickened to its axis did not check out (volume {got} where pi r^2 h is {want}, {} faces, {} issue(s)); it is not built",
+                out.num_faces(),
+                issues.len()
+            ),
+        )));
+    }
+    Some(Ok(out))
+}
+
 /// Revolve the closed wall profile `segs` (layer curves tagged `L0`/`L1`, the rest walls) and name its faces as the general
 /// path does: the layers keep the sheet face's name (`~k` by layer), the rest are walls.
 #[allow(clippy::too_many_arguments)]

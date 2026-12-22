@@ -62,14 +62,17 @@ impl Drop for RobustGuard {
     }
 }
 
+pub mod apart;
 pub mod apply;
 pub mod assemble;
 pub mod classify;
+pub mod coaxial;
 pub mod contact;
 pub mod fuzzy;
 pub mod imprint;
 pub mod overlap;
 pub mod perturb;
+pub mod reduce;
 pub mod sanity;
 
 /// Boolean operation (A op B).

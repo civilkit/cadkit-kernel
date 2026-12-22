@@ -25,7 +25,7 @@ const VTOL: f64 = 1e-7;
 const CELL: f64 = 1e-4;
 const MAX_DEPTH: usize = 64;
 /// Most shape visits either walk makes (a crafted file can list a compound twice per level, so the paths grow as 2^depth).
-const MAX_VISITS: usize = 200_000;
+pub const MAX_VISITS: usize = 200_000;
 /// Largest tolerance taken from the file (mm), as for the tolerant-geometry pass.
 const TOL_CAP: f64 = ck_check::DEFAULT_TOL_CAP;
 
@@ -843,16 +843,32 @@ fn root_name(raw: &Raw, root: Kid) -> &'static str {
     raw.shapes[root.idx].kind.name()
 }
 
+thread_local! {
+    static LAST_VISITS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
+/// The shape visits of the numbering walk and of the parts walk in the last [`build`] on this thread (each stops just past
+/// [`MAX_VISITS`]; a walk not reached counts 0): for tests, which bound the work rather than the time.
+pub fn last_visits() -> [usize; 2] {
+    LAST_VISITS.with(|v| v.get())
+}
+
 /// Read a parsed BRep file into a body.
 pub fn build(raw: &Raw) -> Result<BrepImport, ImportError> {
+    LAST_VISITS.with(|v| v.set([0, 0]));
     let Some(root) = raw.root else { return Err(ImportError::new("noSolid", None, "the BRep text has no shape (the root reference is missing)")) };
     let rloc = raw.locs[root.loc];
     let mut num = Numbering::default();
-    number(raw, &mut num, root.idx, &rloc, 0, None)?;
+    let r = number(raw, &mut num, root.idx, &rloc, 0, None);
+    LAST_VISITS.with(|v| v.set([num.visits, 0]));
+    r?;
     let mut parts: Vec<PartSpec> = vec![];
     let mut free = 0usize;
     let mut loose: Vec<(usize, Ori)> = vec![];
-    collect_parts(raw, &num, &mut PartWalk::default(), &mut parts, &mut free, root.idx, &rloc, root.ori, 0, &mut loose)?;
+    let mut walk = PartWalk::default();
+    let r = collect_parts(raw, &num, &mut walk, &mut parts, &mut free, root.idx, &rloc, root.ori, 0, &mut loose);
+    LAST_VISITS.with(|v| v.set([num.visits, walk.visits]));
+    r?;
     if !loose.is_empty() {
         parts.push(PartSpec { kind: PartKind::Faces, shells: vec![loose] });
     }

@@ -217,6 +217,22 @@ fn thin_band_tol(body: &Body, e: EdgeId, tol: &Tol) -> Tol {
 /// Samples every live edge: curve params, per-coedge uv refinement, per-face
 /// normal refinement, then the periodic-face cut params (see curvature.rs).
 pub fn sample_edges(body: &Body, tol: &Tol) -> EdgeSampling {
+    sample_edges_ftol(body, tol, None)
+}
+
+/// [`sample_edges`] with a tolerance per face (by face index, [`tessellate_check`]): an edge is sampled at the finest chord
+/// of the faces it bounds, so the faces on both sides of it share its samples.
+fn sample_edges_ftol(body: &Body, tol: &Tol, ftol: Option<&[Tol]>) -> EdgeSampling {
+    let etol = |e: EdgeId| -> Tol {
+        let mut t = thin_band_tol(body, e, tol);
+        if let Some(ft) = ftol {
+            for c in body.edge_coedges(e) {
+                t.chord = t.chord.min(ft[body.coedge_face(c).idx()].chord);
+            }
+        }
+        t
+    };
+    let face_tol = |f: FaceId| -> Tol { ftol.map_or(*tol, |ft| ft[f.idx()]) };
     let mut params: Vec<Vec<f64>> = vec![vec![]; body.edges.len()];
     let mut virt: Vec<(bool, bool)> = vec![(false, false); body.edges.len()];
     // Circle arcs chained through seam-only vertices are ONE oracle edge: one sample grid over the whole run.
@@ -228,7 +244,7 @@ pub fn sample_edges(body: &Body, tol: &Tol) -> EdgeSampling {
         let first = body.edge(chain[0]);
         let p0 = first.t0;
         let total: f64 = chain.iter().map(|&e| body.edge(e).t1 - body.edge(e).t0).sum();
-        let chain_tol = chain.iter().map(|&e| thin_band_tol(body, e, tol)).fold(*tol, |a, t| Tol { chord: a.chord.min(t.chord), angle: a.angle });
+        let chain_tol = chain.iter().map(|&e| etol(e)).fold(*tol, |a, t| Tol { chord: a.chord.min(t.chord), angle: a.angle });
         let grid = curvature::curve_params(&first.curve, p0, p0 + total, &chain_tol);
         let span = total.abs().max(1e-300);
         let mut a = p0; // chain parameter where the member starts
@@ -273,13 +289,13 @@ pub fn sample_edges(body: &Body, tol: &Tol) -> EdgeSampling {
     }
     for e in body.edge_ids() {
         let ed = body.edge(e);
-        let mut ps = base[e.idx()].take().unwrap_or_else(|| curvature::curve_params(&ed.curve, ed.t0, ed.t1, &thin_band_tol(body, e, tol)));
+        let mut ps = base[e.idx()].take().unwrap_or_else(|| curvature::curve_params(&ed.curve, ed.t0, ed.t1, &etol(e)));
         let cos = body.edge_coedges(e);
         // uv chord refinement, coedge by coedge
         for &c in &cos {
             if let Some(pc) = &body.coedge(c).pcurve {
                 let surf = &body.face(body.coedge_face(c)).surface;
-                let uvt = curvature::uv_tol(surf, pc.eval(ps[0]), tol);
+                let uvt = curvature::uv_tol(surf, pc.eval(ps[0]), &face_tol(body.coedge_face(c)));
                 ps = curvature::refine_uv(pc, &ps, uvt);
             }
         }
@@ -436,21 +452,163 @@ pub fn tessellate(body: &Body) -> Tess {
 
 /// Tessellates the body with an explicit tolerance.
 pub fn tessellate_with(body: &Body, tol: &Tol) -> Tess {
-    tessellate_impl(body, tol, false)
+    tessellate_impl(body, tol, None, false)
+}
+
+/// Tessellates the body for `validate`'s mesh checks: as [`tessellate`], except that an analytic face narrower than the chord
+/// (twice its exact area over its boundary length) is meshed again on its own, its edges sampled at an eighth of its width.
+/// The display mesh covers such a face with facets that lean across its two rims (a 0.01 inner round in a 40 mm cup, a strip
+/// 1e-5 wide beside a torus seam: each rim sags by more than the face is wide), so its area is any multiple of the exact one
+/// and a closed region of the wrong size cannot be told from the right one. Meshed at its own width it is an ordinary mesh
+/// again, held to the same area band as every other face. Its neighbours keep their display mesh (from the face cache): the
+/// hairline between the two samplings of their common edges is under the chord. Under a budget ([`NARROW_FACE_SAMPLES`] edge
+/// samples a face, [`NARROW_BODY_SAMPLES`] in all, the cheapest faces first) and a bound on the work of each
+/// ([`NARROW_FACE_WORK`]), both deterministic: a face past either, or that does not mesh at its own width, keeps the display
+/// mesh and is judged as before, and the mesh carries a note that it was not checked at its own width. The display mesh is
+/// unchanged.
+pub fn tessellate_check(body: &Body) -> Tess {
+    let tol = body_tol(body);
+    let mut ftol = narrow_face_tols(body, &tol);
+    // each narrow face's cost: the samples its edges take at its own chord
+    let mut cost: Vec<(usize, FaceId)> = body
+        .face_ids()
+        .filter(|f| ftol[f.idx()].chord < tol.chord)
+        .map(|f| {
+            let t = ftol[f.idx()];
+            let n: usize = body.face_edges(f).into_iter().map(|e| curvature::curve_params(&body.edge(e).curve, body.edge(e).t0, body.edge(e).t1, &t).len()).sum();
+            (n, f)
+        })
+        .collect();
+    if cost.is_empty() {
+        return tessellate_impl(body, &tol, None, true);
+    }
+    cost.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total = 0usize;
+    let mut skipped: Vec<(FaceId, String)> = vec![];
+    for (n, f) in cost {
+        if n > NARROW_FACE_SAMPLES || total + n > NARROW_BODY_SAMPLES {
+            let w = 8.0 * ftol[f.idx()].chord;
+            ftol[f.idx()] = tol;
+            skipped.push((f, format!("{} (narrower than the chord {:.3e}, {w:.3e} wide) not meshed at its own width: its {n} edge samples are past the budget ({NARROW_FACE_SAMPLES} a face, {NARROW_BODY_SAMPLES} a body); judged on the display mesh only", NARROW_NOTE, tol.chord)));
+        } else {
+            total += n;
+        }
+    }
+    let mut t = if total == 0 { tessellate_impl(body, &tol, None, true) } else { tessellate_impl(body, &tol, Some(&ftol), true) };
+    if !skipped.is_empty() {
+        let pos: HashMap<FaceId, usize> = body.face_ids().enumerate().map(|(i, f)| (f, i)).collect();
+        for (f, why) in skipped {
+            if let Some(&i) = pos.get(&f) {
+                t.mesh.notes.push((i, why));
+            }
+        }
+    }
+    t
+}
+
+/// Whether two distinct points of a face mesh round to the same single-precision point. The mesh checks of `validate` work
+/// on the f32 display buffers: a cylinder of radius 1e-5 2.2e5 from the origin, meshed at its own width, collapses there
+/// (an f32 coordinate that far is good to 0.016), and the open-edge check sees a hole that is not in the face.
+fn f32_collapses(m: &FaceMesh) -> bool {
+    let mut seen: HashMap<[u32; 3], Vec3> = HashMap::default();
+    for &p in &m.pts {
+        let k = [(p.x as f32).to_bits(), (p.y as f32).to_bits(), (p.z as f32).to_bits()];
+        match seen.get(&k) {
+            Some(&q) if q.x != p.x || q.y != p.y || q.z != p.z => return true,
+            Some(_) => {}
+            None => {
+                seen.insert(k, p);
+            }
+        }
+    }
+    false
+}
+
+/// The start of the mesh note for a face narrower than the chord that [`tessellate_check`] did not mesh at its own width.
+pub const NARROW_NOTE: &str = "NARROW_FACE_UNCHECKED";
+
+/// The most edge samples [`tessellate_check`] gives one narrow face at its own width (a 1e-4 round 17 mm round takes 4 100, a
+/// strip 1e-5 wide beside the seam of a torus R 30 r 8 about 11 000), and all of them together.
+pub const NARROW_FACE_SAMPLES: usize = 20_000;
+pub const NARROW_BODY_SAMPLES: usize = 40_000;
+/// The work ([`ck_core::budget::work`]: the refinement's inserts and the surface projections) a narrow face's mesh at its own
+/// width may take, per edge sample of the face, and [`NARROW_FACE_WORK_BASE`] more. A sound narrow face takes up to about 20
+/// units a sample (a 1.6e-6 round of a 0.03 mm cup took over 86 000 for 4 100 samples); one whose trims enclose another region refines towards the whole
+/// surface at its own chord and stops here instead of at the refinement's own limit (50 inserts a boundary point, on each of
+/// the seven ways a wrapping face is tried: 40 s for a torus strip built 2.3e5 from the origin).
+pub const NARROW_FACE_WORK: u64 = 64;
+pub const NARROW_FACE_WORK_BASE: u64 = 200_000;
+
+/// The tolerance [`tessellate_check`] meshes each face with (by face index): the body's, or for an analytic face narrower than
+/// its chord an eighth of the face's width ([`curvature::curve_params`] still caps a curve at 100 000 segments: a 2e-5 round
+/// 17 m round is sampled to a sag of 8e-6).
+pub fn narrow_face_tols(body: &Body, tol: &Tol) -> Vec<Tol> {
+    use ck_geom::surface::Surface;
+    let mut out = vec![*tol; body.faces.len()];
+    for f in body.face_ids() {
+        // (the analytic faces, whose exact area is cheap: the area witness of `validate` looks at no other)
+        if !matches!(body.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) {
+            continue;
+        }
+        let rim: f64 = body.face_edges(f).into_iter().map(|e| body.edge_length(e)).sum();
+        if !(rim > 0.0) {
+            continue;
+        }
+        let width = 2.0 * ck_topo::mass::face_integral_vpoly::<1>(body, f, 1, &|_, n| [n.len()])[0].abs() / rim;
+        if width.is_finite() && width > 0.0 && width < tol.chord {
+            out[f.idx()] = Tol { chord: width / 8.0, angle: tol.angle };
+        }
+    }
+    out
 }
 
 /// Like [`tessellate`], but every face that was meshed before with identical inputs (surface, trim loops, edge samples,
 /// tolerance) comes out of the per-thread face cache ([`face_cache_stats`]) instead of being meshed again. The mesh is
 /// bit-identical to the uncached one.
 pub fn tessellate_memo(body: &Body) -> Tess {
-    tessellate_impl(body, &body_tol(body), true)
+    tessellate_impl(body, &body_tol(body), None, true)
 }
 
-fn tessellate_impl(body: &Body, tol: &Tol, memo: bool) -> Tess {
+/// `ftol`: a tolerance per face (by face index) instead of `tol` ([`tessellate_check`]).
+fn tessellate_impl(body: &Body, tol: &Tol, ftol: Option<&[Tol]>, memo: bool) -> Tess {
     let edges = sample_edges(body, tol);
+    // the narrow faces' own edge samples (their neighbours keep the display samples: the hairline between them is under
+    // the chord, which the open-edge check of `validate` forgives)
+    let fine = ftol.map(|ft| sample_edges_ftol(body, tol, Some(ft)));
     let mut outs: Vec<Option<Rc<FaceOut>>> = vec![];
     let mut why: HashMap<usize, String> = HashMap::default();
+    let mut narrow_notes: Vec<(usize, String)> = vec![];
     for f in body.face_ids() {
+        if let (Some(ft), Some(fe)) = (ftol, &fine) {
+            let own = ft[f.idx()];
+            if own.chord < tol.chord {
+                // (its work bounded, deterministically: [`NARROW_FACE_WORK`])
+                let n: u64 = body.face_edges(f).into_iter().map(|e| fe.params[e.idx()].len() as u64).sum();
+                let bound = NARROW_FACE_WORK * n + NARROW_FACE_WORK_BASE;
+                let (mut r, out) = {
+                    let _w = ck_core::budget::WorkScope::start(bound);
+                    let r = face::mesh_face(body, f, &fe.params, &fe.virt, &fe.ssi, fe.cuts[f.idx()], &own);
+                    (r, ck_core::budget::ran_out())
+                };
+                let skip = match (&r, out) {
+                    (_, true) => Some(format!("its mesh at its own width ran past the work bound ({bound} units)")),
+                    (Err(e), _) => Some(format!("it does not mesh at its own width ({})", e.chars().take(120).collect::<String>())),
+                    (Ok(m), _) if f32_collapses(m) => Some("its mesh at its own width is finer than the single-precision mesh holds this far from the origin".to_string()),
+                    _ => None,
+                };
+                if let Some(skip) = skip {
+                    // (a narrow face that does not mesh at its own width is meshed as the display mesh meshes it, and judged
+                    // as before, with a note)
+                    narrow_notes.push((outs.len(), format!("{NARROW_NOTE} (narrower than the chord {:.3e}, {:.3e} wide): {skip}; judged on the display mesh only", tol.chord, 8.0 * own.chord)));
+                    r = face::mesh_face(body, f, &edges.params, &edges.virt, &edges.ssi, edges.cuts[f.idx()], tol);
+                }
+                if let Err(e) = &r {
+                    why.insert(outs.len(), e.clone());
+                }
+                outs.push(r.ok().map(|fm| Rc::new(assemble_face(body, f, fm))));
+                continue;
+            }
+        }
         let key = if memo { Some(face_key(body, f, &edges, tol)) } else { None };
         if let Some(k) = &key {
             if let Some((hit, reason)) = FACE_CACHE.with(|c| c.borrow_mut().get(k)) {
@@ -480,6 +638,7 @@ fn tessellate_impl(body: &Body, tol: &Tol, memo: bool) -> Tess {
         outs.push(out);
     }
     let mut mesh = assemble(&outs);
+    mesh.notes.extend(narrow_notes);
     for (wi, o) in outs.iter().enumerate() {
         if let Some(o) = o {
             if o.mesh.open {

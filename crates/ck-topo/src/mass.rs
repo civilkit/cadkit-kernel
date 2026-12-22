@@ -1717,13 +1717,20 @@ const FACE_VOL_ABOUT_CAP: usize = 1 << 16;
 /// free-form faces (an imported surface model) each pass was seconds to tens of seconds. The key is the face's whole
 /// content (not its ids, which a rebuild renumbers) and the bits of `r`, so a hit is the very number the integral
 /// gives: the integral is a function of exactly these.
+/// Uncached single-face signed volume share about `r` (used by [`face_volume_about`] on cache miss
+/// and by memo-identity tests).
+pub fn face_volume_about_uncached(b: &Body, f: FaceId, r: Vec3) -> f64 {
+    crate::mass_exact::analytic_face_volume_about(b, f, r)
+        .unwrap_or_else(|| face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0])
+}
+
 fn face_volume_about(b: &Body, f: FaceId, r: Vec3) -> f64 {
     let c = face_content_key(b, f);
     let key = [c[0], c[1], r.x.to_bits(), r.y.to_bits(), r.z.to_bits()];
     if let Some(x) = FACE_VOL_ABOUT.with(|m| m.borrow().get(&key).copied()) {
         return x;
     }
-    let x = face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0];
+    let x = face_volume_about_uncached(b, f, r);
     FACE_VOL_INTEGRATIONS.with(|c| c.set(c.get() + 1));
     FACE_VOL_ABOUT.with(|m| {
         let mut m = m.borrow_mut();
@@ -1837,6 +1844,41 @@ pub fn signed_volume_quick_how(b: &Body, faces: &[FaceId]) -> (f64, bool) {
     } else {
         (signed_volume(b, faces), false)
     }
+}
+
+/// The signed volume of a closed set of faces, for its sign (`VOLUME_NONPOSITIVE` and the outer shells of a solid), and
+/// always a function of those faces alone. The quick per-face shares from the origin ([`signed_volume_quick`]) when their
+/// sum is clear of their rounding: more than 1e-3 of the shares, and the faces no farther from the origin than 100 times
+/// their own size. Otherwise the fine quadrature about the centre of the faces' own box. The coarse shares are good to
+/// about 2e-4 of themselves, not 1e-6: a tube 0.3 long 2.2e5 from the origin has shares of 1e3 whose sum came out
+/// -0.2 for a volume of +4.7e-3, and a ball's equatorial band 3e-8 in volume summed to -4.5e-5 from shares of 1e-4 (its
+/// faces' own normals cancel the distance inside each share, so the shares alone do not show how much was lost).
+pub fn signed_volume_sign(b: &Body, faces: &[FaceId]) -> f64 {
+    let (lo, hi) = b.bbox_of_faces(faces);
+    let local = lo.is_finite() && hi.is_finite();
+    let centre = if local { (lo + hi) * 0.5 } else { Vec3::ZERO };
+    let far = local && centre.len() > 100.0 * (hi - lo).len();
+    if !far {
+        let mut parts: Vec<f64> = Vec::with_capacity(faces.len());
+        for &f in faces {
+            if ck_core::budget::expired() {
+                return 0.0;
+            }
+            parts.push(face_volume_memo(b, f, true).0);
+        }
+        let (total, scale) = (parts.iter().sum::<f64>(), parts.iter().map(|x| x.abs()).sum::<f64>());
+        if total.is_finite() && scale > 0.0 && total.abs() > 1e-3 * scale {
+            return total;
+        }
+    }
+    let mut total = 0.0;
+    for &f in faces {
+        if ck_core::budget::expired() {
+            return 0.0;
+        }
+        total += face_volume_about(b, f, centre);
+    }
+    total
 }
 
 /// The quick signed volume of a set of faces when it is far from zero against the faces' shares (its sign is

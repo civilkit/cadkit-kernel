@@ -73,6 +73,53 @@ pub struct Arrangement {
     eidx: ck_core::fxhash::FxHashMap<(usize, usize), Vec<usize>>,
 }
 
+/// The closed-form section of a plane parallel to a torus axis (`ss::plane_torus_parallel`) is a pair of whole
+/// closed loops on the whole torus. A torus face that holds only a piece of a loop (the tool of a round, a quarter of the
+/// tube swept along an arc, whose end the block's side wall crosses where a pocket breaks out) got the whole loop, whose
+/// piece on the face the imprint does not trim and extend to the face's boundary as it does a marched open curve: the
+/// round was left with open edges and refused. Such a pair is marched within its bounds, as before the closed form.
+/// Point-in-face on the torus face at samples along each loop decides: some samples on it and some off it. Every other
+/// loop goes to the trim as it is (one that misses a face's box meets nothing there and is dropped).
+fn closed_loops_on_faces(ssi: SsResult, (a, f): (&Body, FaceId), (b, g): (&Body, FaceId), bounds: Bounds, tol: f64) -> SsResult {
+    use super::classify::point_in_face;
+    let (tb, tf) = match (&a.face(f).surface, &b.face(g).surface) {
+        (Surface::Plane { .. }, Surface::Torus { .. }) => (b, g),
+        (Surface::Torus { .. }, Surface::Plane { .. }) => (a, f),
+        _ => return ssi,
+    };
+    let SsResult::Curves(cs) = &ssi else { return ssi };
+    let (fa, fb) = (face_box(a, f).padded(10.0 * tol), face_box(b, g).padded(10.0 * tol));
+    let mut keep = vec![];
+    for c in cs {
+        let ss::SsCurve::Fitted { pts, closed: true, .. } = c else {
+            keep.push(c.clone());
+            continue;
+        };
+        let lb = pts.iter().fold(Aabb::EMPTY, |bb, p| bb.union(&Aabb::new(*p, *p)));
+        if !lb.overlaps(&fa) || !lb.overlaps(&fb) {
+            continue;
+        }
+        let step = (pts.len() / 128).max(1);
+        let (mut on, mut off) = (false, false);
+        for p in pts.iter().step_by(step) {
+            if point_in_face(tb, tf, *p, tol) == Where::Out {
+                off = true;
+            } else {
+                on = true;
+            }
+        }
+        if on && off {
+            return ss::with_plane_torus_marched(|| ss::intersect(&a.face(f).surface, &b.face(g).surface, Some(bounds), tol));
+        }
+        keep.push(c.clone());
+    }
+    if keep.is_empty() {
+        SsResult::Disjoint
+    } else {
+        SsResult::Curves(keep)
+    }
+}
+
 /// A trimmed intersection curve before splitting.
 #[derive(Debug, Clone)]
 struct CutSeg {
@@ -545,7 +592,15 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
             Some(cs) if cs.is_empty() => SsResult::Disjoint,
             Some(cs) => SsResult::Curves(cs.into_iter().map(ss::SsCurve::Exact).collect()),
             None if apart(f, g, &mut loop_cache) => SsResult::Disjoint,
-            None => ss::intersect(sf, sg, Some(bounds), tol),
+            None => {
+                ss::take_plane_torus_closed_form();
+                let r = ss::intersect(sf, sg, Some(bounds), tol);
+                if ss::take_plane_torus_closed_form() {
+                    closed_loops_on_faces(r, (a, f), (b, g), bounds, tol)
+                } else {
+                    r
+                }
+            }
         };
         // a surface pair that needed marching can take long on its own, and `poll` reads the clock only every few
         // calls: read it after each real intersection
@@ -793,6 +848,18 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
         }
     }
     // ---- 4. faces
+    // (the cut pieces of each face, in cut order: scanning every piece per face was quadratic, 1e9 steps for a 100 x 100
+    // pattern of holes cut at once)
+    let mut face_cuts: ck_core::fxhash::FxHashMap<(usize, FaceId), Vec<usize>> = Default::default();
+    for (ei, fs) in &cut_edges {
+        for &key in fs {
+            let list = face_cuts.entry(key).or_default();
+            // (a piece listed twice for one face is taken once, as the scan below took it)
+            if list.last() != Some(ei) {
+                list.push(*ei);
+            }
+        }
+    }
     for (s, body) in bodies.iter().enumerate() {
         for f in body.face_ids() {
             let face = body.face(f);
@@ -816,15 +883,16 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                 }
                 bound.push(lp);
             }
-            let mut inner = vec![];
-            for (ei, fs) in &cut_edges {
-                if !fs.contains(&(s, f)) {
-                    continue;
+            let mut inner: Vec<usize> = vec![];
+            if let Some(list) = face_cuts.get(&(s, f)) {
+                let on_bound: ck_core::fxhash::FxHashSet<usize> = bound.iter().flatten().map(|&(x, _)| x).collect();
+                let mut seen: ck_core::fxhash::FxHashSet<usize> = Default::default();
+                for &ei in list {
+                    if on_bound.contains(&ei) || !seen.insert(ei) {
+                        continue;
+                    }
+                    inner.push(ei);
                 }
-                if bound.iter().flatten().any(|&(x, _)| x == *ei) || inner.contains(ei) {
-                    continue;
-                }
-                inner.push(*ei);
             }
             arr.faces.push(ArrFace {
                 side: s,
@@ -1086,6 +1154,27 @@ fn soft_window(tol: f64, bx: &Aabb) -> f64 {
     (SOFT_SNAP * diag).max((3.0 * tol.sqrt()).min(0.05 * diag))
 }
 
+/// A line, circle or ellipse: an exact curve, whose crossings with another exact curve are found to rounding.
+fn exact_curve(c: &Curve) -> bool {
+    matches!(c, Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. })
+}
+
+/// Twice the stretch over which two curves that run tangent at `c1(t1)` = `c2(t2)` stay within `tol` of each other: they part
+/// as `k s^2 / 2` for `k` the difference of their curvature vectors there, so the roots a touch can give lie within
+/// `2 sqrt(2 tol / k)`. Two holes of radius 0.04 whose rims cross at a 2.6 degree angle (`k` = 50) part within 4e-4; a
+/// line touching a circle of radius 0.05 within 6e-4. Infinite for two curves of equal curvature (parallel lines).
+fn touch_window(c1: &Curve, t1: f64, c2: &Curve, t2: f64, tol: f64) -> f64 {
+    let kvec = |c: &Curve, t: f64| {
+        let [_, d1, d2] = c.derivs2_arr(t);
+        let s2 = d1.dot(d1);
+        (s2 > 0.0).then(|| (d2 - d1 * (d2.dot(d1) / s2)) * (1.0 / s2))
+    };
+    match (kvec(c1, t1), kvec(c2, t2)) {
+        (Some(a), Some(b)) if (a - b).len() > 0.0 => 4.0 * (2.0 * tol / (a - b).len()).sqrt(),
+        _ => f64::INFINITY,
+    }
+}
+
 fn trim(c: &Curve, r: (f64, f64), faces: &[(&Body, FaceId)], bx: &Aabb, tol: f64, allow_all_on: bool, cache: &mut LoopCache) -> Vec<(f64, f64)> {
     trim_touches(c, r, faces, bx, tol, allow_all_on, cache, None)
 }
@@ -1109,6 +1198,9 @@ fn trim_touches(
     }
     let mut ts = vec![r.0, r.1];
     let mut soft: Vec<f64> = vec![];
+    // tangent touches of two exact curves (lines, circles, ellipses) and the stretch over which their curves stay within
+    // the tolerance of each other there ([`touch_window`]): only roots that near are one touch
+    let mut soft_exact: Vec<(f64, f64)> = vec![];
     // tangent touches of a fitted curve: hits and the ends of short overlaps (see below), which yield to an exact
     // crossing within the wider `soft_window`
     let mut soft_ov: Vec<f64> = vec![];
@@ -1146,6 +1238,8 @@ fn trim_touches(
                 if ta.len() > 1e-12 && tb.len() > 1e-12 && ta.cross(tb).len() < 0.1 * ta.len() * tb.len() {
                     if fitted {
                         soft_ov.push(h.t1);
+                    } else if exact_curve(c) && exact_curve(&ed.curve) {
+                        soft_exact.push((h.t1, touch_window(c, h.t1, &ed.curve, h.t2, tol)));
                     }
                     soft.push(h.t1);
                 }
@@ -1200,6 +1294,15 @@ fn trim_touches(
         // The pieces between them are micro-edges that a later boolean welds shut into an open edge. A run of soft
         // breakpoints each within the soft window of the previous one is that one touch: keep its middle one.
         let win = soft_window(tol, bx);
+        // (a touch of two exact curves is only as wide as their curves stay within the tolerance of each other there: two
+        // roots of two circles that cross at a shallow angle 1.8e-3 apart, the ends of a 2e-5 lens where holes of radius
+        // 0.04 overlap, are two crossings, not one touch, though they lie well within the 3e-3 window of a fitted curve)
+        let win_at = |t: f64| {
+            if near(&soft_ov, t) {
+                return win;
+            }
+            soft_exact.iter().filter(|x| (x.0 - t).abs() <= 1e-12).map(|x| x.1).fold(win, f64::min)
+        };
         let mut k = 0;
         while k < ts.len() {
             if !is_soft(ts[k]) {
@@ -1208,13 +1311,13 @@ fn trim_touches(
             }
             let p0 = c.eval(ts[k]);
             let mut j = k;
+            let mut w = win_at(ts[k]);
             // (chained: each within the window of the previous one, the whole run within two windows)
-            while j + 1 < ts.len()
-                && is_soft(ts[j + 1])
-                && c.eval(ts[j + 1]).dist(c.eval(ts[j])) < win
-                && c.eval(ts[j + 1]).dist(p0) < 2.0 * win
-                && c.eval(0.5 * (ts[j] + ts[j + 1])).dist(p0) < 2.0 * win
-            {
+            let joins = |j: usize, w: f64| {
+                c.eval(ts[j + 1]).dist(c.eval(ts[j])) < w && c.eval(ts[j + 1]).dist(p0) < 2.0 * w && c.eval(0.5 * (ts[j] + ts[j + 1])).dist(p0) < 2.0 * w
+            };
+            while j + 1 < ts.len() && is_soft(ts[j + 1]) && joins(j, w.min(win_at(ts[j + 1]))) {
+                w = w.min(win_at(ts[j + 1]));
                 j += 1;
             }
             if j > k {

@@ -71,6 +71,12 @@ pub struct RegenOpts {
     /// `opts.foldUnion: true`: unite the panels of a printed-hinge sheet at every fold fraction (by default only at 0 and 1; in
     /// between the panels and webs are separate solids of one body, built without booleans).
     pub fold_union: bool,
+    /// `opts.noEffectOk: true`: a cut whose tool provably does not reach the body (a plane between them, or an overlap
+    /// below the boolean's resolution that can hold no more material than the body's volume tolerance) leaves the body
+    /// as it was, a success with the warning `cutNoEffect {unchanged: true, ..}`, instead of the error `cutNoEffect`
+    /// (see `features::Brep::keep_unchanged`). Off by default: the app refuses such a cut. Never for an intersect, a
+    /// split or a divide (they promise a result that is not the body), and not read by a nested part's regen.
+    pub no_effect_ok: bool,
 }
 
 /// `opts.validate`: the central check of every feature result (`features/central_validate.rs`).
@@ -130,6 +136,7 @@ impl RegenOpts {
             // any number is kept (also NaN): the sheet features refuse what is outside 0..1, so nothing is clamped
             fold_fraction: j.and_then(|o| o.get("foldFraction")).and_then(|v| v.as_f64()),
             fold_union: j.and_then(|o| o.get("foldUnion")).map_or(false, |v| matches!(v, Json::Bool(true))),
+            no_effect_ok: j.and_then(|o| o.get("noEffectOk")).map_or(false, |v| matches!(v, Json::Bool(true))),
         }
     }
 }
@@ -789,6 +796,8 @@ pub struct RegenState<'p> {
     /// `opts.foldFraction` / `opts.foldUnion` (printed-hinge sheets).
     pub fold_fraction: Option<f64>,
     pub fold_union: bool,
+    /// `opts.noEffectOk` ([`RegenOpts::no_effect_ok`]).
+    pub no_effect_ok: bool,
 }
 
 impl<'p> RegenState<'p> {
@@ -1379,7 +1388,7 @@ pub fn regen(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec) -> Regen
 /// every feature.
 pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, resume: Option<Resume>, mut ck: Option<&mut dyn Checkpoint>) -> RegenResult {
     let res = expr::resolve_variables(&part.variables);
-    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate, fold_fraction: opts.fold_fraction, fold_union: opts.fold_union };
+    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate, fold_fraction: opts.fold_fraction, fold_union: opts.fold_union, no_effect_ok: opts.no_effect_ok };
     let mut start = 0;
     if let Some(r) = resume {
         start = r.next;

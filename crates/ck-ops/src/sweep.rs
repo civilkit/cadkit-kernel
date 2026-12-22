@@ -2020,7 +2020,7 @@ fn sweep_pieces(feature: &str, profile: &Profile, path: &[PathSeg], twist: f64, 
         }
         acc = Some(match acc {
             None => body,
-            Some(a) => boolean(&a, &body, Op::Union, 1e-6).map_err(|_| self_contact(path, reach).unwrap_or_else(|| "the pieces did not unite".to_string()))?.body,
+            Some(a) => boolean(&a, &body, Op::Union, 1e-6).map_err(|_| bend_meets_axis(path, reach).or_else(|| self_contact(path, reach)).unwrap_or_else(|| "the pieces did not unite".to_string()))?.body,
         });
         // carry the section to the end of the piece (and round the corner)
         let x = motion_xf(motion);
@@ -2041,7 +2041,7 @@ fn sweep_pieces(feature: &str, profile: &Profile, path: &[PathSeg], twist: f64, 
     let got = ck_topo::mass::mass_props(&body).volume.abs();
     let tol = if body.face_ids().any(|f| matches!(body.face(f).surface, Surface::BSpline(_))) { SCREW_VOL_TOL } else { PIECES_VOL_TOL };
     if !(want > 0.0) || !((got - want).abs() <= tol * want) {
-        if let Some(why) = self_contact(path, reach) {
+        if let Some(why) = bend_meets_axis(path, reach).or_else(|| self_contact(path, reach)) {
             return Err(why);
         }
         return Err(path_problem(
@@ -2097,6 +2097,28 @@ fn piece_point(s: &PathSeg, t: f64) -> Vec3 {
         PathSeg::Arc { frame, r, a0, a1 } => arc_pt(frame, *r, a0 + (a1 - a0) * t),
         _ => s.start(),
     }
+}
+
+/// A bend no wider than the profile reaches from the path (`reach`): the inside of the bend meets the bend's axis, so the
+/// body pinches to a point there (a radius equal to the reach: a disc swept round a bend of its own radius) or folds.
+/// The reason a multi-piece sweep that failed its checks gives first, when it applies.
+fn bend_meets_axis(path: &[PathSeg], reach: f64) -> Option<String> {
+    let kinds = path_kinds(path);
+    for (i, s) in path.iter().enumerate() {
+        if let PathSeg::Arc { frame, r, .. } = s {
+            if *r <= reach * (1.0 + 1e-9) + 1e-9 {
+                return Some(path_problem(
+                    PATH_INVALID,
+                    &format!("the bend of piece {i} has a radius of {r:.4} mm, no more than the profile reaches from the path ({reach:.4} mm): the inside of the bend closes onto the bend's axis, so the body would pinch to a point there"),
+                    "use a bend radius larger than the profile reaches from the path, or a smaller profile",
+                    Some(i),
+                    Some(frame.o),
+                    &kinds,
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Where two pieces that are not neighbours come closer than the swept section is wide (`reach`: the farthest the

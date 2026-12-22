@@ -619,7 +619,23 @@ fn pcurve_of_n(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64, n_min: Opt
         let lim = tol.min(1e-6).max(1e-9) * (1.0 + pts[0].len());
         // (B-spline faces only: on analytic faces the uv parameters are lengths or angles, and a curve that is
         // straight in uv near a sphere pole but a hair off it in space must keep its line, whose mass integral is exact)
+        // On a torus the uv test alone took a curve whose u stays within 1e-6 of a constant without being an iso-line (a
+        // plane parallel to the axis 1e-5 from the seam meridian: u runs from 2.6e-7 to 4.5e-7): the line was 4e-6 off
+        // the edge, the face between it and the seam got 20 percent of its area wrong and could not be meshed. A torus's
+        // iso-lines are circles that its own evaluation reproduces to rounding, so the line must hold to 1e-9 of the
+        // torus's size (not to the B-spline limit above, which grows with the distance from the origin).
+        let torus_ok = |lim_t: f64| {
+            (0..2 * n).all(|k| {
+                let t = t0 + (t1 - t0) * k as f64 / (2 * n) as f64;
+                let q = a + d * (t - t0);
+                surf.eval(q.x, q.y).dist(c.eval(t)) <= lim_t
+            })
+        };
         let line_ok = dev < 1e-6
+            && match surf {
+                Surface::Torus { frame, major, minor } => torus_ok(1e-9 * (major + minor) + 1e-13 * (1.0 + frame.o.len())),
+                _ => true,
+            }
             && (!matches!(surf, Surface::BSpline(_))
                 || (0..2 * n).all(|k| {
                     let t = t0 + (t1 - t0) * k as f64 / (2 * n) as f64;
