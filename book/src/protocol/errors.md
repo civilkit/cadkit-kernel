@@ -358,6 +358,7 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | Code | Cause |
 |---|---|
 | `knitNotClosed` | `knit` with `solid` requested, but the sheets do not close; `params` lists the open points. |
+| `knitInvalid` | `knit` with `solid`: the sewn shell fails the validator, its display mesh is not watertight, or the mesh and exact volumes disagree; `detail` names the check. No body is made. |
 | `knitNearMiss` | `knit`: two edges that should be joined diverge by more than 100 tolerances at their midpoints (`detail`: "edges diverge: ..."). |
 | `fillInvalid` | The edges of a `fill` do not form one chain, or the patch is not a valid face. |
 | `fillNotClosed` | The chain of a `fill` is open. |
@@ -366,7 +367,8 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `extendNoTarget` | The extension never reaches its target. |
 | `extendPointBehind` | The extension target lies behind the edge. |
 | `extendFolds` | The extension would fold. |
-| `extendUnsupported` | The sheet or edge is not one the extension handles: a boundary shared with other faces (only single-face sheets are extended), or an edge that is not a straight line of a planar sheet. |
+| `fillFairingIgnored` | Warning: a `fairing` other than `meowNURBS`, or a `guideStrength`, on a patch that is not planar. Neither is built: the patch is the one the default settings give. `params`: `fairing`, `guideStrength`, `detail`. |
+| `extendUnsupported` | The sheet or edge is not one the extension handles: a face joined to others where the extension would change what they share (only the open end of a flat rectangle, by a distance, on a sheet of flat straight-edged faces), or an edge that is not a straight line of a planar sheet. |
 | `freeformOneFace` | A `freeform` edit with control point edits on more than one face. |
 | `freeformEntryInvalid` | An edit entry is invalid. `params.entry` (1-based). |
 | `freeformEntryPlane` | An edit entry has no usable plane. `params.entry`. |

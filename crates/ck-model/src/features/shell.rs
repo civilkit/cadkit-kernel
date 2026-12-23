@@ -80,10 +80,10 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             }
             return Err(FeatureError::new("shellUnsupported")
                 .with("face", Json::Str(name.clone()))
-                .with("detail", Json::Str(format!("opened face {name} is not planar or the wall of a through hole")))
+                .with("detail", Json::Str(format!("opened face {name} is not planar, a dome or cone cap, or the wall of a through hole")))
                 .with(
                     "hint",
-                    Json::Str("a shell can be opened at a flat face, a free-form face or the wall of a through hole; a round, cone or other cylinder face cannot be removed: pick a flat face next to it, or shell the body closed".into()),
+                    Json::Str("a shell can be opened at a flat face, a free-form face, a dome, hemisphere or cone cap, or (inward only) the wall of a through hole; a round, torus or part-cylinder face cannot be removed: pick a flat face next to it, or shell the body closed".into()),
                 ));
         }
         open.push(id);

@@ -1,7 +1,7 @@
 //! The `distance` query between two lumps of one body says `intersects` (clearance 0) when the solids share volume
 //! but their boundaries were not found to touch: two balls overlapping by 1e-4 (the crossing circle is too small for the
 //! sampled minimiser), a ball 1e-4 bigger than the spherical void it sits in (the boundaries never meet), a ball sunk
-//! 0.01 into a block. Solids 1e-3 apart still report that gap.
+//! 0.01 into a block. Solids 1e-3 apart still report that gap, and so does a ball just off centre in its socket.
 use ck_json::Json;
 use ck_model::features::Brep;
 use ck_model::regen::{self, RegenOpts};
@@ -60,4 +60,24 @@ fn ball_sunk_into_a_block_intersects() {
         ball("F2", "B", [30.0, 20.0, 32.99], 8.0)
     ));
     assert_eq!(lump_distance(&b), (0.0, true));
+}
+
+/// A ball just off centre in a spherical socket: the two spheres are nearly concentric, where going back and forth
+/// between closest points barely converges. The gap is `10 - radius - |offset|`, from `distance` and `clearance` alike.
+#[test]
+fn ball_off_centre_in_a_socket_reports_the_gap() {
+    for (off, r) in [([0.03, 0.0, -0.04], 9.9), ([0.01, 0.02, -0.02], 9.9), ([0.06, 0.0, -0.08], 9.899), ([0.0003, 0.0, -0.0004], 9.999)] {
+        let b = body(&format!(
+            r#"{{"type":"box","id":"F1","op":"newBody","body":"A","center":[0,0,-6],"size":[30,30,12]}},
+               {{"type":"sphere","id":"F2","op":"cut","target":[{{"body":"A"}}],"center":[0,0,0],"radius":10}},
+               {}"#,
+            ball("F3", "B", off, r)
+        ));
+        let gap = 10.0 - r - f64::sqrt(off.iter().map(|x| x * x).sum());
+        let (d, hit) = lump_distance(&b);
+        assert!(!hit && (d - gap).abs() < 1e-6, "distance {d}, gap {gap}, offset {off:?}");
+        let c = ck_ops::analysis::clearance_reply(&b, &ck_json::parse(r#"{"min":1}"#).unwrap()).unwrap();
+        let d = c.get_arr("pairs").unwrap()[0].get_f64("distance").unwrap();
+        assert!((d - gap).abs() < 1e-6, "clearance {d}, gap {gap}, offset {off:?}");
+    }
 }

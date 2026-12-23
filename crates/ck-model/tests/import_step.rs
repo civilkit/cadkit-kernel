@@ -151,6 +151,42 @@ fn two_solids_are_two_named_bodies() {
     assert!(ids.iter().any(|i| i.starts_with("F1.I1F")) && ids.iter().any(|i| i.starts_with("F1.I2F")), "{ids:?}");
 }
 
+/// The text with the face list of the `nth` shell emptied, and the solids named `base` and `lid`.
+fn two_named_solids_with_empty_shells(empty: &[usize]) -> String {
+    let o = run(&format!("{},{},{},{}", rect("S1", 0.0, 10.0, false), extrude("E1", "S1"), rect("S2", 30.0, 40.0, false), extrude("E2", "S2")));
+    let mut step = step_text(&o.body.expect("two blocks"));
+    for (nth, name) in ["base", "lid"].iter().enumerate() {
+        let at = step.match_indices("MANIFOLD_SOLID_BREP('").nth(nth).expect("a solid").0 + "MANIFOLD_SOLID_BREP('".len();
+        let end = at + step[at..].find('\'').expect("the end of the name");
+        step.replace_range(at..end, name);
+    }
+    for &nth in empty.iter().rev() {
+        let at = step.match_indices("CLOSED_SHELL('',(").nth(nth).expect("a shell").0 + "CLOSED_SHELL('',(".len();
+        let end = at + step[at..].find(')').expect("the end of the face list");
+        step.replace_range(at..end, "");
+    }
+    step
+}
+
+#[test]
+fn a_file_whose_parts_all_read_empty_names_them() {
+    let o = run_doc(&doc_with_blob(&two_named_solids_with_empty_shells(&[0, 1]), ""));
+    assert!(o.body.is_none());
+    assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+    assert!(o.errors[0].starts_with("F1:importStepInvalid ") && o.errors[0].contains("empty part(s): base, lid"), "{:?}", o.errors);
+}
+
+#[test]
+fn the_warning_counts_and_names_a_part_that_read_empty() {
+    let o = run_doc(&doc_with_blob(&two_named_solids_with_empty_shells(&[1]), ""));
+    assert!(o.errors.is_empty(), "{:?}", o.errors);
+    assert!((volume(o.body.as_ref().expect("the other part")) - 500.0).abs() < 1e-6);
+    let w = o.warnings.iter().find(|w| w.1 == "importStepParts").expect("the warning");
+    let txt = ck_json::to_string(&w.2);
+    assert!(txt.contains("1 of 2 part(s) of the file are not valid solids: 1 had no face that could be read and did not come in (lid)"), "{txt}");
+    assert!(txt.contains(r#""refused":1"#) && !txt.contains("Repair Part"), "{txt}");
+}
+
 #[test]
 fn bad_data_is_a_structured_error() {
     let (step, _) = block_with_hole();

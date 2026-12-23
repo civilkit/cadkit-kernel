@@ -30,6 +30,9 @@
 //!   the edge and continue it ruled / mirrored / mirrored with C2 (see
 //!   extend/shaped.rs); every result is checked independently (see
 //!   extend/spline.rs).
+//! - a flat rectangle that shares its far side with other faces (a leg of an
+//!   L-shaped sheet): its open end moves out by a distance (see
+//!   `extend_beside_shared`); checked by the area and a clear-space test.
 //!
 //! Errors: `extendNotBoundary` ("only open boundary edges extend"),
 //! `extendNoTarget`, `extendPointBehind`, `extendUnsupported` ("the face
@@ -153,9 +156,8 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
     }
     let loop0 = face_loop(out, f);
     if loop0.iter().any(|&(x, _)| out.edge_coedges(x).len() > 1) {
-        // shared edges would need splitting in neighbours — single-face
-        // sheets only in this pass
-        return Err(ExtendError::code("extendUnsupported"));
+        // a face joined to others: only where the extension leaves every shared edge as it is
+        return extend_beside_shared(out, f, e, end, tol);
     }
     if matches!(out.face(f).surface, Surface::BSpline(_)) {
         return spline::extend_bspline_face(out, f, e, shape, end, tol);
@@ -339,6 +341,90 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
     }
     for (ne, rev) in chain {
         out.add_coedge(nloop, ne, rev, None);
+    }
+    Ok(())
+}
+
+/// Extend a flat rectangle that shares its far side with other faces: the picked edge moves out, its two side edges (both
+/// open) grow, and nothing shared is touched. Everything else is refused (a shared side would have to be split in the
+/// neighbour). Asked for by a distance only, on a sheet of flat faces with straight edges, so that the new strip can be
+/// shown clear of every other face without the construction: each one lies wholly outside the strip's box.
+fn extend_beside_shared(out: &mut Body, f: FaceId, e: EdgeId, end: &End, tol: f64) -> Result<(), ExtendError> {
+    let no = || ExtendError::detail("extendUnsupported", "the extension would change a side shared with another face");
+    let End::Distance(d) = *end else {
+        return Err(ExtendError::detail("extendUnsupported", "distance only"));
+    };
+    let loop0 = face_loop(out, f);
+    let one_loop = out.face(f).loops.iter().filter(|&&l| out.lp(l).alive).count() == 1;
+    let flat = |b: &Body, x: FaceId| matches!(b.face(x).surface, Surface::Plane { .. }) && b.face_edges(x).iter().all(|&y| matches!(b.edge(y).curve, Curve::Line { .. }));
+    if !(d > tol) || !d.is_finite() || !one_loop || loop0.len() != 4 || !out.face_ids().all(|x| flat(out, x)) {
+        return Err(no());
+    }
+    let Surface::Plane { frame } = out.face(f).surface.clone() else { return Err(no()) };
+    let pos = loop0.iter().position(|&(x, _)| x == e).expect("edge in face");
+    let sides = [loop0[(pos + 1) % 4].0, loop0[(pos + 3) % 4].0];
+    let far = loop0[(pos + 2) % 4].0;
+    let (v0, v1) = (out.edge(e).v0, out.edge(e).v1);
+    let (p0, p1) = (out.vertex(v0).p, out.vertex(v1).p);
+    let len = p0.dist(p1);
+    let u = (p1 - p0).normalize();
+    let w = frame.z.cross(u).normalize();
+    let n = u.cross(w);
+    // away from the face: the far edge lies on the other side
+    let far_mid = (out.vertex(out.edge(far).v0).p + out.vertex(out.edge(far).v1).p).scale(0.5);
+    let w = if w.dot(far_mid - p0) > 0.0 { w.scale(-1.0) } else { w };
+    // the two sides are open and run straight along the extension, so the face stays a rectangle
+    for &s in &sides {
+        let ed = out.edge(s);
+        let (a, b) = (out.vertex(ed.v0).p, out.vertex(ed.v1).p);
+        if out.edge_coedges(s).len() != 1 || ((b - a) - w.scale((b - a).dot(w))).len() > tol {
+            return Err(no());
+        }
+    }
+    // nothing but the picked edge and its sides meets the two corners that move
+    let used_elsewhere = out.edge_ids().any(|x| {
+        x != e && !sides.contains(&x) && !out.edge_coedges(x).is_empty() && [out.edge(x).v0, out.edge(x).v1].iter().any(|&v| v == v0 || v == v1)
+    });
+    if used_elsewhere {
+        return Err(no());
+    }
+    // every other face lies clear of the new strip (a flat polygon lies inside the box of its corners)
+    for x in out.face_ids().filter(|&x| x != f) {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for y in out.face_edges(x) {
+            for v in [out.edge(y).v0, out.edge(y).v1] {
+                let q = out.vertex(v).p - p0;
+                for (k, c) in [q.dot(u), q.dot(w), q.dot(n)].into_iter().enumerate() {
+                    lo[k] = lo[k].min(c);
+                    hi[k] = hi[k].max(c);
+                }
+            }
+        }
+        if (0..3).all(|k| hi[k] >= -tol && lo[k] <= [len, d, 0.0][k] + tol) {
+            return Err(ExtendError::detail("extendFolds", "the extension would run into another face of the sheet"));
+        }
+    }
+    let area0 = ck_topo::mass::mass_props(out).area;
+    let issues0 = ck_check::validate(out, tol).len();
+    let step = w.scale(d);
+    for v in [v0, v1] {
+        let q = out.vertex(v).p + step;
+        out.vertex_mut(v).p = q;
+    }
+    for x in [e, sides[0], sides[1]] {
+        let (a, b) = (out.vertex(out.edge(x).v0).p, out.vertex(out.edge(x).v1).p);
+        let ed = out.edge_mut(x);
+        ed.curve = Curve::line_through(a, b);
+        ed.t0 = 0.0;
+        ed.t1 = a.dist(b);
+        for c in out.edge_coedges(x) {
+            out.coedges[c.idx()].pcurve = None;
+        }
+    }
+    // checked on the result: the sheet grew by exactly the strip and has no new fault
+    let grew = ck_topo::mass::mass_props(out).area - area0;
+    if (grew - len * d).abs() > 1e-6 * (len * d).max(area0) || ck_check::validate(out, tol).len() > issues0 {
+        return Err(ExtendError::detail("extendFolds", "the extended sheet did not come out as a valid rectangle"));
     }
     Ok(())
 }

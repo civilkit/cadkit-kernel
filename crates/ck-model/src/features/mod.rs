@@ -1939,7 +1939,12 @@ impl NoEffectProbe {
                 .with("detail", Json::Str("the shape encloses the body, so the intersect keeps all of it and the body did not change".into()))
                 .with("hint", Json::Str("make the shape smaller than the body where it should trim it, or drop the intersect".into())),
             _ => crate::regen::FeatureError::new(ADD_NO_EFFECT)
-                .with("detail", Json::Str(format!("the added shape ({vt:.6} mm3) lies wholly inside the body, so the body did not change")))
+                // a shape larger than the body cannot lie inside it: the boolean merged a difference below its tolerance
+                .with("detail", Json::Str(if vt > self.v0.abs() * (1.0 + 1e-9) {
+                    format!("the added shape ({vt:.6} mm3) is larger than the body ({:.6} mm3), yet the join left the volume unchanged: they differ by less than the boolean's tolerance keeps", self.v0)
+                } else {
+                    format!("the added shape ({vt:.6} mm3) lies wholly inside the body, so the body did not change")
+                }))
                 .with("hint", Json::Str("flip the direction so the shape runs out of the body, move the profile, or use cut or intersect".into())),
         }
     }

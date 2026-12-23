@@ -341,7 +341,15 @@ pub fn exec_import_step(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
     if sorted.parts.iter().any(|p| p.outcome != ck_heal::honest::Outcome::Solid) {
         let n = |o| sorted.parts.iter().filter(|p| p.outcome == o).count() as f64;
         let (ns, total) = (sorted.parts.iter().filter(|p| p.outcome == ck_heal::honest::Outcome::Surface).count(), sorted.parts.len());
-        let detail = format!("needs repair: {ns} of {total} part(s) of the file are not valid solids and came in as surface bodies of the faces that could be read; Repair Part (repairPart) can try to make them solids");
+        let left_out: Vec<&str> = sorted.parts.iter().filter(|p| p.outcome == ck_heal::honest::Outcome::Refused).map(|p| p.label.as_str()).collect();
+        let repair = "came in as surface bodies of the faces that could be read; Repair Part (repairPart) can try to make them solids";
+        let detail = if left_out.is_empty() {
+            format!("needs repair: {ns} of {total} part(s) of the file are not valid solids and {repair}")
+        } else {
+            let (nr, names) = (left_out.len(), left_out.join(", "));
+            let rest = if ns > 0 { format!("; {ns} {repair}") } else { String::new() };
+            format!("needs repair: {} of {total} part(s) of the file are not valid solids: {nr} had no face that could be read and did not come in ({names}){rest}", ns + nr)
+        };
         let w = FeatureError::new(IMPORT_STEP_PARTS)
             .with("detail", Json::Str(detail))
             .with("solids", Json::Num(n(ck_heal::honest::Outcome::Solid)))

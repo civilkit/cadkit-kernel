@@ -175,7 +175,7 @@ The `verify` function of the agent driver package (`packages/driver`) wraps `reg
 
 ### Surfaces and curves
 
-`knitNotClosed`, `knitNearMiss`; `fillNotClosed`, `fillInvalid`, `fillFailed`; `trimNoIntersection`, `trimNothingLeft`, `trimPieceLoop`; `extendNotBoundary`, `extendNoTarget`, `extendPointBehind`, `extendUnsupported`, `extendFolds`; `thickenReach`, `thickenTooThick`, `thickenFailed`; `rebuildPeriodicFace`, `rebuildTooFine`, `rebuildFailed`; `projectCurveNoInput`, `projectCurveNoFaces`, `projectCurveMisses`, `projectCurveSeveral`, `projectCurvePlane`, `projectCurveFailed`; `editCurveNoInput`, `editCurveDegree`. Their meanings are in [operations](../kernel/operations.md) and [geometry](../kernel/geometry.md).
+`knitNotClosed`, `knitNearMiss`, `knitInvalid`; `fillNotClosed`, `fillInvalid`, `fillFailed`; `trimNoIntersection`, `trimNothingLeft`, `trimPieceLoop`; `extendNotBoundary`, `extendNoTarget`, `extendPointBehind`, `extendUnsupported`, `extendFolds`; `thickenReach`, `thickenTooThick`, `thickenFailed`; `rebuildPeriodicFace`, `rebuildTooFine`, `rebuildFailed`; `projectCurveNoInput`, `projectCurveNoFaces`, `projectCurveMisses`, `projectCurveSeveral`, `projectCurvePlane`, `projectCurveFailed`; `editCurveNoInput`, `editCurveDegree`. Their meanings are in [operations](../kernel/operations.md) and [geometry](../kernel/geometry.md).
 
 ### Assemblies and bodies
 

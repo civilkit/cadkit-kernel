@@ -504,7 +504,9 @@ fn a_hinge_driven_past_its_limits_mate_is_a_conflict_naming_the_limit() {
             assert_eq!(p.error, Some(("mateConflict".to_string(), Some("F3".to_string()))), "{i}: {:?}", p.detail);
             assert_eq!(p.mates, vec!["F4".to_string()], "{i}");
             let d = p.detail.as_deref().unwrap_or("");
-            assert!(d.contains("max of F4") && d.contains("110"), "{i}: {d}");
+            // (-150, index 9, is below the closed door; the others are past 110)
+            let (bound, at) = if i == 9 { ("min of F4", "0") } else { ("max of F4", "110") };
+            assert!(d.contains(bound) && d.contains(at), "{i}: {d}");
         } else {
             assert!(p.error.is_none(), "{i}: {:?} {:?}", p.error, p.detail);
         }

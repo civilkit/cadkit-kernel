@@ -361,19 +361,38 @@ fn refine(ca: &Ctx, pa: Prim, cb: &Ctx, pb: Prim, start: Vec3) -> Option<Hit> {
     refine_n(ca, pa, cb, pb, start, 400)
 }
 
+/// Alternating projection from `start`. It converges only linearly, and barely at all between nearly concentric surfaces
+/// (a ball in its socket, a pin just off the axis of its hole: each round trip gains a fraction of order offset / radius),
+/// so a run still going after [`PLAIN_ITERS`] also tries longer and longer steps along its last move, keeping one only
+/// when it is closer.
 fn refine_n(ca: &Ctx, pa: Prim, cb: &Ctx, pb: Prim, start: Vec3, iters: usize) -> Option<Hit> {
+    const PLAIN_ITERS: usize = 8;
     let mut x = start;
     let mut best: Option<Hit> = None;
     let mut prev = f64::INFINITY;
-    for _ in 0..iters {
+    for i in 0..iters {
         let (_, y) = prim_nearest(cb, pb, x)?;
-        let (d, x2) = prim_nearest(ca, pa, y)?;
+        let (mut d, x2) = prim_nearest(ca, pa, y)?;
+        let step = x2 - x;
         x = x2;
         if best.map_or(true, |h| d < h.d) {
             best = Some(Hit { d, a: x2, b: y });
         }
         if prev - d <= 1e-15 * (1.0 + d) {
             break;
+        }
+        if i >= PLAIN_ITERS {
+            let mut k = 2.0;
+            while k < 1e9 {
+                let (_, xk) = prim_nearest(ca, pa, x2 + step * k)?;
+                let (dk, yk) = prim_nearest(cb, pb, xk)?;
+                if !(dk < d) {
+                    break;
+                }
+                (d, x) = (dk, xk);
+                best = Some(Hit { d, a: xk, b: yk });
+                k *= 2.0;
+            }
         }
         prev = d;
     }

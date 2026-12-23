@@ -103,16 +103,179 @@ fn hinge_door_stops_at_its_limit_with_the_mate_named() {
     assert_eq!(ok.reached, 100.0);
 }
 
-/// The `limits` mate measures the angle between two faces as an unsigned angle (0 to 180), so a door turned the other way reads the same
-/// number: it swings backwards as freely as forwards, and stops at the same 110 degrees on that side.
+/// The angle of a `limits` mate between two hinged parts is signed about the hinge: a door limited to 0..110 does not swing to -110.
 #[test]
-fn limits_angle_is_unsigned_so_the_door_also_swings_backwards() {
+fn hinge_door_does_not_swing_backwards_past_its_closed_limit() {
     let r = run_text(include_str!("fixtures/assembly-hinge-door.ckpart"));
-    let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, -90.0, &opts()).unwrap();
-    assert!(matches!(s.stop, StopReason::Range), "{:?}", s.stop);
-    let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, -150.0, &opts()).unwrap();
-    assert!(matches!(&s.stop, StopReason::Limit(h) if h.bound == "max"), "{:?}", s.stop);
-    assert!(near(s.reached, -110.0, 0.01), "reached {}", s.reached);
+    for to in [-90.0, -150.0] {
+        let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, to, &opts()).unwrap();
+        assert!(matches!(&s.stop, StopReason::Limit(h) if h.mate == "F4" && h.bound == "min" && h.value == 0.0), "{:?}", s.stop);
+        assert!(near(s.reached, 0.0, 0.01), "reached {}", s.reached);
+    }
+    let poses: Vec<_> = [-110.0, -1.0, 0.0, 110.0, 111.0].iter().map(|d| vec![("F3".to_string(), *d)]).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    let ok: Vec<bool> = ps.iter().map(|p| p.error.is_none()).collect();
+    assert_eq!(ok, [false, false, true, true, false]);
+}
+
+/// The hinge door with its swing limit replaced by `range`, swept from closed to -180 and to 180: where it stops each way.
+fn door_reach(range: &str) -> (f64, f64) {
+    let door = include_str!("fixtures/assembly-hinge-door.ckpart");
+    let limit = r#""min":0,"max":110"#;
+    assert!(door.contains(limit));
+    let r = run_text(&door.replace(limit, range));
+    let go = |to: f64| motion::sweep(&r.body, &r.asm, "F3", 0.0, to, &opts()).unwrap().reached;
+    (go(-180.0), go(180.0))
+}
+
+#[test]
+fn signed_angle_ranges_bound_each_side() {
+    for (range, lo, hi) in [(r#""min":-110,"max":0"#, -110.0, 0.0), (r#""min":-30,"max":90"#, -30.0, 90.0), (r#""max":110"#, 0.0, 110.0)] {
+        let (a, b) = door_reach(range);
+        assert!(near(a, lo, 0.01) && near(b, hi, 0.01), "{range}: {a} {b}");
+    }
+}
+
+#[test]
+fn an_angle_range_may_pass_the_half_turn() {
+    let door = include_str!("fixtures/assembly-hinge-door.ckpart").replace(r#""min":0,"max":110"#, r#""min":0,"max":270"#);
+    let r = run_text(&door);
+    let poses: Vec<_> = [200.0, 270.0, 280.0, -45.0].iter().map(|d| vec![("F3".to_string(), *d)]).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    let ok: Vec<bool> = ps.iter().map(|p| p.error.is_none()).collect();
+    assert_eq!(ok, [true, true, false, false]);
+}
+
+/// A door saved already open inside 0..110 stays where it was saved, whichever side of the frame that is: the side it is on counts
+/// as positive, and the limit stops it closed and at 110 from there.
+#[test]
+fn a_door_saved_open_on_either_side_keeps_its_pose() {
+    let door = include_str!("fixtures/assembly-hinge-door.ckpart");
+    let at = r#""id":"F2","name":"Door","#;
+    assert!(door.contains(at));
+    for (turn, closed, open) in [(20.0, -20.0, 90.0), (-20.0, 20.0, -90.0)] {
+        let r = run_text(&door.replace(at, &format!(r#"{at}"axis":{{"kind":"axis","axis":"y"}},"angle":{turn},"#)));
+        let dir = |id: &str| match geo(&r.body, id) {
+            Some(G::Plane { n, .. }) => n,
+            other => panic!("{id}: {other:?}"),
+        };
+        let ang = dir("F2.S.e2@F2.1").dot(dir("F2.S.e2@F1.1")).acos().to_degrees();
+        assert!(near(ang, 20.0, 1e-6), "{turn}: {ang}");
+        for (to, want) in [(closed * 9.0, closed), (open * 1.5, open)] {
+            let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, to, &opts()).unwrap();
+            assert!(matches!(s.stop, StopReason::Limit(_)) && near(s.reached, want, 0.01), "{turn} {to}: {} {:?}", s.reached, s.stop);
+        }
+    }
+}
+
+/// The hinge door with its limit replaced by `range` and the door inserted turned `turn` degrees about the hinge axis.
+fn turned_door(range: &str, turn: f64) -> Run {
+    let door = include_str!("fixtures/assembly-hinge-door.ckpart");
+    let (limit, at) = (r#""min":0,"max":110"#, r#""id":"F2","name":"Door","#);
+    assert!(door.contains(limit) && door.contains(at));
+    run_text(&door.replace(limit, range).replace(at, &format!(r#"{at}"axis":{{"kind":"axis","axis":"y"}},"angle":{turn},"#)))
+}
+/// The angle between the two faces the limit is on, degrees.
+fn door_angle(r: &Run) -> f64 {
+    let dir = |id: &str| match geo(&r.body, id) {
+        Some(G::Plane { n, .. }) => n,
+        other => panic!("{id}: {other:?}"),
+    };
+    dir("F2.S.e2@F2.1").dot(dir("F2.S.e2@F1.1")).clamp(-1.0, 1.0).acos().to_degrees()
+}
+fn solves(r: &Run, drives: &[f64]) -> Vec<bool> {
+    let poses: Vec<_> = drives.iter().map(|d| vec![("F3".to_string(), *d)]).collect();
+    motion::solve_poses(&r.body, &r.asm, &poses).unwrap().iter().map(|p| p.error.is_none()).collect()
+}
+
+/// A limit with only a `max` still holds the pose it is made in: a missing `min` is 0, not the half turn the other way.
+#[test]
+fn a_max_only_limit_pulls_a_door_saved_past_it_back_on_either_side() {
+    for turn in [150.0, -150.0] {
+        let r = turned_door(r#""max":110"#, turn);
+        assert!(near(door_angle(&r), 110.0, 1e-6), "{turn}: {}", door_angle(&r));
+    }
+    let r = turned_door(r#""max":110"#, -30.0);
+    assert!(near(door_angle(&r), 30.0, 1e-6), "{}", door_angle(&r));
+}
+
+/// A range with a negative `min` is written for one side: the axis is not mirrored to fit a pose the unsigned reading refused.
+#[test]
+fn a_range_with_a_negative_min_is_not_mirrored_to_fit_a_pose() {
+    let r = turned_door(r#""min":-170,"max":10"#, 100.0);
+    assert!(near(door_angle(&r), 10.0, 1e-6), "{}", door_angle(&r));
+    // the hinge's way stays positive
+    assert_eq!(solves(&r, &[-100.0, 5.0]), [true, false]);
+    // inside the signed range as made: it stays, where the unsigned reading pulled it to 10
+    let r = turned_door(r#""min":-170,"max":10"#, -100.0);
+    assert!(near(door_angle(&r), 100.0, 1e-6), "{}", door_angle(&r));
+    // a pose the unsigned reading accepted stays where it was saved
+    let r = turned_door(r#""min":-45,"max":90"#, -70.0);
+    assert!(near(door_angle(&r), 70.0, 1e-6), "{}", door_angle(&r));
+}
+
+/// Past the range, the pose is clamped from its own side, also where the far bound is as near or nearer the other way round.
+#[test]
+fn a_door_saved_past_its_range_is_clamped_from_its_own_side() {
+    for turn in [99.999, 100.0, 100.001] {
+        let r = turned_door(r#""min":-170,"max":10"#, turn);
+        assert!(near(door_angle(&r), 10.0, 1e-6), "{turn}: {}", door_angle(&r));
+        assert_eq!(solves(&r, &[-100.0, 5.0]), [true, false], "{turn}");
+    }
+    let r = turned_door(r#""min":-170,"max":90"#, 150.0);
+    assert!(near(door_angle(&r), 90.0, 1e-6), "{}", door_angle(&r));
+    assert_eq!(solves(&r, &[-100.0, 5.0]), [true, false]);
+}
+
+/// The door's turn from closed about the hinge axis, degrees in (-180, 180].
+fn door_yaw(r: &Run) -> f64 {
+    let dir = |id: &str| match geo(&r.body, id) {
+        Some(G::Plane { n, .. }) => n,
+        other => panic!("{id}: {other:?}"),
+    };
+    let (a, t) = (dir("F2.S.e2@F2.1"), dir("F2.S.e2@F1.1"));
+    t.cross(a).dot(Vec3::new(0.0, 1.0, 0.0)).atan2(t.dot(a)).to_degrees()
+}
+
+/// A range past the half turn: a pose outside it is past the nearer of its two ends, whichever way round that is.
+#[test]
+fn a_range_past_the_half_turn_clamps_and_reports_the_nearer_end() {
+    for (turn, want) in [(165.0, 170.0), (175.0, 175.0), (195.0, -170.0)] {
+        let r = turned_door(r#""min":170,"max":190"#, turn);
+        assert!(near(door_yaw(&r), want, 1e-6), "{turn}: {}", door_yaw(&r));
+    }
+    let r = turned_door(r#""min":0,"max":270"#, 0.0);
+    let poses: Vec<_> = [280.0, -30.0].iter().map(|d| vec![("F3".to_string(), *d)]).collect();
+    let ps = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    for (p, (bound, at)) in ps.iter().zip([("max of F4", "270"), ("min of F4", "0")]) {
+        let d = p.detail.as_deref().unwrap_or("");
+        assert!(d.contains(bound) && d.contains(at), "{d}");
+    }
+    let mut o = opts();
+    o.contact.check = false;
+    let s = motion::sweep(&r.body, &r.asm, "F3", 0.0, 300.0, &o).unwrap();
+    assert!(matches!(&s.stop, StopReason::Limit(h) if h.bound == "max" && h.value == 270.0), "{:?}", s.stop);
+    assert!(near(s.reached, 270.0, 0.01), "reached {}", s.reached);
+}
+
+/// A range with a negative `max` names its side: a door saved on the other one is brought over, not read mirrored.
+#[test]
+fn a_range_with_a_negative_max_is_never_mirrored() {
+    for turn in [5.0, 50.0] {
+        let r = turned_door(r#""min":-110,"max":-10"#, turn);
+        assert!(near(door_angle(&r), 10.0, 1e-6), "{turn}: {}", door_angle(&r));
+        // drives count from the pose the door was inserted in: -60 is inside, +5 is not
+        assert_eq!(solves(&r, &[-60.0 - turn, 5.0 - turn]), [true, false], "{turn}");
+    }
+}
+
+/// A door saved within a hair of closed has no side: it swings the hinge's way whichever side of zero the hair is on.
+#[test]
+fn a_door_saved_a_hair_from_closed_swings_the_hinges_way() {
+    for turn in [0.0, 0.00001, -0.00001, 0.0001, -0.0001] {
+        let r = turned_door(r#""min":0,"max":110"#, turn);
+        assert_eq!(solves(&r, &[0.0, 20.0, -20.0]), [true, true, false], "{turn}");
+    }
 }
 
 /// A rail with a slot (x 25..35, z -25..-5 in the world: a top-plane sketch's y runs along -z; 10 mm deep) and a 4 mm pin through it: the pin travels 20 - 4 = 16 mm in the slot.

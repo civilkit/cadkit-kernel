@@ -131,7 +131,9 @@ fn edges_match(b: &Body, a: EdgeId, b2: EdgeId, tol: f64) -> Option<bool> {
     // (tol * 100): same orientation as the endpoints, and every interior
     // sample of each lies within that distance of the other curve.
     let loose = tol * 100.0;
-    let r = sa[0].dist(sb[0]) > sa[0].dist(*sb.last()?);
+    // every sample counts, not just the first: on a closed edge the two ends are one point and say nothing of direction
+    let n = sa.len();
+    let r = (0..n).map(|i| sa[i].dist(sb[i])).sum::<f64>() > (0..n).map(|i| sa[i].dist(sb[n - 1 - i])).sum::<f64>();
     // on the other EDGE, not just on its carrier: the two halves of one circle share both ends and their curve
     let on = |pts: &[ck_geom::Vec3], other: EdgeId| {
         let ed = b.edge(other);
@@ -181,6 +183,8 @@ fn split_at_foreign_vertices(b: &mut Body, tol: f64) {
 
 /// Sew bodies into one. `tol` is the coincidence tolerance.
 ///
+/// A solid result must also pass [`verify_solid`].
+///
 /// A solid knit that leaves open boundaries is tried once more with each open edge split at the ends of the other
 /// faces' open edges that lie inside it (a circle closed at one point against arcs that meet at others), when every face
 /// is analytic; that result is kept only when it closes, validates clean and has a positive volume, else the first error
@@ -190,13 +194,46 @@ pub fn knit(bodies: &[Body], solid: bool, tol: f64) -> Result<Body, KnitError> {
     let analytic = bodies.iter().all(|b| {
         b.face_ids().all(|f| matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. } | ck_geom::surface::Surface::Cylinder { .. } | ck_geom::surface::Surface::Cone { .. } | ck_geom::surface::Surface::Sphere { .. } | ck_geom::surface::Surface::Torus { .. }))
     });
-    match knit_pass(bodies, solid, tol, false) {
+    let sewn = match knit_pass(bodies, solid, tol, false) {
         Err(e) if solid && analytic && e.code == "knitNotClosed" => match knit_pass(bodies, true, tol, true) {
             Ok(b) if ck_check::validate(&b, tol).is_empty() && ck_topo::mass::mass_props(&b).volume > 0.0 => Ok(b),
             _ => Err(e),
         },
         r => r,
+    }?;
+    if solid {
+        verify_solid(&sewn, tol).map_err(|why| err("knitInvalid", why))?;
     }
+    Ok(sewn)
+}
+
+/// A solid knit is returned only when checks that do not trust the sewing agree: the strict validator, a watertight
+/// display mesh, and the volume the mesh encloses against the exact one (to within the mesh's own chord error).
+fn verify_solid(b: &Body, tol: f64) -> Result<(), String> {
+    if let Some(i) = ck_check::validate_strict(b, tol).first() {
+        return Err(format!("{} {}: {}", i.code, i.entity, i.detail));
+    }
+    let t = ck_tess::mesh::tessellate_check(b);
+    let m = &t.mesh;
+    if let Some(i) = ck_check::tessellation::check_mesh_why(b, &m.positions, &m.tri_face, &m.failed, &m.failed_why).first() {
+        return Err(format!("{} {}: {}", i.code, i.entity, i.detail));
+    }
+    let (Some((lo, hi)), Some(mt)) = (m.bbox(), t.tol.as_ref()) else {
+        return Err("the solid has no display mesh".into());
+    };
+    let c = (lo + hi) * 0.5;
+    let (mut meshed, mut area) = (0.0f64, 0.0f64);
+    for tri in m.positions.chunks_exact(9) {
+        let p = |i: usize| ck_geom::Vec3::new(tri[i] as f64, tri[i + 1] as f64, tri[i + 2] as f64) - c;
+        let (p0, p1, p2) = (p(0), p(3), p(6));
+        meshed += p0.dot(p1.cross(p2)) / 6.0;
+        area += (p1 - p0).cross(p2 - p0).len() / 2.0;
+    }
+    let exact = ck_topo::mass::mass_props(b).volume;
+    if !((meshed - exact).abs() <= area * mt.chord + 0.01 * exact.abs()) {
+        return Err(format!("the volume {exact:.6e} disagrees with the {meshed:.6e} its display mesh encloses"));
+    }
+    Ok(())
 }
 
 fn knit_pass(bodies: &[Body], solid: bool, tol: f64, split: bool) -> Result<Body, KnitError> {
@@ -263,7 +300,8 @@ fn knit_pass(bodies: &[Body], solid: bool, tol: f64, split: bool) -> Result<Body
                         && b.edge(ea).t0 == b.edge(eb).t0
                         && b.edge(ea).t1 == b.edge(eb).t1
                         && !rev_geom;
-                    merge_edge_pair(&mut b, ea, eb, rev);
+                    // the direction of the CURVES, not of the end points: a closed edge's ends match both ways round
+                    merge_edge_pair(&mut b, ea, eb, rev_geom);
                     if !same_curve {
                         for c in b.edge(ea).coedges.clone() {
                             b.coedge_mut(c).pcurve = None;

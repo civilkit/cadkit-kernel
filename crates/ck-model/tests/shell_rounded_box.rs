@@ -91,4 +91,5 @@ fn shell_opened_at_a_round_is_refused_up_front() {
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert_eq!(errs[0].0, "shellUnsupported");
     assert!(errs[0].1.contains("opened face F3.B0 is not planar") && errs[0].1.contains("hint"), "{errs:?}");
+    assert!(errs[0].1.contains("a dome, hemisphere or cone cap, or (inward only) the wall of a through hole"), "{errs:?}");
 }

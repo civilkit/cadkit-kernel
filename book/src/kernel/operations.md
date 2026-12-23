@@ -158,7 +158,7 @@ Surface bodies are open shells kept apart from the solid. The operations are:
 
 | operation | what it does | codes |
 |---|---|---|
-| `knit` | Sews faces from several bodies into one by merging coincident edges (tolerance `1e-6`). `solid: true` requires a closed result. | `knitNotClosed`, `knitNearMiss` |
+| `knit` | Sews faces from several bodies into one by merging coincident edges (tolerance `1e-6`). `solid: true` requires a closed result. | `knitNotClosed`, `knitNearMiss`, `knitInvalid` |
 | `trimSurface` | Cuts surfaces with a tool plane and keeps one side; `mutual` keeps the tool uncut. All-planar inputs take an exact path (a half-plane clip in uv); anything else goes through surface-surface intersection. | `trimNoIntersection`, `trimNothingLeft` |
 | `extend` | Extends a sheet across an open boundary edge by a distance or to a target surface. | `extendNotBoundary`, `extendNoTarget`, `extendPointBehind`, `extendUnsupported`, `extendFolds` |
 | `fill` | Patches a boundary chain plus its closing chord. A planar boundary gives the exact plane. For a non-planar boundary the patch is a ruled surface between the chain and the chord: the fairing modes (`meowNURBS`, `plate`, `curvature`, `variation`) and the continuity options (`G0` to `G3`) are accepted, but they do not yet shape a non-planar patch (a known gap). | `fillNotClosed`, `fillInvalid`, `fillFailed` |

@@ -43,7 +43,7 @@ python tools/mjcf_check.py out/<model>.xml [--qpos '{"joint": v}'] [--steps N]  
 | component without mates | `<freejoint>` (`unmated: 'fixed'` welds it) |
 | mates between a component and its parent | the free directions left by the mates: `slide` per free translation, `hinge` per free rotation (on the axis of a hinge / concentric / screw mate when one is parallel), `ball` for three rotations (at a sphere mate's centre) |
 | `hinge` with axial stop | hinge; without stop, or `concentric`: hinge + slide (cylindrical) |
-| `limits` (`of: angle` / distance) | joint `range` relative to the exported pose: the CAD angle is unsigned (0..180), so `0..110` at 0 becomes `-110..110` deg |
+| `limits` (`of: angle` / distance) | joint `range` relative to the exported pose: an angle between two hinged components is signed about the hinge, so `0..110` at 0 stays `0..110` deg (without a hinge between them the angle is unsigned, 0..180) |
 | `gear`, `rackPinion`, `screw` | `<equality><joint polycoef>` between the joints, same sign convention as the kernel's solver |
 | part (standalone regen, its own frame) | one STL in metres; visual geom (class `visual`, group 2) + collision geoms (class `collision`, group 3) |
 | `massProps` of the part alone x density | explicit `<inertial pos mass fullinertia>` on every body; `inertiafromgeom="false"` |

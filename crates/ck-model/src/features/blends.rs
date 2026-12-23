@@ -1691,7 +1691,7 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
     ck_ops::blend::build::take_rounds_cross();
     ck_ops::blend::build::take_ran_off();
     ck_ops::blend::dispatch::reset_last_blend_ms();
-    let out = match build(r) {
+    let mut out = match build(r) {
         Ok(out) => out,
         Err(e) => {
             // the picked edge is one piece of an edge the two faces share in several pieces (a junction curve split where
@@ -1720,6 +1720,15 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
             }
         }
     };
+    // every edge of a convex polytope has one answer, the union of the balls: the rounds' body is held to it (under the
+    // same exclusions as the polytope builder above)
+    if circular && !propagates(f) {
+        if let Some(exact) = ck_ops::blend::polytope::exact_if_wrong(body, &sel, r, &out, &f.id, super::TOL) {
+            out = exact;
+            // (built from the shrunk polytope: no round of it runs off a face)
+            ck_ops::blend::build::take_ran_off();
+        }
+    }
     ran_off_warning(state, &f.id);
     rounds_cross_warning(state, &f.id);
     setback_warnings(state, &f.id, &opts);

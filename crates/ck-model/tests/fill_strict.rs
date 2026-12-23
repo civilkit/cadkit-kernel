@@ -727,3 +727,26 @@ fn a_cylinder_hole_single_g0_fill_has_no_false_gap_at_480_samples() {
         assert!(j.gap < 0.01, "{w}x{h}: gap {}", j.gap);
     }
 }
+
+/// There is one patch fit: a `fairing` or `guideStrength` that the patch does not follow is said, and the bodies are the
+/// default's. A planar boundary is the plane for every mode, so nothing is said there.
+#[test]
+fn a_fairing_that_is_not_built_is_named() {
+    let ignored = |r: &RegenResult| r.warnings.iter().filter(|w| w.error.code == "fillFairingIgnored").count();
+    let saddle = |extra: &str| run(&dish(&outline(4, false), 0.0, true, 0, &format!(r#""continuity":"G0","patch":"nSided"{extra}"#)));
+    let (base, base_ex) = saddle("");
+    assert!(base.errors.is_empty() && ignored(&base) == 0);
+    for extra in [r#","fairing":"plate""#, r#","fairing":"curvature""#, r#","fairing":"variation""#, r#","guideStrength":0.9"#] {
+        let (res, ex) = saddle(extra);
+        assert!(res.errors.is_empty(), "{extra}");
+        assert_eq!(ignored(&res), 1, "{extra}");
+        assert_eq!(hashes(&res, &ex).1, hashes(&base, &base_ex).1, "{extra}");
+    }
+    for extra in [r#","fairing":"meowNURBS""#, r#","guideStrength":0.5"#] {
+        assert_eq!(ignored(&saddle(extra).0), 0, "{extra}");
+    }
+    // a planar ring: every mode is the same plane
+    let (res, _) = run(&holed_plate(r#""continuity":"G0","fairing":"plate","guideStrength":0.9"#));
+    assert!(res.errors.is_empty());
+    assert_eq!(ignored(&res), 0);
+}

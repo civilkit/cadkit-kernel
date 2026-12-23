@@ -42,15 +42,22 @@ pub fn inspect(cx: &mut Cx) -> Result<Json, String> {
     })
 }
 
-/// `required`: case-insensitive `G0..G3` normalised to upper case; anything
-/// else (`"G7"`, `"G1 "`, `"C2"`, `5`) falls back to `"G2"`.
-pub fn parse_required(v: Option<&Json>) -> &'static str {
-    match v.and_then(Json::as_str).map(|s| s.to_ascii_uppercase()) {
-        Some(s) if s == "G0" => "G0",
-        Some(s) if s == "G1" => "G1",
-        Some(s) if s == "G3" => "G3",
-        _ => "G2",
-    }
+/// `required`: absent (or null) is `"G2"`; case-insensitive `G0..G3` is normalised to upper case. Anything else (`"G4"`,
+/// `"G1 "`, `"C2"`, `5`) is an error naming it: with a body the request is refused, so a level that is not measured is never
+/// judged as G2. (Without a body nothing is judged and the reply stays the original kernel's, which says `"G2"`.)
+pub fn parse_required(v: Option<&Json>) -> Result<&'static str, String> {
+    let given = match v {
+        None | Some(Json::Null) => return Ok("G2"),
+        Some(Json::Str(s)) => match s.to_ascii_uppercase().as_str() {
+            "G0" => return Ok("G0"),
+            "G1" => return Ok("G1"),
+            "G2" => return Ok("G2"),
+            "G3" => return Ok("G3"),
+            _ => format!("\"{s}\""),
+        },
+        Some(other) => ck_json::to_string(other),
+    };
+    Err(format!("continuity: required {given} is not supported; use G0, G1, G2 or G3"))
 }
 
 /// `tol`: each key overrides its default only when it is a number;
@@ -65,11 +72,13 @@ pub fn parse_tol(v: Option<&Json>) -> Json {
 
 pub fn continuity(cx: &mut Cx) -> Result<Json, String> {
     cx.span(CONTINUITY_LABEL, |cx| {
+        let required = parse_required(cx.msg.get("required"));
         if cx.state()?.has_body {
+            required?;
             return cx.query("continuity");
         }
         Ok(Obj::new()
-            .put("required", parse_required(cx.msg.get("required")))
+            .put("required", required.unwrap_or("G2"))
             .put("tol", parse_tol(cx.msg.get("tol")))
             .put("edges", Json::Arr(vec![]))
             .build())

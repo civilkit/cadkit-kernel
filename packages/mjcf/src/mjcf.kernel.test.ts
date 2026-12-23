@@ -52,7 +52,7 @@ describe('mjcf export against the kernel', { skip: !existsSync(defaultWasmPath()
     assert.deepEqual(hinge.map((j) => [j.type, j.name, j.mate, j.limit]), [['hinge', 'Arm_pivot', 'F8', 'F9']]);
     assert.ok(Math.abs(hinge[0].axis[1]) > 1 - 1e-9, 'hinge about y');
     closeV(hinge[0].pos.filter((_, i) => i !== 1), [50, 28], 1e-6, 'hinge on the pin axis');
-    closeV(hinge[0].range!, [-Math.PI / 2, Math.PI / 2], 1e-6, 'swing 0..90 unsigned -> +-90');
+    closeV(hinge[0].range!, [0, Math.PI / 2], 1e-6, 'swing 0..90, signed about the hinge');
     assert.deepEqual(by.get('Ball')!.joints.map((j) => j.type), ['free']);
     // masses: massProps of the part alone x density
     for (const p of Object.values(r.plan.parts)) assert.ok(p.mass > 0, p.name);

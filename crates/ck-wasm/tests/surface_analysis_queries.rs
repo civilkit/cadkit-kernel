@@ -75,3 +75,19 @@ fn filleted_sheet_g1_edge() {
     let r = result(r#"{"type":"continuity","tag":"fil","whole":true}"#);
     assert!(r.get_arr("edges").unwrap().iter().all(|e| e.get_str("status") == Some("fail")));
 }
+
+#[test]
+fn an_unsupported_continuity_level_is_refused_by_name() {
+    regen("lvl", r#",{"type":"deleteFace","id":"F3","faces":["F2.C1"],"mode":"delete"}"#);
+    for (required, named) in [(r#""G4""#, "required \\\"G4\\\""), (r#""C2""#, "required \\\"C2\\\""), ("5", "required 5")] {
+        let (r, _) = call(&format!(r#"{{"type":"continuity","tag":"lvl","whole":true,"required":{required}}}"#));
+        let txt = ck_json::to_string(&r);
+        assert_eq!(r.get_bool("ok"), Some(false), "{txt}");
+        assert!(txt.contains(named) && txt.contains("use G0, G1, G2 or G3"), "{txt}");
+    }
+    // either case and no level at all are judged as before
+    for (tail, level) in [(r#","required":"g3""#, "G3"), (r#","required":null"#, "G2"), ("", "G2")] {
+        let r = result(&format!(r#"{{"type":"continuity","tag":"lvl","whole":true{tail}}}"#));
+        assert_eq!(r.get_str("required"), Some(level));
+    }
+}

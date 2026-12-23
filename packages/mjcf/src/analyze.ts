@@ -200,7 +200,7 @@ export async function analyzeAssembly(kernel: KernelTransport, doc: AssemblyDoc,
 
   // ---- limits -> ranges
   const bodyOf = new Map(bodies.map((b) => [b.id, b]));
-  for (const m of mates.filter((x) => x.kind === 'limits')) applyLimit(m, compOf, bodyOf, byId, geo, warnings);
+  for (const m of mates.filter((x) => x.kind === 'limits')) applyLimit(m, mates, compOf, bodyOf, byId, geo, warnings);
 
   // ---- couplings
   const couplings: MjCoupling[] = [];
@@ -437,7 +437,23 @@ function moving(c: string, other: string, bodyOf: Map<string, MjBody>): MjBody |
   return b && b.parent === other ? b : null;
 }
 
-function applyLimit(m: Feat, compOf: (f: unknown) => string | null, bodyOf: Map<string, MjBody>, byId: Map<string, Comp>, geo: Map<string, Geo>, warnings: string[]): void {
+/** The axis an angle limit is signed about, as the kernel takes it: the target axis of the first hinge joining the two components,
+ *  oriented for the limit's mover; null (unsigned angle) without one, or when a face direction is not across it. */
+function swingAxis(mates: Feat[], mvC: string, tgC: string, da: V3, dt: V3, compOf: (f: unknown) => string | null, byId: Map<string, Comp>, geo: Map<string, Geo>): V3 | null {
+  for (const h of mates) {
+    if (h.kind !== 'hinge') continue;
+    const swap = byId.get(compOf(h.a) ?? '')?.fixed === true;
+    const mover = compOf(swap ? h.b : h.a), target = compOf(swap ? h.a : h.b);
+    if (!((mover === mvC && target === tgC) || (mover === tgC && target === mvC))) continue;
+    const d = dirOf(geo.get(String(swap ? h.a : h.b)));
+    if (!d) return null;
+    const u = scale(unit(d), mover === mvC ? 1 : -1);
+    return Math.abs(dot(unit(da), u)) > 1e-4 || Math.abs(dot(unit(dt), u)) > 1e-4 ? null : u;
+  }
+  return null;
+}
+
+function applyLimit(m: Feat, mates: Feat[], compOf: (f: unknown) => string | null, bodyOf: Map<string, MjBody>, byId: Map<string, Comp>, geo: Map<string, Geo>, warnings: string[]): void {
   const ca = compOf(m.a), cb = compOf(m.b);
   const label = String(m.name ?? m.id);
   if (!ca || !cb) { warnings.push(`limits ${label}: faces not on components`); return; }
@@ -457,17 +473,39 @@ function applyLimit(m: Feat, compOf: (f: unknown) => string | null, bodyOf: Map<
     const j = child.joints.find((x) => x.type === 'hinge');
     if (!da || !dt || !j) { warnings.push(`limits ${label}: needs face directions and a hinge on ${child.name}`); return; }
     const lo = lo0 === null ? null : (lo0 * Math.PI) / 180, hi = hi0 === null ? null : (hi0 * Math.PI) / 180;
+    // signed about a hinge, as the kernel's limits mate (`swing_axis` there states the rule for the positive side): a missing min
+    // is 0, a missing max the half turn, an exported pose within `dead` of parallel or opposed chooses no side, and a value is turned
+    // by whole turns only when that puts it inside the range
+    let u = swingAxis(mates, mvC, tgC, da, dt, compOf, byId, geo);
+    const dead = 1e-5;
+    const lw = lo ?? (hi !== null && hi < 0 ? -Math.PI : 0), hw = hi ?? Math.max(lw, Math.PI);
+    const fits = (v: number) => v >= lw - 1e-6 && v <= hw + 1e-6;
+    const turn = (v: number) => {
+      const turned = v + 2 * Math.PI * Math.ceil((lw - 1e-6 - v) / (2 * Math.PI));
+      return !fits(v) && fits(turned) ? turned : v;
+    };
+    const within = (v: number) => turn(v) >= lw - 1e-9 && turn(v) <= hw + 1e-9;
+    if (u) {
+      const side = dot(u, cross(unit(dt), unit(da))), at = Math.atan2(side, dot(unit(da), unit(dt)));
+      // where the unsigned reading put the exported pose: mirrored only when that is what keeps it in range
+      const size = lo !== null && Math.abs(at) < lo ? lo : hi !== null && Math.abs(at) > hi ? Math.abs(hi) : Math.abs(at);
+      const old = at < 0 ? -size : size;
+      if (Math.abs(side) >= dead && (hi === null || hi >= 0) && !within(old) && within(-old)) u = scale(u, -1);
+    }
     const theta = (q: number) => {
       const r = axisAngle(j.axis, q);
       const a = childIsMover ? rot(r, da) : da, t = childIsMover ? dt : rot(r, dt);
-      return Math.acos(Math.max(-1, Math.min(1, dot(unit(a), unit(t)))));
+      const v = Math.acos(Math.max(-1, Math.min(1, dot(unit(a), unit(t)))));
+      if (!u) return v;
+      const s = dot(u, cross(unit(t), unit(a)));
+      return turn(Math.abs(s) < dead && v > Math.PI / 2 ? Math.PI : s < 0 ? -v : v);
     };
-    const inside = (q: number) => { const v = theta(q); return (lo === null || v >= lo - 1e-9) && (hi === null || v <= hi + 1e-9); };
-    if (!inside(0)) warnings.push(`limits ${label}: the exported pose is outside ${lo0}..${hi0} deg`);
+    const inside = (q: number, tol = 1e-9) => { const v = theta(q); return u ? v >= lw - tol && v <= hw + tol : (lo === null || v >= lo - 1e-9) && (hi === null || v <= hi + 1e-9); };
+    if (!inside(0, u ? dead : 1e-9)) warnings.push(`limits ${label}: the exported pose is outside ${lo0}..${hi0} deg`);
     const edge = (sg: number): number | null => {
       const step = Math.PI / 720;
       let prev = 0;
-      for (let q = step; q <= Math.PI + 1e-12; q += step) {
+      for (let q = step; q <= 2 * Math.PI + 1e-12; q += step) {
         if (!inside(sg * q)) {
           let a = prev, b = q;
           for (let i = 0; i < 60; i++) { const mid = (a + b) / 2; if (inside(sg * mid)) a = mid; else b = mid; }

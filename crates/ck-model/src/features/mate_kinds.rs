@@ -1316,6 +1316,121 @@ fn measure(b: &Body, m: &MateRec, e: &Ext) -> Option<(f64, Vec3, Vec3, Vec3)> {
     }
 }
 
+/// A face of an angle limit counts as measuring the swing about a joint only when its direction is this close to perpendicular to
+/// the joint axis (dot product).
+const SWING_PERP_TOL: f64 = 1e-4;
+/// Faces within this angle (radians) of parallel or opposed have no side: a signed limit reads them as exactly 0 or 180, and the
+/// pose a limit was made in chooses no side. Far above the noise of a solved pose.
+const SWING_DEAD: f64 = 1e-5;
+
+/// The axis an angle `limits` mate is signed about: that of the first hinge or revolute joining its two components, oriented so
+/// that the signed angle from the target face's direction to the moving face's is positive. `None` (the angle is unsigned, 0 to
+/// 180) without such a joint, or when a face direction is not across its axis.
+///
+/// The rule for the positive side: it is the way the joint's value grows (it comes out the same whichever of the two parts the
+/// limit's `a` is on). A hinge moves the part of its `a` (of its `b` when that one is fixed) and grows right-handed about the axis
+/// direction of its other face; a revolute grows about its target connector's z. So which part is fixed and which way those
+/// directions run decide the side, and the faces picked decide the number read; a range meant for the other side is written with
+/// negative bounds (`-110..0`).
+///
+/// One exception keeps older documents, whose angle was unsigned, where they were: when the pose the limit was made in, brought
+/// into the range as an unsigned angle, lies outside the signed range but its mirror image lies inside, the other side counts as
+/// positive. A range with a negative `max` is never mirrored: it names its side.
+fn swing_axis(asm: &super::mate::Assembly, b: &Body, m: &MateRec, e: &Ext) -> Option<Vec3> {
+    let (j, way) = asm.mates.iter().find_map(|j| {
+        if !matches!(j.kind, K::Hinge | K::Revolute) {
+            return None;
+        }
+        let jt = j.ext.as_deref()?.tc;
+        match (j.mover, jt) {
+            (mv, t) if mv == m.mover && t == e.tc => Some((j, 1.0)),
+            (mv, t) if mv == e.tc && t == m.mover => Some((j, -1.0)),
+            _ => None,
+        }
+    })?;
+    let je = j.ext.as_deref()?;
+    let u = match j.kind {
+        K::Hinge => {
+            let cr = je.creation?;
+            cur_axis(&asm.components[je.tc].place, &cr.pt0, cr.ax_t).1
+        }
+        _ => target_conn_frame(asm, j, je)?.z,
+    }
+    .scale(way);
+    let (a, t) = (geo(b, &m.moving)?.dir()?, geo(b, &m.target)?.dir()?);
+    if a.dot(u).abs() > SWING_PERP_TOL || t.dot(u).abs() > SWING_PERP_TOL {
+        return None;
+    }
+    let Some(cr) = e.creation else { return Some(u) };
+    // the angle the faces were at when the limit was made, about this axis
+    let then = cr.pt0.vec(inv(&asm.components[e.tc].place).vec(u));
+    let side = then.dot(cr.ax_t.1.cross(cr.ax_m.1));
+    if side.abs() < SWING_DEAD {
+        return Some(u);
+    }
+    let at = side.atan2(cr.ax_t.1.dot(cr.ax_m.1));
+    // where the unsigned reading put that pose
+    let size = match (e.min.map(f64::to_radians), e.max.map(f64::to_radians)) {
+        (Some(l), _) if at.abs() < l => l,
+        (_, Some(h)) if at.abs() > h => h,
+        _ => at.abs(),
+    };
+    let old = size.copysign(at);
+    let (lo, hi) = angle_window(e);
+    let within = |x: f64| {
+        let x = in_window(x, lo, hi);
+        x >= lo - 1e-6 && x <= hi + 1e-6
+    };
+    let mirror = !e.max.is_some_and(|h| h < 0.0) && !within(old) && within(-old);
+    Some(if mirror { u.scale(-1.0) } else { u })
+}
+
+/// The bounds (radians) of a signed angle limit. A missing `min` is 0 (with a negative `max`, the half turn); a missing `max` is
+/// the half turn.
+fn angle_window(e: &Ext) -> (f64, f64) {
+    use std::f64::consts::PI;
+    let (lo, hi) = (e.min.map(f64::to_radians), e.max.map(f64::to_radians));
+    let l = lo.unwrap_or_else(|| if hi.is_some_and(|h| h < 0.0) { -PI } else { 0.0 });
+    let h = hi.unwrap_or_else(|| l.max(PI));
+    (l, h)
+}
+
+/// `v` (radians, in (-180, 180] degrees) as `lo..hi` reads it: turned by a whole turn when that puts it inside the range (a range
+/// may pass the half turn). Outside either way it stays as it is, so that it is clamped from its own side; only for a range that
+/// reaches past +-180 is it read as whichever turn is nearer a bound (0..270 at 280 is past the 270, not below the 0).
+fn in_window(v: f64, lo: f64, hi: f64) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let inside = |x: f64| x >= lo - 1e-6 && x <= hi + 1e-6;
+    if inside(v) {
+        return v;
+    }
+    let turned = v + TAU * ((lo - 1e-6 - v) / TAU).ceil();
+    if inside(turned) {
+        return turned;
+    }
+    if lo >= -PI - 1e-9 && hi <= PI + 1e-9 {
+        return v;
+    }
+    // how far past a bound a reading is; a tie keeps `v`
+    let past = |x: f64| (lo - x).max(x - hi);
+    [v + TAU, v - TAU].into_iter().fold(v, |best, x| if past(x) < past(best) - 1e-6 { x } else { best })
+}
+
+/// The signed angle, in (-180, 180] degrees as radians, for the unsigned angle `ang` between the directions `a` and `t` about
+/// `axis`; exactly 0 or 180 within [`SWING_DEAD`] of them.
+fn swing_signed(axis: Vec3, a: Vec3, t: Vec3, ang: f64) -> f64 {
+    let side = axis.dot(t.cross(a));
+    if side.abs() < SWING_DEAD {
+        if ang < std::f64::consts::FRAC_PI_2 {
+            0.0
+        } else {
+            std::f64::consts::PI
+        }
+    } else {
+        ang.copysign(side)
+    }
+}
+
 fn limit(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
     if br.asm.skip_limits {
         return Ok(false);
@@ -1323,6 +1438,19 @@ fn limit(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
     let e = m.ext.as_deref().unwrap();
     let b = br.body.as_ref().unwrap();
     let Some((v, a, t, pivot)) = measure(b, m, e) else { return Err(FeatureError::new(MATE_GEOMETRY)) };
+    if let Some(u) = e.of_angle.then(|| swing_axis(&br.asm, b, m, e)).flatten() {
+        let (lo, hi) = angle_window(e);
+        let v = in_window(swing_signed(u, a, t, v), lo, hi);
+        let want = if v < lo - 1e-9 {
+            lo
+        } else if v > hi + 1e-9 {
+            hi
+        } else {
+            return Ok(false);
+        };
+        move_comp(br, m.mover, &axis_rot(pivot, u, want - v));
+        return Ok(true);
+    }
     let (lo, hi) = if e.of_angle { (e.min.map(f64::to_radians), e.max.map(f64::to_radians)) } else { (e.min, e.max) };
     let want = match (lo, hi) {
         (Some(l), _) if v < l - 1e-9 => l,
@@ -1489,8 +1617,20 @@ fn residual(asm: &super::mate::Assembly, b: &Body, m: &MateRec, tm: &Tm, dm: &Xf
             // the measured value under the motion: transform the face data
             let (Some(gm), Some(gt)) = (geo(b, &m.moving), geo(b, &m.target)) else { return vec![] };
             let v = if e.of_angle {
-                let (a, t) = (dm.vec(gm.dir().unwrap()), dt.vec(gt.dir().unwrap()));
-                a.dot(t).clamp(-1.0, 1.0).acos()
+                let (a0, t0) = (gm.dir().unwrap(), gt.dir().unwrap());
+                let (a, t) = (dm.vec(a0), dt.vec(t0));
+                let ang = a.dot(t).clamp(-1.0, 1.0).acos();
+                match swing_axis(asm, b, m, e) {
+                    // the side and the turn are those of the pose itself; the trial motion only changes the angle
+                    Some(u) => {
+                        let here = a0.dot(t0).clamp(-1.0, 1.0).acos();
+                        let signed = swing_signed(u, a0, t0, here);
+                        let (l, h) = angle_window(e);
+                        let sign = if signed < 0.0 { -1.0 } else { 1.0 };
+                        in_window(signed, l, h) + sign * (ang - here)
+                    }
+                    None => ang,
+                }
             } else {
                 let (G::Plane { o: p, .. }, G::Plane { o: q, n }) = (gm, gt) else { return vec![] };
                 dt.vec(n).dot(dm.point(p) - dt.point(q))
@@ -1978,7 +2118,22 @@ pub fn limit_violation(br: &Brep) -> Option<LimitHit> {
             }
         }
         let (K::Limits, Some(e)) = (m.kind, m.ext.as_deref()) else { continue };
-        let Some((v, ..)) = measure(b, m, e) else { continue };
+        let Some((v, a, t, _)) = measure(b, m, e) else { continue };
+        if let Some(u) = e.of_angle.then(|| swing_axis(&br.asm, b, m, e)).flatten() {
+            let (lo, hi) = angle_window(e);
+            let v = in_window(swing_signed(u, a, t, v), lo, hi);
+            let (below, above) = (v < lo - 1e-6, v > hi + 1e-6);
+            if below || above {
+                // below a range with no `min` is below its 0
+                let (bound, value) = match (e.min, e.max) {
+                    _ if below => ("min", e.min.unwrap_or(lo.to_degrees())),
+                    (_, Some(h)) => ("max", h),
+                    (l, _) => ("min", l.unwrap_or_default()),
+                };
+                return Some(LimitHit { mate: m.id.clone(), bound, value, of_angle: true });
+            }
+            continue;
+        }
         let (lo, hi) = if e.of_angle { (e.min.map(f64::to_radians), e.max.map(f64::to_radians)) } else { (e.min, e.max) };
         let out = |x: f64| if e.of_angle { x.to_degrees() } else { x };
         match (lo, hi) {

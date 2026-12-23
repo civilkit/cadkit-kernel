@@ -132,6 +132,7 @@ const AGENT_HINT: Record<string, (feature: string, params: Record<string, unknow
     `${f}: the hole's point is not on the face — ${typeof p.hint === 'string' && p.hint ? p.hint : 'move it onto the face'}`,
   ribNeedsOpenSketch: (f) => `${f}: rib profile must be an open chain — open the sketch profile`,
   ribNoContact: (f) => `${f}: rib does not touch the body — extend the profile to contact`,
+  knitInvalid: (f) => `${f}: the sewn solid fails its checks — make the sheets meet edge to edge, or knit without solid`,
   knitNotClosed: (f) => `${f}: sheets do not close — close the gap or relax the tolerance`,
   knitNearMiss: (f) => `${f}: sheet edges near-miss — move the boundary or relax the tolerance`,
   fillNotClosed: (f) => `${f}: fill boundary is not closed — close the edge loop`,

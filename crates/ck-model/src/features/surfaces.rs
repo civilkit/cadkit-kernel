@@ -337,6 +337,10 @@ fn plane_sheet(fr: ck_geom::Frame) -> Body {
 
 // ------------------------------------------------------------------ fill
 
+/// WARNING `fillFairingIgnored {fairing, guideStrength, detail}`: a choice of fairing or guide strength that the patch
+/// does not follow.
+pub const FILL_FAIRING_IGNORED: &str = "fillFairingIgnored";
+
 pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Fill { merge, continuity, fairing, .. } = &f.kind else { unreachable!() };
     let picks = edge_picks(f);
@@ -390,6 +394,17 @@ pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     if let Some(info) = judge_fill_join(n_sided, level, &join, &join_tol)? {
         state.result.markers.retain(|m| m.as_arr().and_then(|a| a.first()).and_then(|x| x.as_str()) != Some(f.id.as_str()));
         state.result.markers.push(Json::Arr(vec![Json::Str(f.id.clone()), Obj::new().put("fill", info).build()]));
+    }
+    // there is one patch fit: on a boundary that is not planar every `fairing` and `guideStrength` builds the same patch,
+    // so a choice other than the default is said to have had no effect (on a planar boundary every mode is the plane)
+    let strength_asked = f.raw.get("guideStrength").and_then(|v| v.as_f64()).is_some_and(|s| s != 0.5);
+    state.result.warnings.retain(|w| !(w.feature == f.id && w.error.code == FILL_FAIRING_IGNORED));
+    if (mode != sf::fair::Fairing::MeowNurbs || strength_asked) && out.face_ids().any(|x| out.face(x).name.feature == f.id && !out.face(x).surface.is_planar(1e-6)) {
+        let w = FeatureError::new(FILL_FAIRING_IGNORED)
+            .with("fairing", Json::Str(fairing.clone().unwrap_or_else(|| "meowNURBS".into())))
+            .with("guideStrength", Json::Num(strength))
+            .with("detail", Json::Str("fairing and guideStrength are not built: the patch is the one the default settings give".into()));
+        state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
     if *merge {
         br.replace_slot(slot, &f.id, out);

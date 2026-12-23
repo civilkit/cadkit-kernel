@@ -132,7 +132,7 @@ Joins sheets along their shared edges.
 | `surfaces` | list of ids | required | Sheets to join (feature ids or face names). Entries that do not resolve are skipped; if none does the feature is `missingReference`. |
 | `solid` | boolean | `false` | Require a closed shell and make a solid of it. |
 
-The inputs are consumed. Without `solid` the result is one sheet registered under the id of the knit; with `solid` it becomes the solid body (united with an existing body). The faces keep their names. Errors: `missingReference`, `knitNotClosed {open, points}` (with `solid`, the shell has `open` open edges; `points` lists their midpoints), `knitNearMiss`.
+The inputs are consumed. Without `solid` the result is one sheet registered under the id of the knit; with `solid` it becomes the solid body (united with an existing body). The faces keep their names. Errors: `missingReference`, `knitNotClosed {open, points}` (with `solid`, the shell has `open` open edges; `points` lists their midpoints), `knitNearMiss`, `knitInvalid {detail}` (with `solid`, the sewn solid fails a check).
 
 Three sheets that make a box:
 
@@ -209,11 +209,13 @@ Patches a hole bounded by a chain of edges.
 | `merge` | boolean | `false` | Add the patch to the body it borders. A result that closes a shell becomes the solid body. Without it the patch is a sheet of its own. |
 | `continuity` | string | `"G0"` | `G0`, `G1`, `G2` or `G3`: how smoothly the patch must join the faces round it. The join is measured on the result before it is returned (see below). A single-face patch is a plane on a planar boundary and a ruled surface elsewhere, so it reaches `G1` or above only beside faces in its own plane; asked for more, it is refused. |
 | `fairing` | string | `"meowNURBS"` | `meowNURBS`, `plate`, `curvature` or `variation`. |
-| `guideStrength` | number | `0.5` | Strength of the fairing guide (0 to 1). Read, but it does not change the shape today. |
+| `guideStrength` | number | `0.5` | Strength of the fairing guide (0 to 1). Read, but it does not change the shape today (see below). |
 | `patch` | string | `"single"` | `single` or `nSided`. `nSided` fills a closed ring of at least 3 edges with N bicubic faces round a centre vertex instead of one planar or ruled face (`continuity` is then `G0` or `G1`; `fairing` and `guideStrength` are not used). |
 | `patchTolerance` | number | `1e-4` | `nSided` only: the largest distance of a patch side from the edge it stands for, in mm. |
 
 The patch is one face, `F`. Errors: `missingReference`, `fillNotClosed {detail}` (the chain is open), `fillInvalid` (the edges do not form one chain), `fillFailed {detail}`.
+
+**`fairing` and `guideStrength` are read but not built.** On a planar boundary every choice gives the same plane. On any other boundary there is one patch fit, so a `fairing` other than `meowNURBS`, or a `guideStrength` other than 0.5, comes back with the warning `fillFairingIgnored {fairing, guideStrength, detail}`.
 
 **The join is checked.** Every edge the patch shares with an older face is measured on the result at samples at most a quarter millimetre apart on an edge up to 100 mm long (length / 400 beyond; a defect narrower than that between two samples is not seen) (gap 0.01 mm, normal angle 0.1 degrees; curvature 5 % and curvature rate 10 % by the `continuity` query's analysis when `G2` / `G3` are asked for). For `patch: "nSided"` the gap allowed is 0.01 mm or twice `patchTolerance`, whichever is larger. Picked edges that already bound two faces are refused. A fill that meets the asked `continuity` everywhere comes back exactly as before. Otherwise it is refused with `fillContinuityNotReached {detail, hint, requested, reached, measured: {gap, angle, curvature, rate}, at, tol}`: a single-face patch asked for `G1` to `G3` beside faces it only touches (the hint points to `patch: "nSided"` for `G1` and to `matchSurface` for `G1` to `G3`), or any patch that does not even touch its neighbours within the gap tolerance. It is never returned at a lower continuity without saying so.
 
@@ -453,6 +455,8 @@ Extends a sheet past one or more boundary edges.
 | `distance` | number or expression | `5` | How far to extend. |
 | `end` | string | `"distance"` | `distance`, or `surface` with `target: {"id": ...}` to extend up to another sheet. |
 | `shape` | string | `"same"` | Only `same` (continue the surface) is built; other values fail with `TODO(rebuild): extend shape other than same needs ck-ops`. |
+
+**Joined faces.** On a sheet of several faces (an L-shaped extrude), a flat rectangle can be extended by a distance across an edge whose two side edges are open too, such as the free end of a leg: nothing shared with the neighbour moves. An edge whose sides are shared (the top or bottom rim of one leg) is `extendUnsupported`, and an extension that would reach another face is `extendFolds`.
 
 The faces keep their names. Errors: `missingReference`, `extendNotBoundary`, `extendNoTarget`, `extendPointBehind`, `extendFolds`, `extendUnsupported`.
 

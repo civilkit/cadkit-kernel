@@ -269,6 +269,128 @@ fn chamfer_flat_inner(b: &Body, faces: &[(FaceId, Half)], picked: &[EdgeId], d: 
 
 // ------------------------------------------------------------------------------------------------ rounds
 
+/// The exact round of every edge of a convex polytope where the ordinary rounds built `got` and its volume or area is not
+/// that solid's Steiner polynomial (a box corner cut off aslant: at two of the cut's corners the rounds ran past the
+/// vertex and met in a mitre, leaving material no ball reaches). A face the radius has shrunk to an edge or a point of
+/// `K - B` leaves the solid. The faces that `got` has too keep its names ([`keep_names`]). `None` when `got` measures
+/// right, when this is not every edge of a convex polytope, or when the exact body does not build: `got` then stands.
+///
+/// A body that is not a polytope of planes returns before anything is measured, so it costs no work budget.
+pub fn exact_if_wrong(b: &Body, edges: &[(String, String, Vec3)], r: f64, got: &Body, feature: &str, tol: f64) -> Option<Body> {
+    if !(r > 0.0) || !r.is_finite() {
+        return None;
+    }
+    let mut faces = read_convex(b)?;
+    let mut picked: Vec<EdgeId> = vec![];
+    for (fa, fb, at) in edges {
+        let e = super::find::find_edge(b, fa, fb, *at)?;
+        if !picked.contains(&e) {
+            picked.push(e);
+        }
+    }
+    if picked.len() != b.edge_ids().count() {
+        return None;
+    }
+    let scale = b.bbox_size();
+    let shrunk = |faces: &[(FaceId, Half)]| -> Vec<(Vec3, f64)> { faces.iter().map(|(_, h)| (h.n, h.d - r)).collect() };
+    let first = polytope(&shrunk(&faces), scale)?;
+    // a half-space with no face of its own bounds nothing the others do not
+    let mut i = 0;
+    faces.retain(|_| {
+        i += 1;
+        first.faces[i - 1].len() >= 3
+    });
+    let halves = shrunk(&faces);
+    let poly = polytope(&halves, scale)?;
+    if faces.len() < 4 || poly.faces.iter().any(|f| f.len() < 3) {
+        return None;
+    }
+    let pedges = poly_edges(&poly)?;
+    let (mut v, mut a) = (0.0, 0.0);
+    for (f, (n, d)) in poly.faces.iter().zip(&halves) {
+        let s = poly_area(&poly, f, *n);
+        v += s * d / 3.0;
+        a += s;
+    }
+    let m: f64 = pedges.iter().map(|&(p, q, i, j)| poly.verts[p].dist(poly.verts[q]) * halves[i].0.dot(halves[j].0).clamp(-1.0, 1.0).acos()).sum();
+    let pi = std::f64::consts::PI;
+    let want_v = v + a * r + 0.5 * m * r * r + (4.0 / 3.0) * pi * r * r * r;
+    let want_a = a + m * r + 4.0 * pi * r * r;
+    // the mitre's excess goes as r^3 in volume and r^2 in area (2e-8 of the body at a small radius), far above the
+    // integrals' own error on planes, cylinders and spheres
+    let off = |body: &Body| {
+        let mass = ck_topo::mass::mass_props(body);
+        (mass.volume - want_v).abs() > 1e-6 * r * r * r + 1e-10 * want_v || (mass.area - want_a).abs() > 1e-6 * r * r + 1e-10 * want_a
+    };
+    if !off(got) {
+        return None;
+    }
+    let mut out = build_rounded(b, &faces, &picked, &poly, &pedges, r, feature, tol).ok()?;
+    if off(&out) {
+        return None;
+    }
+    keep_names(&mut out, got, r, feature);
+    Some(out)
+}
+
+/// Give each face of `out` the name `got` has on the same surface, so references saved against `got` still find it: a
+/// plane, a cylinder about the same axis, a sphere about the same centre. A corner patch `got` lacks takes a `V<k>` that
+/// `got` does not use.
+fn keep_names(out: &mut Body, got: &Body, r: f64, feature: &str) {
+    let close = 1e-7 * (1.0 + r);
+    let same = |a: (&Surface, Vec3), b: (&Surface, Vec3)| match (a.0, b.0) {
+        (Surface::Plane { frame: p }, Surface::Plane { frame: q }) => a.1.dot(b.1) > 1.0 - 1e-9 && (q.o - p.o).dot(a.1).abs() <= close,
+        (Surface::Cylinder { frame: p, r: s }, Surface::Cylinder { frame: q, r: t }) => {
+            (s - t).abs() <= close && p.z.cross(q.z).len() <= 1e-9 && (q.o - p.o).cross(p.z).len() <= close
+        }
+        (Surface::Sphere { frame: p, r: s }, Surface::Sphere { frame: q, r: t }) => (s - t).abs() <= close && p.o.dist(q.o) <= close,
+        _ => false,
+    };
+    let outward = |b: &Body, f: FaceId| if matches!(b.face(f).surface, Surface::Plane { .. }) { b.planar_normal(f) } else { Vec3::ZERO };
+    let mut free: Vec<FaceId> = got.face_ids().collect();
+    let mut unmatched = vec![];
+    for f in out.face_ids().collect::<Vec<_>>() {
+        let found = free.iter().position(|&g| same((&out.face(f).surface, outward(&*out, f)), (&got.face(g).surface, outward(got, g))));
+        match found {
+            Some(i) => {
+                let g = free.remove(i);
+                out.faces[f.idx()].name = got.face(g).name.clone();
+                out.faces[f.idx()].absorbed = got.face(g).absorbed.clone();
+            }
+            None if matches!(out.face(f).surface, Surface::Sphere { .. }) => unmatched.push(f),
+            None => {}
+        }
+    }
+    let mut k = 0;
+    for f in unmatched {
+        let name = loop {
+            let name = FaceName::other(feature, &format!("V{k}"));
+            k += 1;
+            let id = name.id();
+            if got.face_ids().all(|g| got.face_id_str(g) != id) && out.face_ids().all(|g| out.face_id_str(g) != id) {
+                break name;
+            }
+        };
+        out.faces[f.idx()].name = name;
+    }
+}
+
+/// The edges of a polytope, `(vertex a, vertex b, face i, face j)` with `a < b`; `None` when a side has only one face.
+fn poly_edges(poly: &Poly) -> Option<Vec<(usize, usize, usize, usize)>> {
+    let mut pedges: Vec<(usize, usize, usize, usize)> = vec![];
+    for (i, f) in poly.faces.iter().enumerate() {
+        for k in 0..f.len() {
+            let (a, c) = (f[k], f[(k + 1) % f.len()]);
+            let (lo, hi) = (a.min(c), a.max(c));
+            match pedges.iter_mut().find(|e| e.0 == lo && e.1 == hi) {
+                Some(e) => e.3 = i,
+                None => pedges.push((lo, hi, i, usize::MAX)),
+            }
+        }
+    }
+    pedges.iter().all(|e| e.3 != usize::MAX).then_some(pedges)
+}
+
 /// Round every edge of a convex polytope with one radius where the three-ball corner rule does not apply: a vertex of the
 /// rounded polytope `K - B` with four or more faces, or an edge or vertex count that differs from the part's. `None` for
 /// every other selection (box, prism: the ordinary rounds take them).
@@ -298,21 +420,7 @@ pub fn round_all_edges(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     if poly.faces.iter().any(|f| f.len() < 3) {
         return None;
     }
-    // edges of the shrunk polytope: (vertex a, vertex b, face i, face j) with a < b
-    let mut pedges: Vec<(usize, usize, usize, usize)> = vec![];
-    for (i, f) in poly.faces.iter().enumerate() {
-        for k in 0..f.len() {
-            let (a, c) = (f[k], f[(k + 1) % f.len()]);
-            let (lo, hi) = (a.min(c), a.max(c));
-            match pedges.iter_mut().find(|e| e.0 == lo && e.1 == hi) {
-                Some(e) => e.3 = i,
-                None => pedges.push((lo, hi, i, usize::MAX)),
-            }
-        }
-    }
-    if pedges.iter().any(|e| e.3 == usize::MAX) {
-        return None;
-    }
+    let pedges = poly_edges(&poly)?;
     let valence = |v: usize| pedges.iter().filter(|e| e.0 == v || e.1 == v).count();
     let special = (0..poly.verts.len()).any(|v| valence(v) >= 4) || poly.verts.len() != b.vertex_ids().count() || pedges.len() != all.len();
     if !special {
@@ -341,20 +449,7 @@ pub fn grow_polytope(b: &Body, r: f64, feature: &str, tol: f64) -> Option<Result
     if poly.faces.iter().any(|f| f.len() < 3) {
         return None;
     }
-    let mut pedges: Vec<(usize, usize, usize, usize)> = vec![];
-    for (i, f) in poly.faces.iter().enumerate() {
-        for k in 0..f.len() {
-            let (a, c) = (f[k], f[(k + 1) % f.len()]);
-            let (lo, hi) = (a.min(c), a.max(c));
-            match pedges.iter_mut().find(|e| e.0 == lo && e.1 == hi) {
-                Some(e) => e.3 = i,
-                None => pedges.push((lo, hi, i, usize::MAX)),
-            }
-        }
-    }
-    if pedges.iter().any(|e| e.3 == usize::MAX) {
-        return None;
-    }
+    let pedges = poly_edges(&poly)?;
     let out = match build_rounded(b, &faces, &all, &poly, &pedges, r, feature, tol) {
         Ok(o) => o,
         Err(e) => return Some(Err(e)),

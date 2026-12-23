@@ -1644,10 +1644,15 @@ impl<'a> Rd<'a> {
             }
             parts.push(part);
         }
-        // nothing at all came in: the file is refused with the first reason
+        // nothing at all came in: the file is refused with the first reason, naming the parts that read empty
         if parts.iter().all(|p| p.faces.is_empty()) {
             let first = parts.iter().find_map(|p| p.error.clone().or_else(|| p.refused.first().cloned()));
-            return Err(first.unwrap_or_else(|| ImportError::new("noSolid", None, "the solids of the file have no faces")));
+            let mut e = first.unwrap_or_else(|| ImportError::new("noSolid", None, "the solids of the file have no faces"));
+            // as the parts of an import are labelled: the name in the file, else the solid's entity
+            let names: Vec<String> = parts.iter().take(10).map(|p| if p.name.trim().is_empty() { format!("solid #{}", p.entity) } else { p.name.clone() }).collect();
+            let more = if parts.len() > names.len() { format!(" and {} more", parts.len() - names.len()) } else { String::new() };
+            e.message = format!("{} (empty part(s): {}{more})", e.message, names.join(", "));
+            return Err(e);
         }
         Ok(Imported { body: std::mem::replace(&mut self.b, Body::new()), solids: solid_count, length_scale: self.len, warnings: std::mem::take(&mut self.warnings), parts })
     }
