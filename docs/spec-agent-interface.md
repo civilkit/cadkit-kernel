@@ -307,6 +307,12 @@ Rules:
   back on itself at a scale the coarse crossing test misses (a spline with a double-clicked point) reports that in the
   detail. Loft errors carry `hint` when they have one. `tools/loft_fuzz.mjs --strict [--mode guides|point|centre|tangent]`
   asserts no trap and ok-implies-valid.
+- A surface that passes through itself keeps a closed shell and a positive volume, so the gate also reads the finished
+  solid for that (`ck_check::cross`: sampled triangles, each hit confirmed on the exact surfaces), for a face pinched to a
+  point and for a solid that encloses nothing. With `connectors` or `twist` set, a crossing loft is `loftInvalidResult`
+  with "crosses itself" in the detail (not re-matched). Without them the solid is still built and carries the warning
+  `loftSelfCross {detail, hint}`. A solid that encloses nothing is always refused. Surface lofts are not checked, nor is a crossing smaller than the
+  sampling or a contact without crossing elsewhere than such a pinch.
 - Display mesh: no cracks at the pole and unit normals (the limit normal is used at the apex). STEP export writes the faces as
   rational B-spline surfaces with a repeated control-point row; re-import (pcurves of edges that reach the pole stay on the
   iso-line) gives the same volume to 1e-6 and a clean `validate`.

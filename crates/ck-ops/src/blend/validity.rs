@@ -38,6 +38,17 @@ const FATAL: &[&str] = &[
     "VOLUME_NONPOSITIVE", "SOLID_MULTIPLE_OUTERS",
 ];
 
+thread_local! {
+    static BYPASS_FREE_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For a test of what happens downstream of a result the free-form geometric refusal would stop (the mesher on a body whose edge
+/// is off its surface): lets such a result through on this thread. Nothing in the engine calls it.
+#[doc(hidden)]
+pub fn bypass_free_form_validity_for_tests(on: bool) {
+    BYPASS_FREE_FORM.with(|c| c.set(on));
+}
+
 /// `CK_BLEND_GATE=0` switches the gate off (to compare an engine's raw results; native runs only).
 fn enabled() -> bool {
     std::env::var_os("CK_BLEND_GATE").map_or(true, |v| v != "0")
@@ -732,6 +743,94 @@ pub fn through_wall(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
     ))
 }
 
+/// A round or chamfer of convex edges takes material only behind the two faces of an edge and between the planes it ends on:
+/// a vertex or edge point of the input on the other side of one of those planes, for every blended edge, belongs to
+/// something else (a small boss standing on the face the edge ends on, inside the band: the tool runs a little past the end
+/// and took the whole of it, leaving a valid solid) and must still be on the result. Judged when every affected edge is
+/// convex (a concave one fills over what is near it); an edge with no plane to judge by allows everything.
+fn lost_outside_the_blend(input: &Body, out: &Body, picks: &[(String, String, Vec3)], tol: f64) -> Option<BlendError> {
+    let sel = affected(input, picks);
+    // (point, outward normal) of every plane a blend of each edge stays behind
+    let mut limits: Vec<Vec<(Vec3, Vec3)>> = vec![];
+    for &e in &sel {
+        let info = edge_info(input, e)?;
+        if info.alpha <= 1e-3 {
+            continue;
+        }
+        if !info.convex {
+            return None;
+        }
+        let fs = input.edge_faces(e);
+        let pm = input.edge_mid(e);
+        let ed = input.edge(e);
+        let plane = |f: ck_topo::body::FaceId| matches!(input.face(f).surface, Surface::Plane { .. }).then(|| input.planar_normal(f).normalize());
+        let mut l: Vec<(Vec3, Vec3)> = fs.iter().filter_map(|&f| plane(f).map(|n| (pm, n))).collect();
+        if matches!(ed.curve, Curve::Line { .. }) && l.len() == 2 {
+            for v in [ed.v0, ed.v1] {
+                let inc: Vec<EdgeId> = input.edge_ids().filter(|&x| !input.edge_coedges(x).is_empty() && (input.edge(x).v0 == v || input.edge(x).v1 == v)).collect();
+                if inc.len() != 3 || inc.iter().any(|&x| x != e && sel.contains(&x)) {
+                    continue;
+                }
+                let mut ends = vec![];
+                for &x in &inc {
+                    for f in input.edge_faces(x) {
+                        if !fs.contains(&f) && !ends.contains(&f) {
+                            ends.push(f);
+                        }
+                    }
+                }
+                let [g] = ends[..] else { continue };
+                let Some(n) = plane(g) else { continue };
+                let on = -away_dir(input, e, v).dot(n);
+                if on.abs() > 1e-6 {
+                    // (turned so that the edge is behind it: a floor the edge stands on faces the edge, not away from it)
+                    l.push((input.vertex(v).p, n * on.signum()));
+                }
+            }
+        }
+        if l.is_empty() {
+            return None;
+        }
+        limits.push(l);
+    }
+    if limits.is_empty() {
+        return None;
+    }
+    let (lo, hi) = input.bbox();
+    let eps = (100.0 * tol).max(1e-7 * (hi - lo).len() + 1e-9 * lo.len().max(hi.len()));
+    let mut near: Option<(crate::contain::Containment, Vec<crate::bvh::Aabb>)> = None;
+    for x in input.edge_ids().filter(|&x| !input.edge_coedges(x).is_empty()) {
+        let ed = input.edge(x);
+        // (a healed or imported edge may lie off its faces by its own tolerance)
+        let eps = eps.max(2.0 * ed.tol);
+        for k in 0..=4 {
+            let q = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 4.0);
+            if limits.iter().any(|l| l.iter().all(|&(p, n)| (q - p).dot(n) <= eps)) {
+                continue;
+            }
+            if out.vertex_ids().any(|v| out.vertex(v).p.dist(q) <= eps) {
+                continue;
+            }
+            let (cs, boxes) = near.get_or_insert_with(|| {
+                let cs = crate::contain::Containment::new(out, tol);
+                let boxes = cs.faces().iter().map(|&f| crate::bvh::face_box(out, f)).collect();
+                (cs, boxes)
+            });
+            let in_box = |b: &crate::bvh::Aabb| {
+                q.x >= b.min.x - eps && q.x <= b.max.x + eps && q.y >= b.min.y - eps && q.y <= b.max.y + eps && q.z >= b.min.z - eps && q.z <= b.max.z + eps
+            };
+            if boxes.iter().enumerate().any(|(i, b)| in_box(b) && cs.face_nearest(i, q).is_some_and(|(d, _)| d <= eps)) {
+                continue;
+            }
+            return Some(mismatch(format!(
+                "the blend removed ({:.3}, {:.3}, {:.3}), which is not behind the faces of any blended edge: something standing next to the edge (a small boss or pin) would be lost",
+                q.x, q.y, q.z
+            )));
+        }
+    }
+    None
+}
+
 /// The number of connected face sets of `b` (pieces) and their total genus, from `V - E + F - (L - F) = 2 (1 - g)` per piece.
 fn genus(b: &Body) -> (usize, i64) {
     let faces: Vec<ck_topo::body::FaceId> = b.face_ids().collect();
@@ -813,6 +912,32 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
     // (the blend rebuilds the body: the tolerances the input recorded on its edges, e.g. a shell's creases, carry over)
     let mut out = out;
     ck_topo::edit::carry_edge_tols(input, &mut out);
+    // (before the switch below: `CK_BLEND_GATE=0` looks at what the builders return unchecked, and this refusal is not a check of
+    // the builders' structure but of the result's geometry, which no environment variable may waive)
+    // a round along a free-form edge is a swept tool joined to the body across the seams of its patches: a result with an edge
+    // off its surface or a face crossing itself (the join was made, but not to the tolerance of the patches it crosses) is no
+    // valid solid, whatever its shell structure says
+    // (judged where a face of the pick is a B-spline patch: the patches of a subdivision surface meet only to the tolerance
+    // of their fit, and a tool joined across such a seam is the case this guards)
+    let free_pick = picks.iter().any(|(a, b, at)| {
+        super::find::find_edge(input, a, b, *at).is_some_and(|e| {
+            !matches!(input.edge(e).curve, Curve::Line { .. } | Curve::Circle { .. } | Curve::Ellipse { .. })
+                && input.edge_faces(e).iter().any(|&f| matches!(input.face(f).surface, Surface::BSpline(_)))
+        })
+    });
+    if free_pick && !BYPASS_FREE_FORM.with(|c| c.get()) {
+        let go = geometric_counts(&out, tol);
+        if !go.is_empty() {
+            let gi = geometric_counts(input, tol);
+            for (code, n) in &go {
+                if *n > gi.iter().find(|(c, _)| c == code).map_or(0, |x| x.1) {
+                    let first = ck_check::validate(&out, tol).into_iter().find(|i| i.code == *code).map(|i| format!(" at {}: {}", i.entity, i.detail)).unwrap_or_default();
+                    super::diag::dbg(&format!("check: free-form geometric count {code}: {n} against {} in the input{first}", gi.iter().find(|(c, _)| c == code).map_or(0, |x| x.1)));
+                    return Err(fail(format!("the result of the round along the free-form edge is not a valid solid ({code}{first}: the blend does not join the faces it crosses to the tolerance of their seams)")));
+                }
+            }
+        }
+    }
     if !enabled() {
         return Ok(out);
     }
@@ -833,6 +958,9 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
     }
     if let Some(e) = through_wall(input, &out, picks, spec) {
         super::diag::dbg(&format!("check: through the wall: {:?}", e.params));
+        return Err(e);
+    }
+    if let Some(e) = lost_outside_the_blend(input, &out, picks, tol) {
         return Err(e);
     }
     if matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {

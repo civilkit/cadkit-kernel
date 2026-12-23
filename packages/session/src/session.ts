@@ -228,24 +228,126 @@ function clone<T>(v: T): T {
 /** Keys whose string value only labels or identifies a feature (never points at another one). */
 const LABEL_KEYS = new Set(['id', 'type', 'num', 'name', 'autoName', 'group', 'origin', 'color']);
 
+/** What telling a root id from a component's own id needs from the whole document. */
+export interface RefContext {
+  /** ids of the insertPart features */
+  inserts: ReadonlySet<string>;
+  /** the connectors of the document and of its parts, indexed on first use */
+  connectors: () => ConnectorIndex;
+}
+
+interface ConnectorIndex {
+  /** position of each feature in the document */
+  at: ReadonlyMap<unknown, number>;
+  /** connector id -> the inserts whose part has it, in document order */
+  inParts: ReadonlyMap<string, ReadonlyArray<{ id: string; at: number; suppressed: boolean }>>;
+  /** ids of the document's own connectors */
+  root: ReadonlySet<string>;
+}
+
+function connectorIndex(features: PartDoc['features']): ConnectorIndex {
+  const at = new Map<unknown, number>();
+  const inParts = new Map<string, Array<{ id: string; at: number; suppressed: boolean }>>();
+  const root = new Set<string>();
+  features.forEach((f, i) => {
+    at.set(f, i);
+    if (f.type === 'connector') root.add(f.id);
+    if (f.type !== 'insertPart') return;
+    const ids = new Set(((f as { part?: PartDoc | null }).part?.features ?? []).filter((c) => c?.type === 'connector' && c.suppressed !== true).map((c) => c.id));
+    const suppressed = (f as { suppressed?: unknown }).suppressed === true;
+    for (const cid of ids) {
+      let list = inParts.get(cid);
+      if (!list) inParts.set(cid, list = []);
+      list.push({ id: f.id, at: i, suppressed });
+    }
+  });
+  return { at, inParts, root };
+}
+
+const NO_CONTEXT: RefContext = { inserts: new Set(), connectors: () => connectorIndex([]) };
+
+export function refContext(doc: PartDoc): RefContext {
+  let index: ConnectorIndex | undefined;
+  return {
+    inserts: new Set(doc.features.filter((f) => f.type === 'insertPart').map((f) => f.id)),
+    connectors: () => (index ??= connectorIndex(doc.features)),
+  };
+}
+
+/** The inserts a mate's `{kind: 'connector', id}` (no `component`) binds to, as the kernel resolves it: the unsuppressed
+ *  inserts before the mate whose part has that connector. Null: the id is a root connector's. With neither, a suppressed
+ *  insert that has it is what the mate means. */
+function connectorOwners(mate: unknown, cid: string, ctx: RefContext): string[] | null {
+  const index = ctx.connectors();
+  const end = index.at.get(mate) ?? Infinity;
+  // two owners are as good as all of them (the caller asks for exactly one), so stop there
+  const live: string[] = [];
+  const suppressed: string[] = [];
+  for (const x of index.inParts.get(cid) ?? []) {
+    if (x.at >= end || live.length > 1) break;
+    if (!x.suppressed) live.push(x.id);
+    else if (suppressed.length < 2) suppressed.push(x.id);
+  }
+  if (live.length) return live;
+  return !suppressed.length || index.root.has(cid) ? null : suppressed;
+}
+
+/** Does the name `s` (an id, a face name, or names joined by `|` as in an edge or corner name) refer to the root feature
+ *  `id`? In `F2.C1@F5.1` with F5 an inserted part, `F2` is that part's own feature: only F5 and the `@` suffixes after it
+ *  belong to this document. Without such a suffix the base and every suffix (a pattern or mirror) do. */
+function nameRefersTo(s: string, id: string, inserts: ReadonlySet<string>): boolean {
+  return s.split('|').some((name) => {
+    const [base, ...suffixes] = name.replace(/^v:/, '').split('@');
+    const ids = suffixes.map((x) => x.split(/[.~#:]/)[0]);
+    let own = ids.length - 1;
+    while (own >= 0 && !inserts.has(ids[own])) own--;
+    if (own >= 0) return ids.indexOf(id, own) >= 0;
+    return ids.includes(id) || base === id || (base.length > id.length + 1 && base.startsWith(id) && base[id.length] === '.' && /[A-Za-z]/.test(base[id.length + 1]));
+  });
+}
+
 /** Does feature `f` refer to feature `id`? A string value equal to the id (`"sketch": "F1"`) or a face name on it
  *  (`"F1.C1"`, the shape the kernel's reference check reads), anywhere in the feature except under a label key
- *  (name, group, ... of the feature itself) and except object keys. */
-export function mentions(f: unknown, id: string): boolean {
-  const hit = (s: string) => s === id || (s.length > id.length + 1 && s.startsWith(id) && s[id.length] === '.' && /[A-Za-z]/.test(s[id.length + 1]));
+ *  (name, group, ... of the feature itself) and except object keys. The document embedded in an insertPart (`part`) has
+ *  its own ids and is not read. `ctx` (from `refContext`) is needed in an assembly. */
+export function mentions(f: unknown, id: string, ctx: RefContext = NO_CONTEXT): boolean {
   const walk = (v: unknown): boolean => {
-    if (typeof v === 'string') return hit(v);
+    if (typeof v === 'string') return nameRefersTo(v, id, ctx.inserts);
     if (Array.isArray(v)) return v.some(walk);
-    if (v && typeof v === 'object') return Object.values(v as Record<string, unknown>).some(walk);
-    return false;
+    if (!v || typeof v !== 'object') return false;
+    const o = v as Record<string, unknown>;
+    // only a mate reaches into a component for a connector; every other connector reference is to a root one
+    if (type === 'mate' && o.kind === 'connector' && typeof o.id === 'string') {
+      const owners = typeof o.component === 'string' ? [o.component] : connectorOwners(f, o.id, ctx);
+      // two components with it: the kernel refuses the mate, so it points at neither
+      if (owners) return owners.length === 1 && owners[0] === id;
+    }
+    return Object.values(o).some(walk);
   };
   if (!f || typeof f !== 'object') return false;
-  return Object.entries(f as Record<string, unknown>).some(([k, v]) => !LABEL_KEYS.has(k) && walk(v));
+  const type = (f as { type?: unknown }).type;
+  const insert = type === 'insertPart';
+  return Object.entries(f as Record<string, unknown>).some(([k, v]) => !LABEL_KEYS.has(k) && !(insert && (k === 'part' || k === 'source')) && walk(v));
 }
 
 /** ids of features that refer to id (excluding the feature itself). */
 export function referencers(doc: PartDoc, id: string): string[] {
-  return doc.features.filter((f) => f.id !== id && mentions(f, id)).map((f) => f.id);
+  const ctx = refContext(doc);
+  return doc.features.filter((f) => f.id !== id && mentions(f, id, ctx)).map((f) => f.id);
+}
+
+/** `id` and every feature that refers to it, directly or through another of them: what a cascading remove takes. */
+function cascadeOf(doc: PartDoc, id: string): Set<string> {
+  const ctx = refContext(doc);
+  const gone = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const f of doc.features) {
+      if (!gone.has(f.id) && [...gone].some((g) => mentions(f, g, ctx))) { gone.add(f.id); grew = true; }
+    }
+  }
+  return gone;
 }
 
 /** Face / edge name references inside a feature's JSON, the way the kernel's reference check (refDiff) reads them: a
@@ -291,7 +393,7 @@ export function refCheckNeeded(before: PartDoc, candidate: PartDoc, ops: EditOp[
 }
 
 /** Structural check of one op against the document. Returns an error or null. */
-export function checkOp(doc: PartDoc, op: EditOp): string | null {
+export function checkOp(doc: PartDoc, op: EditOp, current: PartDoc = doc): string | null {
   const ids = new Set(doc.features.map((f) => f.id));
   switch (op.op) {
     case 'add': {
@@ -318,7 +420,7 @@ export function checkOp(doc: PartDoc, op: EditOp): string | null {
     case 'remove': {
       if (!ids.has(op.id)) return `unknown feature ${op.id}`;
       if (!op.cascade && !op.detach) {
-        const refs = referencers(doc, op.id);
+        const refs = referencers(current, op.id);
         if (refs.length) return `${op.id} is still referenced by ${refs.join(', ')} (use cascade to remove them too)`;
       }
       return null;
@@ -358,12 +460,22 @@ export function checkOp(doc: PartDoc, op: EditOp): string | null {
 }
 
 /** Check a batch the way it will be applied: every op against the document as it is (a cascading remove may be followed by
- *  the removes of what it took along), plus ids added twice within the batch. Returns the first problem or null. */
+ *  the removes of what it took along), except that what still refers to a removed feature is read off the document as the
+ *  earlier ops leave it (remove the mates, then their component); plus ids added twice within the batch. Returns the first
+ *  problem or null. */
 export function checkBatch(doc: PartDoc, ops: EditOp[]): string | null {
   const added = new Set<string>();
+  const current = clone(doc);
   for (const op of ops) {
-    const problem = checkOp(doc, op);
+    const problem = checkOp(doc, op, current);
     if (problem) return problem;
+    // a remove of what an earlier cascade took has nothing left to do; any other op on a removed feature is refused (a
+    // move would take another feature in its place)
+    const there = op.op === 'add' || current.features.some((f) => f.id === op.id);
+    if (!there && op.op !== 'remove') return `unknown feature ${(op as { id: string }).id}`;
+    if (there) {
+      try { applyOp(current, op); } catch { /* reported when the batch is applied */ }
+    }
     if (op.op === 'add') {
       const id = (op.feature as { id?: unknown }).id;
       if (typeof id === 'string') {
@@ -419,18 +531,7 @@ function applyOp(doc: PartDoc, op: EditOp): void {
       return;
     }
     case 'remove': {
-      const gone = new Set<string>([op.id]);
-      if (op.cascade) {
-        let grew = true;
-        while (grew) {
-          grew = false;
-          for (const f of doc.features) {
-            if (gone.has(f.id)) continue;
-            const hit = [...gone].some((g) => mentions(f, g));
-            if (hit) { gone.add(f.id); grew = true; }
-          }
-        }
-      }
+      const gone = op.cascade ? cascadeOf(doc, op.id) : new Set([op.id]);
       doc.features = doc.features.filter((f) => !gone.has(f.id));
       return;
     }

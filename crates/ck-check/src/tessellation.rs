@@ -6,7 +6,8 @@
 //! triangle = enumeration index of `Body::face_ids`), so ck-check does not depend on the tessellator; the caller (the
 //! `validate` request) tessellates.
 use crate::Issue;
-use ck_topo::body::Body;
+use ck_geom::surface::Surface;
+use ck_topo::body::{Body, FaceId};
 use ck_core::fxhash::FxHashMap;
 
 /// Number of mesh edges used by exactly one triangle, with the wire faces they border (ascending, deduplicated).
@@ -25,6 +26,9 @@ fn seg_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -636,4 +640,109 @@ mod tests {
         assert_eq!(open_mesh_edges_detail(&pos, &[0, 1, 2, 3], 1.67e-4, 0.0, None).0, 0);
         assert_eq!(open_mesh_edges_detail(&pos[..27], &[0, 1, 2], 1.67e-4, 0.0, None).0, 3);
     }
+}
+
+/// Two faces of one lump (`across_lumps`: of any lumps) that share no edge or vertex and pass through each other, found on the mesh: offset or moved
+/// faces that ran past each other (the floor of a blind hole inset beyond the bottom of the plate) pass the loop checks and
+/// mesh closed, because no edge marks the crossing. A pair counts only when a triangle of each reaches both sides of the
+/// other's plane by more than that face's sagitta (`2 chord` on a curved face, rounding on a plane), so two faces that are
+/// merely close, or tangent, do not count. `chord` is the chord height the mesh was made with.
+pub fn crossing_faces(b: &Body, positions: &[f32], tri_face: &[i32], chord: f64, across_lumps: bool) -> Option<(FaceId, FaceId)> {
+    let ids: Vec<FaceId> = b.face_ids().collect();
+    let mut lump = vec![usize::MAX; ids.len()];
+    let at: FxHashMap<FaceId, usize> = ids.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    for (k, l) in b.lump_ids().enumerate() {
+        for f in ck_topo::mass::lump_faces(b, l) {
+            if let Some(&i) = at.get(&f) {
+                lump[i] = k;
+            }
+        }
+    }
+    let verts: Vec<Vec<u32>> = ids
+        .iter()
+        .map(|&f| {
+            let mut v: Vec<u32> = b.face_edges(f).iter().flat_map(|&e| [b.edge(e).v0.0, b.edge(e).v1.0]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect();
+    let size = positions.iter().fold(1.0f64, |m, &x| m.max((x as f64).abs()));
+    let flat = 1e-5 + 4e-7 * size; // the mesh is f32
+    let margin: Vec<f64> = ids.iter().map(|&f| if matches!(b.face(f).surface, Surface::Plane { .. }) { flat } else { flat.max(2.0 * chord) }).collect();
+
+    struct Tri {
+        p: [[f64; 3]; 3],
+        lo: [f64; 3],
+        hi: [f64; 3],
+        n: [f64; 3],
+        face: usize,
+    }
+    let mut tris: Vec<Tri> = Vec::with_capacity(tri_face.len());
+    for (t, &w) in positions.chunks_exact(9).zip(tri_face) {
+        let face = w as usize;
+        if w < 0 || face >= ids.len() {
+            continue;
+        }
+        let p: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[3 * i + k] as f64));
+        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+        let len = dot(n, n).sqrt();
+        if !(len > flat * flat) {
+            continue;
+        }
+        let n = [n[0] / len, n[1] / len, n[2] / len];
+        let lo = std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k]));
+        let hi = std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]));
+        tris.push(Tri { p, lo, hi, n, face });
+    }
+    tris.sort_by(|a, c| a.lo[0].total_cmp(&c.lo[0]));
+
+    // the parameters along `d` of the two points where `t` crosses the plane its vertices are `h` away from
+    let span = |t: &Tri, h: [f64; 3], d: [f64; 3]| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if (h[i] > 0.0) != (h[j] > 0.0) {
+                let s = h[i] / (h[i] - h[j]);
+                let v = dot(t.p[i], d) + s * (dot(t.p[j], d) - dot(t.p[i], d));
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        (lo, hi)
+    };
+    let both_sides = |h: [f64; 3], m: f64| h.iter().any(|&x| x > m) && h.iter().any(|&x| x < -m);
+    for (i, a) in tris.iter().enumerate() {
+        for c in &tris[i + 1..] {
+            if c.lo[0] > a.hi[0] {
+                break;
+            }
+            let (f, g) = (a.face, c.face);
+            if f == g || (!across_lumps && lump[f] != lump[g]) || (1..3).any(|k| c.lo[k] > a.hi[k] || a.lo[k] > c.hi[k]) {
+                continue;
+            }
+            if verts[f].iter().any(|v| verts[g].binary_search(v).is_ok()) {
+                continue;
+            }
+            let ha: [f64; 3] = std::array::from_fn(|k| dot(c.n, sub(a.p[k], c.p[0])));
+            if !both_sides(ha, margin[g]) {
+                continue;
+            }
+            let hc: [f64; 3] = std::array::from_fn(|k| dot(a.n, sub(c.p[k], a.p[0])));
+            if !both_sides(hc, margin[f]) {
+                continue;
+            }
+            let d = cross(a.n, c.n);
+            let len = dot(d, d).sqrt();
+            if !(len > 1e-6) {
+                continue;
+            }
+            let d = [d[0] / len, d[1] / len, d[2] / len];
+            let (x, y) = (span(a, ha, d), span(c, hc, d));
+            if x.1.min(y.1) - x.0.max(y.0) > margin[f].max(margin[g]) {
+                return Some((ids[f], ids[g]));
+            }
+        }
+    }
+    None
 }

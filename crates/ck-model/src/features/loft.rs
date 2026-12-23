@@ -653,6 +653,14 @@ fn twist_of(f: &Feature) -> Result<Option<f64>, FeatureError> {
     }
 }
 
+/// The solid was built but its surface passes through itself: never silent.
+fn warn_crossing(state: &mut RegenState, id: &str, detail: &str) {
+    let w = FeatureError::new("loftSelfCross")
+        .with("detail", Json::Str(detail.to_string()))
+        .with("hint", Json::Str("set the start points of the sections (connectors), lower the end condition weights, or add a section where the walls cross".into()));
+    state.result.warnings.push(crate::regen::RegenError { feature: id.to_string(), error: w });
+}
+
 /// `loft`.
 pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Loft { op, surface, .. } = &f.kind else { unreachable!() };
@@ -767,6 +775,10 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == "loftOvershoot"));
         state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
+    state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == "loftSelfCross"));
+    if let Some(d) = &out.crossing {
+        warn_crossing(state, &f.id, d);
+    }
     let marker = Json::Obj(vec![
         ("loops".into(), Json::Arr(loops)),
         ("starts".into(), Json::Arr(out.starts.iter().map(|p| v3(*p)).collect())),
@@ -813,6 +825,9 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
                 }
             }
             let hout = loft(&f.id, &hp, &hole_opts).map_err(err)?;
+            if let Some(d) = &hout.crossing {
+                warn_crossing(state, &f.id, d);
+            }
             let (r, used, perturbed) = super::fuzzy_boolean(&tool, &hout.body, ck_ops::boolean::Op::Cut, super::TOL, br.fuzz, br.auto_fuzz, br.retry_perturb);
             if used.is_some() {
                 br.fuzz_used = used;

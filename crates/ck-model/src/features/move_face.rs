@@ -650,6 +650,14 @@ pub(super) fn mesh_open(b: &Body) -> usize {
     ck_check::tessellation::check_mesh_why(b, &m.positions, &m.tri_face, &m.failed, &m.failed_why).len()
 }
 
+/// Two faces of `b` that pass through each other away from every edge (see `ck_check::tessellation::crossing_faces`).
+/// `across_lumps` also pairs faces of different lumps, for a result made from one lump (bodies of a part may overlap).
+pub(super) fn crossed(b: &Body, across_lumps: bool) -> Option<(String, String)> {
+    let m = ck_tess::mesh::tessellate_memo(b).mesh;
+    let (f, g) = ck_check::tessellation::crossing_faces(b, &m.positions, &m.tri_face, ck_tess::mesh::body_tol(b).chord, across_lumps)?;
+    Some((b.face_id_str(f), b.face_id_str(g)))
+}
+
 fn attempt(body: &Body, ids: &[FaceId], dist: &[f64], carried: &[(FaceId, ck_geom::Vec3)]) -> Result<Body, FeatureError> {
     use ck_ops::offset::FaceMove;
     let mv = |f: FaceId| {
@@ -697,6 +705,11 @@ fn attempt(body: &Body, ids: &[FaceId], dist: &[f64], carried: &[(FaceId, ck_geo
     let open_after = mesh_open(&out);
     if open_after > 0 && open_after > mesh_open(body) {
         return Err(failed("the result is not a closed solid (its faces do not meet along every edge)"));
+    }
+    if let Some((f, g)) = crossed(&out, false) {
+        if crossed(body, false).is_none() {
+            return Err(failed(format!("the move goes too far: {f} would pass through {g}, so the result would cut into itself")));
+        }
     }
     // the volume must move the way the faces do
     let (v0, v1) = (volume(body), volume(&out));

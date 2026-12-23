@@ -525,6 +525,24 @@ fn centroid(br: &Brep, solid_faces: &[FaceId], surf_hit: &[usize]) -> Vec3 {
     }
 }
 
+/// [`Body::bbox_of_faces`] widened by the mesh of the faces.
+fn surface_box(b: &Body, faces: &[FaceId]) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = b.bbox_of_faces(faces);
+    let mesh = ck_tess::mesh::tessellate_memo(b).mesh;
+    let chosen: ck_core::fxhash::FxHashSet<FaceId> = faces.iter().copied().collect();
+    let ids: Vec<FaceId> = b.face_ids().collect();
+    for (t, &w) in mesh.positions.chunks_exact(9).zip(&mesh.tri_face) {
+        if ids.get(w as usize).is_some_and(|f| chosen.contains(f)) {
+            for p in t.chunks_exact(3) {
+                let q = Vec3::new(p[0] as f64, p[1] as f64, p[2] as f64);
+                lo = lo.min(q);
+                hi = hi.max(q);
+            }
+        }
+    }
+    (lo, hi)
+}
+
 pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     if br.body.is_none() && br.surfs.is_empty() {
         return Err(crate::messages::no_body());
@@ -552,7 +570,9 @@ pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         // A factor that squashes the selection below the model tolerance along an axis (its edges collapse, its volume
         // goes to 0: a flat, rank-2 image), or blows it past any model size (the numbers overflow), gives no body worth
         // keeping: refused with the size it would have.
-        let (lo, hi) = b.bbox_of_faces(faces);
+        // The box of vertices and edges misses the bulge of a round face (a sphere has no extent across the plane of its
+        // seam), so the mesh of the faces is measured too.
+        let (lo, hi) = surface_box(b, faces);
         let ext = [hi.x - lo.x, hi.y - lo.y, hi.z - lo.z];
         for (k, axis) in ["x", "y", "z"].iter().enumerate() {
             let e = ext[k] * fac[k];
@@ -592,12 +612,12 @@ pub fn exec_scale(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             if closed && v0.is_finite() && v0.abs() > 0.0 && !(off <= 1e-7 || (off <= 1e-5 && maps_back(b, &c, faces, fac, at))) {
                 return Err(refuse(&format!("the stretched body measures {v1:.9e} instead of {want:.9e}"), HINT_ACROSS));
             }
-            // and it must mesh as closed as it did: a stretched horn torus (its tube touching the axis) is valid and holds the
-            // right volume, yet its one face gives no triangles
-            let open = super::move_face::mesh_open(&c);
-            if open > 0 && open > super::move_face::mesh_open(b) {
-                return Err(refuse("the stretched round faces do not mesh into a closed surface (a face gives no triangles, or its triangles leave a gap)", HINT_ACROSS));
-            }
+        }
+        // and it must mesh as closed as it did: a stretched horn torus (its tube touching the axis) is valid and holds the
+        // right volume, yet its one face gives no triangles, and so does a ball shrunk to a few tolerances across
+        let open = super::move_face::mesh_open(&c);
+        if open > 0 && open > super::move_face::mesh_open(b) {
+            return Err(refuse("the scaled faces do not mesh into a closed surface (a face gives no triangles, or its triangles leave a gap)", "use a factor nearer 1, or one factor on all three axes"));
         }
         Ok(c)
     };

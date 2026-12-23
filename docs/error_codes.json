@@ -635,6 +635,9 @@
     "loftSectionTooSmall": {"severity": "error", "rows": [
       {"cause":"A profile crosses itself and is tiny next to the loft.","action":"Redraw the profile so it doesn't cross itself, or make it larger."}
     ]},
+    "loftSelfCross": {"severity": "warning", "rows": [
+      {"cause":"The lofted surface crosses itself.","action":"Set the start points of the profiles, or add a profile where the walls cross."}
+    ]},
     "loftTangentEdges": {"severity": "error", "rows": [
       {"cause":"A tangent or curvature end condition isn't available for this loft.","action":"Set the end condition to free."}
     ]},
@@ -881,6 +884,9 @@
     ]},
     "profileCrossesAxis": {"severity": "error", "rows": [
       {"cause":"The profile crosses the axis it turns around.","action":"Move the profile to one side of the axis.","fields":["sketch"]}
+    ]},
+    "profileSelfIntersect": {"severity": "error", "rows": [
+      {"cause":"A spline in the sketch outline crosses itself.","action":"Move its points so it doesn't loop or double back.","fields":["sketch"]}
     ]},
     "projectCurveFailed": {"severity": "error", "rows": [
       {"cause":"The projected curve can't be turned into one spline.","action":"Project onto fewer faces, or a simpler curve."}

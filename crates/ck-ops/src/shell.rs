@@ -195,7 +195,8 @@ pub fn shell_per_face(body: &Body, open: &[FaceId], thickness: f64, over: &[(Fac
     if let Some(n) = crate::shell_hole::tube_near_wall(body, open, &wall, tol).filter(|n| n.crossing) {
         return Err(tube_runs_into_wall(body, &n, false));
     }
-    checked_polyhedral(body, open, &wall, || shell_try(body, open, thickness, false, tol, 6.0, over))
+    let out = checked_polyhedral(body, open, &wall, || shell_try(body, open, thickness, false, tol, 6.0, over))?;
+    checked_walls(body, open, &wall, out, tol)
 }
 
 /// The refusal for a hole whose tube (the wall left round it) crosses another wall's offset, where the merged wall is not built
@@ -324,7 +325,20 @@ pub fn shell_once(body: &Body, open: &[FaceId], thickness: f64, outward: bool, t
     if outward {
         return shell_once_built(body, open, thickness, outward, tol);
     }
-    checked_polyhedral(body, open, &|_| thickness, || shell_once_built(body, open, thickness, outward, tol))
+    let wall = |_: FaceId| thickness;
+    let out = checked_polyhedral(body, open, &wall, || shell_once_built(body, open, thickness, outward, tol))?;
+    checked_walls(body, open, &wall, out, tol)
+}
+
+/// An inward shell's walls are never thinner than asked ([`crate::shell_check::cavity_walls_not_thinner`]). A tangent opening
+/// (a rounded rim, a boss line in the opened plane) is left to its own checks: the round stays inside the wall there.
+fn checked_walls(body: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, out: Body, tol: f64) -> Result<Body, ShellError> {
+    if rim_tangent_to_open_face(body, open).is_none() {
+        if let Err(why) = crate::shell_check::cavity_walls_not_thinner(body, &out, open, wall, tol) {
+            return Err(ShellError::detail("shellTooThick", format!("{WALLS_MEET} (walls pass through each other: {why})")));
+        }
+    }
+    Ok(out)
 }
 
 /// An inward shell of a convex polyhedron checked against its closed form, independent of how it was built: the cavity is

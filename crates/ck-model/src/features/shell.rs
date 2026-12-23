@@ -218,6 +218,27 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             None => fe,
         }
     })?;
+    // walls that run past each other inside the material (a wall thicker than half the floor under a blind hole) pass the
+    // loop checks and mesh closed, also as two lumps that overlap (the wall round a hole in an opened face): the shell is refused, with the largest wall under it that does not
+    if let Some((a, b)) = super::move_face::crossed(&out, true) {
+        if super::move_face::crossed(target, true).is_none() {
+            let fe = FeatureError::new("shellTooThick").with(
+                "detail",
+                Json::Str(format!("the walls run through each other ({a} and {b} cross): the wall is more than half as thick as the material between two faces, so use a thinner one")),
+            );
+            let max = (over.is_empty() && ck_core::budget::since(started) <= ck_ops::shell::SEARCH_SKIP_MS)
+                .then(|| {
+                    super::max_size::largest_that_builds(t, None, |v| {
+                        ck_ops::shell::shell_once(target, &open, v, *outward, super::TOL).is_ok_and(|x| ck_check::validate(&x, super::TOL).is_empty() && super::move_face::crossed(&x, true).is_none())
+                    })
+                })
+                .flatten();
+            return Err(match max {
+                Some(m) => super::max_size::with_max_size(fe, "thickness", m, "mm"),
+                None => fe,
+            });
+        }
+    }
     let (before, after) = (body.num_faces(), out.num_faces());
     br.spans.push(boolean_span(ck_ops::boolean::Op::Cut, before, before, after));
     match others {

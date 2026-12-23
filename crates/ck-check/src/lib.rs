@@ -3,6 +3,7 @@
 //! re-expressed over ck-topo bodies and ck-geom evaluation.
 
 pub mod closure;
+pub mod cross;
 mod edge;
 pub mod fold;
 pub use edge::{face_deviation, face_width, vertex_deviation};

@@ -177,6 +177,11 @@ fn no_closed_profile(sk: &SketchResult) -> FeatureError {
 /// The ck-topo profile of a regenerated sketch (`noClosedProfile` when the
 /// sketch has no region).
 pub fn sketch_profile(sk: &SketchResult) -> Result<Profile, FeatureError> {
+    all_regions(sk).and_then(uncrossed)
+}
+
+/// Every region of the sketch, not yet checked for crossing splines.
+fn all_regions(sk: &SketchResult) -> Result<Profile, FeatureError> {
     finite_points(sk)?;
     if sk.profiles.regions.is_empty() {
         return Err(no_closed_profile(sk));
@@ -189,6 +194,66 @@ pub fn sketch_profile(sk: &SketchResult) -> Result<Profile, FeatureError> {
         regions.push(ProfileRegion { outer: lp(&r.outer)?, holes: r.holes.iter().map(lp).collect::<Result<_, _>>()? });
     }
     Ok(Profile::new(sk.frame, regions))
+}
+
+/// `profileSelfIntersect {entity, at}`: a spline of the outline crosses itself.
+pub const PROFILE_CROSSES: &str = "profileSelfIntersect";
+
+/// Refuses a profile with a spline that crosses itself (in one piece, or between the pieces it was split into). The
+/// region finder splits outlines where different entities cross, not where one spline does, so such an outline reaches
+/// the sweep as it is and makes faces that run through each other. Lines, arcs and ellipses cannot cross themselves.
+fn uncrossed(p: Profile) -> Result<Profile, FeatureError> {
+    for l in p.regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
+        let mut tags: Vec<&str> = l.segs.iter().filter(|s| matches!(s.curve, Curve2::BSpline(_))).map(|s| s.tag.as_str()).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        for tag in tags {
+            // chords of the spline's pieces, 32 to a knot span
+            let mut chords: Vec<(Vec2, Vec2)> = vec![];
+            for s in l.segs.iter().filter(|s| s.tag == tag) {
+                let Curve2::BSpline(c) = &s.curve else { continue };
+                let mut ts: Vec<f64> = vec![s.t0, s.t1];
+                ts.extend(c.knots.iter().copied().filter(|&k| k > s.t0 && k < s.t1));
+                ts.sort_by(f64::total_cmp);
+                ts.dedup();
+                for w in ts.windows(2) {
+                    let at = |i: usize| s.curve.eval(w[0] + (w[1] - w[0]) * i as f64 / 32.0);
+                    chords.extend((0..32).map(|i| (at(i), at(i + 1))));
+                }
+            }
+            if let Some(q) = crossing(chords) {
+                return Err(FeatureError::new(PROFILE_CROSSES)
+                    .with("entity", Json::Str(tag.to_string()))
+                    .with("at", Json::Arr(vec![Json::Num(q.x), Json::Num(q.y)]))
+                    .with("detail", Json::Str(format!("the spline {tag} crosses itself near ({:.4}, {:.4}), so the outline does not bound a region", q.x, q.y)))
+                    .with("hint", Json::Str("move the spline points so the curve does not loop or double back".into())));
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// A point where two of the chords cross properly (each strictly separates the other's ends; chords that only share or
+/// touch an end do not count).
+fn crossing(mut chords: Vec<(Vec2, Vec2)>) -> Option<Vec2> {
+    let left = |s: &(Vec2, Vec2)| s.0.x.min(s.1.x);
+    chords.sort_by(|a, b| left(a).total_cmp(&left(b)));
+    // signed distance of p from the line of s
+    let side = |s: &(Vec2, Vec2), p: Vec2| {
+        let d = s.1 - s.0;
+        (d.x * (p.y - s.0.y) - d.y * (p.x - s.0.x)) / d.x.hypot(d.y).max(1e-300)
+    };
+    let apart = |a: f64, b: f64| a.min(b) < -1e-7 && a.max(b) > 1e-7;
+    for (i, a) in chords.iter().enumerate() {
+        let right = a.0.x.max(a.1.x);
+        for b in chords[i + 1..].iter().take_while(|b| left(b) <= right) {
+            let (p, q) = (side(a, b.0), side(a, b.1));
+            if apart(p, q) && apart(side(b, a.0), side(b, a.1)) {
+                return Some(b.0 + (b.1 - b.0) * (p / (p - q)));
+            }
+        }
+    }
+    None
 }
 
 /// `extrudeRegionNone {regions}`: the `regions` selection of an extrude /
@@ -304,7 +369,7 @@ pub fn selected_profile_by(sk: &SketchResult, f: &Feature, field: &str) -> Resul
     if !unknown.is_empty() {
         return Err(FeatureError::new(REGION_UNKNOWN).with("ids", Json::Arr(unknown)));
     }
-    let full = sketch_profile(sk)?;
+    let full = all_regions(sk)?;
     // the regions the ids touch, then the fills of subdivided components (a ring cut by petal outlines)
     let (mut preg, mut pfill) = faces_for_ids(sk, &ids);
     for p in &at {
@@ -352,7 +417,7 @@ pub fn selected_profile_by(sk: &SketchResult, f: &Feature, field: &str) -> Resul
     if regions.is_empty() {
         return Err(FeatureError::new(REGION_NONE).with("regions", Json::Arr(ids.into_iter().map(Json::Str).collect())));
     }
-    Ok(Profile::new(sk.frame, regions))
+    uncrossed(Profile::new(sk.frame, regions))
 }
 
 /// Splits a profile into (regions that are not islands, islands): an island is a region whose outer

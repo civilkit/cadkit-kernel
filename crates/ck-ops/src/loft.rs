@@ -184,6 +184,8 @@ pub struct LoftOut {
     pub overshoot_tol: f64,
     /// The natural rails overshot the sections, so the shape-preserving local rails were used instead.
     pub local_rails: bool,
+    /// Where the surface of the returned solid crosses itself (only without start points or a twist, which refuse it).
+    pub crossing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -551,6 +553,15 @@ fn is_full_circle(p: &ProfileIn) -> bool {
 }
 
 fn loft_gated(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts) -> Result<LoftOut, LoftError> {
+    // Start points and a twist choose how the sections are paired: a surface that then passes through itself is refused.
+    // Without them the pairing and the rails are the kernel's own, and such a solid is returned with `crossing` set.
+    let pinned = opts.connectors.iter().any(Option::is_some) || opts.twist.is_some();
+    let noted = |mut o: LoftOut| {
+        if !pinned {
+            o.crossing = ck_check::cross::self_crossing(&o.body).map(|i| format!("{} ({})", i.detail, i.entity));
+        }
+        o
+    };
     let out = loft_once(feature, profiles, opts, Strategy::default())?;
     if opts.surface {
         return Ok(out);
@@ -564,11 +575,23 @@ fn loft_gated(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts) -> Result<
         if circles {
             ck_check::fold::check(b, &ck_check::Ctl::unlimited(), &mut v);
         }
+        // a surface that passes through itself keeps a closed shell and a positive volume, so `validate` accepts it
+        if v.is_empty() && pinned {
+            v.extend(ck_check::cross::self_crossing(b));
+        }
+        // a half turn pairs the sections so that the two halves of the solid cancel: nothing is enclosed
+        if v.is_empty() {
+            // (volume over area is the mean thickness: a slender body with a tiny volume still has one)
+            let m = ck_topo::mass::mass_props(b);
+            if !(m.volume > GATE_TOL * m.area) {
+                v.push(ck_check::Issue { code: "FACE_CROSS", entity: "solid".into(), detail: "the walls pass through each other and enclose no volume".into() });
+            }
+        }
         v
     };
     let first = issues(&out.body);
     if first.is_empty() {
-        return Ok(out);
+        return Ok(noted(out));
     }
     // a curved centre line: the sections folded over each other. Another matching of the profiles would build a
     // different shape, so there is no retry.
@@ -577,18 +600,29 @@ fn loft_gated(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts) -> Result<
     }
     // a bad end section (its cap loop crosses itself) is not a matching problem: report it as such
     let cap_only = first.iter().all(|i| i.entity.contains(".C0") || i.entity.contains(".C1")) && first.iter().all(|i| i.code == "LOOP_SELF_INTERSECT");
-    if !cap_only {
+    let crossed = first.iter().any(|i| i.code == "FACE_CROSS");
+    // start points the user set are part of the request: a crossing they cause is refused, not re-matched away
+    if !cap_only && !crossed {
         for strat in RETRIES {
             if let Ok(o) = loft_once(feature, profiles, opts, strat) {
                 if issues(&o.body).is_empty() {
-                    return Ok(o);
+                    return Ok(noted(o));
                 }
             }
         }
     }
     let ents: Vec<String> = first.iter().take(3).map(|i| format!("{} at {}", i.code, i.entity)).collect();
     let folded = first.iter().any(|i| i.code == "FACE_FOLD");
-    let (detail, hint) = if folded {
+    // name the crossing when it is the reason no matching was sound, whatever check reported the first one
+    // (a side face whose own outline crosses is the surface crossing itself)
+    let outlines = first.iter().any(|i| matches!(i.code, "LOOP_SELF_INTERSECT" | "LOOP_CROSS") && !i.entity.contains(".C0") && !i.entity.contains(".C1"));
+    let crossed = crossed || (!folded && !cap_only && (outlines || ck_check::cross::self_crossing(&out.body).is_some()));
+    let (detail, hint) = if crossed {
+        (
+            format!("the lofted surface crosses itself, so the solid would pass through its own walls ({})", ents.join(", ")),
+            "the sections are matched with a twist: clear the connectors or set them so that every section starts at the matching place, reduce the twist, or add intermediate sections",
+        )
+    } else if folded {
         (
             format!("the lofted surface folds over itself, so part of it would face into the solid ({})", ents.join(", ")),
             "the sections are paired with a twist: clear the connectors or set them so that every section starts at the matching place (the seams then run straight), or add intermediate sections",
@@ -778,7 +812,7 @@ fn loft_once(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts, strat: Stra
             ));
         }
     }
-    Ok(LoftOut { body, starts, ends, end_centroids: [cen[0], cen[k - 1]], centre_radial, overshoot: 0.0, overshoot_tol: f64::INFINITY, local_rails: false })
+    Ok(LoftOut { body, starts, ends, end_centroids: [cen[0], cen[k - 1]], centre_radial, overshoot: 0.0, overshoot_tol: f64::INFINITY, local_rails: false, crossing: None })
 }
 
 // ------------------------------------------------------------------ faces

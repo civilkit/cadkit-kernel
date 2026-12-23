@@ -519,16 +519,21 @@ export function parseSubdFaceName(name: string): { feature: string; key: string;
  */
 export function subdFaceRefs(features: readonly unknown[], subdId: string): Map<number, string[]> {
   const out = new Map<number, string[]>();
+  // an inserted part has its own ids: its document is not read, and `<subdId>.S..@<insert>.<k>` is a face of its subd
+  const inserts = features.filter((f) => (f as { type?: unknown })?.type === 'insertPart').map((f) => `@${(f as { id?: unknown }).id}.`);
   const walk = (j: unknown, fid: string) => {
     if (typeof j === 'string') {
-      const p = parseSubdFaceName(j);
+      const p = inserts.some((x) => j.includes(x)) ? null : parseSubdFaceName(j);
       if (p && p.feature === subdId) {
         const l = out.get(p.faceId) ?? [];
         if (!l.includes(fid)) l.push(fid);
         out.set(p.faceId, l);
       }
     } else if (Array.isArray(j)) j.forEach((x) => walk(x, fid));
-    else if (j && typeof j === 'object') for (const v of Object.values(j)) walk(v, fid);
+    else if (j && typeof j === 'object') {
+      const insert = (j as { type?: unknown }).type === 'insertPart';
+      for (const [k, v] of Object.entries(j)) if (!(insert && k === 'part')) walk(v, fid);
+    }
   };
   for (const f of features) {
     const id = (f as { id?: unknown })?.id;

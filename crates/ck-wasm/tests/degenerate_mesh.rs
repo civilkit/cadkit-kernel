@@ -19,6 +19,9 @@ fn a_trim_far_off_its_surface_does_not_exhaust_the_refinement_budget() {
     // (the basin's four walls nudged 1e-5 off flat: STEP analytic recognition reads a flat spline wall as a plane, and the round on planar walls
     // takes the analytic path, which refuses it; with the walls left splines the round builds the invalid body this guard is about)
     let part = include_str!("fixtures/round_off_surface_basin_nudged.json");
+    // (the blend's free-form validity refusal stops a round whose result has an edge off its surface, as this body has; let it
+    // through on this thread, for this test is about what the mesher does with such a body)
+    ck_ops::blend::validity::bypass_free_form_validity_for_tests(true);
     let (r, bytes) = call(&format!(r#"{{"type":"regen","tag":"main","part":{part},"opts":{{"solveSketches":true}}}}"#));
     let res = r.get("result").unwrap();
     assert!(res.get_arr("errors").is_some_and(|e| e.is_empty()), "the round builds");

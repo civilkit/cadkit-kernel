@@ -169,11 +169,31 @@ pub fn cavity_walls_hold(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn
     let (mut b, mut o) = (body.clone(), out.clone());
     b.transform(&to_local);
     o.transform(&to_local);
-    walls_hold(&b, &o, open, wall, tol, c0)
+    walls_hold(&b, &o, open, wall, tol, c0, true)
 }
 
-/// [`cavity_walls_hold`] on the body and the result moved by `-c0` (points are reported moved back).
-fn walls_hold(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, tol: f64, c0: Vec3) -> Result<usize, String> {
+/// The half of [`cavity_walls_hold`] that holds for every inward shell: no sampled point of the result's surface that is off
+/// `body`'s outside is nearer a kept face, measured square to it, than that face's wall. Two walls that have passed through each other (a floor too
+/// thin for twice the wall, under a blind hole or a pocket) leave such points, while the result is still a closed body
+/// whose volume and topology checks pass. Only for bodies of analytic faces (their offsets are exact); the caller leaves
+/// out a tangent opening, whose cavity keeps the round inside its wall.
+pub(crate) fn cavity_walls_not_thinner(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, tol: f64) -> Result<(), String> {
+    let analytic = |b: &Body| b.face_ids().all(|f| matches!(b.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }));
+    if !analytic(body) || !analytic(out) {
+        return Ok(());
+    }
+    let (lo, hi) = body.bbox();
+    let c0 = (lo + hi) * 0.5;
+    let to_local = ck_core::xform::Xform::translation(-c0);
+    let (mut b, mut o) = (body.clone(), out.clone());
+    b.transform(&to_local);
+    o.transform(&to_local);
+    walls_hold(&b, &o, open, wall, tol, c0, false).map(|_| ())
+}
+
+/// [`cavity_walls_hold`] on the body and the result moved by `-c0` (points are reported moved back). `exact`: every cavity
+/// point must also be at its wall from some face, and there must be one.
+fn walls_hold(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, tol: f64, c0: Vec3, exact: bool) -> Result<usize, String> {
     let cs = crate::contain::Containment::new(body, tol);
     let (lo, hi) = body.bbox();
     let size = (hi - lo).len();
@@ -204,7 +224,7 @@ fn walls_hold(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) ->
         face_samples(out, f, 12, 10.0 * tol, &mut pts);
     }
     let mut n = 0usize;
-    let mut near: Vec<(FaceId, f64, f64)> = vec![];
+    let mut near: Vec<(FaceId, f64, f64, Vec3)> = vec![];
     for p in pts {
         // the distance to every face near enough to matter, in one pass: a kept face within its wall (and the tolerance), any
         // face within `on` (a point that near the body's outside is on it, not on the cavity's walls). A face whose box is
@@ -215,19 +235,38 @@ fn walls_hold(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) ->
             if box_dist(bx, p) > w.map_or(on, |w| (w + tol_w).max(on)) {
                 continue;
             }
-            let Some((d, _)) = cs.face_nearest(i, p) else { continue };
+            let Some((d, q)) = cs.face_nearest(i, p) else { continue };
             d0 = d0.min(d);
             if let Some(w) = w {
-                near.push((f, w, d));
+                near.push((f, w, d, q));
             }
         }
         if d0 <= on {
             continue;
         }
+        // on the surface of an opened face but outside it: the underside of a wall that ends in the opening's plane (a boss
+        // on an opened cap), which is the mouth's rim and no wall of the cavity
+        let in_opening = || {
+            open.iter().any(|&f| {
+                let sf = &body.face(f).surface;
+                let (u, v, _) = sf.closest_point(p);
+                sf.eval(u, v).dist(p) <= on
+            })
+        };
+        if !exact && in_opening() {
+            continue;
+        }
         n += 1;
         let mut at_wall = false;
-        for &(f, w, d) in &near {
-            if d < w - tol_w {
+        for &(f, w, d, q) in &near {
+            // (not `exact`: only a wall measured square to the face counts. Past an edge the sharp corner of two offsets is
+            // nearer that edge than the thicker of two walls, and is not a thin wall)
+            let square = || {
+                let sf = &body.face(f).surface;
+                let (u, v, _) = sf.closest_point(q);
+                (p - q).dot(sf.normal(u, v).normalize()).abs() >= d - tol_w
+            };
+            if d < w - tol_w && (exact || square()) {
                 let p = p + c0;
                 return Err(format!(
                     "the point ({:.6}, {:.6}, {:.6}) of the cavity's wall is {d:.6} from {}, whose wall is {w}",
@@ -239,12 +278,12 @@ fn walls_hold(body: &Body, out: &Body, open: &[FaceId], wall: &dyn Fn(FaceId) ->
             }
             at_wall |= (d - w).abs() <= tol_w;
         }
-        if !at_wall {
+        if exact && !at_wall {
             let p = p + c0;
             return Err(format!("the point ({:.6}, {:.6}, {:.6}) of the cavity's wall is farther than its wall from every face (the wall there is thicker than asked)", p.x, p.y, p.z));
         }
     }
-    if n == 0 {
+    if exact && n == 0 {
         return Err("no point of the cavity's walls was found".into());
     }
     Ok(n)

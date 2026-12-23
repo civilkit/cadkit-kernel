@@ -1155,3 +1155,133 @@ describe('session serialisation and reference scan', () => {
     assert.deepEqual(referencers(faceRef, 'F10'), []);
   });
 });
+
+describe('references in an assembly: an inserted part keeps its own ids', () => {
+  // three components whose parts all use F1..F3 inside, as parts do; a mate between F3 and F1
+  const part = () => ({ ...emptyPart('p'), features: [
+    { type: 'sketch', id: 'F1', plane: { kind: 'std', id: 'front' }, points: [], entities: [], constraints: [] },
+    { type: 'extrude', id: 'F2', op: 'add', sketch: 'F1', end: 'blind', depth: 5 },
+    { type: 'fillet', id: 'F3', radius: 1, edges: [{ faces: ['F2.C0', 'F2.S.e1'], at: [0, 0, 0] }] },
+    { type: 'connector', id: 'F4', anchor: { kind: 'face', id: 'F2.C1' } },
+  ], seq: 5 });
+  const insert = (id: string) => ({ type: 'insertPart', id, name: id, part: part() });
+  const assembly = (...extra: Array<Record<string, unknown>>) => ({ ...emptyPart('a'), features: [insert('F1'), insert('F2'), insert('F3'), ...extra], seq: 20 }) as unknown as ReturnType<typeof emptyPart>;
+  const mate = { type: 'mate', id: 'F5', kind: 'coincident', a: 'F2.C0@F3.1', b: 'F2.C1@F1.1' };
+  const ids = (s: Session) => s.document.features.map((f) => f.id);
+
+  it('a component is not referenced by the features inside other components', async () => {
+    const s = new Session(assembly(), fake(), 't', 'tag');
+    for (const id of ['F1', 'F2', 'F3']) assert.deepEqual(referencers(s.document, id), []);
+    const r = await s.edit([{ op: 'remove', id: 'F3' }]);
+    assert.equal(r.ok, true, r.schemaError);
+    assert.deepEqual(ids(s), ['F1', 'F2']);
+  });
+
+  it('cascade does not take other components with a component or a mate', async () => {
+    const s = new Session(assembly(mate), fake(), 't', 'tag');
+    assert.equal((await s.edit([{ op: 'remove', id: 'F5', cascade: true }])).ok, true);
+    assert.deepEqual(ids(s), ['F1', 'F2', 'F3']);
+    assert.equal((await s.edit([{ op: 'remove', id: 'F1', cascade: true }])).ok, true);
+    assert.deepEqual(ids(s), ['F2', 'F3']);
+  });
+
+  it('mates, their face names and patterns still reference the component', async () => {
+    const stretch = { type: 'mate', id: 'F6', kind: 'stretch', part: 'F2', toA: 'F1.C0@F2.1|F1.S.e1@F2.1', toB: 'F9.C0' };
+    const doc = assembly(mate, stretch, { type: 'lpattern', id: 'F7', bodies: [{ face: 'F2.C0@F3.1' }] });
+    assert.deepEqual(referencers(doc, 'F1'), ['F5']);
+    assert.deepEqual(referencers(doc, 'F2'), ['F6']);
+    assert.deepEqual(referencers(doc, 'F3'), ['F5', 'F7']);
+    // a face of a patterned component belongs to the component and to the pattern
+    const patterned = assembly({ type: 'mate', id: 'F8', a: 'F2.C0@F5.1@F3.1@F7.2', b: 'F12.C0' });
+    assert.deepEqual(['F1', 'F2', 'F3', 'F5', 'F7', 'F12'].map((id) => referencers(patterned, id).length), [0, 0, 1, 0, 1, 1]);
+    const s = new Session(doc, fake(), 't', 'tag');
+    assert.match((await s.edit([{ op: 'remove', id: 'F1' }])).schemaError ?? '', /still referenced by F5/);
+    assert.equal((await s.edit([{ op: 'remove', id: 'F3', cascade: true }])).ok, true);
+    assert.deepEqual(ids(s), ['F1', 'F2', 'F6']);
+  });
+
+  it('a batch may remove the mates and then their component', async () => {
+    const s = new Session(assembly(mate), fake(), 't', 'tag');
+    assert.equal((await s.edit([{ op: 'remove', id: 'F3' }, { op: 'remove', id: 'F5' }])).ok, false);
+    const r = await s.edit([{ op: 'remove', id: 'F5' }, { op: 'remove', id: 'F3' }]);
+    assert.equal(r.ok, true, r.schemaError);
+    assert.deepEqual(ids(s), ['F1', 'F2']);
+  });
+
+  it('a connector id inside a component is not a root feature', () => {
+    const at = (a: Record<string, unknown>) => assembly({ type: 'connector', id: 'F9', anchor: { kind: 'std', id: 'top' } }, { type: 'mate', id: 'F5', kind: 'fastened', a, b: { kind: 'connector', id: 'F9' } });
+    const named = at({ kind: 'connector', id: 'F4', component: 'F2' });
+    named.features.push({ type: 'fillet', id: 'F4', radius: 1, edges: [] } as never);
+    assert.deepEqual(referencers(named, 'F4'), []);
+    assert.deepEqual(referencers(named, 'F2'), ['F5']);
+    assert.deepEqual(referencers(named, 'F9'), ['F5']);
+    // without `component` a mate takes the one component before it that has the connector
+    const one = at({ kind: 'connector', id: 'F4' });
+    one.features.splice(0, 2);
+    assert.deepEqual(referencers(one, 'F3'), ['F5']);
+  });
+});
+
+describe('connector references follow the kernel', () => {
+  // the part has a connector F4, and so has the assembly
+  const part = () => ({ ...emptyPart('p'), features: [{ type: 'box', id: 'F1' }, { type: 'connector', id: 'F4', anchor: { kind: 'std', id: 'top' } }], seq: 5 });
+  const insert = (id: string, extra = {}) => ({ type: 'insertPart', id, part: part(), ...extra });
+  const root = { type: 'connector', id: 'F4', anchor: { kind: 'std', id: 'front' } };
+  const other = { type: 'connector', id: 'F5', anchor: { kind: 'std', id: 'right' } };
+  const onRoot = { type: 'connector', id: 'F9', anchor: { kind: 'connector', id: 'F4' } };
+  const mate = { type: 'mate', id: 'F20', kind: 'fastened', a: { kind: 'connector', id: 'F4' }, b: { kind: 'connector', id: 'F5' } };
+  const session = (...features: unknown[]) => new Session({ ...emptyPart('a'), features, seq: 30 } as ReturnType<typeof emptyPart>, fake(), 't', 'tag');
+  const ids = (s: Session) => s.document.features.map((f) => f.id);
+  const remove = (s: Session, id: string, cascade = false) => s.edit([{ op: 'remove', id, cascade }]);
+
+  it('a mate binds no component that comes after it or is suppressed', async () => {
+    for (const s of [session(root, other, mate, insert('F11')), session(insert('F11', { suppressed: true }), root, other, mate)]) {
+      assert.deepEqual(referencers(s.document, 'F11'), []);
+      assert.deepEqual(referencers(s.document, 'F4'), ['F20']);
+      assert.equal((await remove(s, 'F11', true)).ok, true);
+      assert.deepEqual(ids(s), ['F4', 'F5', 'F20']);
+    }
+    const twin = session(insert('F10'), other, mate, insert('F11'));
+    assert.deepEqual(referencers(twin.document, 'F10'), ['F20']);
+    assert.deepEqual(referencers(twin.document, 'F11'), []);
+  });
+
+  it('a connector anchored on a root connector holds it, frozen frame or not', async () => {
+    for (const anchored of [onRoot, { ...onRoot, frozenFrame: { o: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] } }]) {
+      const s = session(insert('F10'), root, anchored);
+      assert.deepEqual(referencers(s.document, 'F4'), ['F9']);
+      assert.match((await remove(s, 'F4')).schemaError ?? '', /still referenced by F9/);
+    }
+  });
+
+  it('removing a component leaves a root connector anchored on a root connector', async () => {
+    const s = session(insert('F10'), root, onRoot);
+    assert.deepEqual(referencers(s.document, 'F10'), []);
+    assert.equal((await remove(s, 'F10', true)).ok, true);
+    assert.deepEqual(ids(s), ['F4', 'F9']);
+  });
+
+  it('cascade removing a root connector takes its mate', async () => {
+    const s = session(other, root, mate, insert('F11'));
+    assert.equal((await remove(s, 'F4', true)).ok, true);
+    assert.deepEqual(ids(s), ['F5', 'F11']);
+  });
+
+  it('a batch is checked against the document its earlier ops leave', async () => {
+    const box = (id: string) => ({ type: 'box', id });
+    const s = session(box('F1'), box('F2'), { type: 'connector', id: 'F5', anchor: { kind: 'face', id: 'F1.C1' }, note: 'F2.C1' });
+    const r = await s.edit([{ op: 'set', id: 'F5', path: 'note', value: '' }, { op: 'remove', id: 'F2', cascade: true }, { op: 'remove', id: 'F1' }]);
+    assert.match(r.schemaError ?? '', /still referenced by F5/);
+    assert.deepEqual(ids(s), ['F1', 'F2', 'F5']);
+  });
+
+  it('a batch cannot move, set or replace a feature an earlier op removed', async () => {
+    const box = (id: string) => ({ type: 'box', id });
+    for (const then of [{ op: 'move', id: 'F1', to: 0 }, { op: 'set', id: 'F1', path: 'name', value: 'x' }, { op: 'replace', id: 'F1', feature: box('F1') }]) {
+      const s = session(box('F1'), box('F2'), box('F3'), box('F4'));
+      const r = await s.edit([{ op: 'remove', id: 'F2' }, { op: 'remove', id: 'F1' }, then as never]);
+      assert.equal(r.schemaError, 'unknown feature F1', then.op);
+      assert.deepEqual(ids(s), ['F1', 'F2', 'F3', 'F4']);
+    }
+  });
+});

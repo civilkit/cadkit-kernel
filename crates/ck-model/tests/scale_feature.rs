@@ -357,3 +357,18 @@ fn torus_halves_on_a_meridian_and_quarters_stretch_exactly() {
         assert!(worst < 1e-4, "{name}: a mesh vertex mapped back lies {worst:e} off its face's old surface");
     }
 }
+
+/// A ball has no vertex or edge off the plane of its seam, so the box of those alone did not see it flattened: it came back
+/// as a disc covered twice (or as a speck whose faces do not mesh) with no error.
+#[test]
+fn a_flattened_or_vanishing_ball_is_refused() {
+    let ball = r#"{"type":"sphere","id":"F1","op":"add","center":[0,0,0],"radius":5}"#;
+    let want = 4.0 / 3.0 * std::f64::consts::PI * 125.0;
+    for factor in ["[1,1,1e-12]", "[1,1,1e-9]", "[1,1e-9,1]", "[1e-9,1,1]", "1e-5"] {
+        let r = scaled(ball, &format!(r#""factor":{factor},"at":[0,0,0]"#));
+        assert_eq!(r.errors().len(), 1, "{factor}: {:?} volume {}", r.errors(), r.volume);
+        assert!((r.volume - want).abs() < 1e-6 * want && r.valid(), "{factor}: body changed, volume {}", r.volume);
+    }
+    let r = scaled(ball, r#""factor":[1,1,0.0001],"at":[0,0,0]"#);
+    assert!(r.errors().is_empty() && r.valid(), "{:?}", r.errors());
+}

@@ -1697,12 +1697,26 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
             // the picked edge is one piece of an edge the two faces share in several pieces (a junction curve split where
             // a surface's seam crosses it): its ends meet only the other pieces, so the round runs on along them
             let whole = if propagates(f) { None } else { whole_split_edges(body, &sel) };
-            let retry = whole
-                .and_then(|s2| ck_ops::blend::build::blend_edges(body, &s2, ck_ops::blend::build::Spec::Fillet(r, profile), &f.id, super::TOL).ok())
-                .or_else(|| if propagates(f) || e.code != "blendOverflow" { None } else { swallowed_face_round(body, &sel, r, profile, &f.id) });
+            // (the completed selection is the one the user meant: when it too fails, its refusal is the one that names the
+            // real limit, not the first try's, which stopped at the open end of the incomplete chain)
+            let mut completed_err: Option<(ck_ops::blend::BlendError, Vec<(String, String, Vec3)>)> = None;
+            let mut retry = None;
+            if let Some(s2) = whole {
+                match ck_ops::blend::build::blend_edges(body, &s2, ck_ops::blend::build::Spec::Fillet(r, profile), &f.id, super::TOL) {
+                    Ok(out) => retry = Some(out),
+                    Err(e2) => completed_err = Some((e2, s2)),
+                }
+            }
+            let retry = retry.or_else(|| if propagates(f) || e.code != "blendOverflow" { None } else { swallowed_face_round(body, &sel, r, profile, &f.id) });
             match retry {
                 Some(out) => out,
-                None => return Err(size_refusal(e, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build)),
+                None => {
+                    if let Some((e2, s2)) = completed_err {
+                        let build2 = |radius: f64| ck_ops::blend::build::blend_edges(body, &s2, ck_ops::blend::build::Spec::Fillet(radius, profile), &f.id, super::TOL);
+                        return Err(size_refusal(e2, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build2));
+                    }
+                    return Err(size_refusal(e, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build));
+                }
             }
         }
     };
@@ -1988,7 +2002,7 @@ fn swallowed_face_round(
 /// `sel` with the rest of every picked edge that the same two faces share in several pieces: at an end of a picked edge
 /// where nothing meets but one more edge between the same two faces, that edge joins (and so on round). `None` when no
 /// edge joins.
-fn whole_split_edges(body: &ck_topo::body::Body, sel: &[(String, String, Vec3)]) -> Option<Vec<(String, String, Vec3)>> {
+pub fn whole_split_edges(body: &ck_topo::body::Body, sel: &[(String, String, Vec3)]) -> Option<Vec<(String, String, Vec3)>> {
     use ck_topo::body::EdgeId;
     let mut out = sel.to_vec();
     let mut chain: Vec<EdgeId> = sel.iter().filter_map(|(a, b, at)| ck_ops::blend::build::find_edge(body, a, b, *at)).collect();
@@ -2004,7 +2018,9 @@ fn whole_split_edges(body: &ck_topo::body::Body, sel: &[(String, String, Vec3)])
         }
         let ed = body.edge(e);
         for v in [ed.v0, ed.v1] {
-            let at: Vec<EdgeId> = body.edge_ids().filter(|&x| x != e && (body.edge(x).v0 == v || body.edge(x).v1 == v)).collect();
+            // (the seam of a cylinder or cone that ends at the vertex is no continuation of the edge: a junction curve split
+            // where the seam crosses it has the seam edge at the split vertex too)
+            let at: Vec<EdgeId> = body.edge_ids().filter(|&x| x != e && !body.is_seam(x) && (body.edge(x).v0 == v || body.edge(x).v1 == v)).collect();
             let same = |x: EdgeId| {
                 let mut f2 = body.edge_faces(x);
                 f2.sort();
@@ -2059,7 +2075,15 @@ fn propagate_tangent(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)
                 let both_arcs = matches!(ed.curve, ck_geom::curve::Curve::Circle { .. }) && matches!(body.edge(e2).curve, ck_geom::curve::Curve::Circle { .. });
                 // (no face in common is the next half of a wall split in two at its seam: both faces carry on smoothly)
                 let split_skin = shared == 0 && f2.len() == 2 && fe.len() == 2 && ck_ops::blend::freeform::continues_smoothly(body, [fe[0], fe[1]], [f2[0], f2[1]]).is_some();
-                if f2.len() != 2 || (shared == 0 && !split_skin) || (shared == 2 && !both_arcs) {
+                // (the other piece of an edge the same two faces share in several pieces, a junction curve split where a seam crosses
+                // it: its tangent at the shared vertex is that of the pick)
+                let other_piece = shared == 2 && f2.len() == 2 && fe.len() == 2 && !both_arcs && !body.is_seam(e2) && {
+                    let (mut a, mut b) = (f2.clone(), fe.clone());
+                    a.sort();
+                    b.sort();
+                    a == b && a[0] != a[1]
+                };
+                if f2.len() != 2 || (shared == 0 && !split_skin) || (shared == 2 && !both_arcs && !other_piece) {
                     continue;
                 }
                 let Some(t1) = tangent_at(e2, v) else { continue };

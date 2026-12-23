@@ -421,7 +421,7 @@ fn boolean_at_once(a: &Body, b: &Body, op: Op, tol: f64, failed: &mut FailedAtte
     let diag = FAIL_DIAG.with(|x| x.borrow_mut().take());
     FAIL_DIAG.with(|x| *x.borrow_mut() = diag.clone().or(prev));
     if let Err(e) = &r {
-        if !ck_core::budget::expired() {
+        if !ck_core::budget::ran_out() {
             failed.push((tol.to_bits(), e.clone(), diag));
         }
     }

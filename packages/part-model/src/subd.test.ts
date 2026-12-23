@@ -291,3 +291,13 @@ describe('subd face ids', () => {
     assert.equal(readFileSync(gen.FIXTURE, 'utf8'), gen.text(gen.build(subdModule)), 'run node --experimental-strip-types tools/subd/names_fixtures.mjs --write');
   });
 });
+
+describe('subdFaceRefs in an assembly', () => {
+  it('does not read an inserted part, which has its own ids', () => {
+    const features = [
+      { type: 'insertPart', id: 'F3', part: { features: [{ type: 'sketch', id: 'F4', plane: 'F2.S1.0' }] } },
+      { type: 'mate', id: 'F5', a: 'F2.S1.0@F3.1', b: 'F2.S2.0' },
+    ];
+    assert.deepEqual([...subdFaceRefs(features, 'F2')], [[2, ['F5']]]);
+  });
+});

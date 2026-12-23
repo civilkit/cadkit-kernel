@@ -995,7 +995,7 @@ fn edge_surface_hits(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> cs::CsR
         return hit;
     }
     let res = cs::intersect(c, r, s, tol);
-    if !ck_core::budget::expired() {
+    if !ck_core::budget::ran_out() {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             if m.len() >= 4096 {

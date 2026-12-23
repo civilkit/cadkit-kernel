@@ -165,9 +165,48 @@ pub(super) fn apply_tool_once(
     super::freeform::drop_zero_edges(&mut body, 1e-4);
     let bad = ck_topo::check::has_open_or_broken(&body, tol);
     if bad {
-        let detail = format!("check: {:?}", ck_topo::check::check(&body, tol));
+        let issues = ck_topo::check::check(&body, tol);
+        let mut detail = format!("check: {:?}", issues);
+        // where the first few open or non-manifold edges lie (the faces they border and their ends), so the refusal says which
+        // joins failed to close
+        let mut where_: Vec<String> = vec![];
+        for i in &issues {
+            if let ck_topo::check::Issue::OpenEdge(e) | ck_topo::check::Issue::NonManifoldEdge(e, _) = i {
+                if where_.len() >= 10 {
+                    break;
+                }
+                let ed = body.edge(*e);
+                let (p, q) = (body.vertex(ed.v0).p, body.vertex(ed.v1).p);
+                where_.push(format!(
+                    "{:?} {} ({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3}) len {:.2e} faces {:?}",
+                    e, ed.curve.kind(), p.x, p.y, p.z, q.x, q.y, q.z, p.dist(q),
+                    body.edge_faces(*e).iter().map(|&f| body.face_id_str(f)).collect::<Vec<_>>()
+                ));
+            }
+        }
+        if !where_.is_empty() {
+            detail = format!("{detail} [first open: {}]", where_.join("; "));
+        }
         dbg_fail(&detail);
         if super::diag::on() {
+            // every edge that has an end near an end of one of the first open edges, with its faces
+            for i in ck_topo::check::check(&body, tol).iter().take(6) {
+                if let ck_topo::check::Issue::OpenEdge(e) = i {
+                    let ed = body.edge(*e);
+                    for v in [ed.v0, ed.v1] {
+                        let p = body.vertex(v).p;
+                        let near: Vec<String> = body
+                            .edge_ids()
+                            .filter(|&x| [body.edge(x).v0, body.edge(x).v1].iter().any(|&u| body.vertex(u).p.dist(p) < 2e-3))
+                            .map(|x| {
+                                let xd = body.edge(x);
+                                format!("{:?}[{}] {:?}->{:?} d0={:.1e} d1={:.1e} coedges={}", x, body.edge_faces(x).iter().map(|&f| body.face_id_str(f)).collect::<Vec<_>>().join(","), xd.v0, xd.v1, body.vertex(xd.v0).p.dist(p), body.vertex(xd.v1).p.dist(p), body.edge_coedges(x).len())
+                            })
+                            .collect();
+                        eprintln!("  open {:?} end {:?} at ({:.4},{:.4},{:.4}): near: {}", e, v, p.x, p.y, p.z, near.join(" | "));
+                    }
+                }
+            }
             eprintln!("  in : {:?}", b.face_ids().map(|f| b.face_id_str(f)).collect::<Vec<_>>());
             eprintln!("  out: {:?}", body.face_ids().map(|f| body.face_id_str(f)).collect::<Vec<_>>());
             for i in ck_topo::check::check(&body, tol) {

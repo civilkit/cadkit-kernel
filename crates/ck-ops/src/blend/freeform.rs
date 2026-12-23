@@ -114,6 +114,8 @@ struct Ctx<'a> {
     /// Distinct faces on each side of the chain (the foot of the ball centre
     /// may lie on a neighbouring face of the same G1 skin).
     set1: Vec<FaceId>,
+    /// A foot at a seam is solved as the contact of a ball on a crease (only in the build on the wider set of patches).
+    crease: bool,
     set2: Vec<FaceId>,
     r: f64,
     /// +1 concave (ball outside the material), -1 convex.
@@ -492,7 +494,25 @@ impl<'a> Ctx<'a> {
                     return Err(failed_hint("foot 2", BALL_HINT));
                 }
             };
-            let g = [(c - q1).dot(n1) - self.sg * r, (c - q2).dot(n2) - self.sg * r, (c - off3).dot(row3)];
+            // The ball's contact with a face is perpendicular (the centre lies along the face normal at the foot), so the
+            // gap is `(c - q) . n` and its gradient `n`. A foot at the boundary of a free-form patch that is not perpendicular
+            // (the ball touches the seam between two patches whose normals differ by a little: the patches of a subdivision
+            // surface meet only to about 1e-4) has no such normal: the gap is then the signed distance `|c - q|` and its
+            // gradient the direction from the foot, which is what the contact of a ball on a crease is. (Without it the
+            // step flips sign across the seam and the solve never settles.)
+            let along = |q: Vec3, n: Vec3| -> (Vec3, f64) {
+                let v = c - q;
+                let l = v.len();
+                if self.crease && l > 1e-12 && v.cross(n).len() > 1e-7 * l {
+                    let sgn = if v.dot(n) >= 0.0 { 1.0 } else { -1.0 };
+                    (v * (sgn / l), sgn * l)
+                } else {
+                    (n, v.dot(n))
+                }
+            };
+            let (n1, d1) = along(q1, n1);
+            let (n2, d2) = along(q2, n2);
+            let g = [d1 - self.sg * r, d2 - self.sg * r, (c - off3).dot(row3)];
             let err = g.iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if super::diag::on() {
                 eprintln!(
@@ -694,7 +714,7 @@ impl<'a> Ctx<'a> {
         let started = ck_core::budget::mark();
         // (a radius is allowed when the ring marches and every interval of the march takes a station between its ends)
         let ok = |r: f64| {
-            let c = Ctx { b: self.b, links: self.links.clone(), set1: self.set1.clone(), set2: self.set2.clone(), r, sg: self.sg };
+            let c = Ctx { b: self.b, links: self.links.clone(), set1: self.set1.clone(), set2: self.set2.clone(), crease: self.crease, r, sg: self.sg };
             c.spine_march().is_ok_and(|ns| ns.windows(2).all(|w| c.spine_between(&w[0], &w[1]).is_ok()))
         };
         let (mut lo, mut hi) = (0.0f64, self.r);
@@ -973,9 +993,15 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     // two picked edges meet at a vertex (separate rings or runs are the same chains the first pass built: the retry
     // would repeat the failed build, seconds long on a fine free-form tool, and fail the same way).
     let eids_sel: Vec<EdgeId> = edges.iter().filter_map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect();
+    // (and only where the runs differ from the whole: two picked edges that meet at an angle, or three at a vertex; edges that
+    // all carry on tangentially give the same chains, and the retry would build them again, as long as the first)
     let meets = eids_sel.iter().enumerate().any(|(i, &x)| {
-        let (a0, a1) = (b.edge(x).v0, b.edge(x).v1);
-        eids_sel[i + 1..].iter().any(|&y| [b.edge(y).v0, b.edge(y).v1].iter().any(|&v| v == a0 || v == a1))
+        let xd = b.edge(x);
+        [xd.v0, xd.v1].into_iter().any(|v| {
+            let at: Vec<EdgeId> = eids_sel.iter().copied().filter(|&y| y != x && (b.edge(y).v0 == v || b.edge(y).v1 == v)).collect();
+            let _ = i;
+            at.len() >= 2 || at.iter().any(|&y| !continues_at(b, x, y, v))
+        })
     });
     // (not after a whole build that already used the driver's retry time: the split runs rebuild every chain)
     if whole.is_err() && edges.len() > 1 && meets && ck_core::budget::since(started) < super::rounds::RETRY_MS {
@@ -1033,6 +1059,26 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     if let Ok(out) = &whole {
         if let Some(e) = ran_over_ellipse_rim(b, out, edges, feature, tol) {
             return Err(e);
+        }
+    }
+    // A selection that runs round a sharp corner (two faces of a polygonal profile meet at an angle where the junction
+    // turns) is refused by the station solve or the chain walk with a message about the ball; the corner is the cause.
+    if let Err(e) = &whole {
+        let ball = e.detail.as_deref().is_some_and(|d| d.starts_with("centre did not converge") || d.starts_with("foot ") || d.starts_with("chain faces do not continue"));
+        if ball {
+            let corner = eids_sel.iter().enumerate().find_map(|(i, &x)| {
+                let xd = b.edge(x);
+                [xd.v0, xd.v1].into_iter().find(|&v| eids_sel[i + 1..].iter().any(|&y| (b.edge(y).v0 == v || b.edge(y).v1 == v) && !continues_at(b, x, y, v))).map(|v| b.vertex(v).p)
+            });
+            if let Some(p) = corner {
+                let detail = format!(
+                    "{} (the selected edges meet at a sharp corner at ({:.3}, {:.3}, {:.3}): a rolling-ball round does not run round a corner where two faces of the profile meet at an angle)",
+                    e.detail.as_deref().unwrap_or(""),
+                    p.x, p.y, p.z
+                );
+                let hint = "round the edges of the profile where its faces meet (corner radii in the sketch, or a round of those edges first), then round the junction; or round only the stretches between the corners";
+                return Err(if e.code == "blendUnsupported" { unsupported_hint(&detail, hint) } else { failed_hint(&detail, hint) });
+            }
         }
     }
     whole
@@ -1417,7 +1463,8 @@ fn blend_chain_inner(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, 
     // the cap): its tool ran on into that material and the boolean did not close. Built again with the tool cut back to that
     // face (`trim_tool_face`). Only after the first build failed, so every chain that built before builds as it did.
     match first {
-        Err(e) if !closed && chain_curved_ends(b, &links).iter().any(|x| x.is_some()) => {
+        // (the cut back to a curved face is made only for a convex chain: a concave one would be built the same again)
+        Err(e) if !closed && LAST_CONVEX.with(|c| c.get()) != Some(false) && chain_curved_ends(b, &links).iter().any(|x| x.is_some()) => {
             let old = CURVED_TRIM.with(|c| c.replace(true));
             let again = blend_chain_inner_with(b, links, r, feature, k, tol, closed, end_ext, force_spine, false);
             CURVED_TRIM.with(|c| c.set(old));
@@ -1544,13 +1591,139 @@ thread_local! {
     static FLAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last chain built cut a tool by an earlier round's torus.
     static TORUS_CLIP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The backing reach found for a chain (keyed by its radius and nodes), so a retry of the chain does not search again.
+    static KK_CACHE: std::cell::RefCell<Vec<((u64, usize, u64, u64), f64)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A convex chain end that runs into a curved face of joined material has its tool cut back to that face
     /// (`trim_tool_face`); set for the second build of a chain whose first build failed.
     static CURVED_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The sign of the chain the last build looked at: `Some(true)` convex (a cut), `Some(false)` concave.
+    static LAST_CONVEX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The B-spline patches that carry on the smooth skin of `seed` (the faces along the chain) near the chain: a patch the
+/// rim itself does not touch but that the rolling ball does (the round's footprint cuts the corner of a neighbouring cell of
+/// a subdivision plate, a patch whose seam the contact crosses). The ball's feet and the tool's contact curve must see it,
+/// or the feet clamp to the seam of the patch the rim runs along and the cut is missed on the neighbour.
+fn smooth_patch_neighbours(b: &Body, seed: &[FaceId], banned: &[FaceId], links: &[Link], reach: f64) -> Vec<FaceId> {
+    let is_patch = |f: FaceId| matches!(b.face(f).surface, Surface::BSpline(_));
+    let mut samples: Vec<Vec3> = vec![];
+    for l in links {
+        let ed = b.edge(l.e);
+        for k in 0..=8 {
+            samples.push(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (k as f64 / 8.0)));
+        }
+    }
+    let mut out: Vec<FaceId> = seed.to_vec();
+    let mut queue: Vec<FaceId> = seed.iter().copied().filter(|&f| is_patch(f)).collect();
+    while let Some(f) = queue.pop() {
+        for g in b.face_neighbors(f) {
+            if out.contains(&g) || banned.contains(&g) || !is_patch(g) {
+                continue;
+            }
+            let bx = crate::bvh::face_box(b, g).padded(reach);
+            if !samples.iter().any(|&p| bx.contains(p)) {
+                continue;
+            }
+            // tangent-continuous across the edges the two share
+            let mut smooth = false;
+            for e in b.face_edges(f).into_iter().filter(|&e| b.edge_faces(e).contains(&g)) {
+                let ed = b.edge(e);
+                let ok = [0.1, 0.5, 0.9].iter().all(|&k| {
+                    let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k);
+                    match (foot(b, f, p), foot(b, g, p)) {
+                        (Some((_, n1)), Some((_, n2))) => n1.cross(n2).len() < 0.05,
+                        _ => false,
+                    }
+                });
+                smooth |= ok;
+            }
+            if smooth {
+                out.push(g);
+                queue.push(g);
+            }
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, tol: f64, closed: bool, end_ext: f64, force_spine: bool, torus_clip: bool) -> Result<Body, BlendError> {
+    // The ball's feet and the tool's cut curves are looked for on the faces the chain runs along. On a closed loop over a plate
+    // of many B-spline patches the round's footprint also cuts the corners of neighbouring patches the rim does not touch: the
+    // build then asks for those too (found from the contacts lying on a patch's seam), and only then.
+    // (a chain whose contacts lie on the seam of a patch outside its face sets goes straight to the build on the wider set: the
+    // narrow build of such a chain can join across the seam to the tolerance of the patches and return a body that is not the
+    // round)
+    match blend_chain_inner_support(b, links.clone(), r, feature, k, tol, closed, end_ext, force_spine, torus_clip, 0) {
+        Err(e) if e.code == NEED_SUPPORT => match blend_chain_inner_support(b, links.clone(), r, feature, k, tol, closed, end_ext, force_spine, torus_clip, 1) {
+            // (the result of the wider set did not validate, as the end of a chain that stops short of a seam can: the faces the
+            // chain runs along are what it has always been built on)
+            Err(e2) if !ck_core::budget::expired() && e2.detail.as_deref().is_some_and(|d| d.contains("not a valid solid")) => {
+                blend_chain_inner_support(b, links, r, feature, k, tol, closed, end_ext, force_spine, torus_clip, 2)
+            }
+            x => x,
+        },
+        x => x,
+    }
+}
+
+/// The marker error of a build that needs the neighbouring patches (see `blend_chain_inner_with`).
+const NEED_SUPPORT: &str = "needSupport";
+
+/// Does a contact point of the stations lie on a seam where the next patch is not among the faces the feet are looked for on?
+/// Those patches (smooth neighbours of the faces of the set) are what the build is then given.
+fn contacts_on_open_seams(b: &Body, ctx: &Ctx, nodes: &[Node], closed: bool) -> bool {
+    // (the stations at the ends of an open chain touch the seam to the next piece of the profile whatever the plate is: only
+    // those farther than two radii from an end, or than a quarter of the chain where it is shorter than eight radii, say that
+    // the footprint reaches patches the chain does not run along)
+    let ends = if closed || nodes.is_empty() { None } else { Some((nodes[0].st.p, nodes[nodes.len() - 1].st.p)) };
+    let reach = {
+        let len: f64 = nodes.windows(2).map(|w| w[0].st.p.dist(w[1].st.p)).sum();
+        (2.0 * ctx.r).min(0.25 * len)
+    };
+    let near_end = |p: Vec3| ends.is_some_and(|(a, z)| p.dist(a) < reach || p.dist(z) < reach);
+    let is_patch = |f: FaceId| matches!(b.face(f).surface, Surface::BSpline(_));
+    // (looked at every few stations, with a box test before any curve is asked: a ring of spans has thousands of stations, and
+    // a closest-point search at each against each seam is budget the build did not use before)
+    let step = (nodes.len() / 120).max(1);
+    for (set, other, pick) in [(&ctx.set1, &ctx.set2, 0usize), (&ctx.set2, &ctx.set1, 1usize)] {
+        // the seams of the set's patches that lead to a patch outside both sets
+        let mut seams: Vec<(EdgeId, crate::bvh::Aabb)> = vec![];
+        for &f in set.iter().filter(|&&f| is_patch(f)) {
+            for e in b.face_edges(f) {
+                if b.edge_faces(e).iter().any(|g| !set.contains(g) && !other.contains(g) && is_patch(*g)) && !seams.iter().any(|x| x.0 == e) {
+                    seams.push((e, crate::bvh::edge_box(b, e).padded(2e-3)));
+                }
+            }
+        }
+        if seams.is_empty() {
+            continue;
+        }
+        for n in nodes.iter().step_by(step) {
+            let p = if pick == 0 { n.st.a } else { n.st.b };
+            if near_end(n.st.p) {
+                continue;
+            }
+            for (e, bx) in &seams {
+                if !bx.contains(p) {
+                    continue;
+                }
+                let ed = b.edge(*e);
+                if crate::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p).1 < 2e-3 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_chain_inner_support(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: u32, tol: f64, closed: bool, end_ext: f64, force_spine: bool, torus_clip: bool, mode: u8) -> Result<Body, BlendError> {
+    // mode 0: the faces the chain runs along, and a request for more (`NEED_SUPPORT`) when the contacts lie on their seams;
+    // 1: those and the smooth patches the footprint reaches; 2: the chain's own faces, whatever the contacts do
+    let expand = mode == 1;
+    LAST_CONVEX.with(|c| c.set(None));
     let mut set1: Vec<FaceId> = vec![];
     let mut set2: Vec<FaceId> = vec![];
     for l in &links {
@@ -1561,8 +1734,16 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
             set2.push(l.f2);
         }
     }
+    // (a subdivision plate's patches the round's footprint reaches without the rim touching them)
+    // (a closed loop only: an open chain that stops at a patch's seam keeps the faces it always had)
+    let (set1, set2) = if expand {
+        let (a, c) = (smooth_patch_neighbours(b, &set1, &set2, &links, 4.0 * r), smooth_patch_neighbours(b, &set2, &set1, &links, 4.0 * r));
+        (a, c)
+    } else {
+        (set1, set2)
+    };
     dbg(&format!("chain: {} links, closed={closed}, {} + {} faces", links.len(), set1.len(), set2.len()));
-    let mut ctx = Ctx { b, links, set1, set2, r, sg: 1.0 };
+    let mut ctx = Ctx { b, links, set1, set2, crease: expand, r, sg: 1.0 };
     let sg = ctx.sign_at(0, 0.5)?;
     ctx.sg = sg;
     for li in 0..ctx.links.len() {
@@ -1573,6 +1754,7 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
         }
     }
     let convex = sg < 0.0;
+    LAST_CONVEX.with(|c| c.set(Some(convex)));
     let mut kk = 0.5 * r;
     // ---- stations (adaptive)
     // On the planes normal to the rim edge (today's march). A one-link ring that this march cannot place (a station solve
@@ -1613,6 +1795,9 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     } else {
         rim_nodes()?
     };
+    if mode == 0 && !force_spine && contacts_on_open_seams(b, &ctx, &nodes, closed) {
+        return Err(BlendError::code(NEED_SUPPORT));
+    }
     if spine_ok && !spine {
         // (the edge step is len / n; a centre step over r where it is 0.5 r means the centre runs far faster than the rim)
         let len = b.edge_length(ctx.links[0].e);
@@ -1647,19 +1832,71 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     // tool would come out of the far side and stay there as a bulge, valid but wrong: shorten the reach until the polygon's
     // outer corners lie in the material.
     if !convex {
-        let step = (nodes.len() / 4).max(1);
-        let in_material = |k: f64| {
-            nodes.iter().step_by(step).chain(nodes.last()).all(|n| match section(&n.st, sg, r, k) {
-                Ok(sc) => [NV, NV + 1, NV + 2].iter().all(|&j| ck_topo::region::classify_near(b, sc.pts[j], 1e-3) != ck_topo::region::Containment::Outside),
-                Err(_) => true,
-            })
+        // (the stations the check looks at: every other one of the chain, and five points along each outer edge of the polygon,
+        // corners included, since a wall that is thin where the surface bends leaves the corners in and the strip out)
+        // (judged against the faces near the chain only: the nearest feature of a point within the wall's thickness of the
+        // chain is one of them, and a search over every face of the part at each of some thousand samples was most of the time)
+        // (the faces near the chain, with their boxes: the boxes are cached with the feet's, and are part of the key below)
+        let near_faces: Vec<(FaceId, crate::bvh::Aabb)> = {
+            let probe: Vec<Vec3> = nodes.iter().step_by(3).chain(nodes.last()).map(|n| n.st.p).collect();
+            b.face_ids()
+                .map(|f| (f, BOXES.with(|m| *m.borrow_mut().entry(f.idx() as u32).or_insert_with(|| crate::bvh::face_box(b, f)))))
+                .filter(|(_, bx)| { let bx = bx.padded(3.0 * r + 0.5); probe.iter().any(|&p| bx.contains(p)) })
+                .collect()
         };
-        for f in [1.0, 0.6, 0.35, 0.2, 0.1] {
-            kk = 0.5 * r * f;
-            if in_material(kk) {
-                break;
+        // (the same chain is built again by the retries of a round, the size search among them: the reach found for it is
+        // kept, under a key of the radius, the stations and the boxes of the faces near it, so that a part edited under the
+        // same chain, a thinner wall, finds its own)
+        let box_sum: f64 = near_faces.iter().map(|(_, bx)| bx.min.x + 2.0 * bx.min.y + 3.0 * bx.min.z + 5.0 * bx.max.x + 7.0 * bx.max.y + 11.0 * bx.max.z).sum();
+        let key = (r.to_bits(), nodes.len(), nodes[0].st.c.x.to_bits() ^ nodes[nodes.len() / 2].st.c.y.to_bits().rotate_left(7), box_sum.to_bits());
+        if let Some((_, k)) = KK_CACHE.with(|c| c.borrow().iter().find(|x| x.0 == key).cloned()) {
+            kk = k;
+        } else {
+            // A point of the polygon lies within 1.5 k of the nearest contact surface (it is that deep behind a contact point, or
+            // on the diagonal between two), so the face that is nearest to it has it inside its box padded by 2 k + 0.05: only
+            // those faces are asked, per point (a few instead of every face near the chain). A point none of them reaches is
+            // farther than that from the part, which is outside it.
+            let outside = |p: Vec3, k: f64| {
+                let faces: Vec<FaceId> = near_faces.iter().filter(|(_, bx)| bx.padded(2.0 * k + 0.05).contains(p)).map(|x| x.0).collect();
+                let res = ck_topo::region::nearest_boundary_in(b, &faces, p);
+                let out = match res {
+                    None => true,
+                    Some((d, side)) => d > 1e-3 && side >= 0.0,
+                };
+                if out && super::diag::on() {
+                    dbg(&format!("backing reach: k {k:.4} point ({:.4},{:.4},{:.4}) outside: nearest {:?} among {} faces", p.x, p.y, p.z, res, faces.len()));
+                }
+                out
+            };
+            let in_material = |k: f64| {
+                nodes.iter().step_by(2).chain(nodes.last()).all(|n| match section(&n.st, sg, r, k) {
+                    Ok(sc) => {
+                        let (b2, q, a2) = (sc.pts[NV], sc.pts[NV + 1], sc.pts[NV + 2]);
+                        // (the strips between the corners are straight across the section: they leave a wall that bends
+                        // away under them as well, so the outer edges of the polygon are sampled along their length)
+                        (0..=4).all(|i| {
+                            let t = i as f64 / 4.0;
+                            [b2 + (q - b2) * t, q + (a2 - q) * t].iter().all(|&p| !outside(p, k))
+                        })
+                    }
+                    Err(_) => true,
+                })
+            };
+            for f in [1.0, 0.6, 0.35, 0.2, 0.1, 0.05, 0.02] {
+                kk = 0.5 * r * f;
+                if in_material(kk) {
+                    break;
+                }
             }
+            KK_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.len() >= 32 {
+                    c.clear();
+                }
+                c.push((key, kk));
+            });
         }
+        dbg(&format!("backing reach kk = {kk:.4} (r = {r})"));
     }
     if super::diag::on_level(2) {
         for n in &nodes {
@@ -2101,8 +2338,10 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
             }
         }
     }
-    let f1set: Vec<FaceId> = ctx.links.iter().map(|l| l.f1).collect();
-    let f2set: Vec<FaceId> = ctx.links.iter().map(|l| l.f2).collect();
+    // (the contact rails are looked for between the faces the chain runs along, as they always were; the faces the wider build
+    // adds are part of them only there)
+    let f1set: Vec<FaceId> = if expand { ctx.set1.clone() } else { ctx.links.iter().map(|l| l.f1).collect() };
+    let f2set: Vec<FaceId> = if expand { ctx.set2.clone() } else { ctx.links.iter().map(|l| l.f2).collect() };
     // (a ring tool has two faces of each name, one per half)
     let named = |n: FaceName| -> Vec<FaceId> { tool.face_ids().filter(|&f| tool.face(f).name == n).collect() };
     let blend_fs = named(blend_name.clone());
@@ -2153,6 +2392,102 @@ fn blend_chain_inner_with(b: &Body, links: Vec<Link>, r: f64, feature: &str, k: 
     crate::boolean::assemble::MERGE_SAME.with(|c| c.set(old_same));
     crate::boolean::assemble::MERGE_TORI.with(|c| c.set(old_merge));
     let (mut out, _) = applied?;
+    // A check that does not depend on how the tool was made: the faces the tool leaves in the result besides the blend (its
+    // backing strips) must lie on or inside the part the round was made on. A strip that comes out of the far side of a thin
+    // wall stays as material nobody asked for, and the result is closed and valid all the same.
+    dbg("tool applied; checking the backing");
+    if !convex {
+        let prefix = format!("{feature}.TA");
+        // (how far a surviving strip may lie off the part: the sag of its fit grows with the size of the round (0.021 on a round of
+        // radius 8 on a curved shell that always built), while a strip that came out of a wall of a small round was 0.023 to 0.039
+        // outside; 0.5 % of the radius, and 0.02 as the floor)
+        let out_tol = 0.02f64.max(0.005 * r);
+        for f in out.face_ids().collect::<Vec<_>>() {
+            if !out.face_id_str(f).starts_with(&prefix) {
+                continue;
+            }
+            if super::diag::on() {
+                let area = ck_topo::mass_exact::face_vector_area(&out, f).len();
+                let es: Vec<String> = out
+                    .face_edges(f)
+                    .into_iter()
+                    .map(|e| {
+                        let ed = out.edge(e);
+                        let (p, q) = (out.vertex(ed.v0).p, out.vertex(ed.v1).p);
+                        let dmax = (0..=8).map(|i| ck_topo::region::nearest_boundary_distance(b, ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (i as f64 / 8.0))).unwrap_or(0.0)).fold(0.0f64, f64::max);
+                        format!("{:?} {} ({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3}) dmax {:.4} faces {:?}", e, ed.curve.kind(), p.x, p.y, p.z, q.x, q.y, q.z, dmax, out.edge_faces(e).iter().map(|&g| out.face_id_str(g)).collect::<Vec<_>>())
+                    })
+                    .collect();
+                dbg(&format!("TA face {} {:?} kind {} area {:.4}: {}", out.face_id_str(f), f, out.face(f).surface.kind(), area, es.join(" ; ")));
+            }
+            // (the faces of the part near this strip: its distance from the part is at most theirs, within the 0.1 looked at)
+            let fb = crate::bvh::face_box(&out, f).padded(0.1);
+            let cands: Vec<FaceId> = b.face_ids().filter(|&g| crate::bvh::face_box(b, g).overlaps(&fb)).collect();
+            // The strip's own trim region, sampled at a fixed spacing along both its directions, however long the strip is (it
+            // may run round the whole loop, or be a sliver in a groove of the part under it): the box of its edges in its surface
+            // parameters, a grid over that, the samples inside the face judged by their distance from the part. One sample
+            // outside by more than the tolerance refuses the result: a strip left standing in the air is material nobody asked for.
+            let sf = &out.face(f).surface;
+            let mut uv: Vec<(f64, f64)> = vec![];
+            for e in out.face_edges(f) {
+                let ed = out.edge(e);
+                for i in 0..=12 {
+                    let (u, v, _) = sf.closest_point(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (i as f64 / 12.0)));
+                    uv.push((u, v));
+                }
+            }
+            if uv.is_empty() {
+                continue;
+            }
+            let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+            for &(u, v) in &uv {
+                u0 = u0.min(u);
+                u1 = u1.max(u);
+                v0 = v0.min(v);
+                v1 = v1.max(v);
+            }
+            let along = |a: (f64, f64), c: (f64, f64)| {
+                let n = 16;
+                (0..n).map(|i| sf.eval(a.0 + (c.0 - a.0) * (i as f64 / n as f64), a.1 + (c.1 - a.1) * (i as f64 / n as f64)).dist(sf.eval(a.0 + (c.0 - a.0) * ((i + 1) as f64 / n as f64), a.1 + (c.1 - a.1) * ((i + 1) as f64 / n as f64)))).sum::<f64>()
+            };
+            let (lu, lv) = (along((u0, 0.5 * (v0 + v1)), (u1, 0.5 * (v0 + v1))), along((0.5 * (u0 + u1), v0), (0.5 * (u0 + u1), v1)));
+            // (a spacing of a fiftieth of the reach, 0.02 at the least, widened only to keep a very large strip to a few thousand samples)
+            let h = (0.02f64).max(0.02 * kk).max(((lu * lv) / 4000.0).sqrt());
+            let (nu, nv) = (((lu / h).ceil() as usize).clamp(2, 400), ((lv / h).ceil() as usize).clamp(2, 400));
+            let mut worst: Option<(f64, Vec3)> = None;
+            let mut n_in = 0usize;
+            for i in 0..=nu {
+                for j in 0..=nv {
+                    let p = sf.eval(u0 + (u1 - u0) * (i as f64 / nu as f64), v0 + (v1 - v0) * (j as f64 / nv as f64));
+                    if crate::boolean::classify::point_in_face(&out, f, p, 1e-6) == crate::boolean::classify::Where::Out {
+                        continue;
+                    }
+                    n_in += 1;
+                    match ck_topo::region::nearest_boundary_in(b, &cands, p) {
+                        // (no face of the part within 0.1 of it: the strip is in the air)
+                        None => {
+                            worst = Some((f64::INFINITY, p));
+                        }
+                        Some((away, side)) if away > out_tol && side >= 0.0 && worst.map_or(true, |w| away > w.0) => worst = Some((away, p)),
+                        _ => {}
+                    }
+                }
+            }
+            dbg(&format!("backing face {}: {n_in} samples at {h:.3}, worst {:?}", out.face_id_str(f), worst));
+            if let Some((away, p)) = worst {
+                let how = if away.is_finite() {
+                    format!("lies up to {away:.3} outside the part, the wall is too thin or the surface bends away under it too much for this radius")
+                } else {
+                    "stands clear of the part, which the round's size does not fit between its faces".to_string()
+                };
+                return Err(failed_hint(
+                    &format!("the round's backing face {} {how} (at ({:.3}, {:.3}, {:.3}))", out.face_id_str(f), p.x, p.y, p.z),
+                    "use a smaller radius",
+                ));
+            }
+        }
+    }
+    dbg("backing checked");
     // the imprint welded at FF_TOL: put the vertices back on their faces and
     // re-fit edges to them, so the result validates at the model tolerance
     // (the blend surface a junction arc is cut from, and its parameter on it: a ring has one surface per half)

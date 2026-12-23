@@ -110,6 +110,7 @@ pub static TABLE: &[Msg] = &[
     m("alignPipeCutOneBody", E, "Pipe cut works on one body at a time.", "Select a single body."),
     // ---- extrude, revolve, sketch profile ----
     mf("noClosedProfile", E, "The sketch has no closed outline to build from.", "Close the outline, or pick a sketch with a closed shape.", "sketch"),
+    mf("profileSelfIntersect", E, "A spline in the sketch outline crosses itself.", "Move its points so it doesn't loop or double back.", "sketch"),
     mf("missingSketch", E, "The sketch this feature uses is gone.", "Pick another sketch.", "sketch"),
     mf("extrudeRegionNone", E, "The selected regions aren't closed shapes of the sketch.", "Pick the regions again.", "regions"),
     mf("extrudeRegionUnknown", E, "A selected region isn't in the sketch any more.", "Pick the regions again.", "regions"),
@@ -401,6 +402,7 @@ pub static TABLE: &[Msg] = &[
     m("loftGuideMiss", E, "A guide curve misses one of the profiles.", "Extend the guide so it touches every profile."),
     m("loftGuideOrder", E, "The guide meets the profiles in a different order.", "Pick the profiles in the order the guide meets them."),
     m("loftOvershoot", E, "The loft runs past its last profile.", "Reduce the end condition weights."),
+    m("loftSelfCross", W, "The lofted surface crosses itself.", "Set the start points of the profiles, or add a profile where the walls cross."),
     m("loftCentreLineApex", E, "A curved centre line can't be combined with a point end.", "Use a straight centre line, or end the loft on a profile."),
     m("loftCentreLineGuides", E, "A curved centre line can't be combined with guide curves.", "Use a straight centre line, or remove the guides."),
     m("loftCentreLineKink", E, "The centre line has a corner where its pieces don't meet smoothly.", "Make the pieces meet tangentially."),
