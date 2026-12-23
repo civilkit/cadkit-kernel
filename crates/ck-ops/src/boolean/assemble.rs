@@ -388,6 +388,34 @@ fn sample_point_deep(arr: &Arrangement, f: &Fragment) -> Option<(Vec3, Vec3)> {
     sample_point_with(arr, f, &[0.3, 0.15, 0.07])
 }
 
+/// The largest `p.dist(q)` over all pairs of `pts` (0 for none). Points are visited farthest from the middle of their
+/// box first, and `|pq| <= |pm| + |qm|` ends the search: a face with thousands of vertices would otherwise cost millions
+/// of distances each time it is sampled. The margin is far above the rounding of the three distances, so no pair that
+/// could raise the result is left out, and the result is the all-pairs one to the bit.
+fn max_pair_dist(pts: &[Vec3]) -> f64 {
+    let (mut lo, mut hi) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for &p in pts {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let mid = (lo + hi) * 0.5;
+    let mut by_r: Vec<(f64, Vec3)> = pts.iter().map(|&p| (p.dist(mid), p)).collect();
+    by_r.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut best = 0.0f64;
+    for (i, &(rp, p)) in by_r.iter().enumerate() {
+        if (rp + rp) * (1.0 + 1e-12) < best {
+            break;
+        }
+        for &(rq, q) in &by_r[i + 1..] {
+            if (rp + rq) * (1.0 + 1e-12) < best {
+                break;
+            }
+            best = best.max(p.dist(q));
+        }
+    }
+    best
+}
+
 fn sample_point_with(arr: &Arrangement, f: &Fragment, epss: &[f64]) -> Option<(Vec3, Vec3)> {
     let af = &arr.faces[f.af];
     let s = &af.surface;
@@ -426,13 +454,7 @@ fn sample_point_with(arr: &Arrangement, f: &Fragment, epss: &[f64]) -> Option<(V
     };
     cand.sort_by(|a, b| len(b).total_cmp(&len(a)));
     let all: Vec<Vec3> = f.loops.iter().flatten().map(|h| arr.verts[he_start(arr, *h)]).collect();
-    let mut size = 0.0f64;
-    for p in &all {
-        for q in &all {
-            size = size.max(p.dist(*q));
-        }
-    }
-    let size = size.max(len(&cand[0]));
+    let size = max_pair_dist(&all).max(len(&cand[0]));
     for h in &cand {
         let e = &arr.edges[h.0];
         let (ta, tb) = he_params(arr, *h);
@@ -1074,9 +1096,11 @@ fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<Out
     let mut items: Vec<&((usize, usize, usize), Vec<Vec<He>>)> = faces.iter().flat_map(|f| f.walk.iter()).collect();
     items.sort_by_key(|x| x.0);
     let mut order: Vec<usize> = vec![];
+    // (a flag per edge: a search of `order` per half-edge is quadratic, seconds per cut on a body of thousands of faces)
+    let mut queued = vec![false; n];
     for (_, loops) in items {
         for &(e, _) in loops.iter().flatten() {
-            if !users[e].is_empty() && !order.contains(&e) {
+            if !users[e].is_empty() && !std::mem::replace(&mut queued[e], true) {
                 order.push(e);
             }
         }
@@ -1749,4 +1773,44 @@ fn copy_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod max_pair_dist_tests {
+    use super::*;
+
+    #[test]
+    fn matches_all_pairs_to_the_bit() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for round in 0..400 {
+            let n = round % 41;
+            // spread, offset far from the origin, on a circle (every point as far from the middle), and repeats
+            let (scale, off) = ([1.0, 1e-6, 1e6][round % 3], [0.0, 1e7][round / 3 % 2]);
+            let pts: Vec<Vec3> = (0..n)
+                .map(|i| {
+                    if round % 5 == 0 {
+                        let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                        Vec3::new(off + scale * a.cos(), scale * a.sin(), 0.0)
+                    } else if round % 7 == 0 {
+                        Vec3::new(off, scale * (i % 3) as f64, 0.0)
+                    } else {
+                        Vec3::new(off + scale * next(), scale * next(), scale * next())
+                    }
+                })
+                .collect();
+            let mut all = 0.0f64;
+            for p in &pts {
+                for q in &pts {
+                    all = all.max(p.dist(*q));
+                }
+            }
+            assert_eq!(max_pair_dist(&pts).to_bits(), all.to_bits(), "round {round}");
+        }
+    }
 }

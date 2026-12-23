@@ -101,8 +101,12 @@ pub(crate) fn volume_unchanged(a: &Body, b: &Body, op: Op, result: &Body) -> Opt
     }
     // A cut that actually transferred at least one face from the tool into the result did cut the target
     // (e.g. a small hole/void or shallow bezel cut in a large block): never treat it as "no overlap".
-    if op == Op::Cut && result.face_ids().any(|f| b.find_face(&result.face_id_str(f)).is_some()) {
-        return None;
+    if op == Op::Cut {
+        // (the tool's names indexed once: `find_face` per result face makes a new string for every face of the tool, each time)
+        let tool = ck_topo::body::FaceIndex::new(b);
+        if result.face_ids().any(|f| tool.find_face(&result.face_id_str(f)).is_some()) {
+            return None;
+        }
     }
     // (a union of pieces kept apart has at least as many lumps as the operands: skip the integrals otherwise)
     if op == Op::Union && result.num_lumps() < a.num_lumps() + b.num_lumps() {

@@ -37,6 +37,10 @@ use std::f64::consts::PI;
 
 type P = [f64; 2];
 
+/// `dist(a, b) <= tol`, without the (software-fma) cost of `hypot` for points plainly apart: `hypot >= max(|dx|, |dy|)`.
+fn near(a: P, b: P, tol: f64) -> bool {
+    !((a[0] - b[0]).abs() > tol || (a[1] - b[1]).abs() > tol) && dist(a, b) <= tol
+}
 fn sub(a: P, b: P) -> P {
     [a[0] - b[0], a[1] - b[1]]
 }
@@ -822,12 +826,7 @@ impl Graph {
     fn vertex(&mut self, p: P) -> usize {
         let tol = self.tol;
         for (i, v) in self.verts.iter().enumerate() {
-            // hypot >= max(|dx|, |dy|): the box test rejects exactly what the
-            // distance would, without its (software-fma) cost
-            if (v[0] - p[0]).abs() > tol || (v[1] - p[1]).abs() > tol {
-                continue;
-            }
-            if dist(*v, p) <= tol {
+            if near(*v, p, tol) {
                 return i;
             }
         }
@@ -999,7 +998,7 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
                 continue;
             }
             // another curve ending here: a joint, not a free end
-            if ends.iter().any(|(k, p)| *k != j && dist(*p, q) <= joint_tol) {
+            if ends.iter().any(|(k, p)| *k != j && near(*p, q, joint_tol)) {
                 continue;
             }
             for i in 0..n {
@@ -1012,7 +1011,7 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
                     }
                 }
                 // an existing cut (a crossing, a shared end) already serves this end point
-                if params[i].iter().any(|&t| dist(curves[i].geom.eval(t), q) <= T_TOL) {
+                if params[i].iter().any(|&t| near(curves[i].geom.eval(t), q, T_TOL)) {
                     continue;
                 }
                 let dj = curves[j].geom.d1(e);
@@ -1095,7 +1094,7 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
             let dup = pcs.iter().any(|q| {
                 ((q.v0 == v0 && q.v1 == v1) || (q.v0 == v1 && q.v1 == v0)) && {
                     let qc = &curves[q.curve];
-                    dist(qc.geom.eval((q.t0 + q.t1) / 2.0), mid) <= g.tol * 10.0
+                    near(qc.geom.eval((q.t0 + q.t1) / 2.0), mid, g.tol * 10.0)
                 }
             });
             if dup {
@@ -1390,6 +1389,19 @@ pub fn open_chain(sk: &Sketch) -> Option<Vec<Seg>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_is_dist_within_tol() {
+        let v = [0.0, 1.0, -1.0, 1e-9, 0.7e-9, 3.0e-9, 1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        for &x in &v {
+            for &y in &v {
+                for &tol in &[0.0, 1e-9, 1.0, 5.0, f64::INFINITY] {
+                    let (a, b) = ([x, y], [0.0, 0.0]);
+                    assert_eq!(near(a, b, tol), dist(a, b) <= tol, "{x:e} {y:e} {tol:e}");
+                }
+            }
+        }
+    }
 
     fn sk(src: &str) -> Sketch {
         Sketch::from_json(&ck_json::parse(src).unwrap())

@@ -52,14 +52,10 @@ pub fn closure(b: &Body, faces: &[FaceId]) -> Option<Closure> {
     if faces.is_empty() || !faces.iter().all(|&f| matches!(b.face(f).surface, Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })) {
         return None;
     }
-    let mut edges: Vec<ck_topo::body::EdgeId> = vec![];
     for &f in faces {
         for e in b.face_edges(f) {
             if b.edge_coedges(e).len() != 2 {
                 return None;
-            }
-            if !edges.contains(&e) {
-                edges.push(e);
             }
         }
     }
