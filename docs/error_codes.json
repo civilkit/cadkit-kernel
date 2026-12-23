@@ -195,7 +195,7 @@
       {"cause":"The curves of one boundary don't join end to end.","action":"Connect their ends, or list only the curves of that side."}
     ]},
     "boundarySurfaceNotClosed": {"severity": "error", "rows": [
-      {"cause":"The boundaries don't form a closed loop.","action":"Pick the boundaries in order round the loop."}
+      {"cause":"The boundaries don't form a closed loop.","action":"Pick four boundaries that meet end to end round one loop."}
     ]},
     "boundarySurfaceSides": {"severity": "error", "rows": [
       {"cause":"A boundary surface has exactly four sides.","action":"Pick four boundaries, joining the curves that make up one side."}

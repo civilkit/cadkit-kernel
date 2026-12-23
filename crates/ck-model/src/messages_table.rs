@@ -433,7 +433,7 @@ pub static TABLE: &[Msg] = &[
     mw("boundarySurfaceGap", E, "from the start of boundary", "Two boundaries don't quite meet at a corner.", "Join their ends, or allow a larger gap."),
     m("boundarySurfaceGap", E, "Two curves of one boundary don't quite meet.", "Join their ends, or allow a larger gap."),
     m("boundarySurfaceNotChain", E, "The curves of one boundary don't join end to end.", "Connect their ends, or list only the curves of that side."),
-    m("boundarySurfaceNotClosed", E, "The boundaries don't form a closed loop.", "Pick the boundaries in order round the loop."),
+    m("boundarySurfaceNotClosed", E, "The boundaries don't form a closed loop.", "Pick four boundaries that meet end to end round one loop."),
     mw("boundarySurfaceCrossing", E, "itself", "A boundary crosses itself.", "Pick a boundary that doesn't loop back on itself."),
     m("boundarySurfaceCrossing", E, "Two boundaries cross or touch away from their corners.", "Move the curves so they meet only at the four corners."),
     mw("boundarySurfaceCorner", E, "no length", "One boundary has no length.", "Pick four boundaries of real length."),

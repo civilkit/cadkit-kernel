@@ -1063,10 +1063,11 @@ export type BoundaryContinuity = 'G0' | 'G1';
 
 /**
  * A sheet on ONE four-sided Coons patch (a bicubically blended B-spline) through four boundary curves. `boundaries`:
- * four curve inputs in order round the loop (each as `sweepSurface` reads a profile; each turned to start where the one
- * before ends). `continuity`: one value for all boundaries or four; a `'G1'` boundary is made tangent to
+ * four curve inputs in any order (each as `sweepSurface` reads a profile; they are put in loop order and each is turned
+ * to start where the one before ends; per-boundary arrays, the marker and errors keep the order as listed).
+ * `continuity`: one value for all boundaries or four; a `'G1'` boundary is made tangent to
  * `neighbours[k]`, else to the one face of an edge reference `{kind: 'edge', faces: [face]}`. The face normal follows
- * the boundaries in the order given (right-hand rule). Face `<id>.P`. Marker `{kind: 'boundary', faces, area,
+ * the loop that runs from the first listed boundary towards the earlier-listed of the two it meets (right-hand rule). Face `<id>.P`. Marker `{kind: 'boundary', faces, area,
  * continuity, boundaryDeviation, angles (per boundary, degrees, null for G0), cornerAngles, samples, degree, count,
  * deviation}`. Refused: `boundarySurfaceNoInput`, `boundarySurfaceSides {count}`, `boundarySurfaceGap {gap,
  * gapTolerance, boundaries, at}`, `boundarySurfaceNotClosed {gap, boundaries, at}`, `boundarySurfaceCrossing

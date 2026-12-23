@@ -380,12 +380,8 @@ fn a_gap_at_a_corner_is_refused() {
 }
 
 #[test]
-fn an_open_loop_or_a_wrong_order_is_refused() {
+fn an_open_loop_is_refused() {
     let sq = polygon(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
-    // listed out of loop order
-    let bad = format!(r#"{{"type":"boundarySurface","id":"B1","boundaries":[{},{},{},{}]}}"#, sref("S1", "e1"), sref("S1", "e3"), sref("S1", "e2"), sref("S1", "e4"));
-    let o = run(&doc(&[&sq, &bad]));
-    assert_eq!(o.refused(), "boundarySurfaceNotClosed");
     // three sides of the square and a fourth curve elsewhere: open
     let other = seg("S9", [20.0, 0.0, 0.0], [30.0, 0.0, 0.0]);
     let open = format!(r#"{{"type":"boundarySurface","id":"B1","boundaries":[{},{},{},"S9"]}}"#, sref("S1", "e1"), sref("S1", "e2"), sref("S1", "e3"));
@@ -843,4 +839,178 @@ fn a_magnitude_that_is_not_above_zero_is_refused() {
     let o = two_profile(r#","magnitude":0"#);
     assert_eq!(o.refused(), "invalidValue");
     assert_eq!(o.param("field").as_str(), Some("magnitude"));
+}
+
+// ---- any pick order -------------------------------------------------------------------------------------------
+
+/// All 24 orders of four boundaries; `p[i]` is the side listed i-th.
+fn orders() -> Vec<[usize; 4]> {
+    let mut out = vec![];
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let p = [a, b, c, d];
+                    if (0..4).all(|k| p.contains(&k)) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Four sheets whose free edges are the loop of `g1_inputs`: a level sheet on the far side of y = 0 (side 0), a
+/// quarter cylinder outward from each arc (sides 1 and 3) and a sheet off the bulged arc (side 2).
+fn sheet_loop() -> (String, [String; 4]) {
+    let wall = |id: &str, depth: f64, flip: bool| format!(r#"{{"type":"surfaceExtrude","id":"W{id}","sketch":"{id}","end":"blind","depth":{depth},"flip":{flip}}}"#);
+    let quarter = |id: &str, x: f64| on_frame(id, [x, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], &[point("c", 0.0, 0.0), point("a", 10.0, 0.0), point("b", 0.0, 10.0)], &[arc("e1", "c", "a", "b")]);
+    let features = [
+        on_frame("S1", [0.0, 0.0, 10.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], &[point("a", 0.0, 0.0), point("b", 40.0, 0.0)], &[line("e1", "a", "b")]),
+        wall("S1", 20.0, true),
+        quarter("S2", 40.0),
+        wall("S2", 5.0, true),
+        bulge("S3", [0.0, -10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 40.0, 3.0),
+        wall("S3", 5.0, false),
+        quarter("S4", 0.0),
+        wall("S4", 5.0, false),
+    ]
+    .join(",");
+    let edge = |w: &str, x: f64, y: f64, z: f64| format!(r#"{{"kind":"edge","faces":["{w}.S.e1"],"at":[{x},{y},{z}]}}"#);
+    let q = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let edges = [edge("WS1", 20.0, 0.0, 10.0), edge("WS2", 40.0, -q, q), edge("WS3", 20.0, -10.0, 3.0), edge("WS4", 0.0, -q, q)];
+    (features, edges)
+}
+
+/// The boundary surface on `edges` listed in the order `p`, with per side `values` listed the same way.
+fn listed(features: &str, edges: &[String; 4], p: [usize; 4], values: &[(&str, [&str; 4])]) -> Out {
+    let pick = |v: [&str; 4]| format!("[{}]", p.map(|k| v[k]).join(","));
+    let extra: String = values.iter().map(|(name, v)| format!(r#","{name}":{}"#, pick(*v))).collect();
+    let b = pick([&edges[0], &edges[1], &edges[2], &edges[3]]);
+    run(&doc(&[features, &boundary(&extra, &b)]))
+}
+
+/// The two patches are the same surface: some turn or mirroring of the domain maps one grid on the other. Returns
+/// whether that map keeps the normal.
+fn same_surface(a: &Surface, b: &Surface) -> Option<bool> {
+    let n = 8;
+    let ((u0, u1), (v0, v1)) = a.domain();
+    let ((s0, s1), (t0, t1)) = b.domain();
+    for turn in 0..8 {
+        let map = |x: f64, y: f64| {
+            let (x, y) = if turn & 4 != 0 { (y, x) } else { (x, y) };
+            (if turn & 1 != 0 { 1.0 - x } else { x }, if turn & 2 != 0 { 1.0 - y } else { y })
+        };
+        let all = (0..=n).all(|i| {
+            (0..=n).all(|j| {
+                let (x, y) = (i as f64 / n as f64, j as f64 / n as f64);
+                let (p, q) = map(x, y);
+                a.eval(u0 + (u1 - u0) * x, v0 + (v1 - v0) * y).dist(b.eval(s0 + (s1 - s0) * p, t0 + (t1 - t0) * q)) < 1e-6
+            })
+        });
+        if all {
+            // a mirroring turns the normal over, a half turn and the like do not
+            let mirrored = (turn & 1 != 0) ^ (turn & 2 != 0) ^ (turn & 4 != 0);
+            return Some(!mirrored);
+        }
+    }
+    None
+}
+
+/// Whether the loop of a listing runs the way of the sides 0, 1, 2, 3: from the first listed to the earlier listed
+/// of the two it meets.
+fn runs_forward(p: [usize; 4]) -> bool {
+    let at = |s: usize| p.iter().position(|&k| k == s).unwrap();
+    at((p[0] + 1) % 4) < at((p[0] + 3) % 4)
+}
+
+#[test]
+fn four_sheet_edges_in_any_order_give_the_same_surface() {
+    let (features, edges) = sheet_loop();
+    let base = listed(&features, &edges, [0, 1, 2, 3], &[]);
+    base.ok();
+    let s = bsurf(base.sheet("B1"));
+    for p in orders() {
+        let o = listed(&features, &edges, p, &[]);
+        o.ok();
+        let kept = same_surface(&s, &bsurf(o.sheet("B1"))).unwrap_or_else(|| panic!("{p:?}: another surface"));
+        assert_eq!(kept, runs_forward(p), "{p:?}: the normal");
+        validate(o.sheet("B1"));
+    }
+}
+
+#[test]
+fn continuity_and_magnitude_follow_their_boundary_through_the_reordering() {
+    let (features, edges) = sheet_loop();
+    // G1 (to the one face of its edge) and a magnitude of its own on side 0 only
+    let values = [("continuity", [r#""G1""#, r#""G0""#, r#""G0""#, r#""G0""#]), ("magnitude", ["1.8", "1", "1", "1"])];
+    let base = listed(&features, &edges, [0, 1, 2, 3], &values);
+    base.ok();
+    let s = bsurf(base.sheet("B1"));
+    let g0 = listed(&features, &edges, [0, 1, 2, 3], &[]);
+    assert!(same_surface(&s, &bsurf(g0.sheet("B1"))).is_none(), "G1 changes the patch");
+    let named = [values[0], values[1], ("neighbours", [r#""WS1.S.e1""#, "null", "null", "null"])];
+    for p in orders() {
+        for v in [&values[..], &named[..]] {
+            let o = listed(&features, &edges, p, v);
+            o.ok();
+            assert!(same_surface(&s, &bsurf(o.sheet("B1"))).is_some(), "{p:?}: another surface");
+            assert!(tilt_along_edge(o.sheet("B1")) < 0.1, "{p:?}");
+            let m = o.marker("B1");
+            let (c, a) = (m.get("continuity").unwrap().as_arr().unwrap(), m.get("angles").unwrap().as_arr().unwrap());
+            let (corners, base_corners) = (m.get("cornerAngles").unwrap().as_arr().unwrap(), base.marker("B1"));
+            let base_corners = base_corners.get("cornerAngles").unwrap().as_arr().unwrap().to_vec();
+            for i in 0..4 {
+                assert_eq!(c[i].as_str(), Some(if p[i] == 0 { "G1" } else { "G0" }), "{p:?} boundary {i}");
+                assert_eq!(a[i].as_f64().is_some(), p[i] == 0, "{p:?} boundary {i}");
+                // the corner a boundary starts at: its start in the base loop, or its end when the loop runs back
+                let k = if runs_forward(p) { p[i] } else { (p[i] + 1) % 4 };
+                assert!((corners[i].as_f64().unwrap() - base_corners[k].as_f64().unwrap()).abs() < 1e-6, "{p:?} corner {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn errors_name_the_boundaries_as_listed() {
+    let (features, edges) = sheet_loop();
+    // G1 on the bulged side, which the sides next to it leave out of its face's tangent plane
+    for p in orders() {
+        let o = listed(&features, &edges, p, &[("continuity", [r#""G0""#, r#""G0""#, r#""G1""#, r#""G0""#])]);
+        assert_eq!(o.refused(), "boundarySurfaceContinuity", "{p:?}");
+        let k = o.param("boundary").as_f64().unwrap() as usize;
+        assert_eq!(p[k], 2, "{p:?}");
+    }
+    // a corner gap of 0.01 between the lines e1 and e2, listed out of order: the gap, not an open loop
+    let pts = [point("p0", 0.0, 0.0), point("p1", 10.0, 0.0), point("q1", 10.0, 0.01), point("p2", 10.0, 10.0), point("p3", 0.0, 10.0)];
+    let e = [line("e1", "p0", "p1"), line("e2", "q1", "p2"), line("e3", "p2", "p3"), line("e4", "p3", "p0")];
+    let refs = format!("[{},{},{},{}]", sref("S1", "e1"), sref("S1", "e3"), sref("S1", "e2"), sref("S1", "e4"));
+    let o = run(&doc(&[&sketch("S1", FRONT, &pts, &e), &boundary("", &refs)]));
+    assert_eq!(o.refused(), "boundarySurfaceGap");
+    assert_eq!(ck_json::to_string(&o.param("boundaries")), "[0,2]");
+    // a bow tie listed out of order: the crossing sides e1 and e3 are boundaries 0 and 1
+    let bow = polygon(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]);
+    let refs = format!("[{},{},{},{}]", sref("S1", "e1"), sref("S1", "e3"), sref("S1", "e2"), sref("S1", "e4"));
+    let o = run(&doc(&[&bow, &boundary("", &refs)]));
+    assert_eq!(o.refused(), "boundarySurfaceCrossing");
+    assert_eq!(ck_json::to_string(&o.param("boundaries")), "[0,1]");
+}
+
+#[test]
+fn a_loop_pinched_to_one_point_is_refused_in_every_order() {
+    // two petals at the origin: all four ends there, so more than one order closes; each touches itself
+    let petals = [
+        seg("S1", [0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+        bulge("S2", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, 3.0),
+        seg("S3", [0.0, 0.0, 0.0], [-10.0, 0.0, 0.0]),
+        bulge("S4", [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], 10.0, 3.0),
+    ]
+    .join(",");
+    let ids = [r#""S1""#, r#""S2""#, r#""S3""#, r#""S4""#].map(String::from);
+    for p in orders() {
+        let o = listed(&petals, &ids, p, &[]);
+        let c = o.refused();
+        assert!(c == "boundarySurfaceCrossing" || c == "boundarySurfaceCorner", "{p:?}: {c}");
+    }
 }

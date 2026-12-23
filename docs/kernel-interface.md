@@ -419,15 +419,16 @@ through four boundary curves, optionally tangent (G1) to neighbouring faces. It 
 
 | Field | Default | Meaning |
 |---|---|---|
-| `boundaries` | required | Four curve inputs in loop order (each a curve or sketch id, one curve reference `{kind: sketchCurve \| edge \| curve}`, or a list of references making one side). Each is turned to start where the previous one ends. |
+| `boundaries` | required | Four curve inputs in any order (each a curve or sketch id, one curve reference `{kind: sketchCurve \| edge \| curve}`, or a list of references making one side). They are put in loop order and each is turned to start where the one before it ends; the per-boundary arrays, the marker and the errors keep the order as listed. |
 | `continuity` | `"G0"` | `"G0"` \| `"G1"`, or an array of four. `G2`/`G3` are refused (`boundarySurfaceContinuity`). |
 | `neighbours` | | Array of four: the face a `G1` boundary is tangent to, or `null`. A `G1` boundary given as an edge reference with one face uses that face. |
 | `tolerance` | `0.001` | Largest distance (mm) of the patch's sides from the curves. |
 | `gapTolerance` | `1e-5` | Largest gap (mm) between boundary ends at a corner (and inside one boundary's chain). |
 | `angleTolerance` | `0.1` | Largest angle (degrees) to a `G1` neighbour along the boundary. |
 
-Result: surfaces `[[id, sheet]]` with one face `<id>.P` (boundary 0 is v = 0, 1 is u = 1, 2 is v = 1, 3 is u = 0; the
-normal follows the boundaries by the right-hand rule). Marker `[id, {kind: "boundary", faces, area, continuity,
+Result: surfaces `[[id, sheet]]` with one face `<id>.P` (in loop order from boundary 0 the sides are v = 0, u = 1,
+v = 1, u = 0; the loop runs from boundary 0 to the earlier listed of the two boundaries it meets, and the normal follows
+it by the right-hand rule). Marker `[id, {kind: "boundary", faces, area, continuity,
 boundaryDeviation, angles, cornerAngles, samples, degree, count, deviation}]`: `boundaryDeviation` and `angles` (per
 boundary, degrees; `null` for G0) are measured on the built patch.
 

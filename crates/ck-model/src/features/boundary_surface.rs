@@ -1,10 +1,11 @@
 //! `boundarySurface` (ck-model/src/features/boundary_surface.rs): one four-sided Coons patch on four boundary curves.
 //!
-//! Input: `boundaries`, four curve inputs in order round the loop, or two profiles (opposite sides; the other two are
+//! Input: `boundaries`, four curve inputs in any order, or two profiles (opposite sides; the other two are
 //! built between their ends: square to a G1 profile in its face's tangent plane, straight where neither is G1), each as `sweepSurface` reads its profile and path (a
 //! string: an earlier curve feature, else a sketch whose curves form one chain; an object: one curve reference
-//! `{kind: sketchCurve | edge | curve}`; an array: curve references in chain order). Each boundary is turned to run
-//! from the end of the one before it. `continuity`: `"G0"` (default) or `"G1"`, one value for every boundary or an
+//! `{kind: sketchCurve | edge | curve}`; an array: curve references in chain order). Four boundaries are put in loop
+//! order ([`loop_of`]) and each is turned to run from the end of the one before it; `continuity`, `magnitude`,
+//! `neighbours`, the marker's lists and the boundary numbers of the errors stay with the boundaries as listed. `continuity`: `"G0"` (default) or `"G1"`, one value for every boundary or an
 //! array of one per boundary; `magnitude` (1, above 0 up to 10, or one per boundary): how strongly a G1 boundary's
 //! tangent is held; a G1 boundary is made tangent to its neighbouring face, `neighbours[k]` (a face name), else the one
 //! face of an edge reference `{kind: "edge", faces: [face]}` (a sheet's free edge). `tolerance` (0.001 mm): the largest
@@ -15,7 +16,8 @@
 //! The patch is `ck_geom::nsided::coons_patch` (the bicubically blended Coons patch of the n-sided fill, on the four
 //! curves; the cross derivative of a G1 side from the neighbour's normals, `cross_from_normals`). The result is one
 //! sheet `<id>.P` (a surface body under the feature id) on the B-spline patch, its sides the iso lines of the patch.
-//! The face normal follows the boundaries in the order given by the right-hand rule.
+//! The face normal follows, by the right-hand rule, the loop run from the first boundary listed to the earlier listed
+//! of the two it meets (for boundaries listed round the loop: the order given).
 //!
 //! Nothing is returned unless checks independent of the construction pass on the built patch: every side, sampled
 //! both ways, within `tolerance` of its boundary curve (not only at the corners); the patch corners on the corners of
@@ -293,6 +295,57 @@ fn seg_tri(p: Vec3, q: Vec3, t: [Vec3; 3], eps: f64) -> bool {
     })
 }
 
+/// The ways round a loop of four: every other listing is one of these rotated or run backwards.
+const ORDERS: [[usize; 4]; 3] = [[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3]];
+
+/// The boundaries `raw` taken in `order`, each turned to run from the end of the one before it (the first whichever
+/// way leaves the smaller total gap).
+fn turned(raw: &[(Curve, f64, f64)], order: [usize; 4]) -> Vec<Side> {
+    let mk = |k: usize, rev: bool| {
+        let r = &raw[order[k]];
+        Side { curve: r.0.clone(), t0: r.1, t1: r.2, rev }
+    };
+    let mut best: Option<(f64, Vec<Side>)> = None;
+    for rev0 in [false, true] {
+        let mut sides = vec![mk(0, rev0)];
+        for k in 1..4 {
+            let tail = sides[k - 1].end();
+            let fwd = mk(k, false);
+            let rev = fwd.end().dist(tail) < fwd.start().dist(tail);
+            sides.push(mk(k, rev));
+        }
+        let total: f64 = (0..4).map(|k| sides[k].end().dist(sides[(k + 1) % 4].start())).sum();
+        if best.as_ref().map_or(true, |b| total < b.0) {
+            best = Some((total, sides));
+        }
+    }
+    best.unwrap().1
+}
+
+fn worst_gap(sides: &[Side]) -> f64 {
+    (0..4).map(|k| sides[k].end().dist(sides[(k + 1) % 4].start())).fold(0.0, f64::max)
+}
+
+/// The order round the loop and the sides in it. The order as listed stands when it closes within `close`; otherwise
+/// the one of [`ORDERS`] with the smallest largest corner gap (the listed one on a tie), so that a loop that does not
+/// close is refused at its nearest miss. With four separate corners only one order closes. Two can only when four
+/// boundary ends meet in one point: then the loop touches itself, which the crossing or corner check refuses.
+fn loop_of(raw: &[(Curve, f64, f64)], close: f64) -> ([usize; 4], Vec<Side>) {
+    let mut best = (ORDERS[0], turned(raw, ORDERS[0]));
+    let mut gap = worst_gap(&best.1);
+    if gap <= close {
+        return best;
+    }
+    for order in &ORDERS[1..] {
+        let sides = turned(raw, *order);
+        let g = worst_gap(&sides);
+        if g < gap {
+            (best, gap) = ((*order, sides), g);
+        }
+    }
+    best
+}
+
 const NS: usize = 200;
 
 /// Where two boundaries (or one boundary with itself) come within `tol` of each other away from the corner they
@@ -417,14 +470,14 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
     let no_input = || {
         hint(
             FeatureError::new("boundarySurfaceNoInput").with("field", Json::Str("boundaries".into())),
-            "give `boundaries`: four curve inputs in order round the loop, each a sketch or curve feature id, a curve reference ({kind: sketchCurve | edge | curve}) or a list of them in chain order",
+            "give `boundaries`: four curve inputs that close a loop, each a sketch or curve feature id, a curve reference ({kind: sketchCurve | edge | curve}) or a list of them in chain order",
         )
     };
     let arr = match f.raw.get("boundaries") {
         None | Some(Json::Null) => return Err(no_input()),
         Some(Json::Arr(a)) if a.is_empty() => return Err(no_input()),
         Some(Json::Arr(a)) => a.clone(),
-        Some(_) => return Err(invalid("boundaries", "boundaries is an array of four curve inputs", "list the four boundary curves in order round the loop")),
+        Some(_) => return Err(invalid("boundaries", "boundaries is an array of four curve inputs", "list the four boundary curves")),
     };
     if arr.len() != 4 && arr.len() != 2 {
         return Err(hint(
@@ -486,22 +539,12 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         named = vec![named[0].clone(), None, named[1].clone(), None];
         mags = vec![mags[0], 1.0, mags[1], 1.0];
     }
-    let mk = |k: usize, rev: bool| Side { curve: raw[k].0.clone(), t0: raw[k].1, t1: raw[k].2, rev };
-    let mut best: Option<(f64, Vec<Side>)> = None;
-    for rev0 in [false, true] {
-        let mut sides = vec![mk(0, rev0)];
-        for k in 1..4 {
-            let tail = sides[k - 1].end();
-            let fwd = mk(k, false);
-            let rev = fwd.end().dist(tail) < fwd.start().dist(tail);
-            sides.push(mk(k, rev));
-        }
-        let total: f64 = (0..4).map(|k| sides[k].end().dist(sides[(k + 1) % 4].start())).sum();
-        if best.as_ref().map_or(true, |b| total < b.0) {
-            best = Some((total, sides));
-        }
-    }
-    let sides = best.unwrap().1;
+    // `at_no[k]`: the number, as listed, of the boundary that runs k-th round the loop (two profiles: the built order)
+    let (at_no, sides) = if count == 4 { loop_of(&raw, gap.min(tol)) } else { (ORDERS[0], turned(&raw, ORDERS[0])) };
+    let arr = at_no.map(|k| arr[k].clone());
+    let g1 = at_no.map(|k| g1[k]);
+    let named = at_no.map(|k| named[k].clone());
+    let mags = at_no.map(|k| mags[k]);
     let lens: Vec<f64> = sides.iter().map(|s| s.length()).collect();
     let scale = 1.0 + sides.iter().flat_map(|s| (0..=8).map(move |i| s.at(i as f64 / 8.0).len())).fold(0.0, f64::max);
     let gaps: Vec<f64> = (0..4).map(|k| sides[k].end().dist(sides[(k + 1) % 4].start())).collect();
@@ -515,19 +558,19 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
                 FeatureError::new("boundarySurfaceGap")
                     .with("gap", Json::Num(gw))
                     .with("gapTolerance", Json::Num(gap))
-                    .with("boundaries", pair(kw, next))
+                    .with("boundaries", pair(at_no[kw], at_no[next]))
                     .with("at", v3((pa + pb) * 0.5))
-                    .with("detail", Json::Str(format!("boundary {kw} ends {gw:.3e} mm from the start of boundary {next}, more than gapTolerance {gap:.1e} mm"))),
+                    .with("detail", Json::Str(format!("boundary {} ends {gw:.3e} mm from the start of boundary {}, more than gapTolerance {gap:.1e} mm", at_no[kw], at_no[next]))),
                 "make the boundaries meet at the corner (coincident sketch points, or edges of one body), or raise gapTolerance",
             ));
         }
         return Err(hint(
             FeatureError::new("boundarySurfaceNotClosed")
                 .with("gap", Json::Num(gw))
-                .with("boundaries", pair(kw, next))
+                .with("boundaries", pair(at_no[kw], at_no[next]))
                 .with("at", Json::Arr(vec![v3(pa), v3(pb)]))
-                .with("detail", Json::Str(format!("the boundaries do not close a loop: boundary {kw} ends {gw:.4} mm from either end of boundary {next}"))),
-            "list the four boundaries in order round the loop, each starting where the one before ends and the last ending where the first starts",
+                .with("detail", Json::Str(format!("the boundaries do not close a loop in any order: boundary {} ends {gw:.4} mm from either end of boundary {}", at_no[kw], at_no[next]))),
+            "give four boundaries that meet end to end round one loop",
         ));
     }
 
@@ -537,9 +580,9 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
             FeatureError::new("boundarySurfaceGap")
                 .with("gap", Json::Num(gw))
                 .with("tolerance", Json::Num(tol))
-                .with("boundaries", pair(kw, next))
+                .with("boundaries", pair(at_no[kw], at_no[next]))
                 .with("at", v3((sides[kw].end() + sides[next].start()) * 0.5))
-                .with("detail", Json::Str(format!("the corner of boundaries {kw} and {next} is open by {gw:.3e} mm, wider than tolerance {tol:.1e} mm: the patch's side cannot lie within tolerance of both curves there"))),
+                .with("detail", Json::Str(format!("the corner of boundaries {} and {} is open by {gw:.3e} mm, wider than tolerance {tol:.1e} mm: the patch's side cannot lie within tolerance of both curves there", at_no[kw], at_no[next]))),
             "close the gap at the corner, or raise tolerance to at least the gap",
         ));
     }
@@ -549,9 +592,9 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         if !(lens[k] > gap.max(1e-9 * scale)) {
             return Err(hint(
                 FeatureError::new("boundarySurfaceCorner")
-                    .with("boundary", Json::Num(k as f64))
+                    .with("boundary", Json::Num(at_no[k] as f64))
                     .with("at", v3(sides[k].start()))
-                    .with("detail", Json::Str(format!("boundary {k} has no length: the loop has a collapsed side"))),
+                    .with("detail", Json::Str(format!("boundary {} has no length: the loop has a collapsed side", at_no[k]))),
                 "give four boundaries of real length; for a three-sided opening use fill with patch nSided",
             ));
         }
@@ -562,7 +605,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         let at = sides[next].start();
         let (Some(ta), Some(tb)) = (sides[k].dir(1.0), sides[next].dir(0.0)) else {
             return Err(hint(
-                FeatureError::new("boundarySurfaceCorner").with("boundaries", pair(k, next)).with("at", v3(at)).with("detail", Json::Str(format!("boundary {k} or {next} has no direction at their corner"))),
+                FeatureError::new("boundarySurfaceCorner").with("boundaries", pair(at_no[k], at_no[next])).with("at", v3(at)).with("detail", Json::Str(format!("boundary {} or {} has no direction at their corner", at_no[k], at_no[next]))),
                 "remove the zero-length piece or cusp at the end of the boundary",
             ));
         };
@@ -572,15 +615,16 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
             let what = if deg < CORNER_MIN_DEG { "leave the corner in the same direction (a cusp)" } else { "run on smoothly through the corner, so there is no corner there" };
             return Err(hint(
                 FeatureError::new("boundarySurfaceCorner")
-                    .with("boundaries", pair(k, next))
+                    .with("boundaries", pair(at_no[k], at_no[next]))
                     .with("angle", Json::Num(deg))
                     .with("at", v3(at))
-                    .with("detail", Json::Str(format!("boundaries {k} and {next} {what}: the angle between them is {deg:.3} degrees and the patch would have no normal there"))),
+                    .with("detail", Json::Str(format!("boundaries {} and {} {what}: the angle between them is {deg:.3} degrees and the patch would have no normal there", at_no[k], at_no[next]))),
                 "make the boundaries meet at a real corner (an angle well away from 0 and 180 degrees), split the loop elsewhere, or fill a smooth outline with fill and patch nSided",
             ));
         }
     }
     if let Some((i, j, at, d)) = crossing(&sides, tol) {
+        let (i, j) = (at_no[i].min(at_no[j]), at_no[i].max(at_no[j]));
         let mut detail = if i == j { format!("boundary {i} crosses or touches itself") } else { format!("boundaries {i} and {j} cross or touch (they come {d:.2e} mm apart) away from a shared corner") };
         let size = lens.iter().copied().fold(0.0, f64::max);
         if tol >= 1e-2 * size {
@@ -588,7 +632,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         }
         return Err(hint(
             FeatureError::new("boundarySurfaceCrossing").with("boundaries", pair(i, j)).with("at", v3(at)).with("detail", Json::Str(detail)),
-            "the four boundaries must form a simple loop: list them in order round the loop and move them so that they meet only at the four corners",
+            "the four boundaries must form a simple loop: move them so that they meet only at the four corners",
         ));
     }
 
@@ -600,15 +644,15 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         }
         let name = neighbour_name(&named[k], &arr[k]);
         let Some(name) = name else {
-            return Err(coded("Continuity", format!("boundary {k} is G1 but has no neighbouring face to be tangent to"), "name the face in neighbours (one entry per boundary), or pick a free edge of a sheet as the boundary")
-                .with("boundary", Json::Num(k as f64)));
+            return Err(coded("Continuity", format!("boundary {} is G1 but has no neighbouring face to be tangent to", at_no[k]), "name the face in neighbours (one entry per boundary), or pick a free edge of a sheet as the boundary")
+                .with("boundary", Json::Num(at_no[k] as f64)));
         };
         let n = neighbour(br, &name)?;
         // the boundary must lie on the neighbour
         let off = (0..=16).map(|i| sides[k].at(i as f64 / 16.0)).map(|p| (p, normal_at(&n, p).1.dist(p))).fold((Vec3::ZERO, 0.0), |a, x| if x.1 > a.1 { x } else { a });
         if off.1 > tol {
-            return Err(coded("Continuity", format!("boundary {k} lies {:.3e} mm off face {name}, so the patch cannot be tangent to it", off.1), "pick a boundary on the face's edge, or use G0 on that boundary")
-                .with("boundary", Json::Num(k as f64))
+            return Err(coded("Continuity", format!("boundary {} lies {:.3e} mm off face {name}, so the patch cannot be tangent to it", at_no[k], off.1), "pick a boundary on the face's edge, or use G0 on that boundary")
+                .with("boundary", Json::Num(at_no[k] as f64))
                 .with("face", Json::Str(name))
                 .with("at", v3(off.0)));
         }
@@ -620,11 +664,11 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
             if out > angle_tol {
                 return Err(coded(
                     "Continuity",
-                    format!("boundary {adj} leaves the corner {out:.3} degrees out of the tangent plane of face {name}, so the patch cannot be tangent to {name} at that corner"),
+                    format!("boundary {} leaves the corner {out:.3} degrees out of the tangent plane of face {name}, so the patch cannot be tangent to {name} at that corner", at_no[adj]),
                     "make the adjacent boundary leave the corner tangent to the face, or use G0 on this boundary",
                 )
-                .with("boundary", Json::Num(k as f64))
-                .with("boundaries", pair(k, adj))
+                .with("boundary", Json::Num(at_no[k] as f64))
+                .with("boundaries", pair(at_no[k], at_no[adj]))
                 .with("face", Json::Str(name.clone()))
                 .with("angle", Json::Num(out))
                 .with("at", v3(corner)));
@@ -634,7 +678,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
     }
 
     // ---- where each boundary is compared with the patch (refused here if the check cannot see all of it)
-    let fracs: Vec<Vec<f64>> = sides.iter().enumerate().map(|(k, sd)| side_samples(k, sd)).collect::<Result<_, _>>()?;
+    let fracs: Vec<Vec<f64>> = sides.iter().enumerate().map(|(k, sd)| side_samples(at_no[k], sd)).collect::<Result<_, _>>()?;
 
     // ---- the build
     let mids: Vec<Vec3> = sides.iter().map(|s| s.at(0.5)).collect();
@@ -647,7 +691,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
             Some(n) => {
                 let across = mids[k].dist(mids[(k + 2) % 4]);
                 let cross = cross_from_normals(&c, &|t: f64| normal_at(n, c.eval(t)).0, (across * mags[k]).max(1e-9), Some(centroid))
-                    .map_err(|e| coded("Continuity", format!("no tangent direction across boundary {k} on face {}: {e}", n.name), "check that the boundary lies on the face and crosses no point where the face has no normal"))?;
+                    .map_err(|e| coded("Continuity", format!("no tangent direction across boundary {} on face {}: {e}", at_no[k], n.name), "check that the boundary lies on the face and crosses no point where the face has no normal"))?;
                 NSidedSide::with_cross(c, cross)
             }
         };
@@ -673,7 +717,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         let s = Surface::BSpline(Box::new(bs.clone()));
 
         // ---- the independent checks
-        let dev = match check_sides(&sides, &fracs, &bs, cp.samples, gap, tol) {
+        let dev = match check_sides(&sides, &at_no, &fracs, &bs, cp.samples, gap, tol) {
             Ok(d) => d,
             // a feature of a boundary between the build's own samples: try a finer grid before refusing
             Err(e) if e.code == "boundarySurfaceDeviation" && cp.samples < 129 => {
@@ -688,7 +732,7 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
         let mut missed = None;
         for k in 0..4 {
             if let Some(n) = &nb[k] {
-                match check_g1(&bs, k, n, angle_tol, 10.0 * tol + 1e-9) {
+                match check_g1(&bs, k, at_no[k], n, angle_tol, 10.0 * tol + 1e-9) {
                     Ok(a) => angles[k] = Json::Num(a),
                     Err(e) => {
                         missed = Some(e);
@@ -708,13 +752,15 @@ pub fn exec_boundary_surface(br: &mut Brep, state: &mut RegenState, f: &Feature)
     if let Some(i) = issues.first() {
         return Err(coded("Failed", format!("the sheet is not valid ({} at {}: {})", i.code, i.entity, i.detail), "check that the four boundaries form a simple loop with real corners"));
     }
-    // the marker speaks of the boundaries given
-    let given: &[usize] = if count == 2 { &[0, 2] } else { &[0, 1, 2, 3] };
+    // the marker speaks of the boundaries given, as listed (`slot`: where each runs round the loop)
+    let slot = |k: usize| at_no.iter().position(|&n| n == k).unwrap_or(k);
+    let given: Vec<usize> = if count == 2 { vec![0, 2] } else { (0..4).map(slot).collect() };
     let extra = vec![
         ("continuity".to_string(), Json::Arr(given.iter().map(|&k| Json::Str(if g1[k] { "G1" } else { "G0" }.into())).collect())),
         ("boundaryDeviation".into(), Json::Num(dev)),
         ("angles".into(), Json::Arr(given.iter().map(|&k| angles[k].clone()).collect())),
-        ("cornerAngles".into(), Json::Arr(corner_deg.iter().map(|&d| Json::Num(d)).collect())),
+        // the corner each boundary starts at, running round the loop
+        ("cornerAngles".into(), Json::Arr((0..4).map(|k| Json::Num(corner_deg[slot(k)])).collect())),
         ("samples".into(), Json::Num(cp.samples as f64)),
     ];
     let main = p.face;
@@ -772,7 +818,7 @@ fn dist_near(c: &Curve, r: (f64, f64), guess: f64, p: Vec3, tol: f64) -> f64 {
 /// Every side of the patch within `tol` of its boundary curve, sampled both ways (curve to patch at the curve's own
 /// structure, patch to curve at the patch's), and the patch corners on the loop's corners. Returns the largest
 /// deviation.
-fn check_sides(sides: &[Side], fracs: &[Vec<f64>], bs: &BSplineSurface, samples: usize, gap: f64, tol: f64) -> Result<f64, FeatureError> {
+fn check_sides(sides: &[Side], at_no: &[usize; 4], fracs: &[Vec<f64>], bs: &BSplineSurface, samples: usize, gap: f64, tol: f64) -> Result<f64, FeatureError> {
     let mut worst = (0.0f64, Vec3::ZERO, 0usize);
     // the patch side's own structure: 4 points per span of its grid, and 65 even ones
     let mut pf: Vec<f64> = (0..=4 * (samples - 1)).map(|i| i as f64 / (4 * (samples - 1)) as f64).collect();
@@ -808,9 +854,9 @@ fn check_sides(sides: &[Side], fracs: &[Vec<f64>], bs: &BSplineSurface, samples:
             FeatureError::new("boundarySurfaceDeviation")
                 .with("deviation", Json::Num(worst.0))
                 .with("tolerance", Json::Num(tol))
-                .with("boundary", Json::Num(worst.2 as f64))
+                .with("boundary", Json::Num(at_no[worst.2] as f64))
                 .with("at", v3(worst.1))
-                .with("detail", Json::Str(format!("the patch's side lies {:.3e} mm from boundary {} (tolerance {tol:.1e} mm)", worst.0, worst.2))),
+                .with("detail", Json::Str(format!("the patch's side lies {:.3e} mm from boundary {} (tolerance {tol:.1e} mm)", worst.0, at_no[worst.2]))),
             "raise tolerance, or smooth the boundary curves (fewer sharp bends)",
         ));
     }
@@ -824,9 +870,9 @@ fn check_sides(sides: &[Side], fracs: &[Vec<f64>], bs: &BSplineSurface, samples:
                 FeatureError::new("boundarySurfaceDeviation")
                     .with("deviation", Json::Num(d))
                     .with("tolerance", Json::Num(tol))
-                    .with("boundaries", pair(k, next))
+                    .with("boundaries", pair(at_no[k], at_no[next]))
                     .with("at", v3(pc))
-                    .with("detail", Json::Str(format!("the patch's corner lies {d:.3e} mm from the corner of boundaries {k} and {next}"))),
+                    .with("detail", Json::Str(format!("the patch's corner lies {d:.3e} mm from the corner of boundaries {} and {}", at_no[k], at_no[next]))),
                 "raise tolerance, or check that the boundaries meet exactly at their corners",
             ));
         }
@@ -1043,7 +1089,7 @@ fn check_self_intersection(bs: &BSplineSurface, scale: f64) -> Result<(), Featur
 
 /// The largest angle (degrees) between the patch and its G1 neighbour along side `k`; refused above `angle_tol`, or
 /// when the patch turns back over the neighbour instead of continuing it.
-fn check_g1(bs: &BSplineSurface, k: usize, n: &Neighbour, angle_tol: f64, reach: f64) -> Result<f64, FeatureError> {
+fn check_g1(bs: &BSplineSurface, k: usize, no: usize, n: &Neighbour, angle_tol: f64, reach: f64) -> Result<f64, FeatureError> {
     let m = 40;
     let mut worst = (0.0f64, Vec3::ZERO);
     for i in 0..=m {
@@ -1060,7 +1106,7 @@ fn check_g1(bs: &BSplineSurface, k: usize, n: &Neighbour, angle_tol: f64, reach:
     let refuse = |angle: f64, at: Vec3, detail: String| {
         hint(
             FeatureError::new("boundarySurfaceContinuity")
-                .with("boundary", Json::Num(k as f64))
+                .with("boundary", Json::Num(no as f64))
                 .with("face", Json::Str(n.name.clone()))
                 .with("angle", Json::Num(angle))
                 .with("angleTolerance", Json::Num(angle_tol))
@@ -1070,7 +1116,7 @@ fn check_g1(bs: &BSplineSurface, k: usize, n: &Neighbour, angle_tol: f64, reach:
         )
     };
     if !(worst.0 <= angle_tol) {
-        return Err(refuse(worst.0, worst.1, format!("the patch meets face {} at up to {} degrees along boundary {k} (angleTolerance {angle_tol} degrees)", n.name, deg_text(worst.0))));
+        return Err(refuse(worst.0, worst.1, format!("the patch meets face {} at up to {} degrees along boundary {no} (angleTolerance {angle_tol} degrees)", n.name, deg_text(worst.0))));
     }
     // the patch must continue the face, not turn back over it: at every sample (but the corners) it leaves the
     // boundary away from the face, judged by the face's own side of its edge there, or, where the boundary runs
@@ -1106,7 +1152,7 @@ fn check_g1(bs: &BSplineSurface, k: usize, n: &Neighbour, angle_tol: f64, reach:
             }
         };
         if back {
-            return Err(refuse(180.0, p, format!("the patch turns back over face {} along boundary {k} instead of continuing it", n.name)));
+            return Err(refuse(180.0, p, format!("the patch turns back over face {} along boundary {no} instead of continuing it", n.name)));
         }
     }
     Ok(worst.0)
