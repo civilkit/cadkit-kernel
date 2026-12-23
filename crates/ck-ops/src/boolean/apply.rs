@@ -158,6 +158,21 @@ fn boolean_untoleranced(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut,
             }
         }
     }
+    // An answer that says one operand holds the other (a union no bigger than the bigger one, say) is confirmed the same
+    // way, by looking for a point of the held one that is clearly outside the holder.
+    if let Ok(o) = &out {
+        if super::sanity::hollow_intersect(a, b, op, &o.body) {
+            return Err("booleanFailed".to_string());
+        }
+        if let Some((inner, outer)) = super::sanity::claims_containment(a, b, op, &o.body) {
+            if let Some((p, depth)) = super::overlap::witness_outside(inner, outer, tol) {
+                return Err(format!("booleanFailed;operandDropped={:.4}|{:.4}|{:.4}|{depth:.4e}", p.x, p.y, p.z));
+            }
+            if ck_core::budget::expired() {
+                return Err(BUDGET_EXCEEDED.to_string());
+            }
+        }
+    }
     out.map_err(|e| {
         // a failure after the time budget ran out is the budget's, not the geometry's
         if ck_core::budget::expired() {

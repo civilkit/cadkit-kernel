@@ -362,6 +362,24 @@ impl FeatureError {
                     Json::Str("the intersection of the faces was lost, so the operation is refused rather than reported as changing nothing; move or resize the tool by a small amount (0.01), or split the tool or the body into simpler pieces".to_string()),
                 );
         }
+        // a result that says one operand holds the other although a point of it lies outside:
+        // `booleanFailed;operandDropped=<x>|<y>|<z>|<distance>`
+        if let Some((c, d)) = code.split_once(";operandDropped=") {
+            let n: Vec<f64> = d.split('|').filter_map(|x| x.parse::<f64>().ok()).collect();
+            let mut e = FeatureError { code: c.to_string(), params: Vec::new() }.with("issue", Json::Str("operandDropped".to_string()));
+            if n.len() >= 3 {
+                e = e.with("at", Json::Arr(n[..3].iter().map(|&x| Json::Num(x)).collect()));
+            }
+            let out = n.get(3).copied().unwrap_or(0.0);
+            return e
+                .with(
+                    "detail",
+                    Json::Str(format!(
+                        "part of one body lies {out:.3e} mm outside the other, but the intersection between their faces was lost and the result would have dropped it"
+                    )),
+                )
+                .with("hint", Json::Str("the operation is refused rather than returned with a body missing; move or resize the tool by a small amount (0.01), or split the tool or the body into simpler pieces".to_string()));
+        }
         // an operand with a feature no thicker than the welding tolerance (a 1e-6 mm slab): `booleanFailed;thinFeature=<len>`
         if let Some((c, d)) = code.split_once(";thinFeature=") {
             let len = d.parse::<f64>().unwrap_or(0.0);

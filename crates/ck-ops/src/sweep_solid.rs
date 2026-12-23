@@ -907,10 +907,12 @@ pub fn sweep_solid(feature: &str, body: &Body, motion: Motion, tol: f64) -> Resu
     }
     // a flat face that a turn or a screw carries outward over part of it only is split where it turns (`split_straddling_faces`)
     let split;
+    let mut cut_faces = false;
     let (body, faces) = match motion {
         Motion::Screw { o, a, angle, rise } => {
             split = split_straddling_faces(feature, body, o, a, angle, rise, tol);
             let fs: Vec<FaceId> = split.face_ids().collect();
+            cut_faces = fs.len() > faces.len();
             (&split, fs)
         }
         Motion::Translate(_) => (body, faces),
@@ -1037,7 +1039,13 @@ pub fn sweep_solid(feature: &str, body: &Body, motion: Motion, tol: f64) -> Resu
             Err(_) => {}
         }
     }
-    Err(SweepSolidError::Failed(format!("the body and the sweeps of its faces did not unite into a solid that passes the checks in any order: {why}")))
+    // (the way out depends on what was built: a face cut where the screw turns it is where these unions are fragile)
+    let advice = if cut_faces {
+        ". A face of the body moves outward over part of it and inward over the rest (it reaches across the foot of the axis), where this union often cannot be built: try another angle or rise, or split the body with a plane through the turn axis and sweep the pieces as separate bodies (joining them may be refused too)"
+    } else {
+        ""
+    };
+    Err(SweepSolidError::Failed(format!("the body and the sweeps of its faces did not unite into a solid that passes the checks in any order: {why}{advice}")))
 }
 
 #[cfg(test)]

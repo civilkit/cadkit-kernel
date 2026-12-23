@@ -9,7 +9,7 @@
 //! Edges shared by two faces are offset the same way when the faces meet tangentially (the usual
 //! split of one loft into spans); a kink between free-form faces is `offsetUnsupported`.
 
-use super::{sheet_rims, Side, ThickenError};
+use super::{sheet_rims, tube, Side, ThickenError};
 use crate::offset::{fit_grid, fit_grid_with, offset_face_surface_by, OffsetLimit};
 use ck_geom::curve::Curve;
 use ck_geom::fit::{interpolate, Param};
@@ -83,7 +83,7 @@ fn offset_edge(sheet: &Body, e: EdgeId, f: FaceId, d_at: &dyn Fn(Vec3) -> f64) -
 
 /// Thicken a sheet that has free-form faces, at a constant thickness.
 pub fn thicken_freeform(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f64) -> Result<Body, ThickenError> {
-    thicken_freeform_by(sheet, feature, &|_| thickness, thickness, side, tol)
+    thicken_freeform_by(sheet, feature, &|_| thickness, thickness, false, side, tol)
 }
 
 /// One offset layer of a free-form thicken: its distance at a sheet point, a representative
@@ -94,12 +94,13 @@ pub(crate) type LayerD<'a> = (&'a dyn Fn(Vec3) -> f64, f64, bool);
 /// Thicken a sheet that has free-form faces at a thickness that varies over the sheet:
 /// every point of the sheet (surfaces, edges, miters and walls alike) moves along its face
 /// normal by its own local distance, so a blade tapers root to tip. `t_rep` is a
-/// representative thickness, phrasing the offset limits and messages.
+/// representative thickness, phrasing the offset limits and messages; `varying` says `t_at` is not one constant.
 pub fn thicken_freeform_by(
     sheet: &Body,
     feature: &str,
     t_at: &dyn Fn(Vec3) -> f64,
     t_rep: f64,
+    varying: bool,
     side: Side,
     tol: f64,
 ) -> Result<Body, ThickenError> {
@@ -117,6 +118,9 @@ pub fn thicken_freeform_by(
     let d_lo = move |p: Vec3| scale_lo * t_at(p);
     let d_hi = move |p: Vec3| scale_hi * t_at(p);
     let layers: [LayerD<'_>; 2] = [(&d_lo, scale_lo * t_rep, scale_lo == 0.0), (&d_hi, scale_hi * t_rep, scale_hi == 0.0)];
+    if let Some(r) = tube::thicken_full_turn(sheet, feature, &d_lo, &d_hi, side, t_rep, tol) {
+        return r;
+    }
     // a limit found for a layer's offset, in terms of the thickness
     let scale = 1.0 / scale_hi.abs().max(scale_lo.abs());
 
@@ -303,7 +307,18 @@ pub fn thicken_freeform_by(
         let _ = ed;
     }
 
-    close_up(out, tol)
+    let out = close_up(out, tol)?;
+    // `add_layer_faces` added the lower layer's faces, then the upper's, each in the sheet's face order
+    let made: Vec<FaceId> = out.face_ids().collect();
+    let pairs: Vec<[FaceId; 2]> = (0..faces.len()).map(|k| [made[k], made[faces.len() + k]]).collect();
+    // A varying thickness is not compared: the check's quadrature does not split at the ramp's kinks, and was 0.3 % off on a
+    // correct wall. A closed sheet of revolution is compared whatever the thickness: its offset layers are the ones that
+    // lose their area here.
+    let closed_revolution = faces.iter().any(|&f| matches!(sheet.face(f).surface, Surface::Revolution { .. }) && sheet.face_edges(f).iter().any(|&e| sheet.is_seam(e)));
+    if !varying || closed_revolution {
+        tube::tube_check(sheet, &out, &pairs, &d_lo, &d_hi)?;
+    }
+    Ok(out)
 }
 
 /// The pcurve of a rim edge on its wall, over the edge's own parameter range: the edge is sampled, each sample projected with

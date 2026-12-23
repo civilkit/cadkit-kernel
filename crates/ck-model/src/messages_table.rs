@@ -73,6 +73,7 @@ pub static TABLE: &[Msg] = &[
     m("cornerNotTangent", W, "The faces at this corner don't meet smoothly.", "Check the corner."),
     // ---- boolean, combine, cut ----
     mw("booleanFailed", E, "no intersection between their faces survived", "The bodies overlap, but where their faces meet could not be worked out, so nothing was changed.", "Move or resize the tool by about 0.01 mm, or split it into simpler pieces."),
+    mw("booleanFailed", E, "would have dropped it", "Part of one body would have been lost from the result, so the operation was not applied.", "Move or resize the tool by about 0.01 mm, or split it into simpler pieces."),
     mw("booleanFailed", E, "nearly coincident", "Two faces nearly coincide, so the bodies can't be joined cleanly.", "Make the faces exactly coincide, or move one body by about 0.01 mm."),
     mw("booleanFailed", E, "the shared part could not be computed", "The bodies may share a part too small to work out at this size or distance from the origin.", "Make the overlap larger, or build the parts near the origin and move them afterwards."),
     m("booleanFailed", E, "These bodies can't be joined cleanly: their faces touch or nearly coincide.", "Overlap them by a small amount, or move one by about 0.01 mm."),

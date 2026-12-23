@@ -733,6 +733,10 @@ fn nearest_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<Nearest> {
         let (u, v, p) = s.closest_point(q);
         if in_face(b, f, Vec2::new(u, v)) {
             take(p.dist(q), p, Feat::Face(f));
+        } else if let Some((u, v, p)) = s.closest_point_other_sheet(q) {
+            if in_face(b, f, Vec2::new(u, v)) {
+                take(p.dist(q), p, Feat::Face(f));
+            }
         }
     }
     let mut edges: Vec<EdgeId> = faces.iter().flat_map(|&f| b.face_edges(f)).collect();

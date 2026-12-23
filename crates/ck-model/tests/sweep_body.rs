@@ -522,3 +522,52 @@ fn short_bar_screwed_through_rod_cuts_cleanly() {
     assert!(close(m.volume, 1326.863560359268, 1e-6), "vol {}", m.volume);
     assert!(close(m.area, 882.290972524117, 1e-6), "area {}", m.area);
 }
+
+/// A block x in [5, 15], y in [0, y1], z in [0, depth] (first quadrant, one side on the plane through the axis) screwed about z:
+/// each circle about the axis meets its section in one arc, so the slice at height z is 10 y1 + dphi(z) (15^2 + y1^2 - 5^2) / 2
+/// and the volume 10 y1 (depth + rise) + theta depth (200 + y1^2) / 2.
+#[test]
+fn a_block_screwed_matches_the_slice_integral_where_its_corners_lie_inside_the_sweep() {
+    // several of these were refused "a corner of the body is outside the result" although the result was right: the corner
+    // check's ray met a helical face on a boundary of its solver cells and counted that crossing twice
+    for (y1, depth, deg, rise) in [
+        (5.0, 20.0, 90.0, 5.0),
+        (5.0, 20.0, 90.0, 10.0),
+        (5.0, 20.0, 180.0, 10.0),
+        (5.0, 20.0, 360.0, 40.0),
+        (20.0, 5.0, 90.0, -10.0),
+        (10.0, 5.0, 180.0, 10.0),
+    ] {
+        let base = format!(
+            r#"{},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":{depth}}}"#,
+            front_rect("F1", 5.0, 0.0, 15.0, y1)
+        );
+        let r = swept(&base, &format!(r#""rotate":{{"axis":"z","origin":[0,0,0],"angle":{deg},"rise":{rise}}}"#));
+        expect_ok(&r);
+        // a fall is the mirror image of a rise only for the opposite turn; the slice areas do not depend on the sense
+        let want = 10.0 * y1 * (depth + f64::abs(rise)) + f64::to_radians(deg) * depth * (200.0 + y1 * y1) / 2.0;
+        assert!(close(r.volume, want, 1e-7), "y1 {y1}, depth {depth}, {deg} deg, rise {rise}: {} vs {want}", r.volume);
+        expect_unique_faces(&r);
+    }
+}
+
+#[test]
+fn a_screw_refused_for_a_face_across_the_foot_of_the_axis_says_what_to_change() {
+    // the x = 5 and x = 15 faces of the block y in [-10, 10] move outward on one side of y = 0 and inward on the other
+    let base = format!(r#"{},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":5}}"#, front_rect("F1", 5.0, -10.0, 15.0, 10.0));
+    let r = swept(&base, r#""rotate":{"axis":"z","origin":[0,0,0],"angle":90,"rise":10}"#);
+    // not built today; were it built, it must be a valid solid of the slice integral's volume (the turned rectangle at each height)
+    if r.errors().is_empty() {
+        expect_ok(&r);
+        let slice = |z: f64| -> f64 {
+            let (s0, s1) = (((z - 5.0) / 10.0).max(0.0), (z / 10.0).min(1.0));
+            if s1 <= s0 { 0.0 } else { turned_rect_area(5.0, 15.0, 10.0, (s1 - s0) * std::f64::consts::FRAC_PI_2) }
+        };
+        let want: f64 = [(0.0, 5.0), (5.0, 10.0), (10.0, 15.0)].iter().map(|&(a, b)| gauss(a, b, 64, &slice)).sum();
+        assert!(close(r.volume, want, 1e-6), "vol {} vs {want}", r.volume);
+    } else {
+        assert_eq!(code(&r).as_deref(), Some("sweepBodyFailed"), "{:?}", r.errors());
+        assert!(r.first_error().unwrap().describe().contains("split the body with a plane through the turn axis"), "{:?}", r.errors());
+        assert!(close(r.volume, 1000.0, 1e-9), "the block is left as it was: {}", r.volume);
+    }
+}

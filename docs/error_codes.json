@@ -132,6 +132,7 @@
     ]},
     "booleanFailed": {"severity": "error", "rows": [
       {"when":"no intersection between their faces survived","cause":"The bodies overlap, but where their faces meet could not be worked out, so nothing was changed.","action":"Move or resize the tool by about 0.01 mm, or split it into simpler pieces."},
+      {"when":"would have dropped it","cause":"Part of one body would have been lost from the result, so the operation was not applied.","action":"Move or resize the tool by about 0.01 mm, or split it into simpler pieces."},
       {"when":"nearly coincident","cause":"Two faces nearly coincide, so the bodies can't be joined cleanly.","action":"Make the faces exactly coincide, or move one body by about 0.01 mm."},
       {"when":"the shared part could not be computed","cause":"The bodies may share a part too small to work out at this size or distance from the origin.","action":"Make the overlap larger, or build the parts near the origin and move them afterwards."},
       {"cause":"These bodies can't be joined cleanly: their faces touch or nearly coincide.","action":"Overlap them by a small amount, or move one by about 0.01 mm."}

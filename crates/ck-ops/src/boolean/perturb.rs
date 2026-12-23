@@ -50,7 +50,7 @@ pub fn is_retryable_error(err: &str) -> bool {
 /// independent overlap check found one. Retrying it (fuzzy or perturbed) only costs time: the retries come back with the
 /// same refusal, so it is not retried.
 pub fn is_overlap_refusal(err: &str) -> bool {
-    err.starts_with("booleanFailed;overlapMissed=")
+    err.starts_with("booleanFailed;overlapMissed=") || err.starts_with("booleanFailed;operandDropped=")
 }
 
 /// Deterministic list of `(translation, axis, angle_rad)` candidates, ordered from smallest

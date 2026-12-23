@@ -746,9 +746,14 @@ impl Surface {
                 let rho = (l.x * l.x + l.y * l.y).sqrt();
                 (ang(l.x, l.y), l.z.atan2(rho))
             }
-            Surface::Torus { frame, major, .. } => {
+            Surface::Torus { frame, major, minor } => {
                 let l = frame.to_local(q);
                 let rho = (l.x * l.x + l.y * l.y).sqrt();
+                // a spindle torus (tube wider than the ring) crosses its axis: a point of the inner sheet (the lemon)
+                // lies on the tube circle of the half-plane across the axis, at a negative radius there
+                if is_spindle(*major, *minor) && spindle_across(rho, l.z, *major, *minor) {
+                    return (ang(-l.x, -l.y), wrap_angle(l.z.atan2(-rho - major)));
+                }
                 (ang(l.x, l.y), wrap_angle(l.z.atan2(rho - major)))
             }
             Surface::BSpline(s) => s.closest_param(q),
@@ -867,6 +872,25 @@ impl Surface {
     pub fn closest_point(&self, q: Vec3) -> (f64, f64, Vec3) {
         let (u, v) = self.closest_param(q);
         (u, v, self.eval(u, v))
+    }
+
+    /// A spindle torus has two sheets (the apple outside, the lemon inside) and a face covers only one, so the nearest
+    /// point of the whole surface to a point off it may lie on the other. This is the closest point on the sheet that
+    /// [`Self::closest_point`] did not take, for a caller to try when the first is not on its face. `None` for every
+    /// other surface.
+    pub fn closest_point_other_sheet(&self, q: Vec3) -> Option<(f64, f64, Vec3)> {
+        let Surface::Torus { frame, major, minor } = self else { return None };
+        if !is_spindle(*major, *minor) {
+            return None;
+        }
+        let l = frame.to_local(q);
+        let rho = (l.x * l.x + l.y * l.y).sqrt();
+        let (u, v) = if spindle_across(rho, l.z, *major, *minor) {
+            (ang(l.x, l.y), wrap_angle(l.z.atan2(rho - major)))
+        } else {
+            (ang(-l.x, -l.y), wrap_angle(l.z.atan2(-rho - major)))
+        };
+        Some((u, v, self.eval(u, v)))
     }
 
     /// [`Self::closest_point`] by Newton from the parameter `hint` (cheap
@@ -1063,6 +1087,19 @@ fn radial(f: &Frame, u: f64) -> Vec3 {
     let (s, c) = u.sin_cos();
     f.x * c + f.y * s
 }
+/// A torus whose tube is clearly wider than its ring. A horn torus (the two equal) built far from the origin comes out
+/// a rounding error either side of equal, and is not one.
+fn is_spindle(major: f64, minor: f64) -> bool {
+    minor.abs() > major.abs() * (1.0 + 1e-6)
+}
+
+/// Of a spindle torus: whether the tube circle across the axis (signed radius `-rho`) passes nearer the point at radius
+/// `rho` and height `z` than the circle on the point's own side.
+fn spindle_across(rho: f64, z: f64, major: f64, minor: f64) -> bool {
+    let off = |r: f64| ((r - major).hypot(z) - minor.abs()).abs();
+    off(-rho) < off(rho)
+}
+
 #[inline]
 fn tangential(f: &Frame, u: f64) -> Vec3 {
     let (s, c) = u.sin_cos();

@@ -837,7 +837,7 @@ pub fn thicken_variable(sheet: &Body, feature: &str, ramp: &ThicknessRamp, side:
             "the ramp must cover the whole sheet: add a stop at each end of the sheet along the direction",
         ));
     }
-    freeform::thicken_freeform_by(sheet, feature, &|p| ramp.at(p), ramp.max(), side, tol).map_err(|mut e| {
+    freeform::thicken_freeform_by(sheet, feature, &|p| ramp.at(p), ramp.max(), true, side, tol).map_err(|mut e| {
         if e.code == "offsetTooLarge" && e.hint.is_none() {
             e.hint = Some(match &e.limit {
                 Some(l) => format!(
@@ -1674,6 +1674,7 @@ fn connector(out: &mut Body, l: LoopId, a: Vec3, b: Vec3, rev: bool) {
 
 mod freeform;
 mod revolved;
+mod tube;
 mod turned;
 
 #[cfg(test)]

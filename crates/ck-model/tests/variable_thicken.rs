@@ -109,6 +109,24 @@ fn flat_doc(fields: &str) -> String {
     )
 }
 
+/// A ramp slopes the far layer, so its area (5025) is not the sheet's (5000): the wall is right and is built.
+#[test]
+fn flat_sheet_under_a_steep_ramp_is_built() {
+    let o = run(&flat_doc(r#""thicknessAt":{"along":[1,0,0],"stops":[[0,1],[100,11]]}"#));
+    assert!(o.errors.is_empty(), "{:?}", o.errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
+    assert!(rel(vol(&o), 30000.0) < 1e-6, "volume {}", vol(&o));
+    check_valid(&o, "steep ramp");
+}
+
+/// A ramp with kinks: 50 x (30 x 1 + 5 x 3.5 + 65 x 6).
+#[test]
+fn flat_sheet_under_a_kinked_ramp_is_built() {
+    let o = run(&flat_doc(r#""thicknessAt":{"along":[1,0,0],"stops":[[0,1],[30,1],[35,6],[100,6]]}"#));
+    assert!(o.errors.is_empty(), "{:?}", o.errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
+    assert!(rel(vol(&o), 21875.0) < 1e-4, "volume {}", vol(&o));
+    check_valid(&o, "kinked ramp");
+}
+
 /// A cylinder sheet (r=10, extruded 40 from the front plane), thickened by `<fields>`.
 fn tube_doc(side: &str, fields: &str) -> String {
     format!(

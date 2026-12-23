@@ -22,6 +22,7 @@ use crate::bvh::{face_bvh, Aabb, Bvh};
 use crate::intersect::cs;
 use ck_core::linalg::Vec3;
 use ck_geom::curve::Curve;
+use ck_geom::surface::Surface;
 use ck_geom::Vec2;
 use ck_topo::body::{Body, FaceId};
 use std::cell::OnceCell;
@@ -178,11 +179,26 @@ impl<'a> Containment<'a> {
         self.faces.iter().position(|&g| g == f)
     }
 
+    /// The closest point of face `i`'s surface to `q`, taken on the other sheet of a spindle torus when the nearest one
+    /// is not on the face ([`Surface::closest_point_other_sheet`]).
+    fn foot_on_face(&self, i: usize, q: Vec3) -> (f64, f64, Vec3) {
+        let s = &self.body.face(self.faces[i]).surface;
+        let first = s.closest_point(q);
+        // Only a surface with a second sheet costs a `point_in_face` here; the others return at once.
+        let Some(other) = s.closest_point_other_sheet(q) else { return first };
+        if self.point_in_face(i, first.0, first.1, self.tol) == Where::Out
+            && self.point_in_face(i, other.0, other.1, self.tol) != Where::Out
+        {
+            return other;
+        }
+        first
+    }
+
     /// Nearest point of face `i` (interior or boundary edge) to `q`: `(distance, point)`.
     pub fn face_nearest(&self, i: usize, q: Vec3) -> Option<(f64, Vec3)> {
         let f = self.faces[i];
         let mut best: Option<(f64, Vec3)> = None;
-        let (u, v, p) = self.body.face(f).surface.closest_point(q);
+        let (u, v, p) = self.foot_on_face(i, q);
         let dist = p.dist(q);
         if dist.is_finite() && self.point_in_face(i, u, v, self.tol) != Where::Out {
             best = Some((dist, p));
@@ -215,8 +231,7 @@ impl<'a> Containment<'a> {
                 break;
             }
             let f = self.faces[i];
-            let surf = &self.body.face(f).surface;
-            let (u, v, p) = surf.closest_point(q);
+            let (u, v, p) = self.foot_on_face(i, q);
             let dist = p.dist(q);
             if dist.is_finite() && best.map_or(true, |b| dist < b.0) && self.point_in_face(i, u, v, self.tol) != Where::Out {
                 best = Some((dist, f, p));
@@ -251,7 +266,11 @@ impl<'a> Containment<'a> {
             let mut count = 0u32;
             for (fi, _) in self.bvh.query_ray(q, d, -tol, len) {
                 let surf = &self.body.face(self.faces[fi]).surface;
-                let res = cs::intersect(&line, (-tol, len), surf, tol);
+                // `tol` is the "on" band and may be wide (1e-2 mm and more). A screw face's crossings are solved by Newton
+                // to the tolerance given: at a wide one, a crossing on a boundary of its solver cells comes out of both
+                // cells with values too far apart to merge, and the ray's parity flips
+                let solve = if matches!(surf, Surface::Screw { .. }) { tol.min(1e-6) } else { tol };
+                let res = cs::intersect(&line, (-tol, len), surf, solve);
                 if !res.on.is_empty() {
                     continue 'rays; // ray runs in the surface: ambiguous
                 }
@@ -281,8 +300,7 @@ impl<'a> Containment<'a> {
         // every ray ambiguous: nearest face whose uv region holds the foot point
         let mut best: Option<(f64, usize, f64, f64, Vec3)> = None;
         for i in 0..self.faces.len() {
-            let surf = &self.body.face(self.faces[i]).surface;
-            let (u, v, p) = surf.closest_point(q);
+            let (u, v, p) = self.foot_on_face(i, q);
             let dist = p.dist(q);
             if !self.contains_uv(i, u, v) {
                 continue;

@@ -117,6 +117,69 @@ pub(crate) fn volume_unchanged(a: &Body, b: &Body, op: Op, result: &Body) -> Opt
     (missing.abs() <= 1e-7 * ref_vol).then_some(missing.max(0.0))
 }
 
+/// The names under which operand faces are still present among `ids`, the result's faces. A face cut into pieces is
+/// named `<face>~<n>`, and any piece counts (a blend trims its tool by a huge box whose faces all come out as pieces).
+/// Only that index is removed: what follows it names a pattern or mirror instance, which is a face of its own, so a
+/// surviving seed does not answer for a dropped copy.
+fn names_left(ids: impl Iterator<Item = String>) -> std::collections::HashSet<String> {
+    let unsplit = |id: &str| match id.split_once('~') {
+        Some((head, tail)) => format!("{head}{}", tail.trim_start_matches(|c: char| c.is_ascii_digit())),
+        None => id.to_string(),
+    };
+    ids.flat_map(|id| [unsplit(&id), id]).collect()
+}
+
+/// The operands `(inner, outer)` when the result says `outer` holds all of `inner`: no face of one operand survives in the
+/// result (by name, a face merged into another included) and the volume is that of an answer without it (a union no
+/// bigger than the other operand, an intersect no bigger than the operand that kept its faces), or a cut left nothing.
+/// The window of [`check_result`] allows each of these whenever the boxes nest, so a lost intersection that drops an
+/// operand passes it. An operand with a face in the result took part: a small boss or a shallow overlap changes the
+/// volume by less than any tolerance that would be safe to judge by.
+pub(crate) fn claims_containment<'a>(a: &'a Body, b: &'a Body, op: Op, result: &Body) -> Option<(&'a Body, &'a Body)> {
+    if a.num_faces() == 0 || b.num_faces() == 0 {
+        return None;
+    }
+    if result.num_faces() == 0 {
+        return (op == Op::Cut).then_some((a, b));
+    }
+    if op == Op::Cut {
+        return None;
+    }
+    let left = names_left(result.face_ids().map(|f| result.face_id_str(f)));
+    let survives = |x: &Body| {
+        x.face_ids().any(|f| {
+            let id = x.face_id_str(f);
+            left.contains(&id) || result.find_face(&id).is_some()
+        })
+    };
+    let (lost, kept) = match (survives(a), survives(b)) {
+        (false, true) => (a, b),
+        (true, false) => (b, a),
+        _ => return None,
+    };
+    // a union holds the lost operand inside the kept one; an intersect that kept nothing of one holds the other inside it
+    let (inner, outer) = if op == Op::Union { (lost, kept) } else { (kept, lost) };
+    let (vi, vo, vr) = (solid_volume(inner, true)?, solid_volume(outer, true)?, solid_volume(result, true)?);
+    if !(vi > 0.0 && vo > 0.0) {
+        return None;
+    }
+    // (measured against the held operand alone: the holder may be millions of times bigger. A union's volume also carries
+    // the holder's integration error, allowed up to a tenth of the held one)
+    let (said, noise) = if op == Op::Union { (vo, (1e-6 * vo).min(0.1 * vi)) } else { (vi, 0.0) };
+    ((vr - said).abs() <= (1e-2 * vi).max(noise)).then_some((inner, outer))
+}
+
+/// An intersect whose closed result has faces but no volume to speak of (faces folded onto each other).
+pub(crate) fn hollow_intersect(a: &Body, b: &Body, op: Op, result: &Body) -> bool {
+    if op != Op::Intersect || result.num_faces() == 0 {
+        return false;
+    }
+    match (solid_volume(a, true), solid_volume(b, true), solid_volume(result, true)) {
+        (Some(va), Some(vb), Some(vr)) => vr.abs() <= 1e-12 * va.abs().min(vb.abs()),
+        _ => false,
+    }
+}
+
 /// Volume tolerance: face integrals of curved and spline faces are good to
 /// about 1e-5; allow 1e-3 of the operands.
 fn tolerance(va: f64, vb: f64) -> f64 {
@@ -309,3 +372,19 @@ fn log_verdict(op: Op, coarse: bool, v: &Option<VolumeMismatch>) {
 }
 #[cfg(target_arch = "wasm32")]
 fn log_verdict(_: Op, _: bool, _: &Option<VolumeMismatch>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::names_left;
+
+    #[test]
+    fn a_piece_answers_for_its_face_and_not_for_another_instance() {
+        let left = names_left(["F2.S.e1~1", "F2.S.e2~3@F3.1", "B.X~2"].into_iter().map(String::from));
+        for kept in ["F2.S.e1", "F2.S.e1~1", "F2.S.e2@F3.1", "B.X"] {
+            assert!(left.contains(kept), "{kept}");
+        }
+        for dropped in ["F2.S.e1~1@F3.1", "F2.S.e1@F3.1", "F2.S.e2", "F2.S.e2@F3.2"] {
+            assert!(!left.contains(dropped), "{dropped}");
+        }
+    }
+}

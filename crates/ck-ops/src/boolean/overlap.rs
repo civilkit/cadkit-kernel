@@ -161,6 +161,58 @@ fn witness_impl(a: &Body, b: &Body, tol: f64, deepest: bool) -> (Option<(Vec3, f
     (None, st)
 }
 
+/// A point of `inner`'s faces or edges that lies outside `outer` by more than the margin, and that distance: the check
+/// of an answer that says `outer` holds all of `inner`. Edge points are taken too, as they need no surface parameters.
+pub(crate) fn witness_outside(inner: &Body, outer: &Body, tol: f64) -> Option<(Vec3, f64)> {
+    if inner.num_faces() == 0 || outer.num_faces() == 0 || !closed(inner) || !closed(outer) {
+        return None;
+    }
+    let diag = |x: &Body| {
+        let (lo, hi) = x.bbox();
+        (hi - lo).len()
+    };
+    let size = diag(inner).max(diag(outer));
+    if !size.is_finite() {
+        return None;
+    }
+    let margin = (2000.0 * tol).max(1e-4 * size);
+    let (i1, o1) = (crate::offset::single_lap_body_with(inner, true), crate::offset::single_lap_body_with(outer, true));
+    let (inner, outer) = (&i1, &o1);
+    let (solid_in, solid_out) = (Solid::new(inner, tol), Solid::new(outer, tol));
+    let boxes: Vec<(FaceId, Aabb)> = solid_in.face_boxes().filter(|(_, bb)| !bb.is_empty()).map(|(f, bb)| (f, bb.padded(margin))).collect();
+    let hull = boxes.iter().fold(Aabb::EMPTY, |h, (_, bb)| h.union(bb));
+    let mut pts = samples(inner, &boxes, &hull, &mut WitnessStats::default());
+    for e in inner.edge_ids() {
+        let ed = inner.edge(e);
+        pts.extend((0..9).map(|k| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (k as f64 + 0.5) / 9.0)));
+    }
+    let faces: Vec<FaceId> = outer.face_ids().collect();
+    let step = pts.len().div_ceil(MAX_TESTS).max(1);
+    let mut confirms = 0;
+    for p in pts.into_iter().step_by(step) {
+        // (the caller refuses when the time or work limit ran out: an unfinished search confirms nothing)
+        if ck_core::budget::poll() {
+            break;
+        }
+        if solid_out.first_ray_vote(p) == Some(true) {
+            continue;
+        }
+        let Some((d, _)) = nearest_boundary_in(outer, &faces, p) else { continue };
+        if d <= margin {
+            continue;
+        }
+        if confirms >= MAX_CONFIRMS {
+            break;
+        }
+        confirms += 1;
+        let (ins, outs) = solid_out.ray_votes(p);
+        if outs >= 3 && ins == 0 {
+            return Some((p, d));
+        }
+    }
+    None
+}
+
 /// Distance from `p` to the box (0 inside it).
 fn box_dist(bb: &Aabb, p: Vec3) -> f64 {
     let c = p.max(bb.min).min(bb.max);
