@@ -254,3 +254,31 @@ fn fillet_of_an_edge_ending_on_a_tangent_seam() {
     assert!(valid(pb));
     assert!(v0 - vol(pb) > removed - 1e-6);
 }
+
+/// A closed circular rim (the top of a cylinder on a plate) has both ends at one vertex: a variable chamfer with two
+/// distances there is refused as what it is, not as two edges disagreeing at a corner (`variableRadiusMismatch`, worded
+/// for a fillet). A variable fillet there already answered so, from the `blendOptions` table.
+#[test]
+fn a_variable_blend_on_a_closed_rim_is_refused_as_curved() {
+    let base = vec![
+        rect(40.0, 40.0, "", ""),
+        extrude(5.0),
+        r#"{"type":"sketch","id":"F3","plane":{"kind":"std","id":"front"},"points":[{"id":"c","x":20,"y":20}],"entities":[{"type":"circle","id":"k","c":"c","r":8}],"constraints":[]}"#.to_string(),
+        r#"{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":15}"#.to_string(),
+    ];
+    let bare = run(&base);
+    let b = bare.body.as_ref().unwrap();
+    let rim = picks_of_faces(b, &["F4.C1"]);
+    assert_eq!(rim.len(), 1, "{rim:?}");
+    for (head, what) in [
+        (r#""type":"chamfer","chamferType":"variable","startDistance":1,"endDistance":2"#, "variable chamfer"),
+        (r#""type":"fillet","filletType":"variable","radii":[1,2]"#, "Variable radius needs straight edges"),
+    ] {
+        let mut f = base.clone();
+        f.push(format!(r#"{{{head},"id":"F5","edges":[{}]}}"#, rim[0]));
+        let o = run(&f);
+        assert_eq!(o.errors.len(), 1, "{what}: {:?}", o.errors);
+        assert!(o.errors[0].contains("blendUnsupported") && o.errors[0].contains(what) && o.errors[0].contains("hint"), "{what}: {:?}", o.errors);
+        assert!((vol(o.body.as_ref().unwrap()) - vol(b)).abs() < 1e-9, "{what}: the body changed");
+    }
+}

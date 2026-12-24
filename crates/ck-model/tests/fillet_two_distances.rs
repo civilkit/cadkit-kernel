@@ -127,3 +127,30 @@ fn a_two_distance_round_of_a_cylinder_rim_is_exact_by_pappus() {
     let want = PI * 100.0 * 20.0 - removed;
     assert!((vol(&b) - want).abs() < 1e-6 * removed, "{} vs {want} (off {:.3e})", vol(&b), vol(&b) - want);
 }
+
+/// A two-distance fillet and a full round read no `profile`: asked for one, they build exactly what they build without it
+/// (a saved feature must not start failing) and say so with `filletProfileIgnored`. Circular, the default, warns nothing.
+#[test]
+fn a_profile_a_two_distance_fillet_or_a_full_round_cannot_use_is_reported() {
+    let go = |features: String| {
+        let part = Part::parse(&format!(r#"{{"format":"ck-part","version":1,"features":[{features}]}}"#)).unwrap();
+        let mut ex = Exec(Brep::new());
+        let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
+        assert!(r.errors.is_empty(), "{:?}", r.errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
+        let warns: Vec<String> = r.warnings.iter().filter(|w| w.error.code == "filletProfileIgnored").map(|w| w.feature.clone()).collect();
+        (vol(ex.0.body.as_ref().unwrap()), warns)
+    };
+    let distances = |extra: &str| fillet(&format!(r#""distance":2,"distance2":4{extra}"#));
+    let full = |extra: &str| format!(r#"{},{{"type":"fillet","id":"F2","filletType":"fullRound","side1":"E1.S.e1","center":"E1.C1","side2":"E1.S.e3"{extra}}}"#, block());
+    for (name, doc) in [("distances", &distances as &dyn Fn(&str) -> String), ("fullRound", &full)] {
+        let (plain, warns) = go(doc(""));
+        assert!(warns.is_empty(), "{name}: {warns:?}");
+        let (v, warns) = go(doc(r#","profile":"circular""#));
+        assert!(v == plain && warns.is_empty(), "{name} circular: {v} vs {plain}, {warns:?}");
+        for extra in [r#","profile":"conic","rho":0.7"#, r#","profile":"curvature""#, r#","profile":"chord""#] {
+            let (v, warns) = go(doc(extra));
+            assert!(v == plain, "{name} {extra}: {v} vs {plain}");
+            assert_eq!(warns, ["F2"], "{name} {extra}");
+        }
+    }
+}

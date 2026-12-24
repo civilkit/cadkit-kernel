@@ -65,7 +65,7 @@ fn size_refusal(
     let clock = super::max_size::SearchClock::new();
     let near_ok = near.is_some_and(|c| search_on && (!big || budget.allow()) && builds_clean(&mut build, c, before, &clock));
     // (a refusal that names a corner the builder does not take is not about the size: no size is offered)
-    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge" | "blendG2TooLargeMax" | "blendThroughWall") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
+    let size = matches!(e.code.as_str(), "blendFailed" | "blendOverflow" | "blendUnsupported" | "blendResultInvalid" | "blendTooLarge" | "blendG2TooLargeMax" | "blendThroughWall" | "blendRadiusMismatch") && (e.code != "blendTooLarge" || rim_refusal) && !e.detail.as_deref().is_some_and(|d| d.contains("corner patch") || d.contains("does not depend on the radius") || d.contains("does not depend on the size"));
     // a round the kernel's tolerance cannot tell from the sharp edge: its result holds no blend face. The size is too SMALL,
     // so "the largest radius that builds" would send the user the wrong way: name a size that builds above the asked one.
     // Only for a size under 1 % of the body (`scale` = its bounding box diagonal): the same symptom of a normal-sized round
@@ -126,12 +126,14 @@ fn quick_size_refusal(
 /// that is narrower than it (the warning `blendRanOffFace`): a size that only builds by running off a face is not the
 /// "largest size that builds" to offer, because taking it leaves a wedge and a warning.
 fn builds_clean(build: &mut impl FnMut(f64) -> Result<ck_topo::body::Body, ck_ops::blend::BlendError>, size: f64, before: usize, clock: &super::max_size::SearchClock) -> bool {
+    // (a size whose free-form round the radius check cannot judge is not offered)
+    ck_ops::blend::forget_unchecked();
     // (each trial runs under its own short limit and the search under a small share of the feature's: see SearchClock)
     let Some(_trial) = clock.trial() else { return false };
     ck_ops::blend::build::take_ran_off();
     let ok = build(size).is_ok_and(|b| ck_check::validate(&b, super::TOL).len() <= before);
     let ran_off = !ck_ops::blend::build::take_ran_off().is_empty();
-    ok && !ran_off
+    ok && !ran_off && !ck_ops::blend::take_unchecked()
 }
 
 /// The bounding box diagonal of `b`.
@@ -1548,11 +1550,34 @@ pub fn on_lump_of_face(br: &mut Brep, face: &str, run: impl FnOnce(&mut Brep) ->
 /// `missingEdge`; none of these open the `Fillet(..)` span.
 pub fn exec_fillet(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let smooth = corner_style_smooth(f)?;
+    ck_ops::blend::forget_unchecked();
     let res = with_normalized_blend_feature(br, state, f, exec_fillet_inner);
+    state.result.warnings.retain(|w| !(w.feature == f.id && w.error.code == "blendRadiusUnchecked"));
+    if res.is_ok() && ck_ops::blend::take_unchecked() {
+        state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: FeatureError::new("blendRadiusUnchecked") });
+    }
     if res.is_ok() && smooth {
         corner_style_ignored_warning(state, &f.id, br.body.as_ref());
     }
+    if res.is_ok() {
+        profile_ignored_warning(state, f);
+    }
     res
+}
+
+/// A two-distance fillet and a full round have one section of their own and read no `profile`. A feature that asks for one
+/// (the app's editor offers the choice beside two distances) builds as it always did, with the warning
+/// `filletProfileIgnored {detail}`: refusing it would break documents that were saved with the field.
+fn profile_ignored_warning(state: &mut RegenState, f: &Feature) {
+    let fixed = matches!(f.raw.get("filletType").and_then(|v| v.as_str()), Some("distances" | "fullRound"));
+    let asked = f.raw.get("profile").and_then(|p| p.as_str()).filter(|p| *p != "circular");
+    let (true, Some(profile)) = (fixed, asked) else { return };
+    state.result.warnings.retain(|w| !(w.feature == f.id && w.error.code == "filletProfileIgnored"));
+    let e = FeatureError::new("filletProfileIgnored").with(
+        "detail",
+        Json::Str(format!("the {profile} profile was not used: a two-distance fillet is always the ellipse arc tangent to both faces and a full round is always the rolling ball, and the result is the same without it")),
+    );
+    state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: e });
 }
 
 /// After a fillet with `cornerStyle: "smooth"` built: the warning `cornerStyleIgnored {detail}` when the result has no smooth
@@ -1711,7 +1736,9 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
             match retry {
                 Some(out) => out,
                 None => {
-                    if let Some((e2, s2)) = completed_err {
+                    // (a first try that built a round off its radius keeps that reason over a completed selection that only
+                    // came apart)
+                    if let Some((e2, s2)) = completed_err.filter(|(e2, _)| !(e.code == "blendRadiusMismatch" && e2.is_generic_failure())) {
                         let build2 = |radius: f64| ck_ops::blend::build::blend_edges(body, &s2, ck_ops::blend::build::Spec::Fillet(radius, profile), &f.id, super::TOL);
                         return Err(size_refusal(e2, r, ck_check::validate(body, super::TOL).len(), body.num_faces(), body_scale(body), "radius", build2));
                     }

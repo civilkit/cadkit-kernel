@@ -354,8 +354,8 @@ fn turned_closed_shell(target: &Body, t: f64) -> Option<Body> {
         }
     }
     let cavity = ck_ops::offset_turned::turned_offset(target, -t, "S").ok()?;
-    let v_body = ck_topo::mass::mass_props(target).volume;
-    let v_cav = ck_topo::mass::mass_props(&cavity).volume;
+    let v_body = ck_topo::mass::body_volume(target);
+    let v_cav = ck_topo::mass::body_volume(&cavity);
     if !(v_cav > 0.0 && v_cav < v_body) {
         return None;
     }
@@ -371,7 +371,7 @@ fn turned_closed_shell(target: &Body, t: f64) -> Option<Body> {
         }
     }
     let out = ck_ops::boolean::boolean(target, &cavity, ck_ops::boolean::Op::Cut, super::TOL).ok()?;
-    let v_out = ck_topo::mass::mass_props(&out.body).volume;
+    let v_out = ck_topo::mass::body_volume(&out.body);
     if out.mismatch.is_some() || ((v_body - v_cav) - v_out).abs() > 1e-9 * v_body || !ck_check::validate(&out.body, super::TOL).is_empty() {
         return None;
     }
@@ -433,11 +433,11 @@ fn turned_open_shell_fallback(target: &Body, open: &[ck_topo::body::FaceId], t: 
             (s.eval(u, v).dist(p) - t).abs() <= tol_w
         })
     };
-    let v_body = ck_topo::mass::mass_props(target).volume;
+    let v_body = ck_topo::mass::body_volume(target);
     let built = ck_ops::offset_turned::turned_open_shell(target, open, t, "S").ok()?;
     match built {
         ck_ops::offset_turned::TurnedShell::Cavity(cavity) => {
-            let v_cav = ck_topo::mass::mass_props(&cavity).volume;
+            let v_cav = ck_topo::mass::body_volume(&cavity);
             if !(v_cav > 0.0 && v_cav < v_body) {
                 return None;
             }
@@ -450,7 +450,7 @@ fn turned_open_shell_fallback(target: &Body, open: &[ck_topo::body::FaceId], t: 
                 }
             }
             let out = ck_ops::boolean::boolean(target, &cavity, ck_ops::boolean::Op::Cut, super::TOL).ok()?;
-            let v_out = ck_topo::mass::mass_props(&out.body).volume;
+            let v_out = ck_topo::mass::body_volume(&out.body);
             if out.mismatch.is_some() || ((v_body - v_cav) - v_out).abs() > 1e-9 * v_body || !ck_check::validate(&out.body, super::TOL).is_empty() {
                 return None;
             }

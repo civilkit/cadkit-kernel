@@ -10,7 +10,7 @@
 //! true, densities:[..]}`):
 //! `{volume, area, com, principal, axes, firstMoment, inertia, inertiaOrigin
 //!   [, bodies:[{volume,area,com[, mass]}]]
-//!   [, byMass:{mass, com, principal, axes, firstMoment, inertia, inertiaOrigin}]}` — principal moments
+//!   [, byMass:{mass, com, principal, axes, firstMoment, inertia, inertiaOrigin}]}` - principal moments
 //! ascending (volume-weighted, density 1), `axes[i]` = unit eigenvector of
 //! `principal[i]`; `firstMoment` = ∫x dV about the origin (volume × com; mass × com
 //! in `byMass`), `inertia` / `inertiaOrigin` = the full 3×3 tensor (rows, world axes)
@@ -800,14 +800,14 @@ fn angular(s: &Surface) -> (bool, bool) {
 /// the integral of F against the OUTWARD area element. `res` ≥ 1 scales
 /// panel counts (region.rs refines near-singular integrands with it).
 pub fn face_integral<const K: usize>(b: &Body, f: FaceId, res: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K]) -> [f64; K] {
-    face_integral_with(b, f, res, integrand, None, false, None)
+    face_integral_with(b, f, res, integrand, None, false, None, None)
 }
 
 /// [`face_integral`] for an integrand that is a polynomial in the surface parameter `v` on cylinders and
 /// cones (the area element and the moments of a cylinder / cone are): a face with a long dense boundary
 /// (cut by helical flutes) then tabulates its inner integrals (see `analytic_tab`).
 pub fn face_integral_vpoly<const K: usize>(b: &Body, f: FaceId, res: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K]) -> [f64; K] {
-    face_integral_with(b, f, res, integrand, None, true, None)
+    face_integral_with(b, f, res, integrand, None, true, None, None)
 }
 
 /// n-point Gauss-Legendre rule on [-1, 1] (Newton on the Legendre polynomial).
@@ -846,7 +846,7 @@ fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
 /// points the degree needs (one panel per u span, fewer points across v),
 /// which matters on long screw sweeps (hundreds of spans).
 pub fn face_integral_poly<const K: usize>(b: &Body, f: FaceId, ord: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K]) -> [f64; K] {
-    face_integral_with(b, f, 1, integrand, Some(ord), true, None)
+    face_integral_with(b, f, 1, integrand, Some(ord), true, None, None)
 }
 
 thread_local! {
@@ -859,10 +859,16 @@ thread_local! {
 /// builds depend on the surface and the integrand, not on the face's trimming, so a surface that
 /// comes back with other trimming (a cut through a shell wall) reuses them.
 pub fn face_integral_poly_keyed<const K: usize>(b: &Body, f: FaceId, ord: usize, key: u64, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K]) -> [f64; K] {
-    face_integral_with(b, f, 1, integrand, Some(ord), true, Some(key ^ (K as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (ord as u64) << 56))
+    face_integral_with(b, f, 1, integrand, Some(ord), true, Some(key ^ (K as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (ord as u64) << 56), None)
 }
 
-fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K], poly_ord: Option<usize>, vpoly: bool, tab_key: Option<u64>) -> [f64; K] {
+#[derive(Clone, Copy)]
+enum AnalyticInner {
+    Volume(Vec3),
+    Area,
+}
+
+fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K], poly_ord: Option<usize>, vpoly: bool, tab_key: Option<u64>, analytic: Option<AnalyticInner>) -> [f64; K] {
     let surf = &b.face(f).surface;
     let coarse = tab_key.is_some() && COARSE.with(|c| c.get());
     let tab_key = tab_key.map(|k| if coarse { k ^ 0xc0a2_5e00_0000_0001 } else { k });
@@ -997,6 +1003,79 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
         if a0 == u {
             return g;
         }
+        // Closed-form inner antiderivatives for analytic surfaces (volume and surface area).
+        if let Some(kind) = analytic {
+            match (kind, surf) {
+                (AnalyticInner::Volume(ref_pt), Surface::Plane { frame }) => {
+                    let n = frame.x.cross(frame.y);
+                    g[0] = (frame.o - ref_pt).dot(n) * (u - a0) / 3.0;
+                    return g;
+                }
+                (AnalyticInner::Volume(ref_pt), Surface::Sphere { frame, r }) => {
+                    let det = frame.x.cross(frame.y).dot(frame.z);
+                    let d = frame.o - ref_pt;
+                    let (dx, dy, dz) = (d.dot(frame.x), d.dot(frame.y), d.dot(frame.z));
+                    let (sv, cv) = v.sin_cos();
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = u.sin_cos();
+                    let k = det * r * r * cv / 3.0;
+                    g[0] = k * (dx * cv * (s1 - s0) - dy * cv * (c1 - c0) + (dz * sv + r) * (u - a0));
+                    return g;
+                }
+                (AnalyticInner::Volume(ref_pt), Surface::Cylinder { frame, r }) => {
+                    let det = frame.x.cross(frame.y).dot(frame.z);
+                    let d = frame.o - ref_pt;
+                    let (dx, dy) = (d.dot(frame.x), d.dot(frame.y));
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = u.sin_cos();
+                    g[0] = (det * r / 3.0) * (dx * (s1 - s0) - dy * (c1 - c0) + r * (u - a0));
+                    return g;
+                }
+                (AnalyticInner::Volume(ref_pt), Surface::Cone { frame, r, .. }) => {
+                    let det = frame.x.cross(frame.y).dot(frame.z);
+                    let d = frame.o - ref_pt;
+                    let (dx, dy, dz) = (d.dot(frame.x), d.dot(frame.y), d.dot(frame.z));
+                    let rho = r + v * cone_t;
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = u.sin_cos();
+                    g[0] = (det * rho / 3.0) * (dx * (s1 - s0) - dy * (c1 - c0) + (rho - cone_t * (dz + v)) * (u - a0));
+                    return g;
+                }
+                (AnalyticInner::Volume(ref_pt), Surface::Torus { frame, major, minor }) => {
+                    let det = frame.x.cross(frame.y).dot(frame.z);
+                    let d = frame.o - ref_pt;
+                    let (dx, dy, dz) = (d.dot(frame.x), d.dot(frame.y), d.dot(frame.z));
+                    let (sv, cv) = v.sin_cos();
+                    let rho = major + minor * cv;
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = u.sin_cos();
+                    g[0] = (det * rho * minor / 3.0) * (dx * cv * (s1 - s0) - dy * cv * (c1 - c0) + (dz * sv + rho * cv + minor * sv * sv) * (u - a0));
+                    return g;
+                }
+                (AnalyticInner::Area, Surface::Plane { frame }) => {
+                    g[0] = frame.x.cross(frame.y).len() * (u - a0);
+                    return g;
+                }
+                (AnalyticInner::Area, Surface::Cylinder { r, .. }) => {
+                    g[0] = r.abs() * (u - a0);
+                    return g;
+                }
+                (AnalyticInner::Area, Surface::Cone { r, semi_angle, .. }) => {
+                    let rho = r + v * cone_t;
+                    g[0] = (rho.abs() / semi_angle.cos().abs()) * (u - a0);
+                    return g;
+                }
+                (AnalyticInner::Area, Surface::Sphere { r, .. }) => {
+                    g[0] = (r * r * v.cos().abs()) * (u - a0);
+                    return g;
+                }
+                (AnalyticInner::Area, Surface::Torus { major, minor, .. }) => {
+                    g[0] = (minor * (major + minor * v.cos())).abs() * (u - a0);
+                    return g;
+                }
+                _ => {}
+            }
+        }
         // cut points: a0, the interior knots strictly between a0 and u (in
         // travel order), u -- indexed, no allocation
         let (lo, hi) = (a0.min(u), a0.max(u));
@@ -1095,6 +1174,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
                         // cylinder / cone / sphere / torus: the first derivatives only, one sin_cos (the very expressions of
                         // `Surface::derivs2`, which also builds the second derivatives from two sin_cos)
                         None => match surf {
+                            Surface::Plane { frame } => (frame.o + frame.x * s + frame.y * v, frame.x.cross(frame.y)),
                             Surface::Cylinder { frame, r } => {
                                 let (sn, cs) = s.sin_cos();
                                 let (rad, tan) = (frame.x * cs + frame.y * sn, frame.x * (-sn) + frame.y * cs);
@@ -1823,7 +1903,7 @@ const FACE_VOL_ABOUT_CAP: usize = 1 << 16;
 /// and by memo-identity tests).
 pub fn face_volume_about_uncached(b: &Body, f: FaceId, r: Vec3) -> f64 {
     crate::mass_exact::analytic_face_volume_about(b, f, r)
-        .unwrap_or_else(|| face_integral_poly::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0])[0])
+        .unwrap_or_else(|| face_integral_with::<1>(b, f, 1, &|p, n| [(p - r).dot(n) / 3.0], Some(1), true, None, Some(AnalyticInner::Volume(r)))[0])
 }
 
 fn face_volume_about(b: &Body, f: FaceId, r: Vec3) -> f64 {
@@ -1995,7 +2075,8 @@ pub fn signed_volume_quick_margin(b: &Body, faces: &[FaceId]) -> Option<f64> {
 /// One face's share of the signed volume, measured from the origin (so it depends on the face
 /// alone and can be cached per face; the sum over a closed shell does not depend on the origin).
 pub fn face_signed_volume(b: &Body, f: FaceId) -> f64 {
-    face_integral_poly_keyed::<1>(b, f, 1, b.face(f).surface.fingerprint() ^ 0x5eed_0001, &|p, n| [p.dot(n) / 3.0])[0]
+    let key = b.face(f).surface.fingerprint() ^ 0x5eed_0001;
+    face_integral_with::<1>(b, f, 1, &|p, n| [p.dot(n) / 3.0], Some(1), true, Some(key ^ 0x9e3779b97f4a7c15 ^ (1u64 << 56)), Some(AnalyticInner::Volume(Vec3::ZERO)))[0]
 }
 
 
@@ -2146,6 +2227,26 @@ pub fn mass_props(b: &Body) -> MassProps {
     MassProps::from_moments(&total)
 }
 
+/// Total surface area of all faces of `b`, matching `mass_props(b).area` without computing
+/// volume, centroid, or inertia integrals.
+pub fn surface_area(b: &Body) -> f64 {
+    let mut area = 0.0;
+    for l in b.lump_ids() {
+        for f in lump_faces(b, l) {
+            let v = face_integral_with::<1>(b, f, 1, &|_, n| [n.len()], None, true, None, Some(AnalyticInner::Area));
+            area += v[0].abs();
+        }
+    }
+    area
+}
+
+/// Total signed volume of all faces of `b`, matching `mass_props(b).volume` without computing
+/// surface area, centroid, or inertia integrals.
+pub fn body_volume(b: &Body) -> f64 {
+    let faces: Vec<FaceId> = b.face_ids().collect();
+    signed_volume(b, &faces)
+}
+
 /// The `massProps` reply `result` object. With `densities`, every `bodies[]`
 /// entry also carries `mass` (= volume × density); without, the reply is the
 /// oracle-pinned shape (no `mass` field). `byMass` totals are unchanged.
@@ -2238,7 +2339,7 @@ pub fn mass_props_json(b: &Body, bodies: bool, densities: Option<&[f64]>) -> Jso
 /// θ = (aqq − app)/(apq + apq), t = sign(θ)/(|θ| + √(θ²+1)) (1 when θ = 0),
 /// c = 1/√(t²+1), s = t·c; A ← JᵀAJ (columns, then rows), V ← VJ.
 /// Eigenvalues sorted ascending (total order, stable); eigenvectors are the
-/// columns of V scaled by 1/|v| — NO sign convention: the signs are those
+/// columns of V scaled by 1/|v| - NO sign convention: the signs are those
 /// the rotations produce (oracle rev90 / rev90flip axes
 /// [.707,0,.707],[.707,0,−.707] / [−.707,0,.707],[.707,0,.707]). For
 /// repeated moments (cylinder, sphere, torus) the result depends on the

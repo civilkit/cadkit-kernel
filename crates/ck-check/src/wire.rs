@@ -114,7 +114,7 @@ fn self_intersection(b: &Body, f: ck_topo::body::FaceId, ctl: &crate::Ctl, out: 
             let (t0, t1) = b.coedge_params(c);
             let p0 = b.coedge_uv(c, t0, pts.last().copied());
             let p1 = b.coedge_uv(c, t1, Some(p0));
-            if sag.is_infinite() {
+            if sag.is_infinite() || matches!(b.edge(b.coedge(c).edge).curve, ck_geom::curve::Curve::Line { .. }) {
                 // straight edges: the end points are the whole polyline
                 pts.push(p0);
             } else {
@@ -178,6 +178,7 @@ fn first_crossing(polys: &[Vec<Vec2>], eps: f64, ctl: &crate::Ctl) -> Option<(us
         }
     }
     let mut stamp = vec![0u32; segs.len()];
+    let mut cand: Vec<u32> = Vec::new();
     let mut found: Option<(usize, usize, usize, usize)> = None;
     for (k, s) in segs.iter().enumerate() {
         if ctl.poll() {
@@ -185,7 +186,7 @@ fn first_crossing(polys: &[Vec<Vec2>], eps: f64, ctl: &crate::Ctl) -> Option<(us
         }
         let (a, i) = (s.0, s.1);
         let (sl, sh) = (Vec2::new(s.2.x.min(s.3.x) - eps, s.2.y.min(s.3.y) - eps), Vec2::new(s.2.x.max(s.3.x) + eps, s.2.y.max(s.3.y) + eps));
-        let mut cand: Vec<u32> = vec![];
+        cand.clear();
         if is_big[k] {
             cand.extend(0..segs.len() as u32);
         } else {
@@ -204,7 +205,7 @@ fn first_crossing(polys: &[Vec<Vec2>], eps: f64, ctl: &crate::Ctl) -> Option<(us
             }
             cand.extend(big.iter().copied());
         }
-        for m in cand {
+        for &m in &cand {
             let t = &segs[m as usize];
             let (c, j) = (t.0, t.1);
             // each pair once, with the segment of the earlier loop (or the earlier segment of one loop) first

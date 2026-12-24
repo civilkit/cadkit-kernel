@@ -42,6 +42,7 @@ thread_local! {
     static EXP_WORK: Cell<bool> = const { Cell::new(false) };
     /// The last clock reading of this thread ([`last_reading`]).
     static LAST: Cell<Option<f64>> = const { Cell::new(None) };
+    static UNBILLED: Cell<f64> = const { Cell::new(0.0) };
     /// How many [`RegenScope`]s are live on this thread (only the outermost sets the regen limit).
     static REGEN_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
@@ -58,8 +59,35 @@ pub fn set_clock(f: Clock) {
     CLOCK.with(|c| c.set(Some(f)));
 }
 
+/// The most host-clock time one [`unbilled`] call takes off the clock: what it runs beyond this counts, so wall time stays
+/// close to the limits.
+const MAX_UNBILLED_MS: f64 = 1_000.0;
+
+/// Run `f` outside the budgets: its time (up to [`MAX_UNBILLED_MS`]) and work are not counted, and no limit expires or cuts its searches short while it
+/// runs. For a check on a finished result, which must not turn a build that was in time into a refusal.
+pub fn unbilled<T>(f: impl FnOnce() -> T) -> T {
+    let (w, limit, exp_work, ev) = (work(), WORK_LIMIT.with(|l| l.replace(None)), EXP_WORK.with(|e| e.get()), evals());
+    let (regen, feature) = (REGEN.with(|c| c.replace(None)), FEATURE.with(|c| c.replace(None)));
+    let (exp_regen, exp_feature) = (EXP_REGEN.with(|e| e.get()), EXP_FEATURE.with(|e| e.get()));
+    let started = now();
+    let out = f();
+    if let (Some(a), Some(b)) = (started, now()) {
+        UNBILLED.with(|u| u.set(u.get() + (b - a).clamp(0.0, MAX_UNBILLED_MS)));
+    }
+    REGEN.with(|c| c.set(regen));
+    FEATURE.with(|c| c.set(feature));
+    EXP_REGEN.with(|e| e.set(exp_regen));
+    EXP_FEATURE.with(|e| e.set(exp_feature));
+    EXP_WORK.with(|e| e.set(exp_work));
+    WORK_LIMIT.with(|l| l.set(limit));
+    WORK.with(|c| c.set(w));
+    EVALS.with(|c| c.set(ev));
+    out
+}
+
+/// The host clock less the time spent in [`unbilled`] calls.
 fn now() -> Option<f64> {
-    let t = CLOCK.with(|c| c.get()).map(|f| f());
+    let t = CLOCK.with(|c| c.get()).map(|f| f() - UNBILLED.with(|u| u.get()));
     if t.is_some() {
         LAST.with(|l| l.set(t));
     }
@@ -590,5 +618,23 @@ mod tests {
         let _s = Scope::start(Which::Feature, Some(1.0));
         assert!(!expired());
         assert!(!poll());
+    }
+}
+
+#[cfg(test)]
+mod unbilled_tests {
+    use super::*;
+
+    /// Work done in an unbilled call counts against no limit and no tally.
+    #[test]
+    fn unbilled_work_is_not_counted() {
+        let _limit = WorkScope::start(100);
+        let (w, ev) = (work(), evals());
+        unbilled(|| {
+            (0..1000).for_each(|_| assert!(!expired()));
+            count_eval();
+        });
+        assert_eq!((work(), evals()), (w, ev));
+        assert!(!ran_out());
     }
 }

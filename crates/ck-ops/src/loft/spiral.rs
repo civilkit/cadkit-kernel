@@ -33,7 +33,21 @@ pub struct Spiral {
     /// The volume of the twisted solid from its definition (the integral of the section area over the height), independent of
     /// the surfaces built: the loft refuses a body whose measured volume does not match it.
     pub volume: f64,
+    /// Set where sections whose corners can pair exactly were not turned by the twist asked for.
+    pub off: Option<TwistOff>,
 }
+
+/// A twist the corners cannot pair at, degrees: the average turn that was built, and the turns at which every corner lands on
+/// its partner by the same angle (in `(-180, 180]`, never empty; a whole turn more or less pairs them the same way).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwistOff {
+    pub built: f64,
+    pub pairs: Vec<f64>,
+}
+
+/// The average turn may differ from the twist, and the corners' turns from each other in an exact pairing, by this much
+/// (degrees).
+const TWIST_OFF_DEG: f64 = 0.5;
 
 /// Area centroid of a closed polygon chain (corners = piece starts) in the plane of normal `n`.
 fn area_centroid(c: &Chain, n: Vec3) -> Vec3 {
@@ -210,6 +224,29 @@ pub fn stations(chains: Vec<Chain>, twist: f64) -> Result<Spiral, LoftError> {
     if a0.iter().chain(a1.iter()).any(|p| p.0 < 1e-9 * total) {
         return Err(refuse("a corner of a section lies at the section's centre, so it cannot turn about it", "use sections whose corners are all away from their centre"));
     }
+    let built = turn.iter().sum::<f64>() / n as f64;
+    // Only where the corners can pair exactly -- some way round turns every corner by the same angle, as between like
+    // sections -- is another average turn a snapped one. Between unlike sections each corner takes its own turn anyway, and
+    // the average is only as near the twist as the shapes allow: nothing to report.
+    let off = if (built - twist).abs() > TWIST_OFF_DEG.to_radians() {
+        let mut pairs: Vec<f64> = (0..n)
+            .filter_map(|s| {
+                let d = |i: usize| a1[(i + s) % n].1 - a0[i].1;
+                if (1..n).any(|i| wrap(d(i) - d(0)).abs() > TWIST_OFF_DEG.to_radians()) {
+                    return None;
+                }
+                let mean = wrap(d(0) + (1..n).map(|i| wrap(d(i) - d(0))).sum::<f64>() / n as f64);
+                let deg = (mean.to_degrees() * 10.0).round() / 10.0;
+                // (-180 is 180; `+ 0.0`: a turn that rounds to nothing is 0, not -0)
+                Some(if deg <= -180.0 { deg + 360.0 } else { deg + 0.0 })
+            })
+            .collect();
+        pairs.sort_by(f64::total_cmp);
+        pairs.dedup();
+        (!pairs.is_empty()).then(|| TwistOff { built: (built.to_degrees() * 10.0).round() / 10.0 + 0.0, pairs })
+    } else {
+        None
+    };
     let sec = Sections { a0: a0.clone(), a1: a1.clone(), turn: turn.clone() };
     sec.check_simple(size)?;
     let volume = sec.area_integral().abs() * height;
@@ -241,5 +278,5 @@ pub fn stations(chains: Vec<Chain>, twist: f64) -> Result<Spiral, LoftError> {
         rails.push(Some(GuideRail { curve }));
     }
     let tags = chains[0].pieces.iter().map(|p| p.tag.clone()).collect();
-    Ok(Spiral { st: Stations { closed: true, tags, chains, ts: vec![0.0, total], dense: vec![] }, rails, volume })
+    Ok(Spiral { st: Stations { closed: true, tags, chains, ts: vec![0.0, total], dense: vec![] }, rails, volume, off })
 }

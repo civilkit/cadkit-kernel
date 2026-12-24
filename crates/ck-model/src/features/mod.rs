@@ -1984,7 +1984,7 @@ fn join_added(a: &ck_topo::body::Body, b: &ck_topo::body::Body, r: &ck_topo::bod
     if a.num_faces() + b.num_faces() > 400 || !analytic(a) || !analytic(b) || !analytic(r) {
         return None;
     }
-    let (va, vb, vr) = (ck_topo::mass::mass_props(a).volume, ck_topo::mass::mass_props(b).volume, ck_topo::mass::mass_props(r).volume);
+    let (va, vb, vr) = (ck_topo::mass::body_volume(a), ck_topo::mass::body_volume(b), ck_topo::mass::body_volume(r));
     if !(va > 0.0 && vb > 0.0 && vr.is_finite()) {
         return None;
     }
@@ -2090,10 +2090,10 @@ fn cut_left_nothing(before: &ck_topo::body::Body, after: &ck_topo::body::Body) -
     if after.num_faces() > 12 {
         return false;
     }
-    let v0 = ck_topo::mass::mass_props(before).volume;
+    let v0 = ck_topo::mass::body_volume(before);
     // (a cap a ten-thousandth high on a ball of radius 5 is 3e-10 of it and is material: only the noise of the integral,
     // well below a millionth of a millionth, is nothing)
-    v0 > 0.0 && ck_topo::mass::mass_props(after).volume.abs() <= 1e-13 * v0
+    v0 > 0.0 && ck_topo::mass::body_volume(after).abs() <= 1e-13 * v0
 }
 
 /// Not in kernel.strings: a boolean whose closed, valid result lies outside

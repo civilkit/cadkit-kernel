@@ -275,6 +275,10 @@ fn variable_picks_core(
         let (near_v, far_v) = if at.dist(b.vertex(ed.v0).p) <= at.dist(b.vertex(ed.v1).p) { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) };
         near_of.push(near_v);
         for (vx, r) in [(near_v, rr[0]), (far_v, rr[1])] {
+            // (a closed edge has both ends at one vertex: not a corner; `blend_one` refuses it as curved, by name)
+            if ed.v0 == ed.v1 {
+                continue;
+            }
             ends.push((vx, r));
             match at_vertex.iter().find(|x| x.0 == vx) {
                 Some(&(_, r0)) if (r0 - r).abs() > 1e-9 * (1.0 + r0.abs()) => {
@@ -671,6 +675,34 @@ fn blend_one(b: &Body, cur: &Body, fa: &str, fb: &str, at: Vec3, v: VarSpec, law
                 }
                 *m = want;
             }
+        }
+    }
+    // The two-distance fillet (a constant section, not checked like the variable fillet) needs the same run-on at an end
+    // face that leans away from the edge: stopped `rmax + 1` past the vertex, it left a notch in front of a face leaning
+    // far from square (82.26 removed against 84.60 at 80 degrees, 3/3). Where the end is one plane leaning away (c > 0),
+    // the tool runs on until that plane has cut its whole section (`end_reach`) and is cut by the plane itself, as the
+    // constant round is: run on alone, it would carve whatever of the body lies beyond the plane (a step past a short end
+    // face). Each end is judged alone; other ends keep the plain run-on.
+    if what == BlendKind::TwoDistanceFillet && convex {
+        let sec = |t: f64| contacts(t).ok().map(|(p, ta, tb, _)| (p, ta, tb));
+        for (i, (vx, out)) in [(v_near, -dir), (v_far, dir)].into_iter().enumerate() {
+            let (t_end, sgn, offset) = if i == 0 { (0.0, -1.0, s_near) } else { (len, 1.0, s_far) };
+            let Ok((n, c)) = end_plane(b, &faces, vx, out, &name.id()) else { continue };
+            // (a square end keeps the plain run-on: there is nothing to cut)
+            if offset > 0.0 || c <= 0.0 || n.cross(out).len() <= 1e-9 {
+                continue;
+            }
+            let p = b.vertex(vx).p;
+            let Some(u) = end_reach(&sec, p, n, c, t_end, sgn, out) else {
+                let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+                return Err(unsupported_var(
+                    &format!("{}: past the end of the edge at {at} the round does not leave the end face: no run-on past the edge is long enough", name.id()),
+                    LEANING_END_HINT,
+                ));
+            };
+            end_clips.push((p, -n));
+            let m = if i == 0 { &mut m0 } else { &mut m1 };
+            *m = m.max(u + 0.05 * rmax);
         }
     }
     if s_near > 0.0 {
@@ -1134,32 +1166,33 @@ fn reference_halves(b: &Body, faces: &[FaceId; 2], ends: [(ck_topo::body::Vertex
 /// independently") where that is not one plane across the edge: an end with more than one other face or a curved one
 /// (an earlier round, a hole wall), an end face along the edge.
 fn end_planes(b: &Body, faces: &[FaceId; 2], ends: [(ck_topo::body::VertexId, Vec3); 2], blend: &str) -> Result<Vec<(ck_topo::body::VertexId, Vec3, f64)>, BlendError> {
-    let mut out_planes = vec![];
-    for (vx, out) in ends {
-        let p = b.vertex(vx).p;
-        let mut others: Vec<FaceId> = vec![];
-        for x in b.edge_ids().filter(|&x| b.edge(x).v0 == vx || b.edge(x).v1 == vx) {
-            for f in b.edge_faces(x) {
-                if !faces.contains(&f) && !others.contains(&f) {
-                    others.push(f);
-                }
+    ends.into_iter().map(|(vx, out)| end_plane(b, faces, vx, out, blend).map(|(n, c)| (vx, n, c))).collect()
+}
+
+/// `end_planes` at one end: the face's outward unit normal and `n . out`.
+fn end_plane(b: &Body, faces: &[FaceId; 2], vx: ck_topo::body::VertexId, out: Vec3, blend: &str) -> Result<(Vec3, f64), BlendError> {
+    let p = b.vertex(vx).p;
+    let mut others: Vec<FaceId> = vec![];
+    for x in b.edge_ids().filter(|&x| b.edge(x).v0 == vx || b.edge(x).v1 == vx) {
+        for f in b.edge_faces(x) {
+            if !faces.contains(&f) && !others.contains(&f) {
+                others.push(f);
             }
         }
-        let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
-        if others.len() != 1 {
-            return Err(unchecked(blend, format!("the end of the edge at {at} meets {} other faces", others.len())));
-        }
-        if !matches!(b.face(others[0]).surface, Surface::Plane { .. }) {
-            return Err(unchecked(blend, format!("the end of the edge at {at} is on a curved face")));
-        }
-        let n = b.planar_normal(others[0]).normalize();
-        let c = n.dot(out);
-        if c.abs() <= 1e-9 {
-            return Err(unchecked(blend, format!("the face at the end of the edge at {at} runs along the edge")));
-        }
-        out_planes.push((vx, n, c));
     }
-    Ok(out_planes)
+    let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+    if others.len() != 1 {
+        return Err(unchecked(blend, format!("the end of the edge at {at} meets {} other faces", others.len())));
+    }
+    if !matches!(b.face(others[0]).surface, Surface::Plane { .. }) {
+        return Err(unchecked(blend, format!("the end of the edge at {at} is on a curved face")));
+    }
+    let n = b.planar_normal(others[0]).normalize();
+    let c = n.dot(out);
+    if c.abs() <= 1e-9 {
+        return Err(unchecked(blend, format!("the face at the end of the edge at {at} runs along the edge")));
+    }
+    Ok((n, c))
 }
 
 /// How far past an end of the edge (`t_end`, 0 or the edge's length; `out` the direction out of the edge there) the

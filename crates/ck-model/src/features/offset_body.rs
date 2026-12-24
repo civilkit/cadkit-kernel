@@ -546,29 +546,104 @@ pub fn verify_all(body: &Body, out: &Body, d: f64, id: &str) -> Result<(), Featu
 
 /// [`verify_all`], the area checked against offsets built the same way (`turned`: from the half-section).
 fn verify_with(body: &Body, out: &Body, d: f64, id: &str, turned: bool) -> Result<(), FeatureError> {
-    verify(body, out, d)?;
+    let out_mesh = ck_tess::mesh::tessellate_memo(out).mesh;
+    let out_open = ck_check::tessellation::check_mesh_why(out, &out_mesh.positions, &out_mesh.tri_face, &out_mesh.failed, &out_mesh.failed_why).len();
+    let src_open = verify(body, out, d, &out_mesh, out_open == 0)?;
     area_check(body, out, d, true, id, turned)?;
     // a result whose display mesh has more open edges than the source's is refused
-    if super::move_face::mesh_open(out) > super::move_face::mesh_open(body) {
+    if out_open > src_open {
         return Err(FeatureError::new("offsetBodyInexact").with("detail", Json::Str("the rounded result is not a closed solid (its faces do not meet along every edge)".into())));
     }
     Ok(())
 }
 
+/// Fast closed-mesh ray parity accelerator for [`verify`]. Used only when the display mesh is watertight
+/// (zero open edges); any grazing/edge hit returns `None` and falls back to exact B-rep `Containment::classify_point`.
+struct MeshParity {
+    pos: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    bvh: ck_ops::bvh::Bvh,
+    lo: Vec3,
+    hi: Vec3,
+    len: f64,
+}
+
+impl MeshParity {
+    fn from_mesh(mesh: &ck_tess::mesh::Mesh) -> Option<Self> {
+        if mesh.positions.len() < 9 {
+            return None;
+        }
+        let pos: Vec<Vec3> = mesh
+            .positions
+            .chunks_exact(3)
+            .map(|c| Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64))
+            .collect();
+        let n_tris = pos.len() / 3;
+        let tris: Vec<[u32; 3]> = (0..n_tris as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let bvh = ck_ops::bvh::triangle_bvh(&pos, &tris);
+        let (mut lo, mut hi) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+        for &p in &pos {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let len = (hi - lo).len() * 2.0 + 1.0;
+        Some(MeshParity { pos, tris, bvh, lo, hi, len })
+    }
+
+    fn classify(&self, q: Vec3) -> Option<bool> {
+        if q.x < self.lo.x || q.x > self.hi.x || q.y < self.lo.y || q.y > self.hi.y || q.z < self.lo.z || q.z > self.hi.z {
+            return Some(false);
+        }
+        let d = Vec3::new(0.5773502691896258, 0.5773502691896257, 0.577350269189626);
+        let mut hits = 0u32;
+        for (ti, _) in self.bvh.query_ray(q, d, 0.0, self.len) {
+            let t = self.tris[ti];
+            let (a, b, c) = (self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]);
+            let e1 = b - a;
+            let e2 = c - a;
+            let p = d.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let s = q - a;
+            let u = s.dot(p) * inv;
+            if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+                continue;
+            }
+            let r = s.cross(e1);
+            let v = d.dot(r) * inv;
+            if v < -1e-6 || u + v > 1.0 + 1e-6 {
+                continue;
+            }
+            let th = e2.dot(r) * inv;
+            if th < -1e-6 {
+                continue;
+            }
+            if th <= 1e-6 || u < 1e-5 || v < 1e-5 || u + v > 1.0 - 1e-5 {
+                return None;
+            }
+            hits += 1;
+        }
+        Some(hits % 2 == 1)
+    }
+}
+
 /// Sample points on a grid over `out`: each must be inside `out` exactly when it is within `|d|` of `src` (grown) or at least
 /// `|d|` inside `src` (shrunk). A point near that boundary (a few percent of `d`) or on a surface is not judged. Refuses with
 /// `offsetBodyInexact` when any sample disagrees: a rounded offset that is not the offset is never returned.
-fn verify(src: &Body, out: &Body, d: f64) -> Result<(), FeatureError> {
+fn verify(src: &Body, out: &Body, d: f64, out_mesh: &ck_tess::mesh::Mesh, out_closed: bool) -> Result<usize, FeatureError> {
     use ck_ops::contain::{Containment, Loc};
     // the grid only catches errors larger than its step (at least |d| / 2): a cheap coarse check of the inside, where the
     // surface check below looks only at the boundary (a void or a lump left inside the result has no boundary point near
     // the source's offset surface that is wrong, but its samples are)
     let tol = super::TOL;
-    surface_check(src, out, d)?;
+    surface_check(src, out_mesh, d)?;
+    let (src_lo, src_hi) = src.bbox();
     let (lo, hi) = {
         let (a, b) = out.bbox();
-        let (c, e) = src.bbox();
-        (Vec3::new(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)), Vec3::new(b.x.max(e.x), b.y.max(e.y), b.z.max(e.z)))
+        (Vec3::new(a.x.min(src_lo.x), a.y.min(src_lo.y), a.z.min(src_lo.z)), Vec3::new(b.x.max(src_hi.x), b.y.max(src_hi.y), b.z.max(src_hi.z)))
     };
     let ext = hi - lo;
     // about 3000 samples, no finer than d / 2
@@ -577,7 +652,12 @@ fn verify(src: &Body, out: &Body, d: f64) -> Result<(), FeatureError> {
     let n = |e: f64| ((e / step).ceil() as usize).max(1);
     let (nx, ny, nz) = (n(ext.x), n(ext.y), n(ext.z));
     let (cs, co) = (Containment::new(src, tol), Containment::new(out, tol));
+    let src_tess = ck_tess::mesh::tessellate_memo(src).mesh;
+    let src_open = ck_check::tessellation::check_mesh_why(src, &src_tess.positions, &src_tess.tri_face, &src_tess.failed, &src_tess.failed_why).len();
+    let src_mesh = if src_open == 0 { MeshParity::from_mesh(&src_tess) } else { None };
+    let out_mesh_parity = if out_closed { MeshParity::from_mesh(out_mesh) } else { None };
     let band = 0.03 * d.abs();
+    let grow_pad = d.abs() + band + 1e-3 * ext.len();
     let mut bad = 0usize;
     let mut first: Option<Vec3> = None;
     for i in 0..=nx {
@@ -585,14 +665,19 @@ fn verify(src: &Body, out: &Body, d: f64) -> Result<(), FeatureError> {
             for k in 0..=nz {
                 // an irrational offset of the grid keeps samples off symmetry planes
                 let q = Vec3::new(lo.x + ext.x * (i as f64 + 0.137) / (nx as f64 + 0.27), lo.y + ext.y * (j as f64 + 0.291) / (ny as f64 + 0.27), lo.z + ext.z * (k as f64 + 0.419) / (nz as f64 + 0.27));
-                let in_src = match cs.classify_point(q, tol) {
-                    Loc::On => continue,
-                    l => l == Loc::In,
+                let in_src = match src_mesh.as_ref().and_then(|m| m.classify(q)) {
+                    Some(v) => v,
+                    None => match cs.classify_point(q, tol) {
+                        Loc::On => continue,
+                        l => l == Loc::In,
+                    },
                 };
                 // is the sample expected inside the offset?
                 let want = if d > 0.0 {
                     if in_src {
                         true
+                    } else if q.x < src_lo.x - grow_pad || q.x > src_hi.x + grow_pad || q.y < src_lo.y - grow_pad || q.y > src_hi.y + grow_pad || q.z < src_lo.z - grow_pad || q.z > src_hi.z + grow_pad {
+                        false
                     } else {
                         let Some((dist, _, _)) = cs.nearest(q) else { continue };
                         if (dist - d).abs() < band {
@@ -609,13 +694,45 @@ fn verify(src: &Body, out: &Body, d: f64) -> Result<(), FeatureError> {
                     }
                     dist > -d
                 };
-                let got = match co.classify_point(q, tol) {
-                    Loc::On => continue,
-                    l => l == Loc::In,
+                let got = match out_mesh_parity.as_ref().and_then(|m| m.classify(q)) {
+                    Some(v) => v,
+                    None => match co.classify_point(q, tol) {
+                        Loc::On => continue,
+                        l => l == Loc::In,
+                    },
                 };
                 if got != want {
-                    bad += 1;
-                    first.get_or_insert(q);
+                    let in_src_ex = match cs.classify_point(q, tol) {
+                        Loc::On => continue,
+                        l => l == Loc::In,
+                    };
+                    let want_ex = if d > 0.0 {
+                        if in_src_ex {
+                            true
+                        } else {
+                            let Some((dist, _, _)) = cs.nearest(q) else { continue };
+                            if (dist - d).abs() < band {
+                                continue;
+                            }
+                            dist < d
+                        }
+                    } else if !in_src_ex {
+                        false
+                    } else {
+                        let Some((dist, _, _)) = cs.nearest(q) else { continue };
+                        if (dist + d).abs() < band {
+                            continue;
+                        }
+                        dist > -d
+                    };
+                    let got_ex = match co.classify_point(q, tol) {
+                        Loc::On => continue,
+                        l => l == Loc::In,
+                    };
+                    if got_ex != want_ex {
+                        bad += 1;
+                        first.get_or_insert(q);
+                    }
                 }
             }
         }
@@ -625,7 +742,7 @@ fn verify(src: &Body, out: &Body, d: f64) -> Result<(), FeatureError> {
         return Err(FeatureError::new("offsetBodyInexact")
             .with("detail", Json::Str(format!("{bad} sample points disagree with the offset (first at {:.3}, {:.3}, {:.3}); the corners of this solid cannot be rounded exactly", q.x, q.y, q.z))));
     }
-    Ok(())
+    Ok(src_open)
 }
 
 fn bad(field: &str, detail: String, hint: &str) -> FeatureError {
@@ -658,9 +775,7 @@ pub fn exec_offset_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
 /// Every point of the boundary of an offset lies at exactly `|d|` from the source's boundary. Mesh vertices of `out` (up to 1500,
 /// evenly strided) are measured against `src`: a face that runs on past where it should (the canal of a rim that was cut short, a
 /// patch on the wrong surface) has points nearer than `|d|`. Refuses with `offsetBodyInexact`.
-fn surface_check(src: &Body, out: &Body, d: f64) -> Result<(), FeatureError> {
-    // (memoised per face, bit-identical: the closed-mesh check and the view's mesh of the result then find these faces meshed)
-    let mesh = ck_tess::mesh::tessellate_memo(out).mesh;
+fn surface_check(src: &Body, mesh: &ck_tess::mesh::Mesh, d: f64) -> Result<(), FeatureError> {
     let n = mesh.positions.len() / 3;
     if n == 0 {
         return Ok(());
@@ -703,12 +818,17 @@ fn body_scale(b: &Body) -> f64 {
 /// either side of `d` (one-sided where the other side cannot be built), to 0.3 %. A face that overlaps its neighbour or is counted twice (volume and every sampled point still
 /// right) breaks that. When a neighbouring distance cannot be built the check cannot be made and the result is refused.
 fn area_check(src: &Body, out: &Body, d: f64, round: bool, id: &str, turned: bool) -> Result<(), FeatureError> {
-    let exact = ck_topo::mass::mass_props(out).area;
-    let vol = |x: f64| build(src, x, round, id, turned).map(|b| ck_topo::mass::mass_props(&b).volume);
+    let exact = ck_topo::mass::surface_area(out);
+    let body_vol = |b: &Body| {
+        let faces: Vec<_> = b.face_ids().collect();
+        ck_topo::mass::signed_volume(b, &faces)
+    };
+    let vol = |x: f64| build(src, x, round, id, turned).map(|b| body_vol(&b));
     let cannot = || FeatureError::new("offsetBodyInexact").with("detail", Json::Str("the offset at distances near this one cannot be built, so the area of the result cannot be checked".into()));
     let one_sided = |e: f64| -> Result<f64, FeatureError> {
+        let v0 = body_vol(out);
         let (v1, v2) = (vol(d + e).map_err(|_| cannot())?, vol(d + 2.0 * e).map_err(|_| cannot())?);
-        Ok((-3.0 * ck_topo::mass::mass_props(out).volume + 4.0 * v1 - v2) / (2.0 * e))
+        Ok((-3.0 * v0 + 4.0 * v1 - v2) / (2.0 * e))
     };
     let est = if turned || !closing_faces(src, d, round).is_empty() {
         // faces closed up at this distance (a round vanished, a hole filled): the volume's second derivative jumps where they

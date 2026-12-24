@@ -1700,18 +1700,49 @@ fn uv_box(s: &Surface, b: &Bounds) -> ((f64, f64), (f64, f64)) {
 
 pub type Uv4 = [f64; 4];
 
+#[derive(Clone, Copy)]
+struct UvWrap {
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    pu: Option<f64>,
+    pv: Option<f64>,
+}
+
+impl UvWrap {
+    #[inline]
+    fn new(s: &Surface) -> Self {
+        let ((u0, u1), (v0, v1)) = s.domain();
+        let (pu, pv) = s.periods();
+        Self { u0, u1, v0, v1, pu, pv }
+    }
+
+    #[inline]
+    fn wrap(&self, u: f64, v: f64) -> (f64, f64) {
+        let wu = match self.pu {
+            Some(p) if self.u0.is_finite() => self.u0 + (u - self.u0).rem_euclid(p),
+            _ => u.clamp(self.u0, self.u1),
+        };
+        let wv = match self.pv {
+            Some(p) if self.v0.is_finite() => self.v0 + (v - self.v0).rem_euclid(p),
+            _ => v.clamp(self.v0, self.v1),
+        };
+        (wu, wv)
+    }
+}
+
 pub(super) fn wrap_uv(s: &Surface, u: f64, v: f64) -> (f64, f64) {
-    let ((a, b), (c, d)) = s.domain();
-    let (pu, pv) = s.periods();
-    let f = |x: f64, lo: f64, hi: f64, per: Option<f64>| match per {
-        Some(p) if lo.is_finite() => lo + (x - lo).rem_euclid(p),
-        _ => x.clamp(lo, hi),
-    };
-    (f(u, a, b, pu), f(v, c, d, pv))
+    UvWrap::new(s).wrap(u, v)
 }
 
 /// Gauss-Newton projection of `t` onto `s` from a warm start.
 pub(super) fn refine_uv(s: &Surface, mut u: f64, mut v: f64, t: Vec3) -> (f64, f64) {
+    if let Surface::Plane { frame } = s {
+        let d = t - frame.o;
+        return (d.dot(frame.x), d.dot(frame.y));
+    }
+    let w = UvWrap::new(s);
     for _ in 0..3 {
         let d = s.derivs1(u, v);
         let r = t - d.p;
@@ -1725,7 +1756,7 @@ pub(super) fn refine_uv(s: &Surface, mut u: f64, mut v: f64, t: Vec3) -> (f64, f
         if !du.is_finite() || !dv.is_finite() {
             break;
         }
-        (u, v) = wrap_uv(s, u + du, v + dv);
+        (u, v) = w.wrap(u + du, v + dv);
     }
     (u, v)
 }
@@ -1769,9 +1800,11 @@ pub(super) fn correct_uv(s1: &Surface, s2: &Surface, pred: Vec3, dir: Vec3, uv: 
 /// the converged parameters (the last Newton evaluation): the tracer derives
 /// the next tangent from them instead of evaluating both surfaces again.
 fn correct_uv_d(s1: &Surface, s2: &Surface, pred: Vec3, dir: Vec3, uv: Uv4, tol: f64) -> Option<(Vec3, Uv4, SurfDerivs, SurfDerivs)> {
+    let eps = tol * 1e-4;
     let (mut u1, mut v1) = refine_uv(s1, uv[0], uv[1], pred);
     let (mut u2, mut v2) = refine_uv(s2, uv[2], uv[3], pred);
-    let eps = tol * 1e-4;
+    let w1 = UvWrap::new(s1);
+    let w2 = UvWrap::new(s2);
     for _ in 0..30 {
         let d1 = s1.derivs1(u1, v1);
         let d2 = s2.derivs1(u2, v2);
@@ -1787,8 +1820,8 @@ fn correct_uv_d(s1: &Surface, s2: &Surface, pred: Vec3, dir: Vec3, uv: Uv4, tol:
             [d1.du.dot(dir), d1.dv.dot(dir), 0.0, 0.0, -g],
         ];
         let x = solve4(m)?;
-        (u1, v1) = wrap_uv(s1, u1 + x[0], v1 + x[1]);
-        (u2, v2) = wrap_uv(s2, u2 + x[2], v2 + x[3]);
+        (u1, v1) = w1.wrap(u1 + x[0], v1 + x[1]);
+        (u2, v2) = w2.wrap(u2 + x[2], v2 + x[3]);
     }
     None
 }
@@ -2034,8 +2067,8 @@ fn fit_refined(
         let mut refined = false;
         for i in 0..pts.len() - 1 {
             let um = 0.5 * (us[i] + us[i + 1]);
-            let pm = bs.eval(um);
-            let t = bs.derivs(um, 1)[1].normalize();
+            let [pm, dp, _] = bs.derivs_arr(um, 1);
+            let t = dp.normalize();
             // warm start: parameters of the nearer data point
             let w = if pm.dist(pts[i]) <= pm.dist(pts[i + 1]) { mp[i].uv } else { mp[i + 1].uv };
             if let Some((q, uv)) = correct_uv(s1, s2, pm, t, w, tol) {

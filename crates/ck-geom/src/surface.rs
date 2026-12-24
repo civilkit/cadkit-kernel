@@ -19,7 +19,7 @@
 //!   6 torus, 16 spline.
 //! - oracle probe (surfaceOffset on an extruded circle R=10, then
 //!   `curvatureAt`): the offset face at [12,10,0] reports n=[1,0,0],
-//!   k1=1/12, k2=0 — offset of a cylinder R by d is the cylinder R+d
+//!   k1=1/12, k2=0 - offset of a cylinder R by d is the cylinder R+d
 //!   (outward normal kept), so offset second derivatives are pinned by the
 //!   adjusted-radius analytic forms.
 //!
@@ -59,7 +59,7 @@ impl SurfDerivs {
 /// Third partial derivatives ∂³S/∂u³, ∂³S/∂u²∂v, ∂³S/∂u∂v², ∂³S/∂v³.
 /// Needed for the analytic derivatives of offset surfaces (the unit
 /// normal's second derivatives differentiate the cross-product field, which
-/// is genuinely third-order data — no second-order shortcut exists).
+/// is genuinely third-order data - no second-order shortcut exists).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SurfThirds {
     pub duuu: Vec3,
@@ -383,18 +383,74 @@ impl Surface {
     /// bit for bit (the second partials are left zero where the first-order evaluation is cheaper: spline
     /// surfaces, and extrusions and revolutions of a line or spline profile).
     pub fn derivs1(&self, u: f64, v: f64) -> SurfDerivs {
-        ck_core::budget::count_eval();
         match self {
+            Surface::Plane { frame } => {
+                ck_core::budget::count_eval();
+                return SurfDerivs {
+                    p: frame.o + frame.x * u + frame.y * v,
+                    du: frame.x,
+                    dv: frame.y,
+                    ..Default::default()
+                };
+            }
+            Surface::Cylinder { frame, r } => {
+                ck_core::budget::count_eval();
+                let (rad, tan) = (radial(frame, u), tangential(frame, u));
+                return SurfDerivs {
+                    p: frame.o + rad * *r + frame.z * v,
+                    du: tan * *r,
+                    dv: frame.z,
+                    ..Default::default()
+                };
+            }
+            Surface::Cone { frame, r, semi_angle } => {
+                ck_core::budget::count_eval();
+                let (rad, tan) = (radial(frame, u), tangential(frame, u));
+                let t = semi_angle.tan();
+                let rho = r + v * t;
+                return SurfDerivs {
+                    p: frame.o + rad * rho + frame.z * v,
+                    du: tan * rho,
+                    dv: rad * t + frame.z,
+                    ..Default::default()
+                };
+            }
+            Surface::Sphere { frame, r } => {
+                ck_core::budget::count_eval();
+                let (rad, tan) = (radial(frame, u), tangential(frame, u));
+                let (sv, cv) = v.sin_cos();
+                return SurfDerivs {
+                    p: frame.o + rad * (r * cv) + frame.z * (r * sv),
+                    du: tan * (r * cv),
+                    dv: rad * (-r * sv) + frame.z * (r * cv),
+                    ..Default::default()
+                };
+            }
+            Surface::Torus { frame, major, minor } => {
+                ck_core::budget::count_eval();
+                let (rad, tan) = (radial(frame, u), tangential(frame, u));
+                let (sv, cv) = v.sin_cos();
+                let rho = major + minor * cv;
+                return SurfDerivs {
+                    p: frame.o + rad * rho + frame.z * (minor * sv),
+                    du: tan * rho,
+                    dv: rad * (-minor * sv) + frame.z * (minor * cv),
+                    ..Default::default()
+                };
+            }
             Surface::BSpline(b) => {
+                ck_core::budget::count_eval();
                 if let Some((p, du, dv)) = b.derivs1_nr(u, v) {
                     return SurfDerivs { p, du, dv, ..Default::default() };
                 }
             }
-            Surface::Extrusion { profile, dir } if matches!(**profile, Curve::Line { .. } | Curve::BSpline(_)) => {
+            Surface::Extrusion { profile, dir } if matches!(**profile, Curve::Line { .. } | Curve::BSpline(_) | Curve::Circle { .. } | Curve::Ellipse { .. }) => {
+                ck_core::budget::count_eval();
                 let c = profile.derivs1_arr(u);
                 return SurfDerivs { p: c[0] + *dir * v, du: c[1], dv: *dir, ..Default::default() };
             }
-            Surface::Revolution { profile, axis_o, axis } if matches!(**profile, Curve::Line { .. } | Curve::BSpline(_)) => {
+            Surface::Revolution { profile, axis_o, axis } if matches!(**profile, Curve::Line { .. } | Curve::BSpline(_) | Curve::Circle { .. } | Curve::Ellipse { .. }) => {
+                ck_core::budget::count_eval();
                 let c = profile.derivs1_arr(v);
                 let (su, cu) = u.sin_cos();
                 let z = *axis;
@@ -402,6 +458,45 @@ impl Surface {
                 let rot_u = |w: Vec3| w * (-su) + z * (z.dot(w) * su) + z.cross(w) * cu;
                 let w = c[0] - *axis_o;
                 return SurfDerivs { p: *axis_o + rot(w), du: rot_u(w), dv: rot(c[1]), ..Default::default() };
+            }
+            Surface::Screw { profile, axis_o, axis, rise, .. } if matches!(**profile, Curve::Line { .. } | Curve::BSpline(_) | Curve::Circle { .. } | Curve::Ellipse { .. }) => {
+                ck_core::budget::count_eval();
+                let c = profile.derivs1_arr(v);
+                let (su, cu) = u.sin_cos();
+                let z = *axis;
+                let rot = |w: Vec3| w * cu + z * (z.dot(w) * (1.0 - cu)) + z.cross(w) * su;
+                let rot_u = |w: Vec3| w * (-su) + z * (z.dot(w) * su) + z.cross(w) * cu;
+                let w = c[0] - *axis_o;
+                return SurfDerivs {
+                    p: *axis_o + rot(w) + z * (rise * u),
+                    du: rot_u(w) + z * *rise,
+                    dv: rot(c[1]),
+                    ..Default::default()
+                };
+            }
+            Surface::Offset { base, dist } => {
+                ck_core::budget::count_eval();
+                let (b0, d0) = offset_collapse(base);
+                let d = *dist + d0;
+                let b = b0.derivs2(u, v);
+                let w0 = b.du.cross(b.dv);
+                let w2 = w0.len2();
+                if w2 <= 1e-300 {
+                    return offset_fd(b0, u, v, d);
+                }
+                let w = w2.sqrt();
+                let n = w0 / w;
+                let wu = b.duu.cross(b.dv) + b.du.cross(b.duv);
+                let wv = b.duv.cross(b.dv) + b.du.cross(b.dvv);
+                let (su, sv) = (w0.dot(wu) / w, w0.dot(wv) / w);
+                let nu = (wu - n * su) / w;
+                let nv = (wv - n * sv) / w;
+                return SurfDerivs {
+                    p: b.p + n * d,
+                    du: b.du + nu * d,
+                    dv: b.dv + nv * d,
+                    ..Default::default()
+                };
             }
             _ => {}
         }
@@ -601,7 +696,7 @@ impl Surface {
 
     /// ∂³ partials. Exact for the analytic surfaces and B-splines; offsets
     /// return finite differences of their analytic second partials (only
-    /// reached by direct calls — the offset evaluation itself collapses
+    /// reached by direct calls - the offset evaluation itself collapses
     /// nested offsets and uses the base's exact thirds).
     pub fn thirds(&self, u: f64, v: f64) -> SurfThirds {
         ck_core::budget::count_eval();
@@ -1405,6 +1500,32 @@ fn revolution_foot_keyed(profile: &Curve, axis_o: Vec3, axis: Vec3, q: Vec3, key
     Some((wrap_angle(phi), v))
 }
 
+struct ScrewSample {
+    v: f64,
+    z: f64,
+    r: f64,
+    r2: f64,
+    th: f64,
+    c0: f64,
+    s0: f64,
+    c1: f64,
+    s1: f64,
+}
+
+struct ScrewFootCacheEntry {
+    axis_o: Vec3,
+    axis: Vec3,
+    rise: f64,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    profile: Curve,
+    e1: Vec3,
+    e2: Vec3,
+    samples: Vec<ScrewSample>,
+}
+
 /// Closest point of a screw patch: the profile is sampled; for every sample the 1D problem in the
 /// rotation `u` has its minima near `delta + 2 pi k` (the angular term) and near `Delta / rise` (the axial
 /// term), so a few candidates per sample are scored by the exact squared distance; the best is polished by a
@@ -1412,38 +1533,119 @@ fn revolution_foot_keyed(profile: &Curve, axis_o: Vec3, axis: Vec3, q: Vec3, key
 fn screw_foot(s: &Surface, q: Vec3) -> (f64, f64) {
     let Surface::Screw { profile, axis_o, axis, rise, urange: (u0, u1), vrange: (v0, v1) } = s else { unreachable!() };
     let a = *axis;
-    let e1 = crate::any_perp(a);
-    let e2 = a.cross(e1);
-    let qw = q - *axis_o;
-    let (qz, qx, qy) = (qw.dot(a), qw.dot(e1), qw.dot(e2));
-    let rho = qx.hypot(qy);
-    let th_q = qy.atan2(qx);
-    let n = if matches!(**profile, Curve::Line { .. }) { 16 } else { 48 };
-    let mut best = (INF, *u0, *v0);
-    let mut cand = |u: f64, r: f64, th: f64, z: f64, v: f64| {
-        let u = u.clamp(*u0, *u1);
-        let d = r * r + rho * rho - 2.0 * r * rho * (th + u - th_q).cos() + (z + rise * u - qz).powi(2);
-        if d < best.0 {
-            best = (d, u, v);
-        }
-    };
-    for j in 0..=n {
-        let v = v0 + (v1 - v0) * j as f64 / n as f64;
-        let w = profile.eval(v) - *axis_o;
-        let (z, x, y) = (w.dot(a), w.dot(e1), w.dot(e2));
-        let (r, th) = (x.hypot(y), y.atan2(x));
-        let delta = th_q - th;
-        let k0 = if rise.abs() > 1e-12 { (((qz - z) / rise - delta) / TAU).round() } else { ((0.5 * (u0 + u1) - delta) / TAU).round() };
-        for k in -1..=1 {
-            cand(delta + TAU * (k0 + k as f64), r, th, z, v);
-        }
-        if rise.abs() > 1e-12 {
-            cand((qz - z) / rise, r, th, z, v);
-        }
-        cand(*u0, r, th, z, v);
-        cand(*u1, r, th, z, v);
+    let rise = *rise;
+    let (u0, u1, v0, v1) = (*u0, *u1, *v0, *v1);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<ScrewFootCacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    newton_surface(|u, v| s.derivs2(u, v), q, (best.1, best.2), ((*u0, *u1), (*v0, *v1)))
+    let best = CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let idx = if let Some(pos) = cache.iter().position(|e| {
+            e.u0 == u0
+                && e.u1 == u1
+                && e.v0 == v0
+                && e.v1 == v1
+                && e.rise == rise
+                && e.axis_o == *axis_o
+                && e.axis == a
+                && e.profile == **profile
+        }) {
+            if pos != 0 {
+                let entry = cache.remove(pos);
+                cache.insert(0, entry);
+            }
+            0
+        } else {
+            let e1 = crate::any_perp(a);
+            let e2 = a.cross(e1);
+            let n = if matches!(**profile, Curve::Line { .. }) { 16 } else { 48 };
+            let mut samples = Vec::with_capacity(n + 1);
+            for j in 0..=n {
+                let v = v0 + (v1 - v0) * j as f64 / n as f64;
+                let w = profile.eval(v) - *axis_o;
+                let (z, x, y) = (w.dot(a), w.dot(e1), w.dot(e2));
+                let (r, th) = (x.hypot(y), y.atan2(x));
+                let (s0, c0) = (th + u0).sin_cos();
+                let (s1, c1) = (th + u1).sin_cos();
+                samples.push(ScrewSample { v, z, r, r2: r * r, th, c0, s0, c1, s1 });
+            }
+            if cache.len() >= 16 {
+                cache.pop();
+            }
+            cache.insert(
+                0,
+                ScrewFootCacheEntry {
+                    axis_o: *axis_o,
+                    axis: a,
+                    rise,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    profile: (**profile).clone(),
+                    e1,
+                    e2,
+                    samples,
+                },
+            );
+            0
+        };
+        let entry = &cache[idx];
+        let qw = q - *axis_o;
+        let (qz, qx, qy) = (qw.dot(a), qw.dot(entry.e1), qw.dot(entry.e2));
+        let rho2 = qx * qx + qy * qy;
+        let rho = rho2.sqrt();
+        let th_q = qy.atan2(qx);
+        let rise_nz = rise.abs() > 1e-12;
+        let inv_rise = if rise_nz { 1.0 / rise } else { 0.0 };
+        let inv_tau = 1.0 / TAU;
+        let u_mid = 0.5 * (u0 + u1);
+        let mut best = (INF, u0, v0);
+        for sm in &entry.samples {
+            let base = sm.r2 + rho2;
+            let two_r = 2.0 * sm.r;
+            // u = u0 (trig-free: cos(th + u0 - th_q) * rho = c0 * qx + s0 * qy)
+            let dz0 = sm.z + rise * u0 - qz;
+            let d0 = base - two_r * (sm.c0 * qx + sm.s0 * qy) + dz0 * dz0;
+            if d0 < best.0 {
+                best = (d0, u0, sm.v);
+            }
+            // u = u1 (trig-free)
+            let dz1 = sm.z + rise * u1 - qz;
+            let d1 = base - two_r * (sm.c1 * qx + sm.s1 * qy) + dz1 * dz1;
+            if d1 < best.0 {
+                best = (d1, u1, sm.v);
+            }
+            // angular minima: u = delta + TAU * (k0 + k), where cos(th + u - th_q) == 1.0
+            let delta = th_q - sm.th;
+            let k0 = if rise_nz { (((qz - sm.z) * inv_rise - delta) * inv_tau).round() } else { ((u_mid - delta) * inv_tau).round() };
+            let dr = sm.r - rho;
+            let dr2 = dr * dr;
+            for k in -1..=1 {
+                let uk = delta + TAU * (k0 + k as f64);
+                if uk > u0 && uk < u1 {
+                    let dz = sm.z + rise * uk - qz;
+                    let dk = dr2 + dz * dz;
+                    if dk < best.0 {
+                        best = (dk, uk, sm.v);
+                    }
+                }
+            }
+            // axial minimum: u = (qz - z) / rise (only needs cos if strictly inside (u0, u1))
+            if rise_nz {
+                let uz = (qz - sm.z) * inv_rise;
+                if uz > u0 && uz < u1 {
+                    let dz = sm.z + rise * uz - qz;
+                    let duz = base - two_r * rho * (sm.th + uz - th_q).cos() + dz * dz;
+                    if duz < best.0 {
+                        best = (duz, uz, sm.v);
+                    }
+                }
+            }
+        }
+        best
+    });
+    newton_surface(|u, v| s.derivs2(u, v), q, (best.1, best.2), ((u0, u1), (v0, v1)))
 }
 
 /// 2D Newton for the foot point on a parametric surface given a
@@ -1665,7 +1867,7 @@ mod tests {
         assert!(!c.is_planar(1e-9));
     }
 
-    /// Offsetting a quadric gives the same family with the radius adjusted —
+    /// Offsetting a quadric gives the same family with the radius adjusted -
     /// the analytic 2nd derivatives must match that surface exactly.
     #[test]
     fn offset_quadrics_exact() {

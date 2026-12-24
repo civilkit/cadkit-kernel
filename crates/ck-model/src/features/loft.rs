@@ -775,6 +775,16 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == "loftOvershoot"));
         state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
+    // never silent: a twist the corners cannot pair at is built at the nearest turn that does (a plain loft when that is 0);
+    // "auto" asks for no particular angle
+    state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == "loftTwistSnapped"));
+    if let (Some(off), Some(Json::Num(asked))) = (&out.twist_off, f.raw.get("twist")) {
+        let at = off.pairs.iter().map(|d| format!("{d}")).collect::<Vec<_>>().join(", ");
+        let w = FeatureError::new("loftTwistSnapped")
+            .with("detail", Json::Str(format!("the corners cannot pair at a twist of {asked} degrees: the loft turns by {} degrees (on average) instead", off.built)))
+            .with("hint", Json::Str(format!("the corners pair at {at} degrees (and whole turns more); use one of these, or \"auto\"")));
+        state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+    }
     state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == "loftSelfCross"));
     if let Some(d) = &out.crossing {
         warn_crossing(state, &f.id, d);

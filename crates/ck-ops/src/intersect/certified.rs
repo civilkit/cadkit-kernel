@@ -646,6 +646,58 @@ pub(crate) fn bspline_ideriv_from(s: &BSplineSurface, u: Iv, v: Iv, second: bool
     Some((IDerivs { p: vadd(v3(c), hp?), du, dv }, sec))
 }
 
+/// Hulls of `W S_u` and `W S_v` over the box, `W` the surface's weight function (positive). At every point of the box
+/// they are positive multiples of the derivatives `S_u` and `S_v` (by the same `W`), so they bound the derivatives'
+/// directions, and the cones over them hold every positive combination of the derivatives (their averages along a
+/// segment too). With the homogeneous net `A = W (S - c)`, `W S_u = A_u - (S - c) W_u`: the quotient rule of
+/// [`bspline_ideriv`] without its division by the weight hull, which on a rational net with uneven weights widens the
+/// hull by the ratio of the weights over the box. `None` when the box leaves the domain, a weight hull is not positive
+/// or there are too many pieces.
+pub(crate) fn bspline_idir_from(s: &BSplineSurface, u: Iv, v: Iv, origin: Option<Vec3>) -> Option<(V3, V3)> {
+    let (pu, pv) = (s.deg_u, s.deg_v);
+    let (tu, tv) = (&s.knots_u, &s.knots_v);
+    let (pcu, out_u) = pieces(tu, pu, s.nu - 1, u)?;
+    let (pcv, out_v) = pieces(tv, pv, s.nv - 1, v)?;
+    if out_u || out_v || pcu.len() * pcv.len() > 64 {
+        return None;
+    }
+    let c = origin.unwrap_or_else(|| s.cp(pcu[0].1, pcv[0].1));
+    let (mut hu, mut hv) = (None, None);
+    for &(ui, ku) in &pcu {
+        for &(vi, kv) in &pcv {
+            let net: Vec<Vec<H4>> = (0..=pu)
+                .map(|i| {
+                    (0..=pv)
+                        .map(|j| {
+                            let (gi, gj) = (ku - pu + i, kv - pv + j);
+                            let (p, w) = (s.cp(gi, gj), s.weight(gi, gj));
+                            let wi = Iv::pt(w);
+                            [Iv::pt(p.x).sub(Iv::pt(c.x)).mul(wi), Iv::pt(p.y).sub(Iv::pt(c.y)).mul(wi), Iv::pt(p.z).sub(Iv::pt(c.z)).mul(wi), wi]
+                        })
+                        .collect()
+                })
+                .collect();
+            let qu = diff_u(&net, pu, ku, tu)?;
+            let qv = diff_v(&net, pv, kv, tv)?;
+            let (qu_d, qv_d) = (pu.saturating_sub(1), pv.saturating_sub(1));
+            let b0 = restrict2(&net, pu, ku, tu, ui, pv, kv, tv, vi)?;
+            let bu = restrict2(&qu, qu_d, ku, tu, ui, pv, kv, tv, vi)?;
+            let bv = restrict2(&qv, pu, ku, tu, ui, qv_d, kv, tv, vi)?;
+            let (_, w) = hhull(&b0);
+            if !(w.lo > 0.0) {
+                return None;
+            }
+            // S - c over the box: the hull of the projected control points (positive weights)
+            let pt = proj_hull(&b0)?;
+            let (au, wu) = hhull(&bu);
+            let (av, wv) = hhull(&bv);
+            hu = Some(hull_opt(hu, vsub(au, vmul(pt, wu))));
+            hv = Some(hull_opt(hv, vsub(av, vmul(pt, wv))));
+        }
+    }
+    Some((hu?, hv?))
+}
+
 /// Point and derivative of a B-spline curve over `t`.
 fn bspline_curve_ideriv(b: &BSplineCurve, t: Iv) -> Option<(V3, V3)> {
     bspline_curve_ideriv2(b, t, false).map(|(p, d, _)| (p, d))

@@ -798,3 +798,76 @@ fn a_chamfer_runs_through_a_leaning_end_face() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// The two-distance fillet (variable-section builder) at a leaning end face, distances unequal. Its section is the affine
+/// image of the 90 degree round: the region between the legs `d1` (on the top face, toward +y) and `d2` (down the front
+/// face) outside the quarter ellipse tangent to both there, area `k90 d1 d2`, centroid `c90 d1` from the front face. The
+/// far end plane `x = 40 + y ta` depends on y alone, so the removed volume is `k90 d1 d2 (40 + ta c90 d1)` (Cavalieri along
+/// x). Stopped `rmax + 1` past the vertex it left a notch in front of a far-leaning face (82.26 against 84.60 at 80 degrees,
+/// 3/3). Either matches to 1e-6 or is refused by name; a body off the closed form fails.
+#[test]
+fn a_two_distance_fillet_runs_through_a_leaning_end_face() {
+    let mut bad = vec![];
+    for a in [30.0f64, 60.0, 80.0, 85.0] {
+        let (base, ta, _) = leaning_prism(a, 0.0);
+        let v0 = run(&base).built(&[]).expect("prism");
+        for (d1, d2) in [(3.0f64, 1.5f64), (1.5, 3.0), (1.0, 2.5)] {
+            let want = K90 * d1 * d2 * (40.0 + ta * c90() * d1);
+            let c = run(&with(
+                base.clone(),
+                format!(r#"{{"type":"fillet","id":"F9","filletType":"distances","distance":{d1},"distance2":{d2},"edges":[{TOP_FRONT}]}}"#),
+            ));
+            match (c.refusal(), c.built(&[]).map(|x| v0 - x)) {
+                (Some(e), _) if e.starts_with("blendUnsupported") => eprintln!("two-distance lean {a} {d1}/{d2}: refused: {e}"),
+                (_, Ok(got)) => {
+                    eprintln!("two-distance lean {a} {d1}/{d2}: removed {got:.9}, exact {want:.9}");
+                    if (got - want).abs() > 1e-6 * want {
+                        bad.push(format!("lean {a} {d1}/{d2}: removed {got}, exact {want}"));
+                    }
+                }
+                (_, Err(e)) => bad.push(format!("lean {a} {d1}/{d2}: {e}")),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The same on the step prism (the end face only 0.5 deep, the body going on beyond it): the two-distance round stops at
+/// the end face's plane. Run on alone, it carved the step.
+#[test]
+fn a_two_distance_fillet_stops_at_the_plane_of_a_short_leaning_end_face() {
+    let mut bad = vec![];
+    // (a square short end face, lean 0, is not covered: there the plain run-on still carves the step, as before)
+    for a in [-45.0f64, 30.0, 60.0, 80.0, 85.0] {
+        for (d1, d2) in [(3.0f64, 1.5f64), (1.5, 3.0)] {
+            let (base, t) = step_prism(a);
+            let bare = run(&base);
+            let v0 = bare.built(&[]).expect("step prism");
+            // `int_0^d1 h(y) min(40 + y t, 70) dy` with `h = d2 (1 - sin p)` at `y = d1 (1 - cos p)`, by Simpson
+            let n = 20_000;
+            let hh = std::f64::consts::FRAC_PI_2 / n as f64;
+            let f = |p: f64| d2 * (1.0 - p.sin()) * (40.0 + d1 * (1.0 - p.cos()) * t).min(70.0) * d1 * p.sin();
+            let mut want = f(0.0) + f(std::f64::consts::FRAC_PI_2);
+            for i in 1..n {
+                want += f(i as f64 * hh) * if i % 2 == 1 { 4.0 } else { 2.0 };
+            }
+            want *= hh / 3.0;
+            let c = run(&with(
+                base,
+                format!(r#"{{"type":"fillet","id":"F9","filletType":"distances","distance":{d1},"distance2":{d2},"edges":[{TOP_FRONT}]}}"#),
+            ));
+            match (c.refusal(), c.built(&[]).map(|x| v0 - x)) {
+                (Some(e), _) if e.starts_with("blendUnsupported") => eprintln!("two-distance step {a} {d1}/{d2}: refused: {e}"),
+                (_, Ok(got)) => {
+                    let (tot, carved) = carved_beyond_the_end_plane(bare.body.as_ref().unwrap(), c.body.as_ref().unwrap(), a, d1.max(d2));
+                    eprintln!("two-distance step {a} {d1}/{d2}: removed {got:.9} vs {want:.9}, {} of {tot} points beyond the plane taken", carved.len());
+                    if (got - want).abs() > 1e-6 * want || !carved.is_empty() {
+                        bad.push(format!("step {a} {d1}/{d2}: removed {got}, exact {want}, {} points beyond the plane taken", carved.len()));
+                    }
+                }
+                (_, Err(e)) => bad.push(format!("step {a} {d1}/{d2}: {e}")),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

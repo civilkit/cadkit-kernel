@@ -1473,7 +1473,7 @@ impl BSplineSurface {
     }
 }
 
-/// Homogeneous evaluation: returns (Euclidean point, weight) — used to
+/// Homogeneous evaluation: returns (Euclidean point, weight) - used to
 /// build exact iso curves of rational surfaces.
 /// See [`BSplineSurface::vline`].
 #[derive(Clone, Copy)]

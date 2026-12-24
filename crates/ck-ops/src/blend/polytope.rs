@@ -319,8 +319,12 @@ pub fn exact_if_wrong(b: &Body, edges: &[(String, String, Vec3)], r: f64, got: &
     // the mitre's excess goes as r^3 in volume and r^2 in area (2e-8 of the body at a small radius), far above the
     // integrals' own error on planes, cylinders and spheres
     let off = |body: &Body| {
-        let mass = ck_topo::mass::mass_props(body);
-        (mass.volume - want_v).abs() > 1e-6 * r * r * r + 1e-10 * want_v || (mass.area - want_a).abs() > 1e-6 * r * r + 1e-10 * want_a
+        let vol = ck_topo::mass::body_volume(body);
+        if (vol - want_v).abs() > 1e-6 * r * r * r + 1e-10 * want_v {
+            return true;
+        }
+        let area = ck_topo::mass::surface_area(body);
+        (area - want_a).abs() > 1e-6 * r * r + 1e-10 * want_a
     };
     if !off(got) {
         return None;
@@ -454,7 +458,7 @@ pub fn grow_polytope(b: &Body, r: f64, feature: &str, tol: f64) -> Option<Result
         Ok(o) => o,
         Err(e) => return Some(Err(e)),
     };
-    let m0 = ck_topo::mass::mass_props(b);
+    let (v0, a0) = (ck_topo::mass::body_volume(b), ck_topo::mass::surface_area(b));
     let m_edge: f64 = pedges
         .iter()
         .map(|&(a, c, fi, fj)| {
@@ -464,13 +468,13 @@ pub fn grow_polytope(b: &Body, r: f64, feature: &str, tol: f64) -> Option<Result
         })
         .sum();
     let pi = std::f64::consts::PI;
-    let want_v = m0.volume + m0.area * r + 0.5 * m_edge * r * r + (4.0 / 3.0) * pi * r * r * r;
-    let want_a = m0.area + m_edge * r + 4.0 * pi * r * r;
-    let m1 = ck_topo::mass::mass_props(&out);
-    if (m1.volume - want_v).abs() > 1e-6 * want_v || (m1.area - want_a).abs() > 1e-6 * want_a {
+    let want_v = v0 + a0 * r + 0.5 * m_edge * r * r + (4.0 / 3.0) * pi * r * r * r;
+    let want_a = a0 + m_edge * r + 4.0 * pi * r * r;
+    let (v1, a1) = (ck_topo::mass::body_volume(&out), ck_topo::mass::surface_area(&out));
+    if (v1 - want_v).abs() > 1e-6 * want_v || (a1 - want_a).abs() > 1e-6 * want_a {
         return Some(Err(BlendError::detail(
             "blendVolumeMismatch",
-            &format!("grown polytope vol {:.6} vs {:.6}, area {:.6} vs {:.6}", m1.volume, want_v, m1.area, want_a),
+            &format!("grown polytope vol {:.6} vs {:.6}, area {:.6} vs {:.6}", v1, want_v, a1, want_a),
         )));
     }
     Some(Ok(out))

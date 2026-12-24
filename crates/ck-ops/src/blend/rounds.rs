@@ -194,8 +194,15 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
     // they are not started (a rim of a lofted dome whose closed ring tool never fits took 12 s per attempt and 30 s to refuse)
     let started = ck_core::budget::mark();
     let more = || ck_core::budget::since(started) < RETRY_MS;
+    // the first attempt (on these same picks) that built a round and refused it as off its radius
+    let off_radius: std::cell::RefCell<Option<BlendError>> = std::cell::RefCell::new(None);
     let attempt = || {
-        let out = blend_edges_inner(b, edges, spec, feature, tol)?;
+        let out = blend_edges_inner(b, edges, spec, feature, tol).map_err(|e| {
+            if e.code == "blendRadiusMismatch" {
+                off_radius.borrow_mut().get_or_insert_with(|| e.clone());
+            }
+            e
+        })?;
         super::validity::check(b, out, edges, spec, tol).map_err(|e| {
             rejected.borrow_mut().get_or_insert_with(|| e.clone());
             e
@@ -343,12 +350,17 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
     }
     // a selection that failed as a whole, one of whose groups was refused as an overflow on its own: that refusal (it names the
     // size limit) instead of the whole build's failure
-    if res.as_ref().is_err_and(|e| e.code == "blendFailed") {
+    if res.as_ref().is_err_and(|e| e.code == "blendFailed" || e.code == "blendRadiusMismatch") {
         if let Some(e) = GROUP_OVERFLOW.with(|c| c.borrow_mut().take()) {
             return Err(e);
         }
     }
-    res
+    // a later attempt built a round that is off its radius and the one reported only came apart: the former is the reason
+    let off = off_radius.borrow().clone();
+    match res {
+        Err(e) if e.is_generic_failure() => Err(off.unwrap_or(e)),
+        res => res,
+    }
 }
 
 /// Some picks of `edges` take the free-form builder and some do not, and they fall in separate groups ([`pick_groups`]).

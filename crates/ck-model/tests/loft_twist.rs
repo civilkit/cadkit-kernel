@@ -436,3 +436,67 @@ fn twisted_faces_not_parallel_are_refused() {
     assert_eq!(code, "loftFailed");
     assert!(detail.contains("parallel"), "{detail}");
 }
+
+/// A twist the corners cannot pair at is built at the nearest turn that does pair, with `loftTwistSnapped` naming the angles
+/// that do (it was silent: twist 45 between two aligned squares built the plain prism). The body is what it was before, so a
+/// saved part keeps building; a twist that pairs, 0, none and "auto" say nothing.
+#[test]
+fn a_twist_the_corners_cannot_pair_is_reported() {
+    let go = |a: &[(f64, f64)], b: &[(f64, f64)], turn: f64, extra: &str| {
+        let part = [
+            plane("P0", [0.0, 0.0, 0.0], 0.0, 0.0),
+            poly("S0", "P0", a),
+            plane("P1", [0.0, 0.0, H], turn, 0.0),
+            poly("S1", "P1", b),
+            loft(r#""S0","S1""#, extra),
+        ];
+        let src = format!(r#"{{"format":"ck-part","version":1,"features":[{}]}}"#, part.join(","));
+        let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
+        let mut ex = Exec { brep: Brep::new(), labels: Noop };
+        let opts = RegenOpts::from_json(Some(&ck_json::parse(r#"{"solveSketches":true}"#).unwrap()));
+        let r = regen::regen(&part, &opts, &mut ex);
+        assert!(r.errors.is_empty(), "{extra}: {:?}", r.errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
+        let v = ck_topo::mass::mass_props(ex.brep.body.as_ref().unwrap()).volume;
+        let w = r.warnings.iter().find(|w| w.error.code == "loftTwistSnapped").map(|w| w.error.describe());
+        // (the hint always names angles)
+        assert!(w.as_ref().is_none_or(|w| !w.contains("pair at  degrees")), "{w:?}");
+        (v, w)
+    };
+    let sq = rect(20.0, 20.0);
+    // aligned squares: they pair at 0, 90, 180 and -90
+    let (plain, w) = go(&sq, &sq, 0.0, "");
+    assert!(w.is_none(), "{w:?}");
+    for (tw, built) in [(45.0, "0"), (30.0, "0"), (1.0, "0"), (-30.0, "0"), (60.0, "90"), (100.0, "90")] {
+        let (v, w) = go(&sq, &sq, 0.0, &format!(r#","twist":{tw}"#));
+        let w = w.unwrap_or_else(|| panic!("twist {tw}: silent"));
+        assert!(w.contains(&format!("turns by {built} degrees")) && w.contains("-90, 0, 90, 180"), "twist {tw}: {w}");
+        if built == "0" {
+            assert!(rel(v, plain) < 1e-7, "twist {tw}: {v} vs the plain loft {plain}");
+        }
+    }
+    for extra in [r#","twist":0"#, r#","twist":90"#, r#","twist":-90"#, r#","twist":180"#, r#","twist":"auto""#] {
+        let (_, w) = go(&sq, &sq, 0.0, extra);
+        assert!(w.is_none(), "{extra}: {w:?}");
+    }
+    // other sections: the turned square pairs at the odd eighths; corners that turn by different amounts but by the twist
+    // on average (a rectangle to a square) say nothing
+    let (_, w) = go(&sq, &sq, 45.0, r#","twist":90"#);
+    assert!(w.is_some_and(|w| w.contains("-135, -45, 45, 135")), "turned square");
+    for extra in [r#","twist":90"#, r#","twist":0.2"#] {
+        let (_, w) = go(&rect(40.0, 20.0), &sq, 0.0, extra);
+        assert!(w.is_none(), "rectangle to square {extra}: {w:?}");
+    }
+    // unlike sections have no exact pairing: each corner takes its own turn, nothing was snapped, nothing is said
+    let quad = [(-12.0, -9.0), (9.0, -10.0), (11.0, 12.0), (-3.0, 8.0)];
+    for tw in [30.0, 45.0] {
+        let (_, w) = go(&sq, &quad, 30.0, &format!(r#","twist":{tw}"#));
+        assert!(w.is_none(), "square to quad, twist {tw}: {w:?}");
+    }
+    // a rectangle to itself pairs exactly only the half turns, not the quarter turns that take short sides onto long ones
+    let long = rect(40.0, 20.0);
+    let (_, w) = go(&long, &long, 0.0, r#","twist":30"#);
+    assert!(w.as_ref().is_some_and(|w| w.contains("pair at 0, 180 degrees")), "rectangle: {w:?}");
+    let hex: Vec<(f64, f64)> = (0..6).map(|k| { let a = std::f64::consts::TAU * k as f64 / 6.0; (10.0 * a.cos(), 10.0 * a.sin()) }).collect();
+    let (_, w) = go(&hex, &hex, 0.0, r#","twist":20"#);
+    assert!(w.is_some_and(|w| w.contains("-120, -60, 0, 60, 120, 180")), "hexagon");
+}

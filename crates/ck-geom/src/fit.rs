@@ -212,17 +212,40 @@ fn solve_band_many<P: Pt>(mut a: Vec<BandRow>, bs: &mut [Vec<P>]) -> Result<(), 
     Ok(())
 }
 
+#[inline]
+fn basis_funs_row(span: usize, u: f64, p: usize, knots: &[f64]) -> Vec<f64> {
+    if p < 12 {
+        let mut n = [0.0f64; 12];
+        let mut left = [0.0f64; 12];
+        let mut right = [0.0f64; 12];
+        n[0] = 1.0;
+        for j in 1..=p {
+            left[j] = u - knots[span + 1 - j];
+            right[j] = knots[span + j] - u;
+            let mut saved = 0.0;
+            for r in 0..j {
+                let den = right[r + 1] + left[j - r];
+                let temp = if den != 0.0 { n[r] / den } else { 0.0 };
+                n[r] = saved + right[r + 1] * temp;
+                saved = left[j - r] * temp;
+            }
+            n[j] = saved;
+        }
+        return n[..=p].to_vec();
+    }
+    basis_funs(span, u, p, knots)[..=p].to_vec()
+}
+
 /// Global interpolation through `pts` (A9.1) with given params/knots.
 pub fn interpolate_with<P: Pt>(pts: &[P], p: usize, u: &[f64], knots: Vec<f64>) -> Result<BSplineCurve<P>, String> {
     if pts.len() <= p || u.len() != pts.len() || knots.len() != pts.len() + p + 1 {
         return Err(format!("interpolation of degree {p} through {} points ({} parameters, {} knots)", pts.len(), u.len(), knots.len()));
     }
     let n = pts.len() - 1;
-    let mut rows: Vec<BandRow> = (0..=n).map(|_| BandRow { s: 0, v: Vec::new() }).collect();
-    for (k, &uk) in u.iter().enumerate() {
+    let mut rows: Vec<BandRow> = Vec::with_capacity(n + 1);
+    for &uk in u {
         let s = find_span(n, p, uk, &knots);
-        let b = basis_funs(s, uk, p, &knots);
-        rows[k] = BandRow { s: s - p, v: b[..=p].to_vec() };
+        rows.push(BandRow { s: s - p, v: basis_funs_row(s, uk, p, &knots) });
     }
     let ctrl = solve_band(rows, pts.to_vec())?;
     BSplineCurve::new(p, knots, ctrl)
@@ -237,11 +260,10 @@ pub fn interpolate_with_many<P: Pt>(rows_pts: &[Vec<P>], p: usize, u: &[f64], kn
     if rows_pts.iter().any(|r| r.len() != n + 1) {
         return Err("rows of different lengths".into());
     }
-    let mut rows: Vec<BandRow> = (0..=n).map(|_| BandRow { s: 0, v: Vec::new() }).collect();
-    for (k, &uk) in u.iter().enumerate() {
+    let mut rows: Vec<BandRow> = Vec::with_capacity(n + 1);
+    for &uk in u {
         let s = find_span(n, p, uk, knots);
-        let b = basis_funs(s, uk, p, knots);
-        rows[k] = BandRow { s: s - p, v: b[..=p].to_vec() };
+        rows.push(BandRow { s: s - p, v: basis_funs_row(s, uk, p, knots) });
     }
     let mut bs: Vec<Vec<P>> = rows_pts.to_vec();
     solve_band_many(rows, &mut bs)?;

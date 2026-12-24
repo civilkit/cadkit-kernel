@@ -131,7 +131,9 @@ impl Component {
 /// Result of regenerating one nested part document.
 #[derive(Clone)]
 pub struct Nested {
-    pub body: Option<Body>,
+    /// Shared, never changed through: the assembly state (with its cache of nested results) is copied for every stored
+    /// state, and a copy must not copy each inserted part's geometry. A placed component is a copy of its own.
+    pub body: Option<std::rc::Rc<Body>>,
     pub errors: Vec<RegenError>,
     pub n_features: usize,
     pub connectors: Vec<(String, String, Frame)>,
@@ -239,7 +241,7 @@ pub fn regen_nested(part: &Part) -> (super::Span, Nested) {
     let mut errors = r.errors;
     errors.sort_by(|a, b| a.feature.cmp(&b.feature));
     let build_ms = r.feature_times.iter().map(|t| t.ms).sum();
-    (span, Nested { body: ex.brep.body, errors, n_features: n, connectors: r.connectors, build_ms })
+    (span, Nested { body: ex.brep.body.map(std::rc::Rc::new), errors, n_features: n, connectors: r.connectors, build_ms })
 }
 
 /// A face reference: the exact id, else the first face whose id minus its
@@ -550,7 +552,7 @@ impl Brep {
             // - the body does not pass every check of the central check, run in full under a work limit
             //   (`central_validate::partial_part_fault`): the nested regen judges few of its results, and the insert's own
             //   check runs only on a feature that succeeded.
-            if let Some(mut b) = nested.body.clone() {
+            if let Some(mut b) = nested.body.as_deref().cloned() {
                 let base = base_feature(p);
                 let placed = if let Some(t) = nested.errors.iter().find(|e| e.error.code.ends_with("BudgetExceeded")) {
                     Err(("a feature of it ran out of time", format!("{}: {}", t.feature, t.error.code)))
@@ -585,7 +587,7 @@ impl Brep {
             }
             return Err(err);
         }
-        let Some(mut b) = nested.body else {
+        let Some(mut b) = nested.body.as_deref().cloned() else {
             // features but no solid body: the part is empty (145 of SELENE's are empty by
             // design), and an empty feature list reached the same place above. Quiet no-op,
             // no component.

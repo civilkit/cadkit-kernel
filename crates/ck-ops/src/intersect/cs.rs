@@ -696,8 +696,8 @@ fn general(c: &Curve, r: (f64, f64), s: &Surface, tol: f64, out: &mut CsResult) 
 /// Newton on C(t) − S(u,v) = 0.
 pub fn newton3(c: &Curve, s: &Surface, mut t: f64, (mut u, mut v): (f64, f64)) -> Option<(f64, f64, f64)> {
     for _ in 0..40 {
-        let cd = c.derivs(t, 1);
-        let sd = s.derivs2(u, v);
+        let cd = c.derivs1_arr(t);
+        let sd = s.derivs1(u, v);
         let f = cd[0] - sd.p;
         if f.len() < 1e-14 {
             break;

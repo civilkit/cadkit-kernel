@@ -32,7 +32,9 @@
 //!   same place and the direction across the side within 90 degrees of its start. A 33 x 16 grid finds a plain turn;
 //!   then it is proved on parameter boxes (each knot span of the strip, halved until it holds): interval hulls of the
 //!   derivatives over a box and over the edge beside it (narrowed by the centred form) bound the angles of both to the
-//!   edge's normal and direction across at the box's middle, which must add to less than 90 degrees. A box that
+//!   edge's normal and direction across at the box's middle, which must add to less than 90 degrees. On a rational net
+//!   each angle is also bounded from the hulls of the derivatives times the weight function (positive multiples of the
+//!   derivatives, free of the division by the weight hull), and the smaller bound is used. A box that
 //!   cannot be proved within the limits refuses ("could not be proved not to turn"), as does a point found turning;
 //! - clearance, proved ([`self_clearance`]): the new surface over the strip stays more than a clearance `gap` (100
 //!   times the model tolerance, at least twice the face's largest edge tolerance) from itself over the old face and
@@ -42,7 +44,11 @@
 //!   with the point found ("curls back"); one that comes so near that neither can be shown within the limits is
 //!   refused too ("could not be proved clear"). A strip that only runs beside another part of the face (a wall) at
 //!   more than `gap` is accepted. The old face is the new surface over the old rectangle, which the deviation bound
-//!   above ties to the old surface within `tol` (far below `gap`);
+//!   above ties to the old surface within `tol` (far below `gap`). A surface closed in a direction (its two end rows
+//!   within `tol` of each other, equal weights), with the face over the whole of it, is glued across that seam in the
+//!   proof: the two sides of the seam are
+//!   neighbours when the surface over both, unrolled across the seam, is one graph (a whole tube extended along its
+//!   axis);
 //! - `ck_check::validate` finds no kind of issue on the new face that the old body did not have (the checks that only
 //!   judge closed solids left out: free edges, Euler count, volume).
 //!
@@ -315,7 +321,12 @@ fn rect(b: &Body, f: FaceId, e: EdgeId, s: &BSplineSurface, tol: f64) -> Result<
             let (u, v) = uv(sd, sp, a);
             s.eval(u, v)
         };
-        let (start, end) = if at_iso(e0).dist(p0) <= at_iso(e1).dist(p0) { (e0, e1) } else { (e1, e0) };
+        let (d0, d1) = (at_iso(e0).dist(p0), at_iso(e1).dist(p0));
+        // (a closed side has both ends on the start point, and a tie would pick the wrong way round on a reversed coedge:
+        // there the pcurve says where the edge starts; the march below verifies whichever is taken)
+        let from = pc.as_ref().filter(|_| d0 <= etol && d1 <= etol).map(|c| c.eval(ed.t0)).map(|q| al((q.x, q.y)));
+        let e0_first = from.map_or(d0 <= d1, |a| (a - e0).abs() <= (a - e1).abs());
+        let (start, end) = if e0_first { (e0, e1) } else { (e1, e0) };
         let up = end >= start;
         let slack = 1e-9 * (along.1 - along.0);
         let mut a = start;
@@ -697,7 +708,7 @@ pub fn extend_bspline_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, e
 /// turn there refuses as one) and is halved across or along, whichever halves leave the smaller bound; past 60
 /// halvings or 2^12 bounds past the first boxes it refuses as unproved.
 fn turn_proved(ext: &BSplineSurface, side: Side, c: f64, t: f64, (a0, a1): (f64, f64)) -> Result<(), ExtendError> {
-    use crate::intersect::certified::{bspline_ideriv_from, vcross, vdot, Iv, V3};
+    use crate::intersect::certified::{bspline_idir_from, bspline_ideriv_from, vcross, vdot, Iv, V3};
     let new_c = at(side, c, t);
     let (x0, x1) = (c.min(new_c), c.max(new_c));
     let (ck, ak) = if side.across_u() { (&ext.knots_u, &ext.knots_v) } else { (&ext.knots_v, &ext.knots_u) };
@@ -744,6 +755,17 @@ fn turn_proved(ext: &BSplineSurface, side: Side, c: f64, t: f64, (a0, a1): (f64,
         }
         Some(if side.across_u() { (su, sv) } else { (sv, su) })
     };
+    // (across, along) hulls of the derivatives times the weight function over a box (`bspline_idir_from`): positive
+    // multiples of the derivatives, so they bound the same directions, without the division by the weight hull that
+    // widens the hulls above on a rational net with uneven weights
+    // (a polynomial net: they are the hulls above, not taken twice)
+    let dir = |x: Iv, a: Iv| -> Option<(V3, V3)> {
+        ext.weights.as_ref()?;
+        let (u, v) = if side.across_u() { (x, a) } else { (a, x) };
+        let origin = Some(ext.eval(0.5 * (u.lo + u.hi), 0.5 * (v.lo + v.hi)));
+        let (du, dv) = bspline_idir_from(ext, u, v, origin)?;
+        Some(if side.across_u() { (du, dv) } else { (dv, du) })
+    };
     // the largest angle between a vector of the hull `x` and the unit vector `m` (None: 90 degrees or more, or unbounded)
     let angle = |x: V3, m: Vec3| -> Option<f64> {
         let dot = vdot(x, [Iv::pt(m.x), Iv::pt(m.y), Iv::pt(m.z)]).lo;
@@ -758,9 +780,20 @@ fn turn_proved(ext: &BSplineSurface, side: Side, c: f64, t: f64, (a0, a1): (f64,
         let (_, tm, lm) = frame(ext, side, c, 0.0, 0.5 * (al + ah));
         let sgn = if side.low() { -1.0 } else { 1.0 };
         let (Some(nm), Some(tmu)) = ((tm.cross(lm) * sgn).try_normalize(), (tm * sgn).try_normalize()) else { return f64::INFINITY };
-        let (Some((t0, l0)), Some((tk, lk))) = (hull(Iv::pt(c), ai), hull(Iv::new(xl, xh), ai)) else { return f64::INFINITY };
+        let (bx, bxd) = (hull(Iv::new(xl, xh), ai), dir(Iv::new(xl, xh), ai));
+        let (ed, edd) = (hull(Iv::pt(c), ai), dir(Iv::pt(c), ai));
+        // the angle from `m` of the normals (or the directions across) over the box or the edge: the smaller of the
+        // bounds from the two hulls, each of which holds a positive multiple of every one of them
+        let ang = |h: Option<(V3, V3)>, hd: Option<(V3, V3)>, normal: bool, m: Vec3| -> Option<f64> {
+            let f = |(t, l): (V3, V3)| if normal { vcross(t, l) } else { t };
+            match (h.and_then(|x| angle(f(x), m)), hd.and_then(|x| angle(f(x), m))) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, None) => a,
+                (None, b) => b,
+            }
+        };
         let sum = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(f64::INFINITY, |(a, b)| a + b);
-        sum(angle(vcross(tk, lk), nm), angle(vcross(t0, l0), nm)).max(sum(angle(tk, tmu), angle(t0, tmu)))
+        sum(ang(bx, bxd, true, nm), ang(ed, edd, true, nm)).max(sum(ang(bx, bxd, false, tmu), ang(ed, edd, false, tmu)))
     };
     let proved = |b: f64| b + 1e-9 < std::f64::consts::FRAC_PI_2;
     let mut boxes = 0usize;
@@ -966,7 +999,7 @@ fn check(s: &BSplineSurface, ext: &BSplineSurface, r: &Rect, t: f64, d: f64, (to
     // over a plane, so it cannot overlap itself there)
     let new_c = at(side, c, t);
     let strip = if side.across_u() { ((c.min(new_c), c.max(new_c)), r.v) } else { (r.u, (c.min(new_c), c.max(new_c))) };
-    match self_clearance(ext, strip, &[(r.u, r.v)], gap, CLEARANCE_BUDGET) {
+    match self_clearance(ext, strip, &[(r.u, r.v)], gap, CLEARANCE_BUDGET, tol) {
         Clearance::Clear { .. } => {}
         Clearance::Near { part, rest, dist } => {
             let q = ext.eval(part.0, part.1);
@@ -1733,6 +1766,147 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closed_tube_extends_along_its_axis_across_its_seam() {
+        // review I4: a full 360 degree tube (four rational spans, its two seam rows equal to rounding), its top or
+        // bottom circle extended along the axis, is a longer tube: the clearance is proved with the two sides of the
+        // seam as neighbours. Checked without the construction: every point of the new face's surface lies on the
+        // (elliptic) cylinder, and the face's edges reach the asked height. Extending a seam side wraps the tube onto
+        // its own start and stays refused; a tube whose seam is open by more than the tolerance is not glued
+        for r in [4.0, 25.0] {
+            for stretch in [1.0, 2.0] {
+                let s = arc_spans_r(r, &[std::f64::consts::FRAC_PI_2; 4], &|_| 0.0).map(|p| Vec3::new(stretch * p.x, p.y, p.z));
+                let sheet = patch_sheet("T", &s, None).unwrap();
+                for (z, d) in [(10.0, 2.0), (0.0, 0.5), (10.0, 7.0)] {
+                    for shape in [Shape::Same, Shape::Linear] {
+                        let tag = format!("r {r} x{stretch} z {z} d {d} {shape:?}");
+                        let e = edge_near(&sheet, Vec3::new(-stretch * r, 0.0, z));
+                        let out = extend(&sheet, &[e], shape, &End::Distance(d), "F2", 1e-6).unwrap_or_else(|err| panic!("{tag}: {err}"));
+                        let (_, ext) = only_face(&out);
+                        let ((u0, u1), (v0, v1)) = ext.domain();
+                        for i in 0..=64 {
+                            for j in 0..=16 {
+                                let p = ext.eval(u0 + (u1 - u0) * i as f64 / 64.0, v0 + (v1 - v0) * j as f64 / 16.0);
+                                let q = (p.x / (stretch * r)).hypot(p.y / r);
+                                assert!((q - 1.0).abs() <= 1e-9, "{tag}: off the cylinder by {}", q - 1.0);
+                            }
+                        }
+                        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+                        for e in out.edge_ids() {
+                            let ed = out.edge(e);
+                            for k in 0..=8 {
+                                let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 8.0);
+                                lo = lo.min(p.z);
+                                hi = hi.max(p.z);
+                            }
+                        }
+                        let (want_lo, want_hi) = if z > 5.0 { (0.0, 10.0 + d) } else { (-d, 10.0) };
+                        assert!((lo - want_lo).abs() <= 1e-9 && (hi - want_hi).abs() <= 1e-9, "{tag}: z from {lo} to {hi}");
+                    }
+                }
+                // the seam side: past 360 degrees, onto the face's own start
+                let e = edge_near(&sheet, Vec3::new(stretch * r, 0.0, 5.0));
+                let err = extend(&sheet, &[e], Shape::Same, &End::Distance(r * 10f64.to_radians()), "F2", 1e-6).err().expect("seam side accepted");
+                assert!(err.code == "extendFolds" && err.detail.contains("curls back"), "r {r} x{stretch} seam side: {err}");
+            }
+        }
+        // a face slit along the seam (the closed surface, the face short of the whole turn by `slit` of the last span):
+        // glued only for a face over the whole turn, so a slit narrower than the clearance (1e-4) is refused as
+        // before, and a wide one is proved clear the ordinary way
+        let s = arc_spans_r(4.0, &[std::f64::consts::FRAC_PI_2; 4], &|_| 0.0);
+        for (slit, ok) in [(0.1, true), (1e-2, true), (1e-5, false), (1e-7, false)] {
+            let sheet = patch_sheet("T", &s, Some(((0.0, 4.0 - slit), (0.0, 1.0)))).unwrap();
+            let e = edge_near(&sheet, Vec3::new(-4.0, 0.0, 10.0));
+            let got = extend(&sheet, &[e], Shape::Same, &End::Distance(2.0), "F2", 1e-6);
+            match (&got, ok) {
+                (Ok(_), true) => {}
+                (Err(err), false) => assert_eq!(err.code, "extendFolds", "slit {slit}: {err}"),
+                _ => panic!("slit {slit}: {}", match &got { Ok(_) => "accepted".to_string(), Err(e) => format!("refused: {e}") }),
+            }
+        }
+        // the seam opened by 1e-5 radially (above the model tolerance): the two sides are not glued, still refused
+        let mut s = arc_spans_r(4.0, &[std::f64::consts::FRAC_PI_2; 4], &|_| 0.0);
+        for j in 0..s.nv {
+            let k = (s.nu - 1) * s.nv + j;
+            s.ctrl[k] = s.ctrl[k] + Vec3::new(1e-5, 0.0, 0.0);
+        }
+        let sheet = patch_sheet("T", &s, None).unwrap();
+        let e = edge_near(&sheet, Vec3::new(-4.0, 0.0, 10.0));
+        let err = extend(&sheet, &[e], Shape::Same, &End::Distance(2.0), "F2", 1e-6).err().expect("open seam glued");
+        assert_eq!(err.code, "extendFolds", "{err}");
+    }
+
+    #[test]
+    fn a_closed_tube_that_folds_is_still_refused_across_its_seam() {
+        // a tube tapering from r 4 to r 1 (the apex 10/3 above the top): extended short of the apex it builds, past it
+        // the strip passes through itself
+        let mut cone = arc_spans_r(4.0, &[std::f64::consts::FRAC_PI_2; 4], &|_| 0.0);
+        for i in 0..cone.nu {
+            let k = i * cone.nv + 1;
+            cone.ctrl[k] = Vec3::new(0.25 * cone.ctrl[k].x, 0.25 * cone.ctrl[k].y, cone.ctrl[k].z);
+        }
+        let sheet = patch_sheet("T", &cone, None).unwrap();
+        let e = edge_near(&sheet, Vec3::new(-1.0, 0.0, 10.0));
+        extend(&sheet, &[e], Shape::Linear, &End::Distance(1.0), "F2", 1e-6).unwrap_or_else(|err| panic!("short of the apex: {err}"));
+        let err = extend(&sheet, &[e], Shape::Linear, &End::Distance(6.0), "F2", 1e-6).err().expect("past the apex accepted");
+        assert_eq!(err.code, "extendFolds", "{err}");
+
+        // a tube of two turns (closed: its end rows agree), the second lying on the first
+        let turns = arc_spans_r(4.0, &[std::f64::consts::FRAC_PI_2; 8], &|_| 0.0);
+        // a closed profile whose two sides leave the seam along the same line (a cusp of no angle): the last span's
+        // middle point straight up from the seam point (4, 0), where the first span leaves it
+        let mut cusp = arc_spans_r(4.0, &[std::f64::consts::FRAC_PI_2; 4], &|_| 0.0);
+        for (k, z) in [(14, 0.0), (15, 10.0)] {
+            cusp.ctrl[k] = Vec3::new(4.0, 6.0, z);
+        }
+        for (name, s) in [("two turns", turns), ("cusp at the seam", cusp)] {
+            let sheet = patch_sheet("T", &s, None).unwrap();
+            let e = edge_near(&sheet, Vec3::new(-4.0, 0.0, 10.0));
+            for shape in [Shape::Same, Shape::Linear] {
+                let err = extend(&sheet, &[e], shape, &End::Distance(2.0), "F2", 1e-6).err().unwrap_or_else(|| panic!("{name} {shape:?}: accepted"));
+                assert_eq!(err.code, "extendFolds", "{name} {shape:?}: {err}");
+            }
+        }
+    }
+
+    /// A closed cubic profile of four Bezier spans (first and last control points bit for bit equal) swept 10 along z.
+    fn closed_cubic(cols: &[(f64, f64)]) -> BSplineSurface {
+        let ctrl = cols.iter().flat_map(|&(x, y)| [Vec3::new(x, y, 0.0), Vec3::new(x, y, 10.0)]).collect();
+        let mut k = vec![0.0; 4];
+        let spans = (cols.len() - 1) / 3;
+        for i in 1..spans {
+            k.extend([i as f64; 3]);
+        }
+        k.extend([spans as f64; 4]);
+        BSplineSurface::new(3, 1, k, vec![0., 0., 1., 1.], cols.len(), 2, ctrl, None).unwrap()
+    }
+
+    #[test]
+    fn a_tube_whose_seam_is_exactly_closed_extends() {
+        // both ends of a rim's side are its start point: the direction along it was taken by a tie, wrong on the reversed
+        // coedge (`extendUnsupported`, "trimmed by a curve"), while a seam open by 1e-15 extended
+        let k = 4.0 * 0.5522847498;
+        let p = [(4.0, 0.0), (4.0, k), (k, 4.0), (0.0, 4.0), (-k, 4.0), (-4.0, k), (-4.0, 0.0), (-4.0, -k), (-k, -4.0), (0.0, -4.0), (k, -4.0), (4.0, -k), (4.0, 0.0)];
+        let sheet = patch_sheet("T", &closed_cubic(&p), None).unwrap();
+        for z in [0.0, 10.0] {
+            let e = edge_near(&sheet, Vec3::new(-4.0, 0.0, z));
+            extend(&sheet, &[e], Shape::Same, &End::Distance(2.0), "F2", 1e-6).unwrap_or_else(|err| panic!("z {z}: {err}"));
+        }
+        // exactly closed profiles that lie on themselves at the seam are still refused as folding: a cusp of no angle,
+        // and two sides that run back along each other
+        let cusp = [(0.0, 0.0), (3.0, 1.0), (4.0, 4.0), (0.0, 5.0), (-4.0, 4.0), (3.0, 1.0), (0.0, 0.0)];
+        let lap = [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0), (6.0, 5.0), (4.0, 0.0), (2.0, 0.0), (0.0, 0.0)];
+        for (name, cols) in [("cusp", &cusp), ("lap", &lap)] {
+            let s = closed_cubic(cols);
+            let sheet = patch_sheet("T", &s, None).unwrap();
+            for z in [0.0, 1.0] {
+                let e = edge_near(&sheet, s.eval(1.0, z));
+                let err = extend(&sheet, &[e], Shape::Same, &End::Distance(2.0), "F2", 1e-6).err().unwrap_or_else(|| panic!("{name} {z}: accepted"));
+                assert_eq!(err.code, "extendFolds", "{name} {z}: {err}");
+            }
+        }
+    }
+
     /// Two rational quadratic spans of 45 degrees (r 4, height 10, from angle 0 to 90 degrees), the
     /// middle control points at the usual corners and their weights `cos(22.5 deg) x f`: a circle for `f = 1`, another
     /// conic otherwise. Returns the surface and the last span's control points and middle weight.
@@ -2354,7 +2528,8 @@ mod tests {
     #[test]
     fn a_face_too_sharp_at_its_edge_to_prove_is_refused_for_that() {
         // review WR3: a conic row with middle weight 1e-4 (nearly its chord, turning to the leg in a tiny hook at the
-        // end): the clearance cannot be proved at the edge itself. Refused, and said so (not "curls back").
+        // end): the clearance cannot be proved at the edge itself, or (with the weighted hulls, which now prove the
+        // clearance there) the turn cannot. Refused for one of those, never "curls back" and never accepted.
         let mut ctrl = vec![];
         let mut ws = vec![];
         for (i, (x, z)) in [(0.0, 0.0), (2.0, 2.0), (4.0, 0.0)].iter().enumerate() {
@@ -2367,7 +2542,8 @@ mod tests {
         let sheet = patch_sheet("R", &s, None).unwrap();
         for shape in [Shape::Linear, Shape::Reflective] {
             let err = extend(&sheet, &[edge_near(&sheet, s.eval(1.0, 0.5))], shape, &End::Distance(0.5), "F2", 1e-6).unwrap_err();
-            assert_eq!((err.code, err.detail.contains("bends so sharply")), ("extendFolds", true), "{shape:?}: {err}");
+            let said = err.detail.contains("bends so sharply") || err.detail.contains("proved not to turn");
+            assert_eq!((err.code, said), ("extendFolds", true), "{shape:?}: {err}");
         }
     }
 }

@@ -278,6 +278,6 @@ fn rounded_box_slid(id: &str, one: &Body, v: ck_geom::Vec3) -> Option<SweptSolid
     let core = ck_topo::make::extrude("C", &prof, ExtrudeOpts { s0: 0.0, s1: c, dir: None, draft: 0.0 }).ok()?;
     let swept_core = sweep_solid(id, &core, Motion::Translate(v), TOL).ok()?.body;
     let out = ck_ops::blend::polytope::grow_polytope(&swept_core, r, id, TOL)?.ok()?;
-    let vol = ck_topo::mass::mass_props(&out).volume;
+    let vol = ck_topo::mass::body_volume(&out);
     Some(SweptSolid { body: out, pieces: vec![vol] })
 }

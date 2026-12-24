@@ -715,7 +715,7 @@ pub mod model {
             return if ends.is_empty() { Ok(0) } else { Err("the chamfer does not fit: the shaft or bore is not wider than the thread's minor / major diameter, or the thread is too short".to_string()) };
         };
         let before = br.body.clone().ok_or("no solid")?;
-        let v0 = ck_topo::mass::mass_props(&before).volume;
+        let v0 = ck_topo::mass::body_volume(&before);
         let bad0 = ck_check::validate(&before, 1e-6).len();
         let mut n = 0;
         for (tag, o, d) in ends {
@@ -747,7 +747,7 @@ pub mod model {
             n += 1;
         }
         let after = br.body.as_ref().unwrap();
-        let dv = v0 - ck_topo::mass::mass_props(after).volume;
+        let dv = v0 - ck_topo::mass::body_volume(after);
         let want = want * n as f64;
         let ok = dv > 0.2 * want && dv < 1.3 * want && ck_check::validate(after, 1e-6).len() <= bad0 && after.num_lumps() == before.num_lumps();
         if !ok {
@@ -763,7 +763,7 @@ pub mod model {
             return Err(format!("{} is a tapered (1:16) thread; modeled tapered threads are not built", spec.designation));
         }
         let before = br.body.clone().ok_or("no solid")?;
-        let v0 = ck_topo::mass::mass_props(&before).volume;
+        let v0 = ck_topo::mass::body_volume(&before);
         // a groove over an earlier modeled thread of the same face crosses its turns: the boolean's work grows with
         // the product of the two turn counts, so refuse early what it cannot finish, and try one way only
         let cross = crossing(state, spec, cf, pl);
@@ -846,7 +846,7 @@ pub mod model {
             return Err((true, format!("the groove could not be cut ({})", e.describe())));
         }
         let after = br.body.as_ref().unwrap();
-        let v1 = ck_topo::mass::mass_props(after).volume;
+        let v1 = ck_topo::mass::body_volume(after);
         // the removed volume must be close to the analytic groove (per pitch x turns of the threaded length)
         let want = gr.per_pitch * pl.length / spec.pitch;
         let dv = v0 - v1;
@@ -917,7 +917,7 @@ pub mod model {
         }
         let before = br.body.clone().ok_or_else(missing)?;
         let (lumps, bad_faces) = (before.num_lumps(), ck_check::validate(&before, 1e-6).len());
-        let v0 = ck_topo::mass::mass_props(&before).volume;
+        let v0 = ck_topo::mass::body_volume(&before);
         let restore = |br: &mut Brep, b: &Body, why: String| {
             br.body = Some(b.clone());
             Err(fail(why))
@@ -928,7 +928,7 @@ pub mod model {
             }
         }
         let after = br.body.as_ref().unwrap();
-        let v1 = ck_topo::mass::mass_props(after).volume;
+        let v1 = ck_topo::mass::body_volume(after);
         if (add && !(v1 > v0)) || (!add && !(v1 < v0)) {
             return restore(br, &before, format!("the volume went from {v0} to {v1}"));
         }

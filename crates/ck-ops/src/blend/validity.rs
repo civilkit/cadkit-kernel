@@ -42,11 +42,17 @@ thread_local! {
     static BYPASS_FREE_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// For a test of what happens downstream of a result the free-form geometric refusal would stop (the mesher on a body whose edge
-/// is off its surface): lets such a result through on this thread. Nothing in the engine calls it.
+/// For a test of what happens downstream of a result the free-form refusals would stop (the mesher on a body whose edge is off
+/// its surface): lets such a result through on this thread, past the geometric refusal and the radius check. Nothing in the
+/// engine calls it.
 #[doc(hidden)]
 pub fn bypass_free_form_validity_for_tests(on: bool) {
     BYPASS_FREE_FORM.with(|c| c.set(on));
+}
+
+/// Whether a test on this thread asked for the free-form refusals to let a result through.
+pub(super) fn free_form_bypassed() -> bool {
+    BYPASS_FREE_FORM.with(|c| c.get())
 }
 
 /// `CK_BLEND_GATE=0` switches the gate off (to compare an engine's raw results; native runs only).

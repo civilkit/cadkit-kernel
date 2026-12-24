@@ -189,7 +189,7 @@ fn nested(doc: &str) -> String {
         for f in &p.features {
             if let ck_model::features::FeatureKind::InsertPart { part: Some(q), .. } = &f.kind {
                 let (span, n) = mate::regen_nested(q);
-                let key = n.body.as_ref().map(ck_model::features::central_validate::key);
+                let key = n.body.as_deref().map(ck_model::features::central_validate::key);
                 out += &format!("{}: errors {:?} key {key:?} faces {:?} connectors {:?} trace ", f.id, n.errors, n.body.as_ref().map(|b| b.num_faces()), n.connectors);
                 labels(&span, &mut out);
                 out.push('\n');

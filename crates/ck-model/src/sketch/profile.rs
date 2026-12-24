@@ -820,11 +820,43 @@ struct Piece {
 struct Graph {
     verts: Vec<P>,
     tol: f64,
+    grid: std::collections::HashMap<(i64, i64), Vec<usize>>,
 }
 
 impl Graph {
+    fn new(tol: f64) -> Self {
+        Self { verts: Vec::new(), tol, grid: std::collections::HashMap::new() }
+    }
+
     fn vertex(&mut self, p: P) -> usize {
         let tol = self.tol;
+        if p[0].is_finite() && p[1].is_finite() && tol > 0.0 {
+            let inv = 1.0 / tol;
+            let gx = (p[0] * inv).floor();
+            let gy = (p[1] * inv).floor();
+            if gx.abs() < 1e15 && gy.abs() < 1e15 {
+                let (cx, cy) = (gx as i64, gy as i64);
+                let mut best: Option<usize> = None;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy)) {
+                            for &i in bucket {
+                                if best.map_or(true, |b| i < b) && near(self.verts[i], p, tol) {
+                                    best = Some(i);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(i) = best {
+                    return i;
+                }
+                let id = self.verts.len();
+                self.verts.push(p);
+                self.grid.entry((cx, cy)).or_default().push(id);
+                return id;
+            }
+        }
         for (i, v) in self.verts.iter().enumerate() {
             if near(*v, p, tol) {
                 return i;
@@ -832,6 +864,99 @@ impl Graph {
         }
         self.verts.push(p);
         self.verts.len() - 1
+    }
+}
+
+struct Bvh2Node {
+    bb: [f64; 4],
+    left: usize,
+    right: usize,
+    // When `right == usize::MAX`, `left` is the face index.
+}
+
+struct Bvh2 {
+    nodes: Vec<Bvh2Node>,
+}
+
+impl Bvh2 {
+    fn build(boxes: &[[f64; 4]]) -> Self {
+        let mut nodes = Vec::with_capacity(boxes.len().saturating_mul(2));
+        if !boxes.is_empty() {
+            let mut order: Vec<usize> = (0..boxes.len()).collect();
+            Self::build_rec(boxes, &mut order, &mut nodes);
+        }
+        Self { nodes }
+    }
+
+    fn build_rec(boxes: &[[f64; 4]], idx: &mut [usize], nodes: &mut Vec<Bvh2Node>) -> usize {
+        if idx.len() == 1 {
+            let i = idx[0];
+            let id = nodes.len();
+            nodes.push(Bvh2Node { bb: boxes[i], left: i, right: usize::MAX });
+            return id;
+        }
+        let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &i in idx.iter() {
+            let b = boxes[i];
+            bb[0] = bb[0].min(b[0]);
+            bb[1] = bb[1].min(b[1]);
+            bb[2] = bb[2].max(b[2]);
+            bb[3] = bb[3].max(b[3]);
+        }
+        let axis = if (bb[2] - bb[0]) >= (bb[3] - bb[1]) { 0 } else { 1 };
+        let mid = idx.len() / 2;
+        idx.select_nth_unstable_by(mid, |&a, &b| {
+            let ca = boxes[a][axis] + boxes[a][axis + 2];
+            let cb = boxes[b][axis] + boxes[b][axis + 2];
+            ca.total_cmp(&cb)
+        });
+        let (l_slice, r_slice) = idx.split_at_mut(mid);
+        let id = nodes.len();
+        nodes.push(Bvh2Node { bb, left: 0, right: 0 });
+        let left = Self::build_rec(boxes, l_slice, nodes);
+        let right = Self::build_rec(boxes, r_slice, nodes);
+        nodes[id].left = left;
+        nodes[id].right = right;
+        id
+    }
+
+    fn query_point(&self, pt: P, out: &mut Vec<usize>) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        stack[0] = 0;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp]];
+            if pt[0] < node.bb[0] || pt[0] > node.bb[2] || pt[1] < node.bb[1] || pt[1] > node.bb[3] {
+                continue;
+            }
+            if node.right == usize::MAX {
+                out.push(node.left);
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.left;
+                stack[sp + 1] = node.right;
+                sp += 2;
+            } else {
+                // fallback for very deep trees
+                let mut v = vec![node.left, node.right];
+                while let Some(ni) = v.pop() {
+                    let nd = &self.nodes[ni];
+                    if pt[0] < nd.bb[0] || pt[0] > nd.bb[2] || pt[1] < nd.bb[1] || pt[1] > nd.bb[3] {
+                        continue;
+                    }
+                    if nd.right == usize::MAX {
+                        out.push(nd.left);
+                    } else {
+                        v.push(nd.left);
+                        v.push(nd.right);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -965,20 +1090,59 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     // curves with disjoint boxes cannot cross
     let boxes: Vec<Option<[f64; 4]>> = curves.iter().map(curve_box).collect();
     let sampled_of: Vec<std::cell::OnceCell<Sampled>> = (0..n).map(|_| std::cell::OnceCell::new()).collect();
-    for i in 0..n {
-        for j in i + 1..n {
-            if let (Some(a), Some(b)) = (&boxes[i], &boxes[j]) {
-                if a[0] > b[2] || b[0] > a[2] || a[1] > b[3] || b[1] > a[3] {
+    let mut do_pair = |i: usize, j: usize| {
+        let (i, j) = if i < j { (i, j) } else { (j, i) };
+        let (mut ta, mut tb) = (Vec::new(), Vec::new());
+        intersect(&curves[i], &curves[j], &sampled_of[i], &sampled_of[j], &mut ta, &mut tb);
+        if split_overlaps {
+            overlap_line_line(&curves[i], &curves[j], &mut ta, &mut tb);
+        }
+        params[i].extend(ta);
+        params[j].extend(tb);
+    };
+    if n <= 64 {
+        for i in 0..n {
+            for j in i + 1..n {
+                if let (Some(a), Some(b)) = (&boxes[i], &boxes[j]) {
+                    if a[0] > b[2] || b[0] > a[2] || a[1] > b[3] || b[1] > a[3] {
+                        continue;
+                    }
+                }
+                do_pair(i, j);
+            }
+        }
+    } else {
+        // Sweep-and-prune on X for bounded curves; unbounded curves tested against all others.
+        let mut bounded: Vec<(usize, [f64; 4])> = Vec::with_capacity(n);
+        let mut unbounded: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if let Some(b) = boxes[i] {
+                bounded.push((i, b));
+            } else {
+                unbounded.push(i);
+            }
+        }
+        bounded.sort_unstable_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        for ii in 0..bounded.len() {
+            let (i, a) = bounded[ii];
+            for jj in ii + 1..bounded.len() {
+                let (j, b) = bounded[jj];
+                if b[0] > a[2] {
+                    break;
+                }
+                if a[1] > b[3] || b[1] > a[3] {
                     continue;
                 }
+                do_pair(i, j);
             }
-            let (mut ta, mut tb) = (Vec::new(), Vec::new());
-            intersect(&curves[i], &curves[j], &sampled_of[i], &sampled_of[j], &mut ta, &mut tb);
-            if split_overlaps {
-                overlap_line_line(&curves[i], &curves[j], &mut ta, &mut tb);
+        }
+        for (ui, &u) in unbounded.iter().enumerate() {
+            for &(j, _) in &bounded {
+                do_pair(u, j);
             }
-            params[i].extend(ta);
-            params[j].extend(tb);
+            for &v in &unbounded[ui + 1..] {
+                do_pair(u, v);
+            }
         }
     }
     // T-junctions: an open curve's free end point on another curve's inside, with no shared vertex, is
@@ -1034,8 +1198,9 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
         }
     }
     let exact_tol = 1e-9 * scale.max(1.0) * 10.0;
-    let mut g = Graph { verts: Vec::new(), tol: exact_tol.max(CLOSE_GAP) };
+    let mut g = Graph::new(exact_tol.max(CLOSE_GAP));
     let mut pcs: Vec<Piece> = Vec::new();
+    let mut pcs_by_verts: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
     for (ci, c) in curves.iter().enumerate() {
         let mut ts = params[ci].clone();
         dedup_sorted(&mut ts, EPS_T * (c.t1 - c.t0).abs().max(1.0));
@@ -1091,16 +1256,20 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
                 continue;
             }
             // drop exact duplicates of an earlier piece
-            let dup = pcs.iter().any(|q| {
-                ((q.v0 == v0 && q.v1 == v1) || (q.v0 == v1 && q.v1 == v0)) && {
+            let vkey = if v0 <= v1 { (v0, v1) } else { (v1, v0) };
+            let dup = pcs_by_verts.get(&vkey).is_some_and(|list| {
+                list.iter().any(|&qi| {
+                    let q = &pcs[qi];
                     let qc = &curves[q.curve];
                     near(qc.geom.eval((q.t0 + q.t1) / 2.0), mid, g.tol * 10.0)
-                }
+                })
             });
             if dup {
                 continue;
             }
+            let pid = pcs.len();
             pcs.push(Piece { curve: ci, t0: a, t1: b, v0, v1, alive: true });
+            pcs_by_verts.entry(vkey).or_default().push(pid);
         }
     }
     // prune dangling pieces
@@ -1186,6 +1355,20 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     let comp_of = |uf: &mut Vec<usize>, cyc: &Vec<usize>| find(uf, pcs[cyc[0] / 2].v0);
     let face_comp: Vec<usize> = faces.iter().map(|f| comp_of(&mut uf, f)).collect();
     let face_poly: Vec<Vec<P>> = faces.iter().map(|f| loop_polygon(&curves, &pcs, f)).collect();
+    let face_box: Vec<[f64; 4]> = face_poly
+        .iter()
+        .map(|poly| {
+            let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for &p in poly {
+                bb[0] = bb[0].min(p[0]);
+                bb[1] = bb[1].min(p[1]);
+                bb[2] = bb[2].max(p[0]);
+                bb[3] = bb[3].max(p[1]);
+            }
+            bb
+        })
+        .collect();
+    let face_bvh = Bvh2::build(&face_box);
     // a probe point on each face boundary (components are disjoint, so any
     // boundary point of F is inside/outside another component's face as a whole)
     let probe = |cyc: &Vec<usize>| -> P {
@@ -1193,8 +1376,12 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
         let c = &curves[pcs[h / 2].curve];
         c.geom.eval((he_start_param(&pcs, h) + he_end_param(&pcs, h)) / 2.0)
     };
-    let containers = |pt: P, comp: usize| -> Vec<usize> {
-        (0..faces.len()).filter(|&j| face_comp[j] != comp && inside(&face_poly[j], pt)).collect()
+    let mut cand_buf: Vec<usize> = Vec::new();
+    let mut containers = |pt: P, comp: usize| -> Vec<usize> {
+        face_bvh.query_point(pt, &mut cand_buf);
+        let mut out: Vec<usize> = cand_buf.iter().copied().filter(|&j| face_comp[j] != comp && inside(&face_poly[j], pt)).collect();
+        out.sort_unstable();
+        out
     };
     let depth: Vec<usize> = (0..faces.len()).map(|i| containers(probe(&faces[i]), face_comp[i]).len()).collect();
     // holes: exterior cycles whose innermost container is the face
@@ -1232,9 +1419,13 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     }
     regions.sort_by_key(|r| r.0);
     let mut regions: Vec<Region> = regions.into_iter().map(|r| r.1).collect();
+    let mut comp_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for &c in &face_comp {
+        *comp_counts.entry(c).or_insert(0) += 1;
+    }
     let mut fills: Vec<(usize, Region)> = Vec::new();
     for (i, f) in faces.iter().enumerate() {
-        if depth[i] % 2 == 0 || face_comp.iter().filter(|&&c| c == face_comp[i]).count() < 2 {
+        if depth[i] % 2 == 0 || comp_counts.get(&face_comp[i]).copied().unwrap_or(0) < 2 {
             continue;
         }
         let mut cyc = f.clone();

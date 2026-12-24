@@ -49,6 +49,13 @@
       {"when":"reaches the axis of the edge","cause":"The chamfer reaches the centre of the face next to the edge.","action":"Use a smaller distance."},
       {"cause":"The fillet or chamfer is wider than the face next to it.","action":"Use a smaller size."}
     ]},
+    "blendRadiusMismatch": {"severity": "error", "rows": [
+      {"when":"at the end of the picked edges","cause":"The fillet came out the wrong shape where the selected edges stop, so it was not used.","action":"Try selecting the whole smooth run of edges, or use a different radius."},
+      {"cause":"The fillet came out the wrong shape here, so it was not used.","action":"Use a smaller radius."}
+    ]},
+    "blendRadiusUnchecked": {"severity": "warning", "rows": [
+      {"cause":"The shape of this fillet could not be checked against its radius.","action":"Check the fillet where it meets other faces."}
+    ]},
     "blendRanOffFace": {"severity": "warning", "rows": [
       {"cause":"The fillet or chamfer is wider than the face next to the edge, so it cuts the face back.","action":"Use a smaller size, or select the edges that continue that face."}
     ]},
@@ -119,6 +126,7 @@
       {"when":"changes too steeply","cause":"The radius changes too steeply between these radius points for the fillet to follow it.","action":"Move the radius points further apart, or bring their radii closer together."},
       {"when":"leave the end face","cause":"The face at the end of this edge leans so far from square that the fillet can't be run out through it here.","action":"Fillet the edge before making the slanted end face, or make that face less oblique."},
       {"when":"cannot be checked independently","cause":"The result of this variable fillet can't be checked where its edge ends or meets another, so it was not used.","action":"Use a constant radius here, or fillet the edges that meet at a corner one at a time."},
+      {"when":"variable chamfer","cause":"A variable chamfer follows only straight edges between two flat faces.","action":"Use an equal-distance chamfer on this edge, or pick straight edges between flat faces."},
       {"cause":"A fillet or chamfer can't follow this edge or corner.","action":"Select fewer edges at once, or treat the edges one at a time."}
     ]},
     "blendVolumeMismatch": {"severity": "error", "rows": [
@@ -423,6 +431,9 @@
     "fillNotClosed": {"severity": "error", "rows": [
       {"cause":"The edges around the hole don't form a closed loop.","action":"Pick all the edges around the hole."}
     ]},
+    "filletProfileIgnored": {"severity": "warning", "rows": [
+      {"cause":"This fillet type has one fixed shape, so the chosen profile was not used.","action":"Set the profile to Circular, or use a constant radius fillet to get that profile."}
+    ]},
     "filletRho": {"severity": "error", "rows": [
       {"cause":"The conic ratio must be between 0 and 1.","action":"Enter a value between 0 and 1."}
     ]},
@@ -648,6 +659,9 @@
     ]},
     "loftTangentEdges": {"severity": "error", "rows": [
       {"cause":"A tangent or curvature end condition isn't available for this loft.","action":"Set the end condition to free."}
+    ]},
+    "loftTwistSnapped": {"severity": "warning", "rows": [
+      {"cause":"The corners can't pair at this twist, so the loft turns by a different angle.","action":"Use one of the angles at which the corners pair, or set the twist to auto."}
     ]},
     "matchDegenerateEdge": {"severity": "error", "rows": [
       {"cause":"The edge, or the row of points next to it, has collapsed or runs along the edge.","action":"Pick another edge, or rebuild the surface first."}

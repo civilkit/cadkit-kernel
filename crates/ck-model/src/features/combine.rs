@@ -387,7 +387,7 @@ fn unsliver(a: &Body, b: &Body, op: BOp, first: &ck_ops::boolean::BoolOut) -> Op
     let size = (lo.1.max(hi.1) - lo.0.min(hi.0)).len();
     let step = 1e-4 * size.min(1.0);
     let base = ck_topo::check::check(a, TOL).len() + ck_topo::check::check(b, TOL).len();
-    let v0 = ck_topo::mass::mass_props(&first.body).volume;
+    let v0 = ck_topo::mass::body_volume(&first.body);
     let n0 = sliver_faces(&first.body);
     let mut best: Option<(usize, ck_ops::boolean::BoolOut)> = None;
     for d in [Vec3::new(0.0, 0.0, step), Vec3::new(0.0, 0.0, -step), Vec3::new(step, 0.0, 0.0), Vec3::new(-step, 0.0, 0.0), Vec3::new(0.0, step, 0.0), Vec3::new(0.0, -step, 0.0)] {
@@ -397,7 +397,7 @@ fn unsliver(a: &Body, b: &Body, op: BOp, first: &ck_ops::boolean::BoolOut) -> Op
         if o.no_effect || o.mismatch.is_some() || sliver_faces(&o.body) >= n0 || ck_topo::check::check(&o.body, TOL).len() > base {
             continue;
         }
-        let v = ck_topo::mass::mass_props(&o.body).volume;
+        let v = ck_topo::mass::body_volume(&o.body);
         if (v - v0).abs() > 1e-3 * v0.abs().max(1.0) {
             continue;
         }
@@ -623,7 +623,7 @@ pub fn combine_bodies(body: &Body, spec: &Spec, fid: &str, fuzz: f64, auto: bool
             // every lump came out with its own volume: the tools enclose the target, which is returned unchanged (right,
             // but not a success that changed anything: the warning `intersectNoEffect` says so)
             if dropped.is_empty() && pieces.len() == lumps.len() {
-                let v = |b: &Body| ck_topo::mass::mass_props(b).volume;
+                let v = |b: &Body| ck_topo::mass::body_volume(b);
                 intersect_unchanged = pieces.iter().zip(lumps).all(|(p, l)| (v(p) - v(l)).abs() <= 1e-9 * v(l).abs());
             }
         }
@@ -783,7 +783,7 @@ fn arrangement(
     run: &mut dyn FnMut(&Body, &Body, BOp) -> Result<ck_ops::boolean::BoolOut, FeatureError>,
     boxes_meet: &dyn Fn(&Body, &Body) -> bool,
 ) -> Result<Arrangement, FeatureError> {
-    let vol = |b: &Body| if b.num_faces() == 0 { 0.0 } else { ck_topo::mass::mass_props(b).volume };
+    let vol = |b: &Body| if b.num_faces() == 0 { 0.0 } else { ck_topo::mass::body_volume(b) };
     let issues = |b: &Body| ck_topo::check::check(b, TOL).len();
     let base: usize = start.iter().chain(tools).map(issues).sum();
     let scale: f64 = start.iter().chain(tools).map(|b| vol(b).abs()).sum();

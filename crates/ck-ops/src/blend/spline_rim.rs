@@ -1389,8 +1389,8 @@ fn tube_volume(c: &Curve, t0: f64, t1: f64, dir: Vec3, sig: f64, cap: f64, wall:
 /// input's plus `change` (the tube volumes, [`tube_volume`]) within 1e-5 of the change (the fitted cap contact is good to about
 /// 1e-6 mm; a missing or doubled face is off by far more). Else `blendFailed` with the numbers: no body is returned.
 fn tube_volume_check(b: &Body, out: &Body, change: f64) -> R<()> {
-    let v_in = ck_topo::mass::mass_props(b).volume;
-    let v_out = ck_topo::mass::mass_props(out).volume;
+    let v_in = ck_topo::mass::body_volume(b);
+    let v_out = ck_topo::mass::body_volume(out);
     let want = v_in + change;
     let off = v_out - want;
     let tol = 1e-5 * change.abs() + 1e-10 * v_in.abs();

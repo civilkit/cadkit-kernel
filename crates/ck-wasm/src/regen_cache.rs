@@ -276,7 +276,9 @@ fn result_bytes(r: &RegenResult) -> usize {
 fn snap_pieces(s: &BrepSnap) -> Vec<(usize, usize)> {
     let mut v = Vec::with_capacity(4 + s.tools.len());
     v.push((ptr(&s.body), std::mem::size_of::<Option<ck_topo::body::Body>>() + s.body.as_ref().as_ref().map_or(0, |b| b.est_bytes())));
-    v.push((ptr(&s.asm), 256 + s.asm.cache.iter().map(|(k, n)| k.len() + n.body.as_ref().map_or(0, |b| b.est_bytes())).sum::<usize>() + s.asm.components.len() * 256));
+    v.push((ptr(&s.asm), 256 + s.asm.cache.iter().map(|(k, _)| k.len()).sum::<usize>() + s.asm.components.len() * 256));
+    // (an inserted part's geometry is shared by every state that holds it: counted once)
+    v.extend(s.asm.cache.iter().filter_map(|(_, n)| n.body.as_ref()).map(|b| (ptr(b), b.est_bytes())));
     v.push((ptr(&s.helices), 64 + s.helices.len() * 128));
     v.push((ptr(&s.proc_curves), 64 + s.proc_curves.len() * 2048));
     v.push((ptr(&s.surfs), 64 + s.surfs.iter().map(|(_, b)| b.est_bytes()).sum::<usize>()));

@@ -1005,8 +1005,11 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     });
     // (not after a whole build that already used the driver's retry time: the split runs rebuild every chain)
     if whole.is_err() && edges.len() > 1 && meets && ck_core::budget::since(started) < super::rounds::RETRY_MS {
-        if let Ok(done) = fillet_freeform_chains(b, edges, r, feature, tol, true) {
-            return Ok(done);
+        match fillet_freeform_chains(b, edges, r, feature, tol, true) {
+            Ok(done) => return Ok(done),
+            // (the split runs built and the round is off its radius: that says more than a whole build that only came apart)
+            Err(e) if e.code == "blendRadiusMismatch" && whole.as_ref().is_err_and(|w| w.is_generic_failure()) => return Err(e),
+            Err(_) => {}
         }
     }
     // A free-form tool that was built (the ball rolled along the whole edge) but whose boolean with the body could not be
@@ -1035,7 +1038,8 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     if let Err(e) = &whole {
         if e.code == "blendFailed" {
             // (checked once at a quarter of the size: an end that builds smaller is left to the size search as before)
-            let at_quarter = || fillet_freeform_chains(b, edges, 0.25 * r, feature, tol, false).is_err();
+            // (a round that builds and is off its radius has its end closed: not this refusal)
+            let at_quarter = || fillet_freeform_chains(b, edges, 0.25 * r, feature, tol, false).is_err_and(|e| e.code != "blendRadiusMismatch");
             if let Some((p, name, kind)) = end_into_curved(b, edges).filter(|_| at_quarter()) {
                 let what = if FLAT.with(|c| c.get()) { "chamfer" } else { "round" };
                 return Err(failed_hint(
@@ -1324,7 +1328,22 @@ fn fillet_freeform_chains(b: &Body, edges: &[(String, String, Vec3)], r: f64, fe
         let k = *picked.iter().min().unwrap_or(&first) as u32;
         // (split runs: a later run starts where an earlier blend ended, up to about r short of the corner both meet at;
         // its tool must run back past that corner, or the mitre is left with a ledge)
-        cur = blend_chain(&cur, links, r, feature, k, tol, closed, if split_sharp { 2.5 } else { 0.5 })?;
+        // (the radius check judges against the faces of the feature's input, not of `cur`)
+        let supports = (!FLAT.with(|c| c.get()))
+            .then(|| {
+                let on_b: Vec<EdgeId> = picked.iter().map(|&k| find_edge(b, &edges[k].0, &edges[k].1, edges[k].2)).collect::<Option<_>>()?;
+                let order: Vec<(usize, bool)> = chain.iter().enumerate().map(|(j, &(_, fwd))| (j, fwd)).collect();
+                make_links(b, &on_b, &order).ok()
+            })
+            .flatten();
+        let built = blend_chain(&cur, links, r, feature, k, tol, closed, if split_sharp { 2.5 } else { 0.5 })?;
+        // (a circular round only: a chamfer's flat section has no ball to be at distance r from its faces)
+        match &supports {
+            Some(supports) => super::radius_check::check(b, &built, supports, r, &format!("{feature}.B{k}"))?,
+            None if !FLAT.with(|c| c.get()) => super::radius_check::note_unchecked("the chain was not found on the input body"),
+            None => {}
+        }
+        cur = built;
         remaining.retain(|x| !picked.contains(x));
     }
     // The boolean fits a pcurve on the blend surface for each new edge. On the contact edges the two faces are

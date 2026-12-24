@@ -723,7 +723,7 @@ pub fn exec_pattern(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resul
         br.spans.truncate(spans);
         // copies that overlap each other (or the seed): the united volume falls short of one seed's volume per copy
         if united && !overlap {
-            let (v1, vw) = (ck_topo::mass::mass_props(seed).volume.abs(), ck_topo::mass::mass_props(&whole).volume.abs());
+            let (v1, vw) = (ck_topo::mass::body_volume(seed).abs(), ck_topo::mass::body_volume(&whole).abs());
             overlap = vw < v1 * (xs.len() + 1) as f64 * (1.0 - 1e-7) - 1e-9;
         }
         all.append(&whole);
@@ -799,7 +799,7 @@ fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body,
                 let apart = lo.x > bhi.x + t || blo.x > hi.x + t || lo.y > bhi.y + t || blo.y > hi.y + t || lo.z > bhi.z + t || blo.z > hi.z + t;
                 !apart
                     && ck_ops::boolean::boolean(b, &inst, ck_ops::boolean::Op::Intersect, super::TOL)
-                        .map_or(false, |o| ck_topo::mass::mass_props(&o.body).volume.abs() > 1e-9)
+                        .map_or(false, |o| ck_topo::mass::body_volume(&o.body).abs() > 1e-9)
             })
         });
         if !took {

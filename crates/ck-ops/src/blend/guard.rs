@@ -422,7 +422,8 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
         if let Some(t) = t_face.filter(|t| t.elapsed().as_secs_f64() > 0.2) {
             eprintln!("blend guard: meshing {} ({}) took {:.1} s, {} points, {} triangles", out.face_id_str(f), out.face(f).surface.kind(), t.elapsed().as_secs_f64(), m.pts.len(), m.tris.len());
         }
-        let tris: Vec<Tri> = m.tris.iter().map(|t| tri([m.pts[t[0] as usize], m.pts[t[1] as usize], m.pts[t[2] as usize]])).collect();
+        let mut tris: Vec<Tri> = m.tris.iter().map(|t| tri([m.pts[t[0] as usize], m.pts[t[1] as usize], m.pts[t[2] as usize]])).collect();
+        tris.sort_unstable_by(|a, b| a.lo.x.total_cmp(&b.lo.x));
         mesh.insert(f.idx(), tris);
         verts.insert(f.idx(), m.pts.clone());
     }
@@ -511,12 +512,19 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
             let shared_e: Vec<Vec<Vec3>> = ef.iter().filter(|e| eg.contains(e)).map(|&e| poly_of(e)).collect();
             let shared_v: Vec<Vec3> = eg.iter().flat_map(|&e| [out.edge(e).v0, out.edge(e).v1]).filter(|v| vf.contains(v)).map(|v| out.vertex(v).p).collect();
             let near_shared = |x: Vec3| shared_v.iter().any(|p| p.dist(x) < ign) || shared_e.iter().any(|pl| pl.len() >= 2 && nearest(pl, x).0 < ign);
+            let mut g_start = 0usize;
             for a in tf {
                 if ck_core::budget::poll() {
                     return Err(out_of_time());
                 }
-                for c in tg {
-                    if a.hi.x < c.lo.x || c.hi.x < a.lo.x || a.hi.y < c.lo.y || c.hi.y < a.lo.y || a.hi.z < c.lo.z || c.hi.z < a.lo.z {
+                while g_start < tg.len() && tg[g_start].hi.x < a.lo.x {
+                    g_start += 1;
+                }
+                for c in &tg[g_start..] {
+                    if c.lo.x > a.hi.x {
+                        break;
+                    }
+                    if c.hi.x < a.lo.x || a.hi.y < c.lo.y || c.hi.y < a.lo.y || a.hi.z < c.lo.z || c.hi.z < a.lo.z {
                         continue;
                     }
                     let hit = (0..3).find_map(|k| seg_tri(a.p[k], a.p[(k + 1) % 3], &c.p)).or_else(|| (0..3).find_map(|k| seg_tri(c.p[k], c.p[(k + 1) % 3], &a.p)));

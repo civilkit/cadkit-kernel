@@ -186,6 +186,8 @@ pub struct LoftOut {
     pub local_rails: bool,
     /// Where the surface of the returned solid crosses itself (only without start points or a twist, which refuse it).
     pub crossing: Option<String>,
+    /// A twisted loft whose corners could not turn by the twist asked for.
+    pub twist_off: Option<spiral::TwistOff>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -690,9 +692,11 @@ fn loft_once(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts, strat: Stra
         ));
     }
     let mut spiral_volume = None;
+    let mut twist_off = None;
     let (mut st, grails) = if let Some(tw) = opts.twist {
         let sp = spiral::stations(chains, tw)?;
         spiral_volume = Some(sp.volume);
+        twist_off = sp.off;
         (sp.st, sp.rails)
     } else if opts.developable {
         (developable::stations(chains)?, vec![])
@@ -812,7 +816,7 @@ fn loft_once(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts, strat: Stra
             ));
         }
     }
-    Ok(LoftOut { body, starts, ends, end_centroids: [cen[0], cen[k - 1]], centre_radial, overshoot: 0.0, overshoot_tol: f64::INFINITY, local_rails: false, crossing: None })
+    Ok(LoftOut { body, starts, ends, end_centroids: [cen[0], cen[k - 1]], centre_radial, overshoot: 0.0, overshoot_tol: f64::INFINITY, local_rails: false, crossing: None, twist_off })
 }
 
 // ------------------------------------------------------------------ faces

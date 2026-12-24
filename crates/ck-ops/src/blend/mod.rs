@@ -69,6 +69,8 @@ pub mod mixed;
 mod model;
 pub mod overhang;
 pub mod polytope;
+mod radius_check;
+pub use radius_check::{forget_unchecked, take_unchecked};
 mod rim_reflex;
 pub mod spline_rim;
 mod spline_vertical;
@@ -89,6 +91,13 @@ pub struct BlendError {
 impl BlendError {
     pub fn code(c: &str) -> BlendError {
         BlendError { code: c.into(), detail: None, params: vec![] }
+    }
+    /// A build that came apart without saying why (the boolean did not close, or no blend face came out): no limit, no size,
+    /// no advice. Another attempt's refusal of a built round says more.
+    pub fn is_generic_failure(&self) -> bool {
+        self.code == "blendFailed"
+            && !self.params.iter().any(|(k, _)| k == "hint")
+            && self.detail.as_deref().is_some_and(|d| ["check:", "select:", "sanity at tol", "no blend face in result"].iter().any(|p| d.starts_with(p)))
     }
     pub fn detail(c: &str, d: &str) -> BlendError {
         BlendError { code: c.into(), detail: Some(d.into()), params: vec![] }
