@@ -1569,6 +1569,21 @@ fn blend_edge_hint_inner0(
             clips.retain(|&(q, _)| q.dist(p1) >= 1e-6);
         }
     }
+    // a horn joint's end: the tool stops on the plane through the horn vertex, whatever else would run it on. An earlier
+    // tool's flat end lies in the wall's plane there and lengthens the edge past the vertex. Only the edge that reaches the
+    // vertex: a collinear one further along the line (across a slot) keeps its own ends
+    if circ.is_none() {
+        for (q, away) in super::horn_corner::flush_ends() {
+            let t = (q - p0).dot(dir);
+            if away.cross(dir).len() > 1e-6 || (q - p0).cross(dir).len() > 1e-6 || t < -1e-6 || t > len + 1e-6 {
+                continue;
+            }
+            let (which, end) = if away.dot(dir) > 0.0 { (0, p0) } else { (1, p1) };
+            if which == 0 { m0 = -t } else { m1 = t - len }
+            wall_cut[which] = false;
+            clips.retain(|&(c, _)| c.dist(end) >= 1e-6 && c.dist(q) >= 1e-6);
+        }
+    }
     // (a leaning end's clip, while that end still runs on as far as the lean asked: a later condition, a partial edge or a
     // flush end, ends the tool short of the end face and needs no clip)
     for &(which, want, o, n) in &lean_clips {

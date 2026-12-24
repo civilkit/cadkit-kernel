@@ -1732,6 +1732,17 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
     ran_off_warning(state, &f.id);
     rounds_cross_warning(state, &f.id);
     setback_warnings(state, &f.id, &opts);
+    // two rounds meeting at the end of a concave edge left sharp: the ball swings round it (a horn torus), no mitre.
+    // (With `propagate` too: a chain stops at a sharp corner, so it must not change what the corner is)
+    if circular {
+        if let Some(joined) = ck_ops::blend::horn_corner::horn_fillet(body, &sel, r, propagates(f), &out, &f.id, super::TOL) {
+            out = joined;
+            // (the second build's own notes are the first one's again)
+            ck_ops::blend::build::take_ran_off();
+            ck_ops::blend::build::take_rounds_cross();
+            ck_ops::blend::build::take_setback_report();
+        }
+    }
     br.body = Some(out);
     Ok(())
 }

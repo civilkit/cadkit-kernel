@@ -1,5 +1,29 @@
 # Blend notes
 
+## The end of a concave edge left sharp: the rolled-ball corner, not a mitre (2026-12-23)
+
+Two equal convex rounds that meet where an unpicked concave edge ends (the top edges of an L at its inside corner) used
+to run on past the vertex and meet in a mitre. A rolling ball swings round the concave edge's line instead, so the two
+rounds are now joined by a part of a horn torus (`blend/horn_corner.rs`, face `<id>.H<i>_<j>`,
+named by the two rounds `B<i>` and `B<j>` it joins): for a right-angled L with
+radius r, `(1 - pi/4)(5/3 - pi/2) r^3` more volume than the mitre at each such vertex. This is the default.
+
+It applies to a constant circular radius (with or without `propagate`) with no offsets or setback; a vertex of three straight edges
+between planes; and a concave edge square to the face the two picked edges share. Selections that also pick a concave
+edge elsewhere keep their own builders. The mitre also stays when the second blend the joint needs does not fit the
+feature's budget, when the sliver is within integration noise (a very small radius on a large body) or when the joint
+does not build to its closed form. The second blend runs on the budget's clock, so a machine near the feature's time
+limit may keep the mitre where a faster one rolls the corner.
+
+Saved references: every face of the mitred body keeps its name (a joint that would lose one is not taken). What no
+longer resolves is the mitre's crease, the edge between the two round faces `<id>.B<i>` and `<id>.B<j>`, and its two
+vertices. New edges: each round against `<id>.H<i>_<j>`, and that face against the shared face. The spring edges of the two
+rounds on the shared face now end on the planes through the old vertex, so they are shorter by r. Wire `#n` edge
+ordinals shift on a horned body (the joint is cut after the in-place numbering).
+
+Release note: Fillets now roll the ball round the end of a sharp inside edge instead of mitring the two rounds there;
+references to the old mitre crease need to be picked again.
+
 ## NIST CTC 02: the exact joint of a straight round and an arc's round; the tower foot on a drafted wall (2026-12-05)
 
 - **Exact joint.** Where a straight round ends on the spring line of an earlier round that is not square to its edge, and the chain

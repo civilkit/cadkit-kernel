@@ -18,10 +18,16 @@
 //! new faces are stitched in by chaining their loops against the loops they meet. Nothing is intersected: all contact
 //! curves are circles and lines known in closed form.
 //!
+//! Where the two rim rounds are joined by the horn torus `H` ([`super::horn_corner`]) instead of the mitre, the result is
+//! the same: `H`, its two arcs against the rim rounds and its arc on the top plane go, and `T` takes their place.
+//!
+//! With plane walls the result is returned only when it holds exactly the closed-form volume more than the input
+//! (see [`added_volume`]).
+//!
 //! Scope. Wall 1 is a plane. Wall 2 is a plane perpendicular to it (exercised: sweep of 32 radius pairs against the
 //! other order of the same blends) or a vertical cylinder with a torus rim fillet (the geometry is written down but
 //! UNTESTED: no body the engine builds reaches it, see docs/blend-inplace-prototype.md). The pattern is a closed
-//! 4-valent top vertex and a 3-valent bottom vertex; anything else returns `None` and the ordinary builders run.
+//! 4-valent top vertex (5-valent at a horn joint) and a 3-valent bottom vertex; anything else returns `None` and the ordinary builders run.
 //!
 //! Enabled by `CK_BLEND_INPLACE=1` in [`super::rounds::blend_edges`] (single-edge selections only).
 
@@ -49,16 +55,26 @@ struct Setup {
     rim: [FaceId; 2],
     vb: VertexId,
     vt: VertexId,
-    vtop: VertexId,
-    /// bottom edges (wall i | bottom), rim edges at the wall (wall i | rim i), top edges (rim i | top), mitre
+    /// where each rim round's top edge meets the joint (the mitre's top, twice; the two ends of the horn's top arc)
+    vtop: [VertexId; 2],
+    /// bottom edges (wall i | bottom), rim edges at the wall (wall i | rim i), top edges (rim i | top)
     eb: [EdgeId; 2],
     eh: [EdgeId; 2],
     eq: [EdgeId; 2],
-    m: EdgeId,
+    join: Join,
     up: Vec3,
     /// height of the rim fillet's start above the bottom, of the top plane
     h_c: f64,
     h_top: f64,
+}
+
+/// How the two rim rounds meet above the concave edge.
+#[derive(Clone, Copy)]
+enum Join {
+    /// in the mitre edge
+    Mitre(EdgeId),
+    /// through the horn torus `face`: `side[i]` is its edge against rim round i, `top` its edge on the top plane
+    Horn { face: FaceId, side: [EdgeId; 2], top: EdgeId },
 }
 
 /// Trace why the recogniser gave up (`CK_BLEND_DEBUG`).
@@ -96,11 +112,11 @@ fn recognise(b: &Body, e: EdgeId) -> Option<Setup> {
     if !matches!(b.face(w[0]).surface, Surface::Plane { .. }) || !matches!(b.face(w[1]).surface, Surface::Plane { .. } | Surface::Cylinder { .. }) {
         return nope(line!());
     }
-    // which end is the rim end: four edges, one of them between two other faces
+    // which end is the rim end: four edges, one of them between two other faces; five at a horn joint
     let mut ends = [(ed.v0, edges_at(b, ed.v0)), (ed.v1, edges_at(b, ed.v1))];
     ends.sort_by_key(|(_, es)| std::cmp::Reverse(es.len()));
     let ((vt, et), (vb, eb_all)) = (&ends[0], &ends[1]);
-    if et.len() != 4 || eb_all.len() != 3 {
+    if !(et.len() == 4 || et.len() == 5) || eb_all.len() != 3 {
         let kinds = |es: &Vec<EdgeId>| es.iter().map(|&x| format!("e{} {} {:?}", x.idx(), b.edge(x).curve.kind(), b.edge_faces(x).iter().map(|&f| format!("{}:{}", b.face_id_str(f), b.face(f).surface.kind())).collect::<Vec<_>>())).collect::<Vec<_>>();
         dbg(&format!("in-place corner: top end {:?}, bottom end {:?}", kinds(et), kinds(eb_all)));
         return nope(line!());
@@ -108,7 +124,8 @@ fn recognise(b: &Body, e: EdgeId) -> Option<Setup> {
     let (vt, vb) = (*vt, *vb);
     let faces_of = |x: EdgeId| b.edge_faces(x);
     let mut eh = [None; 2];
-    let mut m = None;
+    // the edges at the top end that touch neither wall: the mitre, or the horn's two arcs against the rim rounds
+    let mut free = vec![];
     for &x in et.iter().filter(|&&x| x != e) {
         let f = faces_of(x);
         if f.len() != 2 {
@@ -117,15 +134,12 @@ fn recognise(b: &Body, e: EdgeId) -> Option<Setup> {
         match (f.contains(&w[0]), f.contains(&w[1])) {
             (true, false) => eh[0] = Some(x),
             (false, true) => eh[1] = Some(x),
-            (false, false) => m = Some(x),
+            (false, false) => free.push(x),
             _ => return None,
         }
     }
-    let (eh, m) = ([eh[0].or_else(|| nope(line!()))?, eh[1].or_else(|| nope(line!()))?], m.or_else(|| nope(line!()))?);
+    let eh = [eh[0].or_else(|| nope(line!()))?, eh[1].or_else(|| nope(line!()))?];
     let rim = [faces_of(eh[0]).into_iter().find(|f| *f != w[0]).or_else(|| nope(line!()))?, faces_of(eh[1]).into_iter().find(|f| *f != w[1]).or_else(|| nope(line!()))?];
-    if !(faces_of(m).len() == 2 && faces_of(m).contains(&rim[0]) && faces_of(m).contains(&rim[1])) {
-        return nope(line!());
-    }
     if !matches!(b.face(rim[0]).surface, Surface::Cylinder { .. }) {
         return nope(line!());
     }
@@ -153,34 +167,64 @@ fn recognise(b: &Body, e: EdgeId) -> Option<Setup> {
         bottom = Some(p);
     }
     let (eb, bottom) = ([eb[0].or_else(|| nope(line!()))?, eb[1].or_else(|| nope(line!()))?], bottom.or_else(|| nope(line!()))?);
-    // top end of the mitre: the two rim cylinders meet the top plane there
-    let vtop = other_end(b, m, vt);
-    let etop = edges_at(b, vtop);
-    if etop.len() != 3 {
-        return nope(line!());
-    }
+    // the joint between the rim rounds, and where each round's top edge meets it
+    let between = |x: EdgeId, a: FaceId, c: FaceId| {
+        let f = faces_of(x);
+        f.len() == 2 && f.contains(&a) && f.contains(&c)
+    };
+    let (join, vtop, stop) = match free[..] {
+        [m] if between(m, rim[0], rim[1]) => {
+            let v = other_end(b, m, vt);
+            (Join::Mitre(m), [v, v], [m, m])
+        }
+        [x, y] => {
+            let side = if faces_of(x).contains(&rim[0]) { [x, y] } else { [y, x] };
+            let face = faces_of(side[0]).into_iter().find(|f| *f != rim[0]).or_else(|| nope(line!()))?;
+            if !between(side[0], rim[0], face) || !between(side[1], rim[1], face) || !matches!(b.face(face).surface, Surface::Torus { .. }) {
+                return nope(line!());
+            }
+            let v = [other_end(b, side[0], vt), other_end(b, side[1], vt)];
+            let arc = edges_at(b, v[0]).into_iter().find(|&e| e != side[0] && faces_of(e).contains(&face)).or_else(|| nope(line!()))?;
+            if v[0] == v[1] || other_end(b, arc, v[0]) != v[1] {
+                return nope(line!());
+            }
+            (Join::Horn { face, side, top: arc }, v, side)
+        }
+        _ => return nope(line!()),
+    };
     let mut eq = [None; 2];
     let mut top = None;
-    for &x in etop.iter().filter(|&&x| x != m) {
-        let f = faces_of(x);
-        if f.len() != 2 {
+    for i in 0..2 {
+        let etop = edges_at(b, vtop[i]);
+        if etop.len() != 3 {
             return nope(line!());
         }
-        let i = if f.contains(&rim[0]) { 0 } else if f.contains(&rim[1]) { 1 } else { return None };
-        eq[i] = Some(x);
-        let p = f.into_iter().find(|f| *f != rim[i]).or_else(|| nope(line!()))?;
-        if top.is_some_and(|q| q != p) {
-            return nope(line!());
+        // (at a mitre both rounds' top edges leave the one vertex; at a horn each leaves its own, with the horn's arc)
+        for &x in etop.iter().filter(|&&x| x != stop[i] && faces_of(x).contains(&rim[i])) {
+            let f = faces_of(x);
+            if f.len() != 2 {
+                return nope(line!());
+            }
+            eq[i] = Some(x);
+            let p = f.into_iter().find(|f| *f != rim[i]).or_else(|| nope(line!()))?;
+            if top.is_some_and(|q| q != p) {
+                return nope(line!());
+            }
+            top = Some(p);
         }
-        top = Some(p);
     }
     let (eq, top) = ([eq[0].or_else(|| nope(line!()))?, eq[1].or_else(|| nope(line!()))?], top.or_else(|| nope(line!()))?);
+    if let Join::Horn { top: arc, .. } = join {
+        if !faces_of(arc).contains(&top) {
+            return nope(line!());
+        }
+    }
     for f in [bottom, top] {
         if !matches!(b.face(f).surface, Surface::Plane { .. }) {
             return nope(line!());
         }
     }
-    let (pb, pt, ptop) = (b.vertex(vb).p, b.vertex(vt).p, b.vertex(vtop).p);
+    let (pb, pt, ptop) = (b.vertex(vb).p, b.vertex(vt).p, b.vertex(vtop[0]).p);
     let up = (pt - pb).try_normalize().or_else(|| nope(line!()))?;
     let (h_c, h_top) = ((pt - pb).dot(up), (ptop - pb).dot(up));
     // the planes are perpendicular to the edge, the walls parallel to it
@@ -197,7 +241,18 @@ fn recognise(b: &Body, e: EdgeId) -> Option<Setup> {
             return nope(line!());
         }
     }
-    Some(Setup { e, w, bottom, top, rim, vb, vt, vtop, eb, eh, eq, m, up, h_c, h_top })
+    if (b.vertex(vtop[1]).p - pb).dot(up) - h_top > 1e-6 || h_top - (b.vertex(vtop[1]).p - pb).dot(up) > 1e-6 {
+        return nope(line!());
+    }
+    // the horn is the ball's own, about the concave edge's line
+    if let Join::Horn { face, .. } = join {
+        let rt = h_top - h_c;
+        match &b.face(face).surface {
+            Surface::Torus { frame, major, minor } if frame.z.cross(up).len() < 1e-9 && ((pt - frame.o) - frame.z * (pt - frame.o).dot(frame.z)).len() < 1e-6 && (major - rt).abs() < 1e-6 && (minor - rt).abs() < 1e-6 => {}
+            _ => return nope(line!()),
+        }
+    }
+    Some(Setup { e, w, bottom, top, rim, vb, vt, vtop, eb, eh, eq, join, up, h_c, h_top })
 }
 
 /// The point `p` lies inside the parameter range of edge `x`, away from its end `v` (the end `p` replaces).
@@ -441,7 +496,7 @@ pub(super) fn concave_under_rim(b: &Body, e: EdgeId, r: f64, feature: &str) -> O
         _ => {}
     }
     // every trimmed edge keeps a positive length
-    let spans = [(s.eb[0], s.vb, foot_b[0]), (s.eb[1], s.vb, foot_b[1]), (s.eh[0], s.vt, foot_c[0]), (s.eh[1], s.vt, foot_c[1]), (s.eq[0], s.vtop, q[0]), (s.eq[1], s.vtop, q[1])];
+    let spans = [(s.eb[0], s.vb, foot_b[0]), (s.eb[1], s.vb, foot_b[1]), (s.eh[0], s.vt, foot_c[0]), (s.eh[1], s.vt, foot_c[1]), (s.eq[0], s.vtop[0], q[0]), (s.eq[1], s.vtop[1], q[1])];
     if !spans.iter().all(|&(x, v, p)| moves_inside(b, x, v, p)) {
         return Some(Err(BlendError::code("blendOverflow")));
     }
@@ -454,8 +509,8 @@ pub(super) fn concave_under_rim(b: &Body, e: EdgeId, r: f64, feature: &str) -> O
     retarget(&mut o, s.eb[1], s.vb, pb[1], foot_b[1]);
     retarget(&mut o, s.eh[0], s.vt, pt_[0], foot_c[0]);
     retarget(&mut o, s.eh[1], s.vt, pt_[1], foot_c[1]);
-    retarget(&mut o, s.eq[0], s.vtop, pq[0], q[0]);
-    retarget(&mut o, s.eq[1], s.vtop, pq[1], q[1]);
+    retarget(&mut o, s.eq[0], s.vtop[0], pq[0], q[0]);
+    retarget(&mut o, s.eq[1], s.vtop[1], pq[1], q[1]);
     // new edges
     let line = |a: Vec3, c: Vec3| (Curve::line(a, c - a), 0.0, (c - a).len());
     let (l1c, l1a, l1b) = line(foot_b[0], foot_c[0]);
@@ -484,17 +539,33 @@ pub(super) fn concave_under_rim(b: &Body, e: EdgeId, r: f64, feature: &str) -> O
     }
     // the bottom and top planes lose a corner: the arc joins the two trimmed edges
     ok &= insert_arc(&mut o, s.bottom, ab, pb);
-    ok &= insert_arc(&mut o, s.top, tt, pq);
-    // rim cylinders: the quarter circle replaces the mitre
+    match s.join {
+        Join::Mitre(_) => ok &= insert_arc(&mut o, s.top, tt, pq),
+        // the top plane already has the horn's arc there
+        Join::Horn { top, .. } => {
+            let lp = outer_loop(&o, s.top);
+            let pc = pcs(&o, s.top, &cur_of(&o, tt));
+            ok &= replace_in_loop(&mut o, lp, top, &[tt], &[pc]);
+        }
+    }
+    // rim cylinders: the quarter circle replaces the mitre (the horn's arc)
     for (i, &ri) in s.rim.iter().enumerate() {
         let lp = outer_loop(&o, ri);
-        ok &= replace_in_loop(&mut o, lp, s.m, &[if i == 0 { t1 } else { t2 }], &[None]);
+        let old = match s.join {
+            Join::Mitre(m) => m,
+            Join::Horn { side, .. } => side[i],
+        };
+        ok &= replace_in_loop(&mut o, lp, old, &[if i == 0 { t1 } else { t2 }], &[None]);
     }
     if !ok {
         return Some(Err(BlendError::detail("blendFailed", "in-place corner: a loop does not close")));
     }
-    // the mitre and the vertical edge are gone
-    for x in [s.m, s.e] {
+    // the mitre and the vertical edge are gone (the horn's edges go with its face, below)
+    let gone = match s.join {
+        Join::Mitre(m) => vec![m, s.e],
+        Join::Horn { .. } => vec![s.e],
+    };
+    for x in gone {
         for c in o.edge_coedges(x) {
             o.coedges[c.idx()].alive = false;
         }
@@ -521,9 +592,31 @@ pub(super) fn concave_under_rim(b: &Body, e: EdgeId, r: f64, feature: &str) -> O
     if !(ok_f && ok_t) {
         return Some(Err(BlendError::detail("blendFailed", "in-place corner: the new faces do not close")));
     }
+    if let Join::Horn { face, .. } = s.join {
+        ck_topo::edit::delete_face(&mut o, face);
+    }
     ck_topo::edit::gc(&mut o);
     ck_topo::region::rebuild_lumps(&mut o);
+    if hub.is_none() {
+        let want = added_volume(r, rt, s.h_top, matches!(s.join, Join::Mitre(_)));
+        let v0 = ck_topo::mass::mass_props(b).volume;
+        let got = ck_topo::mass::mass_props(&o).volume - v0;
+        if (got - want).abs() > 1e-6 * want + 1e-12 * v0 || !ck_topo::check::check(&o, 1e-6).is_empty() {
+            return fail(&format!("the result holds {got} more than the input, the closed form {want}"));
+        }
+    }
     Some(Ok(o))
+}
+
+/// What the fillet of radius `r` adds under rim rounds of radius `rt`, between plane walls at right angles, `h` from the
+/// bottom plane to the top one. Worked from the two finished outlines, not from the construction: at depth `u` the rim
+/// ball takes the outline in by `d(u) = rt - sqrt(rt^2 - u^2)`, and with `I = int d = rt^2 (1 - pi/4)` the fillet adds
+/// `r^2 (1 - pi/4) h` of prism and `(2 - pi/2) r I` where the rim round follows the arc instead of the corner. A mitred
+/// corner lacks a further `(1 - pi/4) int d^2 = (1 - pi/4) (5/3 - pi/2) rt^3` against the horn, which is added back.
+fn added_volume(r: f64, rt: f64, h: f64, mitred: bool) -> f64 {
+    let k = 1.0 - std::f64::consts::FRAC_PI_4;
+    let mitre = if mitred { k * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2) * rt * rt * rt } else { 0.0 };
+    k * r * r * h + 2.0 * k * k * r * rt * rt + mitre
 }
 
 /// Entry from the selection driver: a single concave edge pick whose end meets a rim fillet.

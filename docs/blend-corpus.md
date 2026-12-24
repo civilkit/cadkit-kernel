@@ -85,6 +85,9 @@ kernel, exported with `step`, and read by OCCT, so both start from the same geom
    (fillet: a wedge was left, up to 3.8 mm3) or ran on past the vertex into the other leg (chamfer: `d^3` too much removed).
    OCCT trims both cylinders (planes, for chamfers) at the bisector plane through the vertex; so do we now (`Junc::mitre`).
    `lbr_*` and `pocket_rim_ring_r2` went from 1e-4..8e-4 off to exact.
+   Since 2026-12-23 the two fillet cases, `lbr_fillet_top_outline` and `pocket_rim_ring_r2`, no longer mitre there: the ball
+   rolls round the upright edge (a horn torus, docs/blend-notes.md), `(1 - pi/4)(5/3 - pi/2) r^3` more per corner than OCCT
+   (5883.0554 for OCCT's 5882.8908; 28728.9179 for 28728.2596), and they are held to the closed forms. Chamfers still mitre.
 6. **Unequal radii** (`edges[i].radius`, `build::fillet_unequal`). The radius is per edge through the ordinary builder (analytic
    cylinders, same rounds and junction rules). Two edges at a vertex match OCCT to 3e-9; three edges end in a mitre where
    OCCT blends a patch, so the volume is within 2e-4 (convex), 6e-5 (concave), 5e-5 (mixed) and the feature gets

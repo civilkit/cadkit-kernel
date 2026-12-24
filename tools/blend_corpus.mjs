@@ -134,7 +134,11 @@ add('lbr_ch2_concave_edge', 'lbr', { k: 'chamfer2', d1: 2, d2: 3, face: [0, 0, -
 add('lbr_ch2_top_outline', 'lbr', { k: 'chamfer2', d1: 1, d2: 2, face: UP }, [[20, 10, 0], [40, 10, -5], [25, 10, -10], [10, 10, -20], [5, 10, -30], [0, 10, -15]]);
 const LTOP = [[20, 10, 0], [40, 10, -5], [25, 10, -10], [10, 10, -20], [5, 10, -30], [0, 10, -15]];
 add('lbr_ch_equal_top_outline', 'lbr', { k: 'chamfer', d: 1.5 }, LTOP);
-add('lbr_fillet_top_outline', 'lbr', { k: 'fillet', r: 2 }, LTOP);
+// at a reflex corner of two picked edges the ball rolls round the upright edge (docs/blend-notes.md), where OCCT mitres.
+// Closed forms, from w(d) = r - sqrt(r^2 - (r - d)^2), the width taken at depth d: int w = (1 - pi/4) r^2, int w^2 =
+// (5/3 - pi/2) r^3. The L's plan (area 600, perimeter 140) shrunk by w has area 600 - 140 w + (5 - pi/4) w^2.
+const cornerW1 = (r) => (1 - Math.PI / 4) * r * r, cornerW2 = (r) => (5 / 3 - Math.PI / 2) * r * r * r;
+add('lbr_fillet_top_outline', 'lbr', { k: 'fillet', r: 2 }, LTOP, { vol: 6000 - 140 * cornerW1(2) + (5 - Math.PI / 4) * cornerW2(2) });
 add('lbr_ch2_two_edges_reflex', 'lbr', { k: 'chamfer2', d1: 1, d2: 2, face: UP }, [[25, 10, -10], [10, 10, -20]]);
 add('cube_ch_equal_corner3', 'cube', { k: 'chamfer', d: 4 }, [[15, 30, 0], [30, 30, -15], [30, 15, 0]], {
   known: 'keeps the union of the three cuts, like the program this kernel was rebuilt from; OCCT removes d^3/12 more (5.33 mm3 at d = 4), docs/blend-corpus.md',
@@ -207,7 +211,8 @@ add('pocket_mixed_r1', 'pocket', { k: 'fillet', r: 1 }, [PR1, PR2, PW]);
 add('pocket_mixed_r3', 'pocket', { k: 'fillet', r: 3 }, [PR1, PR2, PW]);
 add('pocket_mixed_r2_reversed_order', 'pocket', { k: 'fillet', r: 2 }, [PW, PR2, PR1]);
 add('pocket_mixed_wall_first', 'pocket', { k: 'fillet', r: 2 }, [PW, PR1, PR2]);
-add('pocket_rim_ring_r2', 'pocket', { k: 'fillet', r: 2 }, [[10, 20, -20], [20, 20, -10], [30, 20, -20], [20, 20, -30]]);
+// the pocket's 20 x 20 plan grown by w has area 400 + 80 w + pi w^2 (round corners); the block less the pocket is 28800
+add('pocket_rim_ring_r2', 'pocket', { k: 'fillet', r: 2 }, [[10, 20, -20], [20, 20, -10], [30, 20, -20], [20, 20, -30]], { vol: 28800 - 80 * cornerW1(2) - Math.PI * cornerW2(2) });
 add('pocket_walls_concave3_r2', 'pocket', { k: 'fillet', r: 2 }, [[10, 12, -20], [20, 12, -10], PW]);
 
 // 5. unequal radii at a 3-edge vertex

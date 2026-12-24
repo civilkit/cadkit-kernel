@@ -131,6 +131,12 @@ fn inplace_bracket_corner() {
         let v_ref = report(&format!("r={r} reference (vertical first)"), &b2, &e2);
         println!("r={r} in place vs reference: {:+.6}", v_in - v_ref);
         assert!((v_in - v_ref).abs() < 1e-6 * v_ref, "in place {v_in} vs reference {v_ref}");
+        // and the closed form: the 40 x 30 L, 10 deep (area 600, outline 140), filled along the concave edge and rounded
+        // by 1 along the tangent outline (five convex corners, one concave arc of radius r)
+        let (pi, rc) = (std::f64::consts::PI, r);
+        let (i1, i2) = (1.0 - pi / 4.0, 5.0 / 3.0 - pi / 2.0); // int d and int d^2 of the rim ball's inset
+        let want = 6000.0 + 10.0 * rc * rc * (1.0 - pi / 4.0) - ((140.0 - 2.0 * rc) * i1 - 5.0 * i2 + 0.5 * pi * rc * i1 + 0.25 * pi * i2);
+        assert!((v_in - want).abs() < 1e-6 * want, "in place {v_in} vs closed form {want}");
     }
 }
 

@@ -62,6 +62,7 @@ mod inplace;
 mod junction;
 pub mod g2;
 pub mod guard;
+pub mod horn_corner;
 pub mod interp;
 mod layout;
 pub mod mixed;

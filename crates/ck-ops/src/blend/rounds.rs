@@ -1052,6 +1052,11 @@ pub(super) fn blend_edges_inner(b: &Body, edges: &[(String, String, Vec3)], spec
                 .filter(|&i| !ring_skip[i])
                 .filter(|&i| {
                     let (fa, fb, at) = &fwd[i];
+                    // (a horn joint's flush ends leave a stub of the run's edge at the corner, in the wall's plane: the pick
+                    // still finds it, though the run's tool has covered the piece)
+                    if !super::horn_corner::flush_ends().is_empty() && covered_follower(&out, feature, *at, 2.0 * r) {
+                        return false;
+                    }
                     find_pick(&out, fa, fb, *at).is_some() || !(blended_by_earlier_tool(&out, fa, fb, feature) || swept_pick(*at) || covered_follower(&out, feature, *at, 2.0 * r))
                 })
                 .collect();
@@ -1440,7 +1445,10 @@ pub(super) fn blend_edges_at(
         let (fa, fb, at) = &edges[k];
         // (an arc an earlier tool's chain swept over is blended: what the pick finds on its faces now, away from the pick,
         // is another piece of the circle, the end of the rim the corner patch takes, not this edge)
-        let found = find_pick(&out, fa, fb, *at).filter(|&x| {
+        // (a horn joint's flush ends leave a stub of a split run's edge past the corner, in the wall's plane: a covered
+        // piece's pick finds it)
+        let stub = !super::horn_corner::flush_ends().is_empty() && covered_follower(&out, feature, *at, 2.0 * spec.size());
+        let found = find_pick(&out, fa, fb, *at).filter(|_| !stub).filter(|&x| {
             !swept_pick(*at) || crate::boolean::imprint::dist_in_range(&out.edge(x).curve, (out.edge(x).t0.min(out.edge(x).t1), out.edge(x).t0.max(out.edge(x).t1)), *at).1 <= 1e-6 * (1.0 + at.len())
         });
         let Some(e) = found else {

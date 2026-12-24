@@ -24,6 +24,12 @@ A concave vertical edge `E` between two walls whose top outline was rounded firs
   arc, the arc between `F` and `T`, the two quarter circles between `T` and the rim cylinders, and the arc of radius
   `r + rt` on the top plane.
 
+Where the rim rounds are joined by the horn torus `H` (docs/blend-notes.md) instead of the mitre `M`, `Vt` has five
+edges (`E`, the two wall / rim edges, the two arcs of `H` against the rim cylinders) and `H` has a third edge on the top
+plane. The body to build is the same: `H` and its three edges go where `M` goes below. With plane walls the result is
+returned only when it adds the closed-form volume, `(1 - pi/4) r^2 h + 2 (1 - pi/4)^2 r rt^2` to the horn body (a
+further `(1 - pi/4) (5/3 - pi/2) rt^3` to a mitred one).
+
 Construction, with no intersection routine:
 
 1. recognise the pattern from the topology around `E` (faces, edge counts at both ends, plane / cylinder kinds);
