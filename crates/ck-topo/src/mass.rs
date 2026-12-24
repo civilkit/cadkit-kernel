@@ -599,21 +599,115 @@ fn swept_profile_knots(surf: &Surface) -> (Vec<f64>, Vec<f64>) {
     }
 }
 
-fn split_at_knots<'a>(surf: &Surface, pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> {
+/// The parameter lines across which the integrands of a face are only piecewise smooth: interior knots of a B-spline
+/// surface, or of the profile of a screw patch, an extrusion or a revolution. Sorted, once each.
+fn surface_knots(surf: &Surface) -> (Vec<f64>, Vec<f64>) {
     let inner = |k: &[f64], lo: f64, hi: f64| -> Vec<f64> {
         let mut out: Vec<f64> = k.iter().copied().filter(|&x| x > lo && x < hi).collect();
         out.dedup();
         out
     };
-    let (ku, kv) = match surf {
+    match surf {
         Surface::BSpline(bs) => {
             let ((u0, u1), (v0, v1)) = bs.domain();
             (inner(&bs.knots_u, u0, u1), inner(&bs.knots_v, v0, v1))
         }
         Surface::Screw { .. } => (vec![], screw_profile_knots(surf)),
         Surface::Extrusion { .. } | Surface::Revolution { .. } => swept_profile_knots(surf),
-        _ => return pieces,
+        _ => (vec![], vec![]),
+    }
+}
+
+/// Parameters of a curved pcurve (a spline, circle or ellipse; lines are split by [`split_at_knots`]) strictly between
+/// `ta` and `tb` where it crosses one of the surface's knot lines. The boundary integrand is not smooth there, so a Gauss
+/// panel must end there: a spline trim of a few dozen poles across a face of hundreds of knot spans otherwise reads the
+/// face's volume low. Found by sampling and bisection (two crossings of one line between neighbouring samples are not seen).
+fn knot_crossings(pc: &Curve2, ta: f64, tb: f64, ku: &[f64], kv: &[f64]) -> Vec<f64> {
+    if ku.is_empty() && kv.is_empty() {
+        return vec![];
+    }
+    let n = match pc {
+        Curve2::Line { .. } => return vec![],
+        Curve2::Circle { .. } | Curve2::Ellipse { .. } => 64,
+        Curve2::BSpline(bs) => {
+            // (the control points bound the curve: most trims cross no knot line)
+            let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+            for p in &bs.ctrl {
+                (lo.x, lo.y, hi.x, hi.y) = (lo.x.min(p.x), lo.y.min(p.y), hi.x.max(p.x), hi.y.max(p.y));
+            }
+            let any = |k: &[f64], a: f64, z: f64| k.get(k.partition_point(|&x| x <= a)).is_some_and(|&x| x < z);
+            if !any(ku, lo.x, hi.x) && !any(kv, lo.y, hi.y) {
+                return vec![];
+            }
+            (bs.ctrl.len() * 4).clamp(32, 8192)
+        }
     };
+    let mut out = vec![];
+    let (mut t0, mut p0) = (ta, pc.eval(ta));
+    for i in 1..=n {
+        let t1 = ta + (tb - ta) * i as f64 / n as f64;
+        let p1 = pc.eval(t1);
+        for (ks, a, z, is_u) in [(ku, p0.x, p1.x, true), (kv, p0.y, p1.y, false)] {
+            // a crossing that falls on a sample (a circle centred on a knot line) is in neither neighbouring open range;
+            // only where the pcurve arrives at the line, not all along one it runs on
+            if i < n && a != z && ks.binary_search_by(|k| k.total_cmp(&z)).is_ok() {
+                out.push(t1);
+            }
+            let (lo, hi) = (a.min(z), a.max(z));
+            for &k in &ks[ks.partition_point(|&x| x <= lo)..] {
+                if k >= hi {
+                    break;
+                }
+                let (mut x, mut y) = (t0, t1);
+                for _ in 0..40 {
+                    let m = 0.5 * (x + y);
+                    let q = pc.eval(m);
+                    if ((if is_u { q.x } else { q.y }) < k) == (a < k) {
+                        x = m;
+                    } else {
+                        y = m;
+                    }
+                }
+                out.push(0.5 * (x + y));
+            }
+        }
+        (t0, p0) = (t1, p1);
+    }
+    out
+}
+
+/// The interior cut points of a boundary piece `[ta, tb]`, in travel order: a spline pcurve's own knots and the places
+/// where the pcurve crosses a knot line of the surface.
+fn piece_cuts(pc: &Curve2, ta: f64, tb: f64, ku: &[f64], kv: &[f64]) -> Vec<f64> {
+    let (lo, hi) = (ta.min(tb), ta.max(tb));
+    let mut k = knot_crossings(pc, ta, tb, ku, kv);
+    if let Curve2::BSpline(bs) = pc {
+        k.extend_from_slice(&bs.knots);
+    }
+    let eps = 1e-12 * (hi - lo);
+    k.retain(|&x| x > lo + eps && x < hi - eps);
+    k.sort_by(f64::total_cmp);
+    k.dedup_by(|a, b| (*a - *b).abs() <= eps);
+    if tb < ta {
+        k.reverse();
+    }
+    k
+}
+
+/// The panels of a boundary piece: about `n` over `[ta, tb]`, each cut span taking its share (at least one).
+fn cut_panels(ta: f64, tb: f64, n: usize, cuts: &[f64]) -> impl Iterator<Item = (f64, f64, usize)> + '_ {
+    let mut a = ta;
+    cuts.iter().copied().chain(std::iter::once(tb)).map(move |c| {
+        let ns = if cuts.is_empty() { n } else { ((n as f64 * ((c - a) / (tb - ta)).abs()).ceil() as usize).max(1) };
+        let span = (a, (c - a) / ns as f64, ns);
+        a = c;
+        span
+    })
+}
+
+/// Cut the straight pieces of a boundary where they cross the surface's knot lines `ku`, `kv` (curved pcurves are cut as they
+/// are integrated, see [`piece_cuts`]).
+fn split_at_knots<'a>(ku: &[f64], kv: &[f64], pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> {
     if ku.is_empty() && kv.is_empty() {
         return pieces;
     }
@@ -622,7 +716,7 @@ fn split_at_knots<'a>(surf: &Surface, pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> 
         match p {
             Piece::Exact(pc @ Curve2::Line { o, d }, ta, tb) => {
                 let mut ts: Vec<f64> = vec![];
-                for (ks, oo, dd) in [(&ku, o.x, d.x), (&kv, o.y, d.y)] {
+                for (ks, oo, dd) in [(ku, o.x, d.x), (kv, o.y, d.y)] {
                     if dd == 0.0 {
                         continue;
                     }
@@ -643,6 +737,21 @@ fn split_at_knots<'a>(surf: &Surface, pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> 
                     a = t;
                 }
                 out.push(Piece::Exact(pc, a, tb));
+            }
+            Piece::Poly(pts) if pts.len() > 1 => {
+                let mut cut = vec![pts[0]];
+                for s in pts.windows(2) {
+                    let (a, z) = (s[0], s[1]);
+                    let mut ts: Vec<f64> = vec![];
+                    for (ks, x, y) in [(ku, a.x, z.x), (kv, a.y, z.y)] {
+                        let (lo, hi) = (x.min(y), x.max(y));
+                        ts.extend(ks[ks.partition_point(|&k| k <= lo)..].iter().take_while(|&&k| k < hi).map(|&k| (k - x) / (y - x)));
+                    }
+                    ts.sort_by(f64::total_cmp);
+                    cut.extend(ts.into_iter().map(|t| a.lerp(z, t)));
+                    cut.push(z);
+                }
+                out.push(Piece::Poly(cut));
             }
             p => out.push(p),
         }
@@ -758,7 +867,8 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     let coarse = tab_key.is_some() && COARSE.with(|c| c.get());
     let tab_key = tab_key.map(|k| if coarse { k ^ 0xc0a2_5e00_0000_0001 } else { k });
     let derived = derived_pcurves(b, f);
-    let pieces = split_at_knots(surf, face_pieces(b, f, &derived, tab_key.is_none()));
+    let (cross_u, cross_v) = surface_knots(surf);
+    let pieces = split_at_knots(&cross_u, &cross_v, face_pieces(b, f, &derived, tab_key.is_none()));
     let mut acc = [0.0; K];
     if pieces.is_empty() {
         return acc;
@@ -1317,23 +1427,9 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
                 // through a helix coil wire, they read the wire face 3.5 percent and the cap 2 percent off, and a 6 mm3 end
                 // piece as -4.9 mm3 (ck_check's quick volume then called the lump inside out). One panel per span is exact
                 // where the integrand is polynomial along the span (a plane's), and agrees with the full rule to 1e-9 on the
-                // wire face.
-                let cuts: Vec<f64> = match pc {
-                    Curve2::BSpline(bs) => {
-                        let (lo, hi) = (ta.min(*tb), ta.max(*tb));
-                        let mut k: Vec<f64> = bs.knots.iter().copied().filter(|&x| x > lo + 1e-12 * (hi - lo) && x < hi - 1e-12 * (hi - lo)).collect();
-                        k.dedup();
-                        if tb < ta {
-                            k.reverse();
-                        }
-                        k
-                    }
-                    _ => vec![],
-                };
-                let mut a = *ta;
-                for c in cuts.iter().copied().chain(std::iter::once(*tb)) {
-                    let ns = if cuts.is_empty() { n } else { ((n as f64 * ((c - a) / (tb - ta)).abs()).ceil() as usize).max(1) };
-                    let h = (c - a) / ns as f64;
+                // wire face. The panels also end where the pcurve crosses a knot line of the surface.
+                let cuts = piece_cuts(pc, *ta, *tb, &cross_u, &cross_v);
+                for (a, h, ns) in cut_panels(*ta, *tb, n, &cuts) {
                     for i in 0..ns {
                         let m = a + h * (i as f64 + 0.5);
                         for &(x, w) in rule.iter() {
@@ -1342,7 +1438,6 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
                             add(d[0], d[1].y, 0.5 * h * w);
                         }
                     }
-                    a = c;
                 }
             }
             Piece::Mapped(pc, cv, ta, tb) => {
@@ -1352,17 +1447,24 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
                 if tab_key.is_some() {
                     n = (n / 16).max(2).min(n);
                 }
-                let h = (tb - ta) / n as f64;
-                for i in 0..n {
-                    let m = ta + h * (i as f64 + 0.5);
-                    for &(x, w) in GL.iter() {
-                        let (uv, dvdt) = mapped_uv(surf, cv, pc, m + 0.5 * h * x);
-                        if dvdt == 0.0 {
-                            continue;
-                        }
-                        let g = inner(uv.x, uv.y);
-                        for k in 0..K {
-                            acc_ad[k] += 0.5 * h * w * dvdt * g[k];
+                // (cut where the fitted pcurve crosses a surface knot line: the exact one is within its fit of that)
+                let mut cuts = knot_crossings(pc, *ta, *tb, &cross_u, &cross_v);
+                cuts.sort_by(f64::total_cmp);
+                if tb < ta {
+                    cuts.reverse();
+                }
+                for (a, h, ns) in cut_panels(*ta, *tb, n, &cuts) {
+                    for i in 0..ns {
+                        let m = a + h * (i as f64 + 0.5);
+                        for &(x, w) in GL.iter() {
+                            let (uv, dvdt) = mapped_uv(surf, cv, pc, m + 0.5 * h * x);
+                            if dvdt == 0.0 {
+                                continue;
+                            }
+                            let g = inner(uv.x, uv.y);
+                            for k in 0..K {
+                                acc_ad[k] += 0.5 * h * w * dvdt * g[k];
+                            }
                         }
                     }
                 }
@@ -2192,9 +2294,97 @@ pub fn eigen_sym(m: [[f64; 3]; 3]) -> ([f64; 3], [Vec3; 3]) {
 mod tests {
     use super::*;
     use crate::make::tests::{box_body, rect, top_frame};
+    use crate::body::FaceName;
     use crate::make::{extrude, revolve::revolve, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
     use ck_geom::Frame;
     use std::f64::consts::{PI, TAU};
+
+    /// The non-zero cubic (or lower) B-spline basis function `i` of degree `p`, by the Cox-de Boor recursion.
+    fn basis(k: &[f64], i: usize, p: usize, u: f64) -> f64 {
+        if p == 0 {
+            return if k[i] <= u && u < k[i + 1] { 1.0 } else { 0.0 };
+        }
+        let term = |num: f64, den: f64, j: usize| if den == 0.0 { 0.0 } else { num / den * basis(k, j, p - 1, u) };
+        term(u - k[i], k[i + p] - k[i], i) + term(k[i + p + 1] - u, k[i + p + 1] - k[i + 1], i + 1)
+    }
+
+    /// A circular trim centred on a knot line crosses it exactly at parameters the knot search samples. The face's volume
+    /// share against a polar quadrature of the same integral, written here and cut at the knot lines.
+    #[test]
+    fn circle_trim_centred_on_a_knot_line() {
+        // z = 2 + 3 N(u) N(v) over x = 10 u, y = 10 v (poles at the Greville points), N the middle cubic with a knot at 0.5
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let greville = [0.0, 1.0 / 6.0, 0.5, 5.0 / 6.0, 1.0];
+        let mut ctrl = vec![];
+        for i in 0..5 {
+            for j in 0..5 {
+                ctrl.push(Vec3::new(10.0 * greville[i], 10.0 * greville[j], if i == 2 && j == 2 { 5.0 } else { 2.0 }));
+            }
+        }
+        let surf = ck_geom::nurbs::bsurf::BSplineSurface::new(3, 3, knots.to_vec(), knots.to_vec(), 5, 5, ctrl, None).unwrap();
+        // p . (Su x Sv) / 3 = 100/3 (z - u dz/du - v dz/dv)
+        let f = |u: f64, v: f64| -> f64 {
+            let n = |t: f64| basis(&knots, 2, 3, t);
+            let d = |t: f64| 3.0 / (knots[5] - knots[2]) * basis(&knots, 2, 2, t) - 3.0 / (knots[6] - knots[3]) * basis(&knots, 3, 2, t);
+            100.0 / 3.0 * (2.0 + 3.0 * (n(u) * n(v) - u * d(u) * n(v) - v * n(u) * d(v)))
+        };
+        let gl = gauss_legendre(8);
+        // u = cx - r cos a, v across the chord, both cut at the knot lines
+        let disc = |cx: f64, cy: f64, r: f64, sub: usize| -> f64 {
+            let mut cuts = vec![0.0, PI];
+            let c = (cx - 0.5) / r;
+            if c.abs() < 1.0 {
+                cuts.push(c.acos());
+            }
+            let s = (0.5 - cy).abs() / r;
+            if s < 1.0 {
+                cuts.extend([s.asin(), PI - s.asin()]);
+            }
+            cuts.sort_by(f64::total_cmp);
+            let mut sum = 0.0;
+            for w in cuts.windows(2) {
+                let h = (w[1] - w[0]) / sub as f64;
+                for i in 0..sub {
+                    for &(x, wx) in &gl {
+                        let a = w[0] + h * (i as f64 + 0.5 + 0.5 * x);
+                        let (u, half) = (cx - r * a.cos(), r * a.sin());
+                        let (lo, hi) = (cy - half, cy + half);
+                        let mid = 0.5f64.clamp(lo, hi);
+                        let mut inner = 0.0;
+                        for (p, q) in [(lo, mid), (mid, hi)] {
+                            for &(y, wy) in &gl {
+                                inner += 0.5 * (q - p) * wy * f(u, 0.5 * (p + q) + 0.5 * (q - p) * y);
+                            }
+                        }
+                        sum += 0.5 * h * wx * r * a.sin() * inner;
+                    }
+                }
+            }
+            sum
+        };
+        // (start angle off the panel grid, on the sample grid: the circle meets u or v = 0.5 on a sample, not a panel end)
+        let t0 = PI / 32.0;
+        for (cx, cy, r) in [(0.5, 0.3, 0.15), (0.5, 0.3, 0.05), (0.3, 0.5, 0.15), (0.5, 0.4, 0.2)] {
+            let pc = Curve2::Circle { c: ck_geom::Vec2::new(cx, cy), x: ck_geom::Vec2::X, r, ccw: true };
+            let found = knot_crossings(&pc, t0, t0 + TAU, &[0.5], &[0.5]).len();
+            let want_n = if cy + r > 0.5 && cy != 0.5 { 4 } else { 2 };
+            assert_eq!(found, want_n, "crossings of ({cx}, {cy}, {r})");
+            let mut b = Body::new();
+            let lump = b.add_lump();
+            let shell = b.add_shell(lump);
+            let face = b.add_face(shell, Surface::BSpline(Box::new(surf.clone())), true, FaceName::other("F1", "top"));
+            let lp = b.add_loop(face);
+            // (the 3D curve is not read for a stored circle pcurve on a spline face: only its parameter range is)
+            let v = b.add_vertex(Vec3::ZERO);
+            let e = b.add_edge(Curve::line(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)), t0, t0 + TAU, v, v);
+            b.add_coedge(lp, e, false, Some(pc));
+            let (want, finer) = (disc(cx, cy, r, 32), disc(cx, cy, r, 64));
+            assert!((want - finer).abs() < 1e-12 * finer.abs(), "the reference has not converged: {want} {finer}");
+            let got = face_integral::<1>(&b, face, 1, &|p, n| [p.dot(n) / 3.0])[0];
+            eprintln!("circle ({cx}, {cy}, {r}): {got:.12} want {finer:.12} rel {:.2e}", got / finer - 1.0);
+            assert!((got - finer).abs() <= 1e-10 * finer.abs(), "circle ({cx}, {cy}, {r}): {got} want {finer}");
+        }
+    }
 
     /// A sheet (a box with one face deleted) has no volume: `volume` 0, the area centroid for `com`, no nulls.
     #[test]

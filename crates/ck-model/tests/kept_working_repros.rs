@@ -6,6 +6,7 @@
 //! 3. shell of a profile whose two Bezier curves meet 0.25 degrees off tangent (offset area integrated here).
 //! 4. variable fillet with a middle radius slightly off the end-to-end line (section integral).
 //! 5. STEP import of an inside-out void next to a face with more than 4096 control points.
+//! 6. mass properties of spline faces with many knot spans, whole and holed, against their own integrals.
 use ck_model::features::{import_step, Brep};
 use ck_model::regen::{self, FeatureExec, RegenOpts};
 use ck_model::Part;
@@ -299,7 +300,7 @@ impl Step {
     }
 
     /// The closed shell of the box lo..hi; `curved` makes its top a B-spline with raised inner poles.
-    fn boxed(&mut self, lo: [f64; 3], hi: [f64; 3], curved: bool, inward: bool) -> String {
+    fn boxed(&mut self, lo: [f64; 3], hi: [f64; 3], curved: Option<(usize, usize)>, inward: bool) -> String {
         let at = |i: usize| [0, 1, 2].map(|k| if (i >> k) & 1 == 1 { hi[k] } else { lo[k] });
         let verts: Vec<String> = (0..8)
             .map(|i| {
@@ -346,16 +347,17 @@ impl Step {
             }
             let lp = self.add(format!("EDGE_LOOP('',({}))", oes.join(",")));
             let bound = self.add(format!("FACE_OUTER_BOUND('',{lp},.T.)"));
-            let spline = curved && fi == 1;
+            let spline = curved.is_some() && fi == 1;
             let surf = if spline {
+                let (nu, nv) = curved.unwrap();
                 let mut net = vec![];
-                for i in 0..NU {
+                for i in 0..nu {
                     let mut row = vec![];
-                    for j in 0..NV {
-                        let inner = i > 0 && j > 0 && i < NU - 1 && j < NV - 1;
+                    for j in 0..nv {
+                        let inner = i > 0 && j > 0 && i < nu - 1 && j < nv - 1;
                         row.push(self.point([
-                            lo[0] + (hi[0] - lo[0]) * i as f64 / (NU - 1) as f64,
-                            lo[1] + (hi[1] - lo[1]) * j as f64 / (NV - 1) as f64,
+                            lo[0] + (hi[0] - lo[0]) * i as f64 / (nu - 1) as f64,
+                            lo[1] + (hi[1] - lo[1]) * j as f64 / (nv - 1) as f64,
                             hi[2] + if inner { BUMP } else { 0.0 },
                         ]));
                     }
@@ -367,7 +369,7 @@ impl Step {
                     let k: Vec<String> = (0..=spans).map(|k| real(k as f64 / spans as f64)).collect();
                     (mult.join(","), k.join(","))
                 };
-                let ((mu, ku), (mv, kv)) = (knots(NU), knots(NV));
+                let ((mu, ku), (mv, kv)) = (knots(nu), knots(nv));
                 self.add(format!(
                     "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,({mu}),({mv}),({ku}),({kv}),.UNSPECIFIED.)",
                     net.join(",")
@@ -387,13 +389,13 @@ impl Step {
 }
 
 /// A block with a bumped B-spline top, optionally with a 4 mm cube void.
-fn step_block(void: Void) -> String {
+fn step_block(void: Void, nu: usize, nv: usize) -> String {
     let mut f = Step::default();
-    let outer = f.boxed([0.0; 3], SIZE, true, false);
+    let outer = f.boxed([0.0; 3], SIZE, Some((nu, nv)), false);
     let solid = if void == Void::None {
         f.add(format!("MANIFOLD_SOLID_BREP('b',{outer})"))
     } else {
-        let inner = f.boxed([3.0, 18.0, 3.0], [7.0, 22.0, 7.0], false, void == Void::Correct);
+        let inner = f.boxed([3.0, 18.0, 3.0], [7.0, 22.0, 7.0], None, void == Void::Correct);
         let flag = if void == Void::ReversedFlag { ".F." } else { ".T." };
         let o = f.add(format!("ORIENTED_CLOSED_SHELL('',*,{inner},{flag})"));
         f.add(format!("BREP_WITH_VOIDS('b',{outer},({o}))"))
@@ -442,17 +444,164 @@ fn inside_out_void_beside_a_4097_pole_face_subtracts() {
         let mut plain = 0.0;
         for void in [Void::None, Void::Correct, Void::InsideOut, Void::ReversedFlag] {
             let what = format!("{void:?} heal {heal}");
-            let (b, _) = import_step::read("F1", &step_block(void), heal).unwrap_or_else(|e| panic!("{what}: {}", e.code));
+            let (b, _) = import_step::read("F1", &step_block(void, NU, NV), heal).unwrap_or_else(|e| panic!("{what}: {}", e.code));
             assert_eq!(b.face_ids().count(), if void == Void::None { 6 } else { 12 }, "{what}");
             check_valid(&b, &what);
             if void == Void::None {
                 plain = volume(&b);
-                // Loose on purpose: mass properties under-integrate a face with this many knot spans (0.247 mm^3 low,
-                // 5.5e-5, here; the gap grows with the span count). The void is what this test is about.
-                close(plain, solid, 1e-4 * solid, &what);
+                close(plain, solid, 1e-9 * solid, &what);
             } else {
                 close(volume(&b), plain - 64.0, 1e-6, &what);
             }
         }
     }
+}
+
+// ---- 6. mass properties of a spline face with many knot spans, against its own integral ----
+
+/// A clamped uniform cubic with `n` poles evenly spread over `len`: the coordinate x(u) and the sum of the inner basis
+/// functions (the raised poles' share of the height), from Cox-de Boor.
+struct Dir {
+    n: usize,
+    len: f64,
+    knot: Vec<f64>,
+}
+
+impl Dir {
+    fn new(n: usize, len: f64) -> Dir {
+        let spans = n - 3;
+        Dir { n, len, knot: (0..n + 4).map(|i| (i.saturating_sub(3).min(spans)) as f64 / spans as f64).collect() }
+    }
+    /// The non-zero basis functions of degree `p` at `u` in span `s`: indices s+3-p..=s+3.
+    fn basis(&self, s: usize, p: usize, u: f64) -> [f64; 4] {
+        let k = &self.knot;
+        let mut b = [1.0, 0.0, 0.0, 0.0];
+        let i = s + 3;
+        for d in 1..=p {
+            let mut saved = 0.0;
+            for r in 0..d {
+                let (lo, hi) = (k[i + r + 1 - d], k[i + r + 1]);
+                let t = b[r] / (hi - lo);
+                b[r] = saved + (hi - u) * t;
+                saved = (u - lo) * t;
+            }
+            b[d] = saved;
+        }
+        b
+    }
+    fn span(&self, u: f64) -> usize {
+        ((u * (self.n - 3) as f64) as usize).min(self.n - 4)
+    }
+    fn inner(&self, u: f64) -> f64 {
+        let s = self.span(u);
+        let b = self.basis(s, 3, u);
+        (0..4).filter(|&j| s + j > 0 && s + j < self.n - 1).map(|j| b[j]).sum()
+    }
+    fn x(&self, u: f64) -> f64 {
+        let s = self.span(u);
+        let b = self.basis(s, 3, u);
+        (0..4).map(|j| b[j] * self.len * (s + j) as f64 / (self.n - 1) as f64).sum()
+    }
+    fn u_of(&self, x: f64) -> f64 {
+        let (mut a, mut z) = (0.0, 1.0);
+        for _ in 0..60 {
+            let m = 0.5 * (a + z);
+            if self.x(m) < x {
+                a = m;
+            } else {
+                z = m;
+            }
+        }
+        0.5 * (a + z)
+    }
+    /// Integral of the inner-basis sum over the coordinate from `a` to `b`, span by span (degree 5 in u: exact).
+    fn integral(&self, a: f64, b: f64) -> f64 {
+        let (ua, ub) = (self.u_of(a), self.u_of(b));
+        let spans = (self.n - 3) as f64;
+        let mut sum = 0.0;
+        for s in self.span(ua)..=self.span(ub) {
+            let (lo, hi) = (ua.max(s as f64 / spans), ub.min((s + 1) as f64 / spans));
+            for (g, w) in gauss3() {
+                let u = lo + (hi - lo) * g;
+                let d = self.basis(s, 2, u);
+                let pole = self.len / (self.n - 1) as f64;
+                let dx: f64 = (0..3).map(|j| 3.0 * pole / (self.knot[s + j + 4] - self.knot[s + j + 1]) * d[j]).sum();
+                sum += w * (hi - lo) * self.inner(u) * dx;
+            }
+        }
+        sum
+    }
+}
+
+/// Integral of the top's height over the disc of radius `r` about (cx, cy): x = cx - r cos t (which removes the square
+/// root at the ends), cut at the knots in x, `sub` five-fold Gauss panels per piece; the y integral is exact.
+fn disc_integral(dx: &Dir, dy: &Dir, cx: f64, cy: f64, r: f64, sub: usize) -> f64 {
+    let mut cuts = vec![0.0, PI];
+    for k in 1..dx.n - 3 {
+        let c = (cx - dx.x(k as f64 / (dx.n - 3) as f64)) / r;
+        if c.abs() < 1.0 {
+            cuts.push(c.acos());
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    let mut sum = 0.0;
+    for w in cuts.windows(2) {
+        let h = (w[1] - w[0]) / sub as f64;
+        for i in 0..sub {
+            for (g, wg) in gauss3() {
+                let t = w[0] + h * (i as f64 + g);
+                let (x, half) = (cx - r * t.cos(), r * t.sin());
+                let inner = SIZE[2] * 2.0 * half + BUMP * dx.inner(dx.u_of(x)) * dy.integral(cy - half, cy + half);
+                sum += wg * h * r * t.sin() * inner;
+            }
+        }
+    }
+    sum
+}
+
+fn block(nu: usize, nv: usize) -> (Body, f64) {
+    let (b, _) = import_step::read("F1", &step_block(Void::None, nu, nv), false).unwrap();
+    let solid = SIZE[0] * SIZE[1] * SIZE[2] + BUMP * inner_weight(nu, SIZE[0]) * inner_weight(nv, SIZE[1]);
+    (b, solid)
+}
+
+/// The mass volume within `tol` of `want`, and the coarse tier's (the boolean volume check) within 1e-8.
+fn report(what: &str, b: &Body, want: f64, tol: f64) -> bool {
+    let faces: Vec<_> = b.face_ids().collect();
+    let (v, q) = (volume(b), ck_topo::mass::signed_volume_quick(b, &faces));
+    eprintln!("{what}: mass err {:.3e} quick err {:.3e} of {want:.9}", v - want, q - want);
+    (v - want).abs() <= tol * want && (q - want).abs() <= 1e-8 * want
+}
+
+#[test]
+fn many_pole_spline_faces_have_their_true_volume() {
+    let mut bad = vec![];
+    for (nu, nv) in [(17, 17), (17, 61), (17, 121), (17, 241), (17, 601), (241, 17), (61, 61), (121, 121)] {
+        let (b, want) = block(nu, nv);
+        if !report(&format!("block {nu}x{nv}"), &b, want, 1e-8) {
+            bad.push(format!("{nu}x{nv}"));
+        }
+    }
+    // a hole through the raised top near the end, where the height climbs: a trim that crosses knot lines both ways
+    let (cx, cy, r, floor) = (5.3, 3.0, 2.9, 5.0);
+    for (nu, nv) in [(17, 61), (17, 241), (61, 241)] {
+        let (b, solid) = block(nu, nv);
+        let (dx, dy) = (Dir::new(nu, SIZE[0]), Dir::new(nv, SIZE[1]));
+        let (i1, i2) = (disc_integral(&dx, &dy, cx, cy, r, 32), disc_integral(&dx, &dy, cx, cy, r, 64));
+        assert!((i1 - i2).abs() < 1e-10 * i2, "the reference has not converged: {i1} {i2}");
+        let want = solid - (i2 - floor * PI * r * r);
+        let mut fr = ck_core::linalg::Frame::identity();
+        fr.o.z = floor;
+        let prof = ck_topo::make::Profile::new(fr, vec![ck_topo::make::ProfileRegion {
+            outer: ck_topo::make::ProfileLoop::new(vec![ck_topo::make::ProfileSeg::circle("e1", ck_geom::Vec2::new(cx, cy), r)]),
+            holes: vec![],
+        }]);
+        let tool = ck_topo::make::extrude("F9", &prof, ck_topo::make::ExtrudeOpts::blind(10.0)).unwrap();
+        let out = ck_ops::boolean::boolean(&b, &tool, ck_ops::boolean::Op::Cut, 1e-6).expect("cut");
+        check_valid(&out.body, "holed");
+        if !report(&format!("holed {nu}x{nv}"), &out.body, want, 1e-8) {
+            bad.push(format!("holed {nu}x{nv}"));
+        }
+    }
+    assert!(bad.is_empty(), "off: {bad:?}");
 }
