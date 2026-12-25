@@ -7,7 +7,7 @@
 //!   in front: `F8.S.h1@F9.1@F1.1`), placed by `place:{o,x,y,z}` or by
 //!   `dx/dy/dz` + `axis` + `angle` (deg, rotation about the world axis
 //!   through the origin, then the translation), and APPENDED to the body as
-//!   its own lumps — assembly bodies are never united (flange golden: 10
+//!   its own lumps: assembly bodies are never united (flange golden: 10
 //!   lumps, 182 faces);
 //! * `components[]` = `{id, dof, place}` keyed (sorted) by insert id; `dof`
 //!   6 free, 0 `fixed`; mates lower it (see [`super::mate_solve`]);
@@ -38,6 +38,9 @@ use ck_topo::body::{Body, FaceIndex};
 
 /// Kernel error codes (kernel.strings).
 pub const INSERT_PART_ERRORS: &str = "insertPartErrors";
+/// Warning on an `insertPart` whose part has surface bodies, which are not carried into the assembly; `detail` names the
+/// component.
+pub const INSERT_PART_SURFACES: &str = "insertPartSurfaces";
 pub const MATE_CONFLICT: &str = "mateConflict";
 pub const MATE_GEOMETRY: &str = "mateGeometry";
 /// Motion studies: a solve given up because the caller's deadline ([`Assembly::deadline`]) passed; says nothing of the pose.
@@ -139,6 +142,8 @@ pub struct Nested {
     pub connectors: Vec<(String, String, Frame)>,
     /// What building it took: the sum of its features' times (host clock, ms; 0 without a clock).
     pub build_ms: f64,
+    /// Surface bodies the part (and the parts inserted in it) has: an assembly does not get them (see [`Brep::exec_insert`]).
+    pub surfaces_left_out: usize,
 }
 
 /// Collects a nested regen's trace spans into a [`super::Span`] tree.
@@ -225,7 +230,8 @@ pub fn set_nested_test_hooks(every_check: bool, corrupt: Option<fn(&mut Body)>) 
     NESTED_TEST_HOOKS.with(|c| c.set((every_check, corrupt)));
 }
 
-/// Regenerate a nested part: `(trace span "regenerate N features", result)`. Only its body, errors and connectors are
+/// Regenerate a nested part: `(trace span "regenerate N features", result)`. Only its body, errors, connectors and the
+/// number of surface bodies it cannot give an assembly are
 /// kept (no warning, no verdict), so its results are judged only where the check decides something
 /// ([`Brep::only_deciding_checks`]); the insert's own check then judges the part as placed.
 pub fn regen_nested(part: &Part) -> (super::Span, Nested) {
@@ -241,7 +247,8 @@ pub fn regen_nested(part: &Part) -> (super::Span, Nested) {
     let mut errors = r.errors;
     errors.sort_by(|a, b| a.feature.cmp(&b.feature));
     let build_ms = r.feature_times.iter().map(|t| t.ms).sum();
-    (span, Nested { body: ex.brep.body.map(std::rc::Rc::new), errors, n_features: n, connectors: r.connectors, build_ms })
+    let surfaces_left_out = ex.brep.surfs.len() + ex.brep.asm.surfaces_left_out;
+    (span, Nested { body: ex.brep.body.map(std::rc::Rc::new), errors, n_features: n, connectors: r.connectors, build_ms, surfaces_left_out })
 }
 
 /// A face reference: the exact id, else the first face whose id minus its
@@ -417,6 +424,8 @@ pub struct Assembly {
     /// `stretch` mates (display-only axial scales of parts in motion studies), in feature order.
     pub stretches: Vec<super::motion_stretch::StretchRec>,
     pub components: Vec<Component>,
+    /// Surface bodies of the inserted parts that are not in the assembly (counted so an insert of this document can say so).
+    pub surfaces_left_out: usize,
     /// Face index ranges of every appended assembly body (components and
     /// their pattern copies).
     pub face_ranges: Vec<(usize, usize)>,
@@ -529,6 +538,17 @@ impl Brep {
                 n
             }
         };
+        // A component is solid bodies only (mates and motion move the assembly body, not sheets), so the part's surface
+        // bodies are not in the assembly; a part with nothing else gives no component at all. Said on the insert.
+        if nested.surfaces_left_out > 0 {
+            let n = nested.surfaces_left_out;
+            self.asm.surfaces_left_out += n;
+            let name = f.raw.get_str("name").filter(|s| !s.is_empty()).unwrap_or(&f.id);
+            let w = FeatureError::new(INSERT_PART_SURFACES)
+                .with("surfaces", Json::Num(n as f64))
+                .with("detail", Json::Str(format!("{n} surface bodies of the component {name} are not in the assembly")));
+            state.result.warnings.push(regen::RegenError { feature: f.id.clone(), error: w });
+        }
         // REBUILD-ONLY: errors of operations not reconstructed yet (ck-ops
         // gaps: chamfer, sweep, curved-edge fillets) do not abort the insert
         // so assemblies can be measured; the oracle never produces them.

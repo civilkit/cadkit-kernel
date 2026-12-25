@@ -540,3 +540,130 @@ fn the_followers_range_applies_to_a_couple() {
     assert!(matches!(&s.stop, motion::StopReason::Limit(h) if h.mate == "F6" && h.bound == "max"), "{:?}", s.stop);
     assert!(near(s.reached, 40.0, 0.01), "{}", s.reached);
 }
+
+/// A box part with connectors: `(id, origin, z, x)` in the part's frame.
+fn jointed(w: f64, conns: &[(&str, [f64; 3], [f64; 3], [f64; 3])]) -> String {
+    let p = boxp(w, w, w);
+    let cs: Vec<String> = conns
+        .iter()
+        .map(|(id, o, z, x)| format!(r#"{{"type":"connector","id":"{id}","name":"{id}","anchor":{{"kind":"frame","origin":{o:?},"zDir":{z:?},"xDir":{x:?}}}}}"#))
+        .collect();
+    format!("{},{}]}}", &p[..p.len() - 2], cs.join(","))
+}
+/// A connector joint: `(component, connector)` on each side, `a` the part that moves (an empty component: a world connector).
+fn joint(id: &str, kind: &str, a: (&str, &str), b: (&str, &str)) -> String {
+    let end = |(c, k): (&str, &str)| {
+        let on = if c.is_empty() { String::new() } else { format!(r#","component":"{c}""#) };
+        format!(r#"{{"kind":"connector","id":"{k}"{on}}}"#)
+    };
+    format!(r#"{{"type":"mate","id":"{id}","kind":"{kind}","a":{},"b":{}}}"#, end(a), end(b))
+}
+const Y: [f64; 3] = [0.0, 1.0, 0.0];
+const X: [f64; 3] = [1.0, 0.0, 0.0];
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// `p` turned by `deg` about the axis along `d` through `o`.
+fn turned(p: Vec3, o: Vec3, d: Vec3, deg: f64) -> Vec3 {
+    let (s, c) = deg.to_radians().sin_cos();
+    let v = p - o;
+    o + v.scale(c) + d.cross(v).scale(s) + d.scale(d.dot(v) * (1.0 - c))
+}
+
+/// A fixed base, a pan that turns on it about +y and a tilt that turns on the pan about +x through (0, 50, 0).
+fn pan_tilt(tilt_kind: &str) -> Vec<String> {
+    vec![
+        ins("F1", &jointed(10.0, &[("B", [0.0; 3], Y, X)]), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &[("P", [0.0; 3], Y, X), ("Q", [0.0, 50.0, 0.0], X, Z)]), ""),
+        ins("F3", &jointed(10.0, &[("T", [0.0, 50.0, 0.0], X, Z)]), ""),
+        joint("M1", "revolute", ("F2", "P"), ("F1", "B")),
+        joint("M2", tilt_kind, ("F3", "T"), ("F2", "Q")),
+    ]
+}
+
+#[test]
+fn a_connector_revolute_on_a_driven_part_follows_it() {
+    let r = run(&pan_tilt("revolute"));
+    let poses = [
+        pose(&[("M1", 9.0)]),
+        pose(&[("M1", 9.0), ("M2", 0.0)]),
+        pose(&[("M1", 0.5)]),
+        pose(&[("M2", 30.0)]),
+        pose(&[("M1", -90.0)]),
+        pose(&[("M2", -45.0), ("M1", 170.0)]),
+    ];
+    // (pan, tilt) after each pose: a value not listed is held
+    let want = [(9.0, 0.0), (9.0, 0.0), (0.5, 0.0), (0.5, 30.0), (-90.0, 30.0), (170.0, -45.0)];
+    let out = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    let (o, pan_o) = (Vec3::new(0.0, 50.0, 0.0), Vec3::ZERO);
+    let (y, x) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    for (k, (p, (pan, tilt))) in out.iter().zip(want).enumerate() {
+        assert!(p.error.is_none(), "pose {k}: {:?} {:?}", p.error, p.mates);
+        for q in [Vec3::new(10.0, 60.0, 0.0), Vec3::new(3.0, 50.0, 7.0), Vec3::new(-4.0, 1.0, 2.0)] {
+            let got = p.places[2].1.point(q);
+            let exp = turned(turned(q, o, x, tilt), pan_o, y, pan);
+            assert!(got.dist(exp) < 1e-6, "pose {k}: tilt {got:?} want {exp:?}");
+            let got = p.places[1].1.point(q);
+            assert!(got.dist(turned(q, pan_o, y, pan)) < 1e-6, "pose {k}: pan");
+        }
+    }
+}
+
+#[test]
+fn a_connector_slider_on_a_driven_part_follows_it() {
+    let r = run(&pan_tilt("slider"));
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M2", 12.0)]), pose(&[("M1", 90.0)])]).unwrap();
+    for (p, pan) in out.iter().zip([0.0, 90.0]) {
+        assert!(p.error.is_none(), "{:?} {:?}", p.error, p.mates);
+        let q = Vec3::new(1.0, 2.0, 3.0);
+        let exp = turned(q + Vec3::new(12.0, 0.0, 0.0), Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), pan);
+        let got = p.places[2].1.point(q);
+        assert!(got.dist(exp) < 1e-6, "{got:?} want {exp:?}");
+    }
+}
+
+/// A parallelogram of connector joints (crank and rocker on the ground, both 40 long, 100 apart): the closed loop is driven
+/// from a revolute inside it, the rocker turns with the crank and the coupler only translates.
+#[test]
+fn a_closed_loop_of_connector_revolutes_is_driven_by_one_of_them() {
+    let at = |x: f64, y: f64| [x, y, 0.0];
+    let f = vec![
+        ins("F1", &jointed(10.0, &[("A", at(0.0, 0.0), Z, X), ("D", at(100.0, 0.0), Z, X)]), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &[("A", at(0.0, 0.0), Z, X), ("B", at(0.0, 40.0), Z, X)]), ""),
+        ins("F3", &jointed(10.0, &[("D", at(100.0, 0.0), Z, X), ("C", at(100.0, 40.0), Z, X)]), ""),
+        ins("F4", &jointed(10.0, &[("B", at(0.0, 40.0), Z, X), ("C", at(100.0, 40.0), Z, X)]), ""),
+        joint("M1", "revolute", ("F2", "A"), ("F1", "A")),
+        joint("M2", "revolute", ("F3", "D"), ("F1", "D")),
+        joint("M3", "revolute", ("F4", "B"), ("F2", "B")),
+        joint("M4", "revolute", ("F4", "C"), ("F3", "C")),
+    ];
+    let r = run(&f);
+    let angles = [10.0, 35.0, -20.0];
+    let poses: Vec<_> = angles.iter().map(|a| pose(&[("M1", *a)])).collect();
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    for (p, a) in motion::solve_poses(&r.body, &r.asm, &poses).unwrap().iter().zip(angles) {
+        assert!(p.error.is_none(), "{a}: {:?} {:?}", p.error, p.mates);
+        let b = turned(Vec3::new(0.0, 40.0, 0.0), Vec3::ZERO, z, a);
+        let got = p.places[3].1.point(Vec3::new(0.0, 40.0, 0.0));
+        assert!(got.dist(b) < 1e-4, "{a}: coupler {got:?} want {b:?}");
+        let got = p.places[2].1.point(Vec3::new(100.0, 40.0, 0.0));
+        assert!(got.dist(b + Vec3::new(100.0, 0.0, 0.0)) < 1e-4, "{a}: rocker {got:?}");
+    }
+}
+
+/// A joint to a connector of the assembly itself (on no part) is driven like one to a fixed part.
+#[test]
+fn a_connector_revolute_on_the_world_is_driven() {
+    let f = vec![
+        r#"{"type":"connector","id":"W","name":"W","anchor":{"kind":"frame","origin":[0,0,0],"zDir":[0,1,0],"xDir":[1,0,0]}}"#.to_string(),
+        ins("F2", &jointed(10.0, &[("P", [0.0; 3], Y, X), ("Q", [0.0, 50.0, 0.0], X, Z)]), ""),
+        ins("F3", &jointed(10.0, &[("T", [0.0, 50.0, 0.0], X, Z)]), ""),
+        joint("M1", "revolute", ("F2", "P"), ("", "W")),
+        joint("M2", "revolute", ("F3", "T"), ("F2", "Q")),
+    ];
+    let r = run(&f);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 40.0)])]).unwrap();
+    assert!(out[0].error.is_none(), "{:?} {:?}", out[0].error, out[0].mates);
+    let q = Vec3::new(3.0, 60.0, 4.0);
+    let exp = turned(q, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), 40.0);
+    assert!(out[0].places[1].1.point(q).dist(exp) < 1e-6);
+}

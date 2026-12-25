@@ -167,6 +167,11 @@ fn derived_pcurves(b: &Body, f: FaceId) -> Vec<Option<Curve2>> {
                 }
                 _ => None,
             };
+            if let Some(moved) = seam_other_side(b, f, l, c) {
+                prev = Some(moved.eval(tb));
+                out.push(Some(moved));
+                continue;
+            }
             if let Some(pc) = &co.pcurve {
                 if !matches!(pc, Curve2::BSpline(_)) || (projected.is_none() && ruling.is_none()) {
                     // a stored pcurve on a periodic surface that starts a whole period away from where the previous coedge of the
@@ -234,6 +239,50 @@ fn period_shift(surf: &Surface, periods: (Option<f64>, Option<f64>), prev: Vec2,
 fn seam_twin(b: &Body, f: FaceId, c: crate::body::CoedgeId) -> bool {
     let e = b.coedge(c).edge;
     b.face(f).loops.iter().flat_map(|&l| b.lp(l).coedges.iter()).filter(|&&d| b.coedge(d).edge == e).count() > 1
+}
+
+/// The side of the seam of a closed surface without a periodic flag (a spline patch whose two ends meet): a boolean can
+/// leave the pcurve of a seam edge on the other side of the domain from the rest of its loop (both uses of the seam at u = 0;
+/// a split piece that ends at u = 1 closed at u = 0). The boundary integral then runs across the whole domain and back, and
+/// the face counts for nothing or for the rest of the surface (a drilled patch cylinder measured a negative volume). A coedge
+/// whose line pcurve lies along one end of the closed domain, and which BOTH its neighbours in the loop meet only one whole
+/// period over, is returned moved to their side; None for every other coedge.
+fn seam_other_side(b: &Body, f: FaceId, l: crate::body::LoopId, c: crate::body::CoedgeId) -> Option<Curve2> {
+    let surf = &b.face(f).surface;
+    let (Surface::BSpline(_) | Surface::Extrusion { .. }) = surf else { return None };
+    let Some(pc @ Curve2::Line { d, .. }) = &b.coedge(c).pcurve else { return None };
+    if d.x != 0.0 && d.y != 0.0 {
+        return None;
+    }
+    let ring = &b.lp(l).coedges;
+    let k = ring.iter().position(|&x| x == c)?;
+    let (before, after) = (ring[(k + ring.len() - 1) % ring.len()], ring[(k + 1) % ring.len()]);
+    let prev = b.coedge(before).pcurve.as_ref()?.eval(b.coedge_params(before).1);
+    let next = b.coedge(after).pcurve.as_ref()?.eval(b.coedge_params(after).0);
+    let (ta, tb) = b.coedge_params(c);
+    let (start, end) = (pc.eval(ta), pc.eval(tb));
+    let (g0, g1) = (prev - start, next - end);
+    let (pu, pv) = ck_geom::pcurve::closed_periods(surf);
+    // (the trim curves a boolean leaves end a few 1e-12 short of the period)
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-7 * (1.0 + y.abs());
+    let over = |g: f64, across: f64, p: f64| near(g.abs(), p) && near(across, 0.0);
+    // A junction on a pole (the whole iso line across the closed direction is one point) is no break in the loop: the
+    // parameter may jump there. A sphere or ellipsoid patch with both its meridian legs on one side meets that way at both
+    // ends, and moving a leg would turn the face inside out.
+    let pole = |q: Vec2, step: Vec2| {
+        let at = surf.eval(q.x, q.y);
+        [0.25, 0.5].iter().all(|&k| surf.eval(q.x + step.x * k, q.y + step.y * k).dist(at) <= 1e-7 * (1.0 + at.len()))
+    };
+    let step = if d.x == 0.0 { pu.map(|p| Vec2::new(p, 0.0)) } else { pv.map(|p| Vec2::new(0.0, p)) };
+    if step.is_some_and(|s| pole(start, s) && pole(end, s)) {
+        return None;
+    }
+    let shift = match (pu, pv) {
+        (Some(p), _) if d.x == 0.0 && over(g0.x, g0.y, p) && over(g1.x, g1.y, p) && g0.x * g1.x > 0.0 => Vec2::new(p.copysign(g0.x), 0.0),
+        (_, Some(p)) if d.y == 0.0 && over(g0.y, g0.x, p) && over(g1.y, g1.x, p) && g0.y * g1.y > 0.0 => Vec2::new(0.0, p.copysign(g0.y)),
+        _ => return None,
+    };
+    Some(shift_curve2(pc, shift))
 }
 
 /// `pc` moved by `s` in the parameter plane.

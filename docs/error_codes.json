@@ -544,6 +544,9 @@
     "insertPartMissing": {"severity": "error", "rows": [
       {"cause":"The part to insert is missing.","action":"Pick the part again."}
     ]},
+    "insertPartSurfaces": {"severity": "warning", "rows": [
+      {"cause":"The inserted part's surface bodies are not shown in the assembly.","action":"Open the part and make them solids, for example with Repair Part."}
+    ]},
     "intersectNoEffect": {"severity": "warning", "rows": [
       {"cause":"The intersect keeps the whole body, because the shape encloses it, so nothing changed.","action":"Make the shape smaller than the body where it should trim it."}
     ]},

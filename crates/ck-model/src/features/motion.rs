@@ -214,8 +214,9 @@ impl Pose {
 /// are one connection, so a hinge with its own stop or limit mate is not a loop.
 pub(super) fn loop_mates(br: &Brep) -> Vec<bool> {
     let asm = &br.asm;
-    let ground = asm.components.iter().position(|c| c.fixed);
-    let node = |k: usize| if asm.components[k].fixed { ground.unwrap() } else { k };
+    // the fixed parts and the world (the target of a joint to a connector on no part) are one node, past the components
+    let ground = asm.components.len();
+    let node = |k: usize| if k >= ground || asm.components[k].fixed { ground } else { k };
     let ends: Vec<Option<(usize, usize)>> = asm
         .mates
         .iter()
@@ -232,7 +233,7 @@ pub(super) fn loop_mates(br: &Brep) -> Vec<bool> {
         .map(|i| {
             let Some(pair) = ends[i].map(norm) else { return true };
             // union-find over every other connection
-            let mut up: Vec<usize> = (0..asm.components.len()).collect();
+            let mut up: Vec<usize> = (0..=ground).collect();
             fn root(up: &mut [usize], mut x: usize) -> usize {
                 while up[x] != x {
                     up[x] = up[up[x]];

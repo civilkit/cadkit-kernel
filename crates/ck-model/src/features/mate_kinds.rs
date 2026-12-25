@@ -1010,27 +1010,32 @@ fn conn_value(asm: &super::mate::Assembly, m: &MateRec) -> Option<f64> {
     }
 }
 
-/// Motion drive of a connector `revolute` / `slider`: the mover is turned about (slid along) the target connector's z until its value
-/// is the drive (the zero is the connector frames aligned).
+/// Motion drive of a connector `revolute` / `slider`: the mover is placed completely against the target connector wherever that
+/// has gone, turned about its z by the drive value (`slider`: slid along it; the zero is the connector frames aligned). So, as
+/// with a hinge ([`drive_post`]), a driven or held mover follows a target that is itself driven, at any depth of a chain.
 fn connector_drive(br: &mut Brep, m: &MateRec) -> Result<bool, FeatureError> {
     let e = m.ext.as_deref().unwrap();
     let Some(want) = e.drive else { return Ok(false) };
-    let (Some(cur), Some(ft)) = (conn_value(&br.asm, m), target_conn_frame(&br.asm, m, e)) else { return Ok(false) };
-    let step = match m.kind {
+    let (Some(ep_m), Some(mut to)) = (e.conn_m.as_ref(), target_conn_frame(&br.asm, m, e)) else { return Ok(false) };
+    let fm = conn_world_frame(&br.asm, ep_m);
+    match m.kind {
         K::Revolute => {
-            let d = wrap_pi(want - cur);
-            if d.abs() < 1e-10 {
-                return Ok(false);
-            }
-            axis_rot(ft.o, ft.z, d)
+            let turn = Mat3::rotation(to.z, want);
+            to.x = turn.mul_vec(to.x).normalize();
+            to.y = turn.mul_vec(to.y).normalize();
         }
-        _ => {
-            if (want - cur).abs() < 1e-9 {
-                return Ok(false);
-            }
-            Xf::translation(ft.z.scale(want - cur))
-        }
+        _ => to.o = to.o + to.z.scale(want),
+    }
+    // (both made square first: the inverse below is the transpose, which doubles a frame's slight skew at every step)
+    let square = |f: &Frame| {
+        let z = f.z.normalize();
+        let x = (f.x - z.scale(f.x.dot(z))).normalize();
+        Xf::from_frame(&Frame { o: f.o, x, y: z.cross(x), z })
     };
+    let step = square(&to).compose(&inv(&square(&fm)));
+    if is_identity(&step) {
+        return Ok(false);
+    }
     move_comp(br, m.mover, &step);
     Ok(true)
 }

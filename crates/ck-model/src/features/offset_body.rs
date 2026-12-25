@@ -657,7 +657,6 @@ fn verify(src: &Body, out: &Body, d: f64, out_mesh: &ck_tess::mesh::Mesh, out_cl
     let src_mesh = if src_open == 0 { MeshParity::from_mesh(&src_tess) } else { None };
     let out_mesh_parity = if out_closed { MeshParity::from_mesh(out_mesh) } else { None };
     let band = 0.03 * d.abs();
-    let grow_pad = d.abs() + band + 1e-3 * ext.len();
     let mut bad = 0usize;
     let mut first: Option<Vec3> = None;
     for i in 0..=nx {
@@ -676,8 +675,6 @@ fn verify(src: &Body, out: &Body, d: f64, out_mesh: &ck_tess::mesh::Mesh, out_cl
                 let want = if d > 0.0 {
                     if in_src {
                         true
-                    } else if q.x < src_lo.x - grow_pad || q.x > src_hi.x + grow_pad || q.y < src_lo.y - grow_pad || q.y > src_hi.y + grow_pad || q.z < src_lo.z - grow_pad || q.z > src_hi.z + grow_pad {
-                        false
                     } else {
                         let Some((dist, _, _)) = cs.nearest(q) else { continue };
                         if (dist - d).abs() < band {

@@ -54,7 +54,7 @@ struct Loops {
 }
 
 /// The part a frozen component rides on: a component held by exactly one drive of its own (a driven or held hinge, slot or slide)
-/// is placed by that drive relative to the drive's target ([`super::mate_kinds::apply_posts`]), so it moves rigidly with that
+/// (or a connector revolute or slider) is placed by that drive relative to the drive's target ([`super::mate_kinds::apply_posts`]), so it moves rigidly with that
 /// target. `None`: not frozen, fixed, or held some other way (two drives, a connector drive).
 fn rides_on(br: &Brep, k: usize, ends: &[Option<usize>]) -> Option<usize> {
     let asm = &br.asm;
@@ -63,11 +63,12 @@ fn rides_on(br: &Brep, k: usize, ends: &[Option<usize>]) -> Option<usize> {
     }
     let mut on = None;
     for (mi, m) in asm.mates.iter().enumerate() {
-        if m.mover != k || !matches!(m.kind, K::Hinge | K::Slot | K::Slide) {
+        if m.mover != k || !matches!(m.kind, K::Hinge | K::Slot | K::Slide | K::Revolute | K::Slider) {
             continue;
         }
         let Some(e) = m.ext.as_deref() else { continue };
-        if e.drive.is_none() || e.creation.is_none() {
+        // (a connector joint is measured from its connectors, so it has no creation pose)
+        if e.drive.is_none() || (e.creation.is_none() && !m.kind.is_connector_joint()) {
             continue;
         }
         if on.is_some() {

@@ -9,9 +9,19 @@ fn main() {
     let c2 = std::env::var("CK_ORACLE_DIR")
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../c2").to_string_lossy().into_owned());
     let lib = Path::new(&c2).join("libkerneloracle.a");
-    println!("cargo:rerun-if-changed={}", lib.display());
+    // Cargo treats a missing rerun-if-changed path as always stale, which rebuilt
+    // the workspace on every run where there is no oracle. Without the library,
+    // watch its directory if there is one (so adding it is noticed); with no
+    // directory either, `touch` this file after creating them.
+    if lib.exists() {
+        println!("cargo:rerun-if-changed={}", lib.display());
+    } else if Path::new(&c2).is_dir() {
+        println!("cargo:rerun-if-changed={c2}");
+    } else {
+        println!("cargo:rerun-if-changed=build.rs");
+    }
     println!("cargo:rerun-if-env-changed=CK_ORACLE_DIR");
-    // Native host builds only, and linked into the integration tests only —
+    // Native host builds only, and linked into the integration tests only -
     // never bundled into the ck-core rlib (it would leak into ck-wasm).
     let native = !std::env::var("TARGET").unwrap_or_default().starts_with("wasm32");
     if native && lib.exists() {

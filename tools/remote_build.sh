@@ -17,7 +17,8 @@
 #   --test-timeout SECS (default 2400): each cargo test binary is killed after that (cargo runner `timeout`). One job per worktree name:
 #   a second submission while one waits or runs is refused (exit 75) with the run to fetch instead.
 #   --slots N (default 3, REMOTE_BUILD_SLOTS): the box runs N cargo jobs at once, each with cores/N build jobs unless --jobs is given.
-#   --no-impact: with --quick, do not add the crates that depend on the ones this branch changed (vs main).
+#   --no-impact: with --quick, do not add the crates that depend on the ones this branch changed (vs ci/main).
+#   With --quick, clippy runs on those changed and dependent crates: warnings only, never fails the job (list in clippy.txt).
 #   --musl-libm: cargo test binaries use the wasm's libm (an LD_PRELOAD shim, tools/libm_shim; docs/wasm-parity.md)
 #   tools/remote_build.sh --clean [--worktree DIR]     remove this worktree's directories on the box
 #   tools/remote_build.sh --prune                      remove worktree directories on the box unused for 3 days
@@ -26,7 +27,7 @@
 set -uo pipefail
 WT=""; CHECKS="gate"; CTEST=""; OUT=""; SYNC_BACK=1; MODE=run; RESET=0; NOWASM=0; WASMF=""; JOBS="${REMOTE_BUILD_JOBS:-}"; SLOTS="${REMOTE_BUILD_SLOTS:-3}"; IMPACT=1
 TESTNAME=""; FETCH=""; ENVS=(); QUICK=0; CHECKS_SET=0; JOBT=""; BINT=2400; DRY=0; QONLY="${CK_BOX_SLOTS_QUICK_ONLY:-1}"; WAITMAX="${CK_BOX_WAIT_MAX:-21600}"
-usage() { sed -n 2,26p "$0" >&2; exit 64; }
+usage() { sed -n 2,27p "$0" >&2; exit 64; }
 ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -95,6 +96,16 @@ if [ "$MODE" = status ]; then
   { cat "$LIB"; printf 'bx_status "$HOME/ci/remote-build" %s %s\n' "$SLOTS" "$QONLY"; } | rsh "bash -s"
   exit $?
 fi
+# --quick: the crates this branch changes against ci/main (committed, uncommitted and untracked), as `ck-x ck-y`, or ALL when the
+# workspace manifest or lockfile changed; the box adds their reverse dependents to the quick test set (cargo metadata there).
+# Not the local `main`, which is often days behind. A ci/main not fetched lately only selects more. With no ci/main (or no common
+# commit) nothing can be ruled out: ALL. --no-renames: a file moved between crates counts for both.
+changed_crates() {
+  local mb chg
+  mb=$(git -C "$WT" merge-base HEAD refs/remotes/ci/main 2>/dev/null) || { echo "quick impact: no ci/main to compare with, taking every crate" >&2; echo ALL; return; }
+  chg=$( { git -C "$WT" diff --no-renames --name-only "$mb" 2>/dev/null; git -C "$WT" ls-files -o --exclude-standard 2>/dev/null; } | sort -u )
+  if printf '%s\n' "$chg" | grep -xE 'Cargo\.(toml|lock)' >/dev/null; then echo ALL; else printf '%s\n' "$chg" | sed -n 's|^crates/\([^/]*\)/.*|\1|p' | sort -u | tr '\n' ' '; fi
+}
 if [ "$DRY" = 1 ]; then   # the plan only: nothing is sent, nothing is synced
   QT="$WT/tools/ci/quick_tests.txt"
   echo "dry run: $NAME (host $H)"
@@ -108,6 +119,7 @@ if [ "$DRY" = 1 ]; then   # the plan only: nothing is sent, nothing is synced
     MISS=$(cd "$WT" && bx_quick_missing)
     if [ -n "$MISS" ]; then printf '%s\n' "$MISS" | sed 's/^/  FAIL quick_tests.txt names a missing test file: /'; exit 1; fi
     echo "  quick list: every named test file exists"
+    if [ "$IMPACT" = 1 ]; then C=$(changed_crates); echo "  changed crates vs ci/main: ${C:-none}"; fi
   fi
   exit 0
 fi
@@ -379,6 +391,41 @@ if [ -n "$CTEST" ]; then
   fi
   sort -rn "$TTRAW" > "$TT"; echo "per-binary test times (seconds crate test), slowest first: $TT"; head -15 "$TT"
 fi
+# --quick: clippy on the changed crates and their dependents ($AFF), warnings only. It is not a step: it never calls rec and never
+# counts in FAILS. Deny-level lints are capped to warnings so every crate is linted; check artifacts do not replace the test ones.
+clippy_report() {
+  local t=$SECONDS rc=0 pk=() c
+  rm -f "$RUN/clippy.txt" "$RUN/clippy.json" "$RUN/clippy.log"
+  for c in ${AFF:-}; do [ -d "crates/$c" ] && pk+=(-p "$c"); done
+  if [ "${#pk[@]}" = 0 ]; then echo "clippy: skipped (no changed crates)" | tee -a "$R"; return; fi
+  if ! cargo clippy --version >/dev/null 2>&1; then echo "clippy: skipped (not installed on the box)" | tee -a "$R"; return; fi
+  # never push a slow job over its wall-clock limit (clippy may take up to its 300 s timeout, the checks still follow)
+  if [ $((LIMIT - (SECONDS - T_RUN))) -lt 600 ]; then echo "clippy: skipped (less than 600s left before the job time limit)" | tee -a "$R"; return; fi
+  echo "== clippy (warnings only)"
+  timeout -k 10 300 nice -n 5 cargo clippy --locked --no-deps --profile fast --message-format=json "${pk[@]}" -- --cap-lints=warn > "$RUN/clippy.json" 2> "$RUN/clippy.log" || rc=$?
+  if [ "$rc" != 0 ]; then echo "clippy: did not finish (rc=$rc, $((SECONDS-t))s), not counted; see runs/$NAME/clippy.log" | tee -a "$R"; tail -5 "$RUN/clippy.log"; return; fi
+  node -e '
+    const fs=require("fs"), path=require("path"); const [src,out,secs0]=process.argv.slice(1);
+    const seen=new Set(), crates={}, lints={}, list=[];
+    for (const l of fs.readFileSync(src,"utf8").split("\n")) {
+      if (!l.startsWith("{")) continue; const j=JSON.parse(l); const m=j.message;
+      if (j.reason!=="compiler-message" || m.level!=="warning" || !m.code) continue;
+      const crate=path.basename(path.dirname(j.manifest_path)); const sp=m.spans.find(x=>x.is_primary)||{};
+      const key=[crate,m.code.code,sp.file_name,sp.line_start,sp.column_start].join(" ");
+      if (seen.has(key)) continue; seen.add(key);
+      crates[crate]=(crates[crate]||0)+1; lints[m.code.code]=(lints[m.code.code]||0)+1; list.push(m.rendered);
+    }
+    const by=o=>Object.entries(o).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
+    const head=`clippy: ${seen.size} warnings (warnings only, ${secs0}s)`;
+    const cl="clippy by crate: "+(by(crates).map(([k,n])=>`${k} ${n}`).join(", ")||"none");
+    const all=by(lints).map(([k,n])=>`  ${n} ${k}`);
+    fs.writeFileSync(out,[head,cl,"by lint:",...all,"",...list].join("\n")+"\n");
+    console.log([head,cl,"clippy by lint:",...all.slice(0,10)].join("\n"));
+    if (all.length>10) console.log(`  ... ${all.length-10} more lints in clippy.txt`);
+  ' "$RUN/clippy.json" "$RUN/clippy.txt" "$((SECONDS-t))" > "$RUN/clippy.summary" 2>> "$RUN/clippy.log" || { echo "clippy: summary failed, not counted" | tee -a "$R"; return; }
+  cat "$RUN/clippy.summary"; head -2 "$RUN/clippy.summary" >> "$R"; rm -f "$RUN/clippy.json" "$RUN/clippy.summary"
+}
+if [ "$QUICK" = 1 ]; then clippy_report; fi
 flock -u 9; exec 9>&-    # checks are plain node: release the build lock
 bx_meta slot=-
 
@@ -457,22 +504,10 @@ echo "REMOTE_FAILS=$FAILS"
 [ -f "$RUN/gate_summary.txt" ] && echo "REMOTE_FAILS=$FAILS" >> "$RUN/gate_summary.txt"
 [ "$FAILS" = 0 ]
 RSCRIPT
-# --quick: the crates this branch changes against main (committed, uncommitted and untracked), as `ck-x ck-y`, or ALL when the
-# workspace manifest or lockfile changed; the box adds their reverse dependents to the quick test set (cargo metadata there).
 IMPCR=""
 if [ "$QUICK" = 1 ] && [ "$IMPACT" = 1 ]; then
-  MB=$(git -C "$WT" merge-base HEAD main 2>/dev/null || true)
-  if [ -n "$MB" ]; then
-    CHG=$( { git -C "$WT" diff --name-only "$MB" 2>/dev/null; git -C "$WT" ls-files -o --exclude-standard 2>/dev/null; } | sort -u )
-    case "
-$CHG
-" in *"
-Cargo.toml
-"*|*"
-Cargo.lock
-"*) IMPCR=ALL ;; *) IMPCR=$(printf '%s\n' "$CHG" | sed -n 's|^crates/\([^/]*\)/.*|\1|p' | sort -u | tr '\n' ' ') ;; esac
-    echo "quick impact: changed crates vs main: ${IMPCR:-none}"
-  fi
+  IMPCR=$(changed_crates)
+  echo "quick impact: changed crates vs ci/main: ${IMPCR:-none}"
 fi
 # the commit the wasm is built from, reported by `ping` as `build` (`-dirty`: uncommitted changes in the tracked files)
 REV=$(git -C "$WT" rev-parse --short=12 HEAD 2>/dev/null || true)
@@ -515,6 +550,8 @@ if [ "$SYNC_BACK" = 1 ]; then
     && echo "wasm -> $OUT/ck_wasm.wasm" || echo "(no wasm to copy back)"
   rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/runs/$NAME/remote_results.txt" "$OUT/remote_results.txt" 2>/dev/null
   rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/runs/$NAME/test_times.txt" "$OUT/test_times.txt" 2>/dev/null && [ -s "$OUT/test_times.txt" ] && echo "test times -> $OUT/test_times.txt"
+  rm -f "$OUT/clippy.txt"
+  rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/runs/$NAME/clippy.txt" "$OUT/clippy.txt" 2>/dev/null && echo "clippy warnings -> $OUT/clippy.txt"
   rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/runs/$NAME/gate_summary.txt" "$OUT/gate_summary.txt" 2>/dev/null && echo "gate summary -> $OUT/gate_summary.txt"
   [ -f "$OUT/remote_results.txt" ] && { echo "--- $OUT/remote_results.txt"; cat "$OUT/remote_results.txt"; }
 fi

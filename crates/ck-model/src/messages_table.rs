@@ -199,6 +199,7 @@ pub static TABLE: &[Msg] = &[
     mn("insertPartErrors", E, "shownFaces", "The inserted part has features that don't build; it is shown as far as it builds.", "Open the part and fix its errors."),
     mn("insertPartErrors", E, "notPlaced", "The inserted part has features that don't build, and it is not shown: {notPlaced}.", "Open the part and fix its errors."),
     m("insertPartErrors", E, "The inserted part has features that don't build.", "Open the part and fix its errors."),
+    m("insertPartSurfaces", W, "The inserted part's surface bodies are not shown in the assembly.", "Open the part and make them solids, for example with Repair Part."),
     m("planeLineNormal", W, "The plane's normal line was replaced by its direction.", ""),
     m("planePointsInLine", E, "The three points lie on one line, so they give no plane.", "Pick points that are not in a line."),
     m("planePointOnLine", E, "The point lies on the line, so they give no plane.", "Pick a point off the line."),
