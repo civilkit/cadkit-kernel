@@ -146,18 +146,132 @@ fn next_corner_along() {
     same(&run(&[&[('a', r)], &[('b', r), ('v', r), ('d', r)]]), &want, "a, bvd");
 }
 
-/// One edge that stops where an earlier round begins, the third edge of the corner still sharp, is built as before: an
-/// open tangent end (blend_drafted_ends.rs pins one).
+/// Two edges of a corner rounded in separate features, the third edge still sharp: the mitre one feature gives, in both
+/// orders (before, the later round stopped flush where the earlier one began: a lip over a ledge, or an open tangent end).
 #[test]
-fn two_edges_of_a_corner_stay_as_they_were() {
+fn two_edges_of_a_corner_in_either_order() {
+    for r in [0.4, 3.0] {
+        for pair in ["av", "ab", "bv"] {
+            let c: Vec<char> = pair.chars().collect();
+            let want = run(&[&[(c[0], r), (c[1], r)]]);
+            assert!(want.errs.is_empty() && want.warns.is_empty(), "{pair}: {want:?}");
+            // each edge's section along its whole length, less what the two tools share at the corner
+            let section = (1.0 - PI / 4.0) * r * r;
+            let len = |e: char| if e == 'v' { 10.0 } else if e == 'a' { 40.0 } else { 20.0 };
+            let removed = 8000.0 - want.volume;
+            assert!(removed < section * (len(c[0]) + len(c[1])) && removed > section * (len(c[0]) + len(c[1]) - r), "{pair} {r}: removed {removed}");
+            for (x, y) in [(c[0], c[1]), (c[1], c[0])] {
+                let got = run(&[&[(x, r)], &[(y, r)]]);
+                let tag = format!("{x} then {y}, r {r}");
+                same(&got, &want, &tag);
+                assert!(got.warns.is_empty(), "{tag}: {:?}", got.warns);
+                assert!(got.faces.contains(&"F3.B0".to_string()) && got.faces.contains(&"F4.B0".to_string()), "{tag}: {:?}", got.faces);
+            }
+        }
+    }
+}
+
+/// Two edges of a corner of different radii in separate features: the corner one feature gives (with its
+/// `cornerNotTangent`), in both orders. Where one feature refuses the pair (3 and 2 on this 10 high block), the split
+/// stays as it was built, with `filletCornerStep`.
+#[test]
+fn two_edges_of_a_corner_with_different_radii() {
+    for (ra, rv) in [(0.4, 0.6), (0.6, 0.4), (0.4, 0.2)] {
+        let want = run(&[&[('a', ra), ('v', rv)]]);
+        assert!(want.errs.is_empty(), "{want:?}");
+        for steps in [[('a', ra), ('v', rv)], [('v', rv), ('a', ra)]] {
+            let got = run(&[&steps[..1], &steps[1..]]);
+            let tag = format!("{steps:?}");
+            same(&got, &want, &tag);
+            assert!(!got.warns.iter().any(|w| w.ends_with("filletCornerStep")), "{tag}: {:?}", got.warns);
+        }
+    }
+    let want = run(&[&[('a', 3.0), ('v', 2.0)]]);
+    assert!(want.errs.iter().any(|e| e.contains("blendUnsupported")), "{want:?}");
+    for steps in [[('a', 3.0), ('v', 2.0)], [('v', 2.0), ('a', 3.0)]] {
+        let got = run(&[&steps[..1], &steps[1..]]);
+        assert!(got.errs.is_empty() && got.warns == ["F4:filletCornerStep"], "{steps:?}: {got:?}");
+    }
+}
+
+/// A two-edge corner completed later: the top edge, then the vertical edge (the mitre), then the other top edge (the
+/// rolling-ball corner of all three), and two two-edge corners at both ends of the top edge.
+#[test]
+fn two_edge_corners_then_more() {
     let r = 0.4;
-    let got = run(&[&[('v', r)], &[('a', r)]]);
-    assert!(got.errs.is_empty() && got.warns.is_empty(), "{got:?}");
-    let base = run(&[&[('v', r)]]);
-    // the top edge's whole section along its 40 mm less the part the vertical round already took
-    let removed = base.volume - got.volume;
-    let section = (1.0 - PI / 4.0) * r * r;
-    assert!(removed > section * (40.0 - r) - 1e-6 && removed < section * 40.0 + 1e-6, "removed {removed}");
+    let want = run(&[&[('a', r), ('v', r), ('b', r)]]);
+    same(&run(&[&[('a', r)], &[('v', r)], &[('b', r)]]), &want, "a, v, b");
+    let want = run(&[&[('a', r), ('v', r), ('w', r)]]);
+    for steps in [&["a", "v", "w"][..], &["v", "w", "a"], &["v", "a", "w"], &["av", "w"]] {
+        let sets = steps_of(steps, &|_| r);
+        let refs: Vec<&[(char, f64)]> = sets.iter().map(|s| s.as_slice()).collect();
+        let got = run(&refs);
+        same(&got, &want, &format!("{steps:?}"));
+        assert!(got.warns.is_empty(), "{steps:?}: {:?}", got.warns);
+    }
+}
+
+/// Two blocks, the taller one (x 20..100, z -80..-30, 20 high) standing on the back of the lower (x 0..60, z -40..0,
+/// 10 high): the step's concave edges along the lower top (`h`) and down its side (`v`) rounded first, then the convex
+/// rim edge of the lower block that ends at their corner (`c`), with and without tangent following (which runs on along
+/// the end arc of the earlier round). The later fillet failed ("rim of a closed-spline wall") or left a step; now it is
+/// the one-feature corner: the three rounds and a torus where they meet, tangent to every neighbour.
+#[test]
+fn rim_after_the_step_rounds_is_the_one_feature_corner() {
+    let rect = |id: &str, a: (f64, f64), b: (f64, f64)| {
+        format!(
+            r#"{{"type":"sketch","id":"{id}","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"p1","x":{},"y":{}}},{{"id":"p2","x":{},"y":{}}},{{"id":"p3","x":{},"y":{}}},{{"id":"p4","x":{},"y":{}}}],"entities":[{{"type":"line","id":"e1","p1":"p1","p2":"p2"}},{{"type":"line","id":"e2","p1":"p2","p2":"p3"}},{{"type":"line","id":"e3","p1":"p3","p2":"p4"}},{{"type":"line","id":"e4","p1":"p4","p2":"p1"}}],"constraints":[]}}"#,
+            a.0, a.1, b.0, a.1, b.0, b.1, a.0, b.1
+        )
+    };
+    let base = format!(
+        r#"{},{{"type":"extrude","id":"F3","op":"add","sketch":"F1","end":"blind","depth":10}},{},{{"type":"extrude","id":"F5","op":"add","sketch":"F4","end":"blind","depth":20}}"#,
+        rect("F1", (0.0, 0.0), (60.0, 40.0)),
+        rect("F4", (20.0, 30.0), (100.0, 80.0))
+    );
+    let (h, v, c) = (
+        r#"{"faces":["F3.C1","F5.S.e1"],"at":[40,10,-30]}"#,
+        r#"{"faces":["F3.S.e2","F5.S.e1"],"at":[60,5,-30]}"#,
+        r#"{"faces":["F3.C1","F3.S.e2"],"at":[60,10,-15]}"#,
+    );
+    let doc = |fs: &[(&str, &[&str])], extra: &str| {
+        let f: String = fs.iter().map(|(id, es)| format!(r#",{{"type":"fillet","id":"{id}","radius":3{extra},"edges":[{}]}}"#, es.join(","))).collect();
+        format!(r#"{{"format":"ck-part","version":1,"features":[{base}{f}]}}"#)
+    };
+    for extra in ["", r#","propagate":true"#] {
+        let want = regen_text(&doc(&[("F6", &[h, v, c])], extra));
+        assert!(want.errs.is_empty() && want.warns.is_empty(), "{want:?}");
+        let got = regen_text(&doc(&[("F6", &[h, v]), ("F7", &[c])], extra));
+        same(&got, &want, &format!("walls, then rim {extra}"));
+        assert!(got.warns.is_empty(), "{:?}", got.warns);
+        for n in ["F6.B0", "F6.B1", "F7.B0"] {
+            assert!(got.faces.contains(&n.to_string()), "{n}: {:?}", got.faces);
+        }
+    }
+    // the corner: a torus, every seam with its neighbours tangent
+    let part = Part::parse(&doc(&[("F6", &[h, v]), ("F7", &[c])], "")).unwrap();
+    let mut br = Brep::new();
+    regen::regen(&part, &RegenOpts::default(), &mut br);
+    let b = br.body.unwrap();
+    let corner = b.face_ids().find(|&f| matches!(b.face(f).surface, ck_geom::surface::Surface::Torus { .. })).expect("a torus at the corner");
+    let mut seams = 0;
+    for e in b.edge_ids() {
+        let fs = b.edge_faces(e);
+        if fs.len() != 2 || !fs.contains(&corner) {
+            continue;
+        }
+        seams += 1;
+        for p in b.sample_edge(e, 1e-3) {
+            let n = |f| {
+                let (u, w, q) = b.face(f).surface.closest_point(p);
+                assert!(q.dist(p) < 1e-9, "{} off its surface by {}", b.face_id_str(f), q.dist(p));
+                b.outward_normal(f, u, w)
+            };
+            let a = n(fs[0]).dot(n(fs[1])).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(a < 1e-3, "{} | {}: normals {a} deg apart at {p:?}", b.face_id_str(fs[0]), b.face_id_str(fs[1]));
+        }
+    }
+    assert_eq!(seams, 4, "the torus meets the three rounds and the step's wall");
 }
 
 /// Corners whose faces do not meet square (the hexagonal and triangular prisms, a skew block): every order again.

@@ -1621,6 +1621,13 @@ pub(crate) fn plain_round_picks(body: &ck_topo::body::Body, state: &RegenState, 
     (!out.is_empty()).then_some(out)
 }
 
+/// How many of [`plain_round_picks`]'s picks are the fillet's own (with their collinear runs): the rest are the ones
+/// `propagate` added.
+pub(crate) fn plain_round_seeds(body: &ck_topo::body::Body, f: &Feature) -> Option<usize> {
+    let FeatureKind::Fillet { edges, .. } = &f.kind else { return None };
+    Some(with_collinear_run(body, select_edges_in(body, edges).ok()?).len())
+}
+
 fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Fillet { edges, .. } = &f.kind else { unreachable!() };
     let opts = parse_blend_opts(state, f, true)?;
@@ -1788,7 +1795,8 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
     // two rounds meeting at the end of a concave edge left sharp: the ball swings round it (a horn torus), no mitre.
     // (With `propagate` too: a chain stops at a sharp corner, so it must not change what the corner is)
     if circular {
-        if let Some(joined) = ck_ops::blend::horn_corner::horn_fillet(body, &sel, r, propagates(f), &out, &f.id, super::TOL) {
+        let joined = ck_ops::blend::horn_corner::horn_fillet(body, &sel, r, propagates(f), &out, &f.id, super::TOL);
+        if let Some(joined) = joined.map_err(|_| FeatureError::new(crate::regen::codes::FEATURE_BUDGET))? {
             out = joined;
             // (the second build's own notes are the first one's again)
             ck_ops::blend::build::take_ran_off();

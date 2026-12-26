@@ -377,6 +377,17 @@ fn sub_cases_of_blend_unsupported_get_their_own_action() {
     assert!(t("a two-distance chamfer on a spline rim is not supported yet").contains("equal-distance"));
 }
 
+/// A blend stopped by its time limit says that it was time, not that the edges cannot be blended.
+#[test]
+fn a_blend_that_ran_out_of_time_says_so() {
+    let p = FeatureError::new("blendFailed").with("detail", Json::Str("the blend did not finish within 40 s; try fewer edges".into())).wire_params(Sev::Error);
+    let get = |k: &str| p.iter().find(|(n, _)| n == k).unwrap().1.as_str().unwrap().to_string();
+    assert!(get("cause").contains("took too long"));
+    assert!(get("action").contains("fewer edges"));
+    let p = FeatureError::new("blendFailed").with("detail", Json::Str("the blend did not finish within its work limit; try fewer edges".into())).wire_params(Sev::Error);
+    assert!(p.iter().any(|(n, v)| n == "cause" && v.as_str().unwrap().contains("too big")));
+}
+
 /// The wire adds `cause`, `action`, `severity`, `values`, `where` and `fields` for the user, and a value a call site sets under
 /// one of those names wins over the registry text. So no code may park a legacy param under such a name: a raw code like
 /// `booleanFailed` in `cause` would reach the client as the user-facing cause (the budget errors keep it as `stoppedIn`).

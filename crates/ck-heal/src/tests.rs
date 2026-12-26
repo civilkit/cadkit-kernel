@@ -1,7 +1,10 @@
 use super::*;
 use crate::damage;
 use ck_geom::{Frame, Vec2, Vec3};
-use ck_topo::body::FaceId;
+use ck_geom::curve::Curve;
+use ck_geom::surface::Surface;
+use ck_geom::nurbs::bspline::BSplineCurve;
+use ck_topo::body::{FaceId, FaceName};
 use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
 use ck_topo::mass::mass_props;
 
@@ -185,6 +188,75 @@ fn tiny_faces_are_removed() {
     assert_eq!(r.fixed.iter().filter(|f| f.code == "FACE_REMOVED").count(), 4);
     assert_eq!(b.num_faces(), 2);
     assert!(r.remaining.is_empty(), "{:?}", r.remaining);
+}
+
+/// The box with a strip of its top face cut off as a face of its own, `w` wide in the middle: the strip is bounded by a
+/// box edge and by a curve that bows away from it over the top. `own` puts the strip on a surface of its own (the same
+/// plane, its origin elsewhere). Returns the body and the strip.
+fn with_sliver(w: f64, own: bool) -> (Body, FaceId) {
+    let mut b = box_body();
+    let g = top_face(&b);
+    let c = b.lp(b.face(g).loops[0]).coedges[0];
+    let (e, rev) = (b.coedge(c).edge, b.coedge(c).rev);
+    let (v0, v1) = (b.edge(e).v0, b.edge(e).v1);
+    let (p, q) = (b.vertex(v0).p, b.vertex(v1).p);
+    let mid = (p + q) * 0.5;
+    let inward = (Vec3::new(20.0, mid.y, 10.0) - mid).normalize();
+    // a quadratic goes half way to its middle pole
+    let curve = Curve::BSpline(BSplineCurve { degree: 2, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], ctrl: vec![p, mid + inward * (2.0 * w), q], weights: None });
+    let ea = b.add_edge(curve, 0.0, 1.0, v0, v1);
+    let (mut surface, sense, sh) = (b.face(g).surface.clone(), b.face(g).sense, b.face(g).shell);
+    if own {
+        let Surface::Plane { frame } = &mut surface else { panic!("a flat top") };
+        frame.o = frame.o + frame.x * 3.0;
+    }
+    let f = b.add_face(sh, surface, sense, FaceName::other("F9", "strip"));
+    let l = b.add_loop(f);
+    // the strip takes the top face's place on the box edge; the top face runs along the curve instead
+    let g_loop = b.coedge(c).lp;
+    // (a pcurve is in its surface's own parameters, so it does not carry over to the moved frame)
+    let pc = if own { None } else { b.coedge(c).pcurve.clone() };
+    let on_curve = b.add_coedge(g_loop, ea, rev, None);
+    b.loops[g_loop.idx()].coedges.pop();
+    b.loops[g_loop.idx()].coedges[0] = on_curve;
+    b.coedges[c.idx()].lp = l;
+    b.coedges[c.idx()].pcurve = pc;
+    b.loops[l.idx()].coedges.push(c);
+    b.add_coedge(l, ea, !rev, None);
+    (b, f)
+}
+
+#[test]
+fn a_sliver_on_its_neighbours_surface_becomes_part_of_it() {
+    let (mut b, f) = with_sliver(0.004, false);
+    let issues = ck_check::validate(&b, 1e-6);
+    assert!(issues.is_empty(), "{issues:?}");
+    let (name, v0, ne) = (b.face_id_str(f), vol(&b), b.edge_ids().count());
+    let r = heal(&mut b, TOL);
+    assert!(has(&r, "SLIVER_MERGED"), "{:?}", r.fixed);
+    assert!(r.remaining.is_empty(), "{:?}", r.remaining);
+    assert!(ck_check::validate(&b, 1e-6).is_empty());
+    assert_eq!((b.num_faces(), b.edge_ids().count()), (6, ne - 1));
+    // the top face now ends on the box edge, under its own name and the sliver's
+    let g = top_face(&b);
+    assert_eq!(b.find_face(&name), Some(g));
+    assert!(b.edge_ids().all(|e| b.edge_coedges(e).len() == 2 && b.edge(e).tol == 0.0));
+    assert!((vol(&b) - v0).abs() < 1.0, "{} {v0}", vol(&b));
+    assert!((vol(&b) - vol(&box_body())).abs() < 1e-9 * v0);
+    // nothing left to do a second time
+    assert!(heal(&mut b, TOL).fixed.is_empty());
+}
+
+#[test]
+fn a_two_edge_face_that_is_wide_or_on_its_own_surface_stays() {
+    for (w, own) in [(0.05, false), (0.004, true)] {
+        let (mut b, f) = with_sliver(w, own);
+        assert!(ck_check::validate(&b, 1e-6).is_empty());
+        let r = heal(&mut b, TOL);
+        assert!(!has(&r, "SLIVER_MERGED"), "w {w} own {own}: {:?}", r.fixed);
+        assert!(b.face(f).alive);
+        assert_eq!(b.num_faces(), 7);
+    }
 }
 
 #[test]

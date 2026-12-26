@@ -73,14 +73,14 @@ fn a_quick_refusal_names_the_radius_and_a_slow_one_does_not() {
     assert!(!has_max_size(&e), "a slow refusal skips the search: {}", e[0].error.describe());
 }
 
-/// A blend build that overruns its work budget (40 s of the host clock) is refused as a whole, whatever it built: here a
-/// clock that jumps 20 s per reading makes even a plain round overrun.
+/// A blend build that overruns its clock limit (`BLEND_BUILD_MS`) is refused as a whole, whatever it built: here a clock
+/// that jumps a whole limit per reading makes even a plain round overrun.
 #[test]
 fn a_build_past_its_budget_is_refused() {
     ck_core::budget::set_clock(|| {
         thread_local!(static T: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
         T.with(|t| {
-            t.set(t.get() + 20000.0);
+            t.set(t.get() + ck_ops::blend::BLEND_BUILD_MS);
             t.get()
         })
     });

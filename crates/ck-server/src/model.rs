@@ -39,7 +39,7 @@ pub fn drag(cx: &mut Cx) -> Result<Json, String> {
 
 pub const SOLVE_POSES_REQUIRED: &str = "solvePoses: poses must be an array of {mateId: value} objects";
 
-/// `{type:"solvePoses", tag, poses:[{<mate id>: value, ...}]}` -> `{drivers, poses:[{ok, places, error?, mate?}]}`
+/// `{type:"solvePoses", tag, poses:[{<mate id>: value, ...}]}` -> `{drivers, poses:[{ok, places, values?, error?, mate?}]}`
 /// (read-only; angles in degrees, distances in mm; see `ck_model::features::motion`). On an empty state the reply is
 /// `{"error":"noBody"}`.
 pub fn solve_poses(cx: &mut Cx) -> Result<Json, String> {

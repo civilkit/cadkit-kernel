@@ -34,6 +34,8 @@
       {"when":"in-place corner","cause":"The fillet can't turn this corner.","action":"Fillet the edges at the corner in separate features."},
       {"when":"did not join the body","cause":"The fillet's shape could not be joined to the body here.","action":"Let the radius change more gently, or fillet this edge before the features it meets."},
       {"when":"the chamfer line","cause":"At this angle the chamfer never meets the face on the other side of the edge.","action":"Use another angle or distance."},
+      {"when":"did not finish within its work limit","cause":"This fillet or chamfer is too big to build in one step, so it was stopped.","action":"Round fewer edges at once, or round them in separate features."},
+      {"when":"did not finish within","cause":"This fillet or chamfer took too long to build, so it was stopped.","action":"Round fewer edges at once, or try again when the computer is less busy."},
       {"cause":"This fillet or chamfer can't be built on the selected edges.","action":"Use a smaller size, or select fewer edges at once."}
     ]},
     "blendG2TooLargeMax": {"severity": "error", "rows": [

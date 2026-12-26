@@ -20,6 +20,7 @@ pub fn install() {
         f3d_features: Some(crate::f3d_features::f3d_features_hook),
         import_sat: Some(import_sat_hook),
         import_sldprt: Some(import_sldprt_hook),
+        import_xt: Some(import_xt_hook),
         import_f3d: Some(import_f3d_hook),
         sldprt_history: Some(sldprt_history_hook),
         sldasm_tree: Some(crate::sldasm::sldasm_tree_hook),
@@ -531,14 +532,56 @@ fn import_sldprt_hook(cx: &mut Cx) -> Result<(Json, Option<State>), String> {
                 .put("notes", Json::Arr(imp.notes.iter().map(|n| Json::Str(n.clone())).collect()));
             let info = sldprt_meta_json(info, &imp.meta, parasolid)
                 .put("faceAttributes", Json::Arr(imp.face_tags.iter().map(face_tag_json).collect()))
-                .put(
-                    "bodyAttributes",
-                    Json::Arr(imp.body_tags.iter().map(|b| Obj::new().put("xtBody", b.xt_body).put("density", b.density.map_or(Json::Null, Json::Num)).put("lastFeatureId", b.last_feature.map_or(Json::Null, |v| Json::Num(v as f64))).put("name", b.name.as_ref().map_or(Json::Null, |n| Json::Str(n.clone()))).build()).collect()),
-                )
+                .put("bodyAttributes", Json::Arr(imp.body_tags.iter().map(body_tag_json).collect()))
                 .build();
             Ok(import_reply(cx, out, body, surfaces, info))
         }
     }
+}
+
+/// `importXt`: base64 of a Parasolid `.x_t` / `.x_b` file -> the tag's body (result shaped like `importSldprt`: `body`,
+/// `surfaces`, `errors`, `warnings`, plus `import:{format:"xt", encoding, name, schema, versions, solids, sheets, faces,
+/// unitScale, nodes, parts, approximations, notes, faceAttributes, bodyAttributes}`; see book/src/io/parasolid.md).
+fn import_xt_hook(cx: &mut Cx) -> Result<(Json, Option<State>), String> {
+    let data = cx.msg.get_str("data").unwrap_or("").to_string();
+    let name = cx.msg.get_str("name").unwrap_or("part").to_string();
+    let mut out = ck_server::session::empty_regen_result();
+    let bytes = base64_decode(&data, "importXt")?;
+    let imp = match ck_sldprt::import_xt(&bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            let err = Json::Arr(vec![Json::Str("import".into()), Obj::new().put("code", e.code).put("params", Obj::new().put("message", e.message.as_str()).build()).build()]);
+            set_key(&mut out, "errors", Json::Arr(vec![err]));
+            return Ok((out, None));
+        }
+    };
+    let version = ck_sldprt::parasolid_version(&imp.schema);
+    let (body, surfaces, parts) = sort_sldprt(imp.body, &imp.parts, &imp.part_names);
+    let approx = imp.approx.iter().map(|a| Obj::new().put("what", a.what.as_str()).put("maxErrorMm", a.max_err_mm).build()).collect();
+    let info = Obj::new()
+        .put("format", "xt")
+        .put("encoding", if imp.text { "text" } else { "binary" })
+        .put("name", name.as_str())
+        .put("schema", imp.schema.as_str())
+        .put(
+            "versions",
+            Obj::new()
+                .put("parasolid", version.as_ref().map_or(Json::Null, |v| Json::Str(v.1.clone())))
+                .put("parasolidModeller", version.as_ref().map_or(Json::Null, |v| Json::Num(v.0 as f64)))
+                .build(),
+        )
+        .put("solids", imp.solids as f64)
+        .put("sheets", imp.sheets as f64)
+        .put("faces", (body.num_faces() + surfaces.iter().map(|s| s.1.num_faces()).sum::<usize>()) as f64)
+        .put("unitScale", ck_sldprt::build::SCALE)
+        .put("nodes", imp.nodes as f64)
+        .put("parts", parts)
+        .put("approximations", Json::Arr(approx))
+        .put("notes", Json::Arr(imp.notes.iter().map(|n| Json::Str(n.clone())).collect()))
+        .put("faceAttributes", Json::Arr(imp.face_tags.iter().map(face_tag_json).collect()))
+        .put("bodyAttributes", Json::Arr(imp.body_tags.iter().map(body_tag_json).collect()))
+        .build();
+    Ok(import_reply(cx, out, body, surfaces, info))
 }
 
 /// `builtExport`: see `ck_server::geometry::built_export`.
@@ -620,6 +663,15 @@ fn sw_mass_json(m: &Option<ck_sldprt::SwMassProps>) -> Json {
             .build(),
         None => Json::Null,
     }
+}
+
+fn body_tag_json(b: &ck_sldprt::BodyTag) -> Json {
+    Obj::new()
+        .put("xtBody", b.xt_body)
+        .put("density", b.density.map_or(Json::Null, Json::Num))
+        .put("lastFeatureId", b.last_feature.map_or(Json::Null, |v| Json::Num(v as f64)))
+        .put("name", b.name.as_ref().map_or(Json::Null, |n| Json::Str(n.clone())))
+        .build()
 }
 
 fn face_tag_json(t: &ck_sldprt::FaceTag) -> Json {

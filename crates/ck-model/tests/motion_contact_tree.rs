@@ -487,8 +487,16 @@ fn deg_msg(id: &str, degs: impl Iterator<Item = f64>, extra: &str) -> Json {
     let ps: Vec<String> = degs.map(|d| format!(r#"{{"{id}":{d}}}"#)).collect();
     ck_json::parse(&format!(r#"{{"poses":[{}]{extra}}}"#, ps.join(","))).unwrap()
 }
+/// The reply text without the poses' `values` (added after the goldens were taken; `motion_drive` checks them).
+fn no_values(mut s: String) -> String {
+    while let Some(a) = s.find(r#","values":{"#) {
+        let b = a + s[a..].find('}').unwrap();
+        s.replace_range(a..=b, "");
+    }
+    s
+}
 fn rep(a: &Asm, m: &Json) -> String {
-    ck_json::to_string(&motion::reply(&a.body, &a.asm, m))
+    no_values(ck_json::to_string(&motion::reply(&a.body, &a.asm, m)))
 }
 fn sw(a: &Asm, m: &str) -> String {
     ck_json::to_string(&motion::sweep_reply(&a.body, &a.asm, &ck_json::parse(m).unwrap()))

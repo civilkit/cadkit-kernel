@@ -106,7 +106,9 @@ fn builds(doc: &str, r: f64, rims: &[Rim]) {
     assert!(base_errs.is_empty(), "{base_errs:?}");
     let base = base.unwrap();
     let before = volume(&base);
+    let (w0, ev0) = (ck_core::budget::work(), ck_core::budget::evals());
     let (errs, body, secs) = run(doc, Some(r));
+    let (work, evals) = (ck_core::budget::work() - w0, ck_core::budget::evals() - ev0);
     assert!(errs.is_empty(), "r {r}: {errs:?}");
     let b = body.unwrap();
     let issues = ck_check::validate(&b, 1e-6);
@@ -120,7 +122,9 @@ fn builds(doc: &str, r: f64, rims: &[Rim]) {
     let tol = 0.07;
     assert!((got - want).abs() <= tol * want, "r {r}: removed {got}, analytic {want}");
     eprintln!("r {r}: {} rims, {secs:.2} s, removed {got:.5} vs analytic {want:.5}", rims.len());
-    assert!(secs < 20.0, "r {r}: {secs:.1} s");
+    // effort, not wall time, which a loaded machine stretches: the most a radius here takes is about 400 000 work units and
+    // 12 million surface evaluations (5 s on an idle laptop)
+    assert!(work < 1_000_000 && evals < 30_000_000, "r {r}: {work} work units, {evals} evaluations");
     // the display mesh: no face fails, quickly (the closed band of a rim round used to hang the triangulation for minutes)
     let t = std::time::Instant::now();
     let tess = ck_tess::mesh::tessellate(&b);

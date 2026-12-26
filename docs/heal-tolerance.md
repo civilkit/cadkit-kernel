@@ -18,12 +18,15 @@ This kernel does the same, without loosening the exact path.
 
 ## Healing pass (`ck_heal::heal_with`, `HealOpts`)
 
-Detection runs at the strict tolerance (min(`tol`, 1e-6)); repair is within `tol`. Entities already valid are never
-touched, so healing a valid body is a no-op (gate metric `import.heal.noop`: no fix recorded, volume identical to
+Detection runs at the strict tolerance (min(`tol`, 1e-6)); repair is within `tol`. Apart from the sliver merge below,
+entities already valid are never touched, so healing a valid body is a no-op (gate metric `import.heal.noop`: no fix recorded, volume identical to
 1e-12).
 
 1. sew: near-miss vertex merge, gap closing, free-edge sewing, shell/lump merge (`sew`)
-2. small: degenerate edges, sliver faces (`fixSmall`)
+2. small: degenerate edges and faces (`fixSmall`). After the other structural fixes, a sliver (one loop of two edges,
+   nowhere more than 0.01 mm apart) whose neighbour across one edge has the very same surface is merged into that
+   neighbour (`SLIVER_MERGED`; the neighbour takes the other edge and answers to the sliver's name). No geometry moves
+   and no tolerance changes. This is the one fix that also applies to a body the validator accepts.
 3. wires: chain, reorder, reverse coedges (`sew`); orientation: loop senses, flipped faces, inside-out solids
    (`fixOrientation`)
 4. tolerant geometry (`tolerant`): per edge, the largest distance of its curve to the faces that use it (the

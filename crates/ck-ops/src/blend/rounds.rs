@@ -12,9 +12,12 @@ pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, featu
     if super::dispatch::outermost() {
         GROUP_OVERFLOW.with(|c| *c.borrow_mut() = None);
     }
-    // a build that cannot finish (a rim round whose tool never settles ran 19 s to its refusal) is cut at a work budget where the
-    // host has a clock: the intersection searches poll it and find nothing once it has passed, and whatever the build then
-    // returns is replaced by a refusal that says why
+    // a build that cannot finish (a rim round whose tool never settles ran 19 s to its refusal) is cut: the intersection
+    // searches poll the limits and find nothing once one has passed, and whatever the build then returns is replaced by a
+    // refusal that says why. There are two limits, and the first to pass ends the build: a work count, the same on every
+    // machine, and a clock limit where the host has one. At the rates measured the clock passes first, so load can still
+    // decide whether a slow build finishes
+    let _work = super::dispatch::outermost().then(|| ck_core::budget::WorkScope::start(BLEND_BUILD_WORK));
     // (a limit the caller already runs that ends sooner is left to govern: a nested feature scope would replace it, and the build
     // would then run past the caller's featureTimeMs / regenTimeMs; its expiry is reported by the feature as a budget error)
     let own_cap = super::dispatch::outermost() && ck_core::budget::remaining_ms().is_none_or(|left| left > BLEND_BUILD_MS);
@@ -45,7 +48,12 @@ pub fn blend_edges(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, featu
         FEATURE_START.with(|o| *o.borrow_mut() = None);
     }
     let r = if ck_core::budget::expired() {
-        Err(BlendError::detail("blendFailed", &format!("the blend did not finish within {} s; try fewer edges, a smaller radius, or round in separate steps", BLEND_BUILD_MS / 1000.0)))
+        // (`report` names a clock limit; without one it was a work limit)
+        let limit = match ck_core::budget::report() {
+            Some((_, ms, _)) => format!("{} s", ms / 1000.0),
+            None => "its work limit".into(),
+        };
+        Err(BlendError::detail("blendFailed", &format!("the blend did not finish within {limit}; try fewer edges, a smaller radius, or round in separate steps")))
     } else {
         r
     };
@@ -143,8 +151,14 @@ thread_local! {
 /// on a slow host spends before an alternative attempt that builds: 6 s risked cutting those off on the wasm build.)
 pub const RETRY_MS: f64 = 20_000.0;
 
-/// Longest one blend build may run (ms of the host clock; no limit where the host has none).
-pub const BLEND_BUILD_MS: f64 = 40_000.0;
+/// Most work ([`ck_core::budget::work`]) one blend build may do. The builds measured do 0.3 to 1.5 million units a second
+/// (native), the largest that succeeds about 20 million: this is what the fastest of them does in 100 s.
+pub const BLEND_BUILD_WORK: u64 = 150_000_000;
+
+/// Longest one blend build may run (ms of the host clock; no limit where the host has none). At the measured rates this
+/// passes before [`BLEND_BUILD_WORK`] does, except for loops that count work very fast. It is the default feature limit, so inside a regeneration with default options the feature's own
+/// limit governs, whose `featureBudgetExceeded` is never kept in the regen cache.
+pub const BLEND_BUILD_MS: f64 = ck_core::budget::DEFAULT_FEATURE_MS;
 
 /// The dispatch proper: the builders are tried in this order, and each that declines records why (`dispatch.rs`).
 fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, feature: &str, tol: f64) -> Result<Body, BlendError> {

@@ -47,7 +47,7 @@
 //! | sweepBody       | bodies as moveBody, translate or rotate{axis,origin,angle,rise}: the solid the bodies fill while they move (see sweep_body.rs) |
 //! | scale           | factor (number or [sx,sy,sz]), at, bodies as moveBody (see scale.rs) |
 //! | importStep      | blob (key into the part's `blobs`) or step (inline text), body, heal (see import_step.rs) |
-//! | importBody      | format (sldprt), blob (key into the part's `blobs`, base64 of the file), replace, body (see import_body.rs) |
+//! | importBody      | format (sldprt / xt), blob (key into the part's `blobs`, base64 of the file), replace, body (see import_body.rs) |
 //! | meshToSolid      | blob (key into the part's `blobs`, base64 of the mesh), opts (meshToSolid options), replace, preview, body, source (informational) (see mesh_solid.rs) |
 //! | repairPart      | target (an importStep), gap, patchHoles (see repair_part.rs) |
 //! | sheetRules      | name, thickness, kFactor, bendRadius, reliefWidth, reliefDepth, cornerRelief, cornerReliefShape, hemGap, gap, active, bendTable (see sheet_features.rs) |

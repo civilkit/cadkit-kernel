@@ -117,6 +117,9 @@ pub struct Pose {
     /// `None` when solved; else `(error code, mate that was driven last or failed)`.
     pub error: Option<(String, Option<String>)>,
     pub places: Vec<(String, Xf)>,
+    /// Every hinge's and slider's value at this pose, `(mate id, degrees or mm)`, measured from the placed parts
+    /// ([`Runner::values`]); empty on a refused pose.
+    pub values: Vec<(String, f64)>,
     /// The first thing the pose touches (a crossing before a near miss), when contact checking is on.
     pub contact: Option<ContactInfo>,
     /// The pose drives both sides of a gear, rackPinion or screw (or one side of one whose other side is fixed or set by the
@@ -188,6 +191,10 @@ impl Pose {
             })
             .collect();
         let mut o = Obj::new().put("ok", self.error.is_none()).put("places", Json::Arr(places));
+        if self.error.is_none() {
+            let values = self.values.iter().fold(Obj::new(), |o, (id, v)| o.put(id.as_str(), *v));
+            o = o.put("values", values.build());
+        }
         if let Some((code, mate)) = &self.error {
             o = o.put("error", code.as_str());
             if let Some(m) = mate {
@@ -1322,6 +1329,20 @@ impl Runner {
         }
         None
     }
+    /// The value of every drivable hinge and slider where the parts are now, in the unit and sign a pose sets it (degrees, mm). A
+    /// hinge's carries the whole turns counted for it ([`Runner::turn`]: a value past half a turn that was set comes back as set;
+    /// one that only followed, and whose whole turns are not known, continues from the pose before by less than half a turn).
+    /// A mate with no measurable value (no creation pose or connector frame, a slot with no direction) is left out.
+    pub fn values(&self) -> Vec<(String, f64)> {
+        (0..self.mates.len())
+            .filter(|&i| matches!(self.mates[i].1, K::Hinge | K::Revolute | K::Slot | K::Slide | K::Slider))
+            .filter_map(|i| {
+                let id = &self.mates[i].0;
+                let (now, _) = self.measure(id)?;
+                Some((id.clone(), self.turn[i].filter(|t| wrap180(t - now).abs() < 1e-6).unwrap_or(now)))
+            })
+            .collect()
+    }
     pub fn places(&self) -> Vec<Xf> {
         self.br.asm.components.iter().map(|c| c.place).collect()
     }
@@ -1387,7 +1408,7 @@ pub fn solve_poses_budget(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64
         // (a refused pose is undone exactly by `solve`: the parts are where the last good pose left them)
         if let Some(why) = &stopped {
             let places = run.named();
-            out.push(Pose { error: Some((MOTION_SOLVE_BUDGET_EXCEEDED.to_string(), None)), places, contact: None, conflict: None, mates: vec![], stretch: vec![], detail: Some(why.clone()) });
+            out.push(Pose { error: Some((MOTION_SOLVE_BUDGET_EXCEEDED.to_string(), None)), places, values: vec![], contact: None, conflict: None, mates: vec![], stretch: vec![], detail: Some(why.clone()) });
             continue;
         }
         // `stretch` mates: a display-only scale per stretched part, computed and checked after the solve (the contact check below
@@ -1436,7 +1457,8 @@ pub fn solve_poses_budget(body: &Body, asm: &Assembly, poses: &[Vec<(String, f64
         } else {
             over = 0;
         }
-        out.push(Pose { error: r.err(), places: run.named(), contact, conflict: run.conflict.clone(), mates, stretch, detail });
+        let values = if r.is_ok() { run.values() } else { vec![] };
+        out.push(Pose { error: r.err(), places: run.named(), values, contact, conflict: run.conflict.clone(), mates, stretch, detail });
     }
     Ok(out)
 }
@@ -1805,7 +1827,8 @@ fn err_json(code: &str, mate: &str) -> Json {
     Obj::new().put("error", code).put("mate", mate).build()
 }
 
-/// The `solvePoses` reply: `{drivers, poses:[{ok, places:[{id, place, stretch?}], contact?, error?, mate?, mates?, detail?}]}`, or
+/// The `solvePoses` reply: `{drivers, poses:[{ok, places:[{id, place, stretch?}], values?, contact?, error?, mate?, mates?, detail?}]}` (`values`:
+/// `{mateId: number}` for every hinge and slider, on ok poses only), or
 /// `{error, mate}` for an unknown / undrivable driver. `contact` (default true), `clearance` and `chord` in the request.
 pub fn reply(body: &Body, asm: &Assembly, msg: &Json) -> Json {
     match solve_poses_budget(body, asm, &parse_poses(msg), &ContactOpts::from_json(msg), &Budgets::from_json(msg)) {

@@ -81,6 +81,17 @@ fn lies_on(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> bool {
     }
 }
 
+/// [`line_params`] for the ray-parity classification, which also answers offsets of spline surfaces and of extrusions
+/// (without it every ray that reached the box of one was undecided, and each sample point fell back to a winding number
+/// integrated over every face of the body: minutes per point on a large import). The curve-surface intersection keeps
+/// [`line_params`], and its general solver for offsets.
+pub(crate) fn ray_params(o: Vec3, d: Vec3, s: &Surface, tol: f64) -> Option<Vec<Hit>> {
+    match s {
+        Surface::Offset { base, dist } => line_offset(o, d, s, base, *dist, tol),
+        _ => line_params(o, d, s, tol).map(|ts| ts.into_iter().map(|t| (t, None)).collect()),
+    }
+}
+
 /// Line `o + t d` against analytic surfaces (None = not a closed-form pair).
 pub fn line_params(o: Vec3, d: Vec3, s: &Surface, tol: f64) -> Option<Vec<f64>> {
     let roots = |r: quad::Roots| r.iter().collect::<Vec<f64>>();
@@ -140,6 +151,275 @@ pub fn line_params(o: Vec3, d: Vec3, s: &Surface, tol: f64) -> Option<Vec<f64>> 
     }
 }
 
+/// Most patch pieces one line is followed into on one offset surface before giving up.
+const OFFSET_PIECES: usize = 4000;
+
+/// A crossing of a line with a surface: the line parameter, and the surface's (u, v) there when the search knows it.
+pub(crate) type Hit = (f64, Option<(f64, f64)>);
+
+/// A piece of a spline patch in Bezier form: `nu` x `nv` control points over `[u0, u1]` x `[v0, v1]`.
+struct Bez {
+    pts: Vec<Vec3>,
+    nu: usize,
+    nv: usize,
+    u: (f64, f64),
+    v: (f64, f64),
+}
+
+impl Bez {
+    /// The Bezier net of the knot-span cell `(a, b)` of a non-rational spline surface (its blossom at the cell's ends).
+    fn of_cell(bs: &ck_geom::nurbs::bsurf::BSplineSurface, a: usize, b: usize) -> Bez {
+        let blossom = |knots: &[f64], p: usize, span: usize, k: usize, c: &mut [Vec3]| {
+            for r in 1..=p {
+                let t = if r <= p - k { knots[span] } else { knots[span + 1] };
+                for j in (r..=p).rev() {
+                    let (lo, hi) = (knots[j + span - p], knots[j + 1 + span - r]);
+                    let al = (t - lo) / (hi - lo);
+                    c[j] = c[j - 1] * (1.0 - al) + c[j] * al;
+                }
+            }
+            c[p]
+        };
+        let (p, q) = (bs.deg_u, bs.deg_v);
+        let (nu, nv) = (p + 1, q + 1);
+        // along u for every row of control points, then along v
+        let mut mid = vec![Vec3::ZERO; nu * nv];
+        for j in 0..nv {
+            for k in 0..nu {
+                let mut c: Vec<Vec3> = (0..nu).map(|i| bs.cp(a - p + i, b - q + j)).collect();
+                mid[k * nv + j] = blossom(&bs.knots_u, p, a, k, &mut c);
+            }
+        }
+        let mut pts = vec![Vec3::ZERO; nu * nv];
+        for i in 0..nu {
+            for k in 0..nv {
+                let mut c: Vec<Vec3> = mid[i * nv..(i + 1) * nv].to_vec();
+                pts[i * nv + k] = blossom(&bs.knots_v, q, b, k, &mut c);
+            }
+        }
+        Bez { pts, nu, nv, u: (bs.knots_u[a], bs.knots_u[a + 1]), v: (bs.knots_v[b], bs.knots_v[b + 1]) }
+    }
+
+    /// The two halves, split at the middle of the longer side of the net.
+    fn split(&self) -> [Bez; 2] {
+        let (nu, nv) = (self.nu, self.nv);
+        let len_u = (0..nv).map(|j| (self.pts[(nu - 1) * nv + j] - self.pts[j]).len()).fold(0.0, f64::max);
+        let len_v = (0..nu).map(|i| (self.pts[i * nv + nv - 1] - self.pts[i * nv]).len()).fold(0.0, f64::max);
+        let along_u = len_u >= len_v;
+        let (n, lines, step, stride) = if along_u { (nu, nv, nv, 1) } else { (nv, nu, 1, nv) };
+        let (mut a, mut b) = (self.pts.clone(), self.pts.clone());
+        for l in 0..lines {
+            let mut c: Vec<Vec3> = (0..n).map(|k| self.pts[l * stride + k * step]).collect();
+            for r in 0..n {
+                a[l * stride + r * step] = c[0];
+                b[l * stride + (n - 1 - r) * step] = c[n - 1 - r];
+                for k in 0..n - 1 - r {
+                    c[k] = (c[k] + c[k + 1]) * 0.5;
+                }
+            }
+        }
+        let half = |r: (f64, f64)| ((r.0, 0.5 * (r.0 + r.1)), (0.5 * (r.0 + r.1), r.1));
+        let (ua, ub) = if along_u { half(self.u) } else { (self.u, self.u) };
+        let (va, vb) = if along_u { (self.v, self.v) } else { half(self.v) };
+        [Bez { pts: a, nu, nv, u: ua, v: va }, Bez { pts: b, nu, nv, u: ub, v: vb }]
+    }
+
+    /// Boxes of the piece's points and of its unit normals (`Bu x Bv`, whose two factors lie in the boxes of the
+    /// control net's differences). The normal box is the whole cube when the net cannot bound it away from zero. Last,
+    /// the least length of `du x dv` over the difference boxes (0 when unbounded).
+    fn bounds(&self) -> ((Vec3, Vec3), (Vec3, Vec3), f64) {
+        let (nu, nv) = (self.nu, self.nv);
+        let inf = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let grow = |b: (Vec3, Vec3), p: Vec3| (b.0.min(p), b.1.max(p));
+        let pos = self.pts.iter().fold((inf, -inf), |b, &p| grow(b, p));
+        let (mut du, mut dv) = ((inf, -inf), (inf, -inf));
+        for i in 0..nu {
+            for j in 0..nv {
+                if i + 1 < nu {
+                    du = grow(du, self.pts[(i + 1) * nv + j] - self.pts[i * nv + j]);
+                }
+                if j + 1 < nv {
+                    dv = grow(dv, self.pts[i * nv + j + 1] - self.pts[i * nv + j]);
+                }
+            }
+        }
+        let one = Vec3::new(1.0, 1.0, 1.0);
+        let mul = |a: f64, b: f64, c: f64, d: f64| {
+            let p = [a * c, a * d, b * c, b * d];
+            (p.iter().copied().fold(f64::INFINITY, f64::min), p.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+        };
+        let part = |x: (f64, f64), y: (f64, f64)| (x.0 - y.1, x.1 - y.0);
+        let c = [
+            part(mul(du.0.y, du.1.y, dv.0.z, dv.1.z), mul(du.0.z, du.1.z, dv.0.y, dv.1.y)),
+            part(mul(du.0.z, du.1.z, dv.0.x, dv.1.x), mul(du.0.x, du.1.x, dv.0.z, dv.1.z)),
+            part(mul(du.0.x, du.1.x, dv.0.y, dv.1.y), mul(du.0.y, du.1.y, dv.0.x, dv.1.x)),
+        ];
+        let near = |r: (f64, f64)| if r.0 > 0.0 { r.0 } else if r.1 < 0.0 { -r.1 } else { 0.0 };
+        let far = |r: (f64, f64)| r.0.abs().max(r.1.abs());
+        let shortest = c.iter().map(|&r| near(r) * near(r)).sum::<f64>().sqrt();
+        let longest = c.iter().map(|&r| far(r) * far(r)).sum::<f64>().sqrt();
+        if !(shortest > 1e-9 * longest && shortest > 1e-200) {
+            return (pos, (-one, one), 0.0);
+        }
+        let unit = |r: (f64, f64)| {
+            let lo = r.0 / if r.0 < 0.0 { shortest } else { longest };
+            let hi = r.1 / if r.1 > 0.0 { shortest } else { longest };
+            (lo.max(-1.0), hi.min(1.0))
+        };
+        let (x, y, z) = (unit(c[0]), unit(c[1]), unit(c[2]));
+        (pos, (Vec3::new(x.0, y.0, z.0), Vec3::new(x.1, y.1, z.1)), shortest)
+    }
+
+    /// Is the offset by `dist` certainly unfolded over the whole piece? It folds where `dist` times a normal curvature
+    /// reaches 1. For a unit tangent `a Su + b Sv`, `|a| <= |Sv| / |Su x Sv|` (and `b` alike), and the second
+    /// derivatives lie in the hulls of the net's second differences. `normals` and `shortest` are those of [`Self::bounds`].
+    fn unfolded(&self, dist: f64, normals: (Vec3, Vec3), shortest: f64) -> bool {
+        let (nu, nv) = (self.nu, self.nv);
+        let (p, q) = ((nu - 1) as f64, (nv - 1) as f64);
+        let at = |i: usize, j: usize| self.pts[i * nv + j];
+        let cross = p * q * shortest;
+        if !(cross > 0.0) {
+            return false;
+        }
+        let (mut su, mut sv) = (0.0f64, 0.0f64);
+        // the largest of `dist * (x . n)` over the normal box, and of its absolute value
+        let up = |x: Vec3| {
+            let part = |x: f64, lo: f64, hi: f64| (dist * x * lo).max(dist * x * hi);
+            part(x.x, normals.0.x, normals.1.x) + part(x.y, normals.0.y, normals.1.y) + part(x.z, normals.0.z, normals.1.z)
+        };
+        let (mut l, mut m, mut n) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..nu {
+            for j in 0..nv {
+                if i + 1 < nu {
+                    su = su.max(p * (at(i + 1, j) - at(i, j)).len());
+                }
+                if j + 1 < nv {
+                    sv = sv.max(q * (at(i, j + 1) - at(i, j)).len());
+                }
+                if i + 2 < nu {
+                    l = l.max(up((at(i + 2, j) - at(i + 1, j) * 2.0 + at(i, j)) * (p * (p - 1.0))));
+                }
+                if j + 2 < nv {
+                    n = n.max(up((at(i, j + 2) - at(i, j + 1) * 2.0 + at(i, j)) * (q * (q - 1.0))));
+                }
+                if i + 1 < nu && j + 1 < nv {
+                    let x = (at(i + 1, j + 1) - at(i + 1, j) - at(i, j + 1) + at(i, j)) * (p * q);
+                    m = m.max(up(x)).max(up(-x));
+                }
+            }
+        }
+        let (a, b) = (sv / cross, su / cross);
+        l * a * a + 2.0 * m * a * b + n * b * b < 0.9
+    }
+}
+
+/// Line `o + t d` against the offset of a non-rational spline surface. The base is followed down in Bezier pieces whose
+/// offsets are boxed (the piece's points plus `dist` times its normals), and a piece the line misses is dropped. A root
+/// is taken only from a piece the line crosses at a clear angle with a narrow spread of normals (so it crosses it once).
+/// `None` (the caller's fallback) on any doubt: a tangency, a fold of the offset, a piece that stays undecided. Each
+/// root comes with its own parameters where the search has them: the surface's closest point to the hit may be on
+/// another sheet of a base that comes back near itself.
+fn line_offset(o: Vec3, d: Vec3, s: &Surface, base: &Surface, dist: f64, tol: f64) -> Option<Vec<Hit>> {
+    // (nested offsets keep the base normals: their distances add)
+    let (mut base, mut dist) = (base, dist);
+    while let Surface::Offset { base: b, dist: e } = base {
+        (base, dist) = (b, dist + e);
+    }
+    if let Surface::Extrusion { profile, dir } = base {
+        return line_offset_extrusion(o, d, profile, *dir, dist).map(|ts| ts.into_iter().map(|t| (t, None)).collect());
+    }
+    let Surface::BSpline(bs) = base else { return None };
+    let len = d.len();
+    if bs.weights.is_some() || !(len > 1e-150 && dist.is_finite()) {
+        return None;
+    }
+    let dir = d * (1.0 / len);
+    let spans = |kn: &[f64], p: usize, n: usize| -> Vec<usize> { (p..n).filter(|&s| kn[s] < kn[s + 1]).collect() };
+    let (su, sv) = (spans(&bs.knots_u, bs.deg_u, bs.nu), spans(&bs.knots_v, bs.deg_v, bs.nv));
+    let pad = tol.max(1e-9) * 10.0;
+    let grid = line_grid(bs, &su, &sv);
+    if !grid.finite {
+        return None;
+    }
+    let reach = dist.abs() + pad;
+    let mut stack: Vec<Bez> = vec![];
+    for t in &grid.tiles {
+        if slab(o, d, t.lo, t.hi, reach).is_none() {
+            continue;
+        }
+        for ia in t.a0..t.a1 {
+            for ib in t.b0..t.b1 {
+                let (lo, hi) = grid.boxes[ia * sv.len() + ib];
+                if slab(o, d, lo, hi, reach).is_some() {
+                    if stack.len() >= OFFSET_PIECES || ck_core::budget::poll() {
+                        return None;
+                    }
+                    stack.push(Bez::of_cell(bs, su[ia], sv[ib]));
+                }
+            }
+        }
+    }
+    let mut roots: Vec<(f64, (f64, f64))> = vec![];
+    let mut seen = 0usize;
+    let mut cache = Default::default();
+    while let Some(piece) = stack.pop() {
+        seen += 1;
+        if seen > OFFSET_PIECES || ck_core::budget::poll() {
+            return None;
+        }
+        let (pos, nrm, shortest) = piece.bounds();
+        let (a, b) = (nrm.0 * dist, nrm.1 * dist);
+        let (lo, hi) = (pos.0 + a.min(b), pos.1 + a.max(b));
+        if slab(o, d, lo, hi, pad).is_none() {
+            continue;
+        }
+        let spread = nrm.1 - nrm.0;
+        let across = {
+            let (x, y) = (nrm.0, nrm.1);
+            let lo = (x.x * dir.x).min(y.x * dir.x) + (x.y * dir.y).min(y.y * dir.y) + (x.z * dir.z).min(y.z * dir.z);
+            let hi = (x.x * dir.x).max(y.x * dir.x) + (x.y * dir.y).max(y.y * dir.y) + (x.z * dir.z).max(y.z * dir.z);
+            lo > 0.02 || hi < -0.02
+        };
+        if across && spread.x.max(spread.y).max(spread.z) < 0.5 && piece.unfolded(dist, nrm, shortest) {
+            let ((u0, u1), (v0, v1)) = (piece.u, piece.v);
+            {
+                let (mut u, mut v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+                let mut t = (s.eval(u, v) - o).dot(dir) / len;
+                let mut found = false;
+                for _ in 0..30 {
+                    let (p, ou, ov) = s.point_and_partials_cached(u, v, &mut cache);
+                    let f = o + d * t - p;
+                    if f.len() < 1e-11 * (1.0 + p.len()) {
+                        found = true;
+                        break;
+                    }
+                    let rows = [Vec3::new(d.x, -ou.x, -ov.x), Vec3::new(d.y, -ou.y, -ov.y), Vec3::new(d.z, -ou.z, -ov.z)];
+                    let Some(dl) = solve3(rows, [-f.x, -f.y, -f.z]) else { break };
+                    t += dl.x;
+                    u = (u + dl.y).clamp(u0 - 0.5 * (u1 - u0), u1 + 0.5 * (u1 - u0));
+                    v = (v + dl.z).clamp(v0 - 0.5 * (v1 - v0), v1 + 0.5 * (v1 - v0));
+                }
+                let (eu, ev) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
+                if found {
+                    if u >= u0 - eu && u <= u1 + eu && v >= v0 - ev && v <= v1 + ev {
+                        roots.push((t, (u, v)));
+                        continue;
+                    }
+                }
+            }
+        }
+        // a piece down to the pad's size that gave no root: whether the line crosses it is not known
+        if (hi - lo).len() < pad {
+            return None;
+        }
+        stack.extend(piece.split());
+    }
+    // the same root taken by the two pieces it lies between
+    roots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    roots.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 * (1.0 + b.0.abs()));
+    Some(roots.into_iter().map(|(t, uv)| (t, Some(uv))).collect())
+}
+
 /// Line `o + t d` against a linear extrusion `C(u) + v dir`. The line meets the
 /// surface where the profile crosses the plane through the line spanned by `d`
 /// and `dir`: roots of the scalar `g(u) = n . (C(u) - o)`, `n = dir x d`, found by
@@ -147,6 +427,20 @@ pub fn line_params(o: Vec3, d: Vec3, s: &Surface, tol: f64) -> Option<Vec<f64>> 
 /// line parallel to the generators, an unbounded or unsupported profile, a scan that
 /// touches zero without crossing (tangent) and roots whose residual is not tiny.
 fn line_extrusion(o: Vec3, d: Vec3, profile: &Curve, dir: Vec3) -> Option<Vec<f64>> {
+    line_ruled(o, d, profile, dir, |t| Some(profile.eval(t)))
+}
+
+/// Line against the offset of a linear extrusion. The extrusion's unit normal `C'(u) x dir` does not depend on `v`, so
+/// the offset is itself the extrusion of the offset profile `C(u) + dist n(u)`.
+fn line_offset_extrusion(o: Vec3, d: Vec3, profile: &Curve, dir: Vec3, dist: f64) -> Option<Vec<f64>> {
+    line_ruled(o, d, profile, dir, |t| {
+        let [p, dp] = profile.derivs1_arr(t);
+        Some(p + dp.cross(dir).try_normalize()? * dist)
+    })
+}
+
+/// [`line_extrusion`] over the generator points `point(u)`, `u` in `profile`'s range.
+fn line_ruled(o: Vec3, d: Vec3, profile: &Curve, dir: Vec3, point: impl Fn(f64) -> Option<Vec3>) -> Option<Vec<f64>> {
     let n = dir.cross(d);
     let nl = n.len();
     if !(nl > 1e-9 * dir.len() * d.len()) || !nl.is_finite() {
@@ -163,9 +457,14 @@ fn line_extrusion(o: Vec3, d: Vec3, profile: &Curve, dir: Vec3) -> Option<Vec<f6
         _ => return None,
     }
     .clamp(64, 20000);
-    let g = |t: f64| n.dot(profile.eval(t) - o);
+    // (a point that cannot be evaluated becomes NaN, which no root or residual test below accepts)
+    let nan = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let g = |t: f64| n.dot(point(t).unwrap_or(nan) - o);
     let ts: Vec<f64> = (0..=steps).map(|i| a + (b - a) * i as f64 / steps as f64).collect();
     let gs: Vec<f64> = ts.iter().map(|&t| g(t)).collect();
+    if !gs.iter().all(|g| g.is_finite()) {
+        return None;
+    }
     let scale = gs.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-12);
     let near0 = 1e-9 * scale.max(1.0);
     let mut roots: Vec<f64> = vec![];
@@ -213,7 +512,7 @@ fn line_extrusion(o: Vec3, d: Vec3, profile: &Curve, dir: Vec3) -> Option<Vec<f6
     let dir2 = dir.len2();
     let mut out: Vec<f64> = vec![];
     for t in roots {
-        let p = profile.eval(t);
+        let p = point(t)?;
         let lam = (p - o).cross(dir).dot(dxl) / dxl2;
         let q = o + d * lam;
         let sv = (q - p).dot(dir) / dir2;
@@ -1025,5 +1324,195 @@ mod extrusion_tests {
         for (x, y) in a.iter().zip(&b) {
             assert!((x - y).abs() < 1e-9, "{a:?} vs {b:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod offset_line_tests {
+    use super::*;
+    use ck_geom::nurbs::bsurf::BSplineSurface;
+
+    /// A wavy bicubic patch over x, y in [0, 10] with a few knot spans each way.
+    fn patch() -> Surface {
+        let (n, knots) = (7usize, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0, 4.0]);
+        let ctrl = (0..n * n)
+            .map(|k| {
+                let (i, j) = (k / n, k % n);
+                Vec3::new(10.0 * i as f64 / 6.0, 10.0 * j as f64 / 6.0, 1.5 * ((i as f64).sin() + (1.7 * j as f64).cos()))
+            })
+            .collect();
+        Surface::BSpline(Box::new(BSplineSurface::new(3, 3, knots.clone(), knots, n, n, ctrl, None).unwrap()))
+    }
+
+    /// Roots agree with a fine triangulation of the surface, and every root lies on it.
+    #[test]
+    fn line_against_an_offset_spline_counts_the_crossings_of_a_fine_mesh() {
+        for dist in [1.2, -0.6] {
+            let off = Surface::Offset { base: Box::new(patch()), dist };
+            let ((u0, u1), (v0, v1)) = off.domain();
+            const N: usize = 160;
+            let grid: Vec<Vec3> = (0..(N + 1) * (N + 1))
+                .map(|k| off.eval(u0 + (u1 - u0) * (k % (N + 1)) as f64 / N as f64, v0 + (v1 - v0) * (k / (N + 1)) as f64 / N as f64))
+                .collect();
+            let crossings = |o: Vec3, d: Vec3| -> Vec<f64> {
+                let mut out = vec![];
+                for j in 0..N {
+                    for i in 0..N {
+                        let at = |i: usize, j: usize| grid[j * (N + 1) + i];
+                        for tri in [[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]] {
+                            let (e1, e2) = (tri[1] - tri[0], tri[2] - tri[0]);
+                            let h = d.cross(e2);
+                            let det = e1.dot(h);
+                            let w = o - tri[0];
+                            let a = w.dot(h) / det;
+                            let q = w.cross(e1);
+                            let b = d.dot(q) / det;
+                            if a >= 0.0 && b >= 0.0 && a + b <= 1.0 {
+                                out.push(e2.dot(q) / det);
+                            }
+                        }
+                    }
+                }
+                out.sort_by(|x, y| x.total_cmp(y));
+                out
+            };
+            let (mut answered, mut crossed) = (0, 0);
+            for k in 0..300 {
+                let f = |a: f64| (a * (k as f64 + 1.0)).sin();
+                let o = Vec3::new(5.0 + 4.0 * f(0.37), 5.0 + 4.0 * f(0.91), 9.0 * f(1.73));
+                let d = Vec3::new(0.6 * f(2.11), 0.6 * f(2.87), 1.0).normalize();
+                if let Some(ts) = ray_params(o, d, &off, 1e-6).map(|h| h.into_iter().map(|h| h.0).collect::<Vec<f64>>()) {
+                    answered += 1;
+                    let mesh = crossings(o, d);
+                    assert_eq!(ts.len(), mesh.len(), "line {k}: {ts:?} against {mesh:?}");
+                    for (&t, &m) in ts.iter().zip(&mesh) {
+                        assert!((t - m).abs() < 0.05, "line {k}: {ts:?} against {mesh:?}");
+                        assert!(off.distance(o + d * t) < 1e-7, "line {k}: root {t} off the surface");
+                    }
+                    crossed += !ts.is_empty() as usize;
+                }
+            }
+            assert!(answered > 250 && crossed > 100, "dist {dist}: {answered} answered, {crossed} with a crossing");
+        }
+    }
+
+    /// The offset of a spline extrusion is the extrusion of the offset profile: roots agree with a fine polyline.
+    #[test]
+    fn line_against_an_offset_extrusion() {
+        let c = ck_geom::nurbs::bspline::BSplineCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 6.0, 0.0), Vec3::new(8.0, 6.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        )
+        .unwrap();
+        let ex = Surface::Extrusion { profile: Box::new(Curve::BSpline(c)), dir: Vec3::Z };
+        for dist in [0.7, -0.7] {
+            let off = Surface::Offset { base: Box::new(ex.clone()), dist };
+            let poly: Vec<Vec3> = (0..=4000).map(|k| off.eval(k as f64 / 4000.0, 0.0)).collect();
+            let mut crossed = 0;
+            for k in 0..200 {
+                let f = |a: f64| (a * (k as f64 + 1.0)).sin();
+                let o = Vec3::new(5.0 + 7.0 * f(0.37), 3.0 + 5.0 * f(0.91), 0.0);
+                let d = Vec3::new(f(2.11), f(2.87), 0.0).normalize();
+                let side = |p: Vec3| d.x * (p.y - o.y) - d.y * (p.x - o.x);
+                let mut want: Vec<f64> = poly
+                    .windows(2)
+                    .filter(|w| (side(w[0]) < 0.0) != (side(w[1]) < 0.0))
+                    .map(|w| (w[0] + (w[1] - w[0]) * (side(w[0]) / (side(w[0]) - side(w[1]))) - o).dot(d))
+                    .collect();
+                want.sort_by(|a, b| a.total_cmp(b));
+                let mut got: Vec<f64> = ray_params(o, d, &off, 1e-6).expect("answered").into_iter().map(|h| h.0).collect();
+                got.sort_by(|a, b| a.total_cmp(b));
+                assert_eq!(got.len(), want.len(), "line {k}: {got:?} against {want:?}");
+                for (a, b) in got.iter().zip(&want) {
+                    assert!((a - b).abs() < 1e-3, "line {k}: {got:?} against {want:?}");
+                }
+                crossed += !got.is_empty() as usize;
+            }
+            assert!(crossed > 50, "{crossed}");
+        }
+    }
+
+    const CUBIC: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+
+    /// The offset of the ruled patch over a cubic profile in the xy plane.
+    fn offset_of_profile(c: [(f64, f64); 4], dist: f64) -> Surface {
+        let ctrl = c.iter().flat_map(|&(x, y)| [Vec3::new(x, y, -50.0), Vec3::new(x, y, 50.0)]).collect();
+        let bs = BSplineSurface::new(3, 1, CUBIC.to_vec(), vec![0.0, 0.0, 1.0, 1.0], 4, 2, ctrl, None).unwrap();
+        Surface::Offset { base: Box::new(Surface::BSpline(Box::new(bs))), dist }
+    }
+
+    /// Lines near a fold of the offset that lies between any few samples of its piece: an answer has every crossing.
+    #[test]
+    fn a_fold_inside_a_piece_is_not_missed() {
+        let s = offset_of_profile(
+            [(-3.476519101333782, 2.708606331052782), (1.8967245183672414, 2.9026924048041334), (5.2323775756832305, 2.1088253857513095), (11.810384116544705, -0.9246372050820626)],
+            23.078537842450483,
+        );
+        for (o, d, roots) in [
+            ((11.485310399721822, -29.696460000915142), (-0.8137999567988964, 0.581145102632823), 3),
+            ((-3.306251312639186, -18.269631692350103), (0.6333011104327542, -0.7739054874625457), 3),
+            ((-5.500390054897718, -22.989693294809936), (0.8272331114451424, 0.5618588606837028), 3),
+        ] {
+            let got = ray_params(Vec3::new(o.0, o.1, 0.0), Vec3::new(d.0, d.1, 0.0), &s, 1e-6);
+            assert!(got.as_ref().is_none_or(|g| g.len() == roots), "{got:?}: {roots} crossings");
+        }
+    }
+
+    /// Far from the origin no root is dropped with a piece given up on.
+    #[test]
+    fn no_crossing_is_lost_far_from_the_origin() {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut r = move |a: f64, b: f64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            a + (b - a) * ((state >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        for shift in [1e3, 1e4] {
+            let (mut answered, mut asked) = (0, 0);
+            for case in 0..30 {
+                let c: [(f64, f64); 4] = std::array::from_fn(|i| (shift + i as f64 * 3.0 + r(-3.0, 3.0), shift + r(-2.0, 2.0)));
+                let dist = r(0.5, 8.0) * if r(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 };
+                let s = offset_of_profile(c, dist);
+                let poly: Vec<Vec3> = (0..=4000).map(|k| s.eval(k as f64 / 4000.0, 0.5)).collect();
+                for _ in 0..30 {
+                    let aim = poly[(r(0.0, 1.0) * 4000.0) as usize] + Vec3::new(r(-0.05, 0.05), r(-0.05, 0.05), 0.0);
+                    let a = r(0.0, std::f64::consts::TAU);
+                    let d = Vec3::new(a.cos(), a.sin(), 0.0);
+                    let o = aim - d * r(-5.0, 20.0);
+                    let side = |p: Vec3| d.x * (p.y - o.y) - d.y * (p.x - o.x);
+                    let mut want: Vec<f64> = vec![];
+                    let mut grazing = false;
+                    for w in poly.windows(2) {
+                        let (p, q) = (side(w[0]), side(w[1]));
+                        if (p < 0.0) != (q < 0.0) {
+                            want.push((w[0] + (w[1] - w[0]) * (p / (p - q)) - o).dot(d));
+                            grazing |= (q - p).abs() < 0.01 * (w[1] - w[0]).len();
+                        }
+                    }
+                    want.sort_by(|a, b| a.total_cmp(b));
+                    // the polyline cannot judge a line through an end or two crossings closer than it resolves
+                    if grazing || side(poly[0]).abs() < 1e-2 || side(poly[4000]).abs() < 1e-2 || want.windows(2).any(|w| w[1] - w[0] < 2e-2) {
+                        continue;
+                    }
+                    asked += 1;
+                    if let Some(got) = ray_params(o, d, &s, 1e-6) {
+                        answered += 1;
+                        assert_eq!(got.len(), want.len(), "shift {shift} case {case}: {got:?} against {want:?}");
+                    }
+                }
+            }
+            assert!(answered * 2 > asked && asked > 400, "shift {shift}: {answered} of {asked}");
+        }
+    }
+
+    #[test]
+    fn a_tangent_line_is_not_answered() {
+        let off = Surface::Offset { base: Box::new(patch()), dist: 0.8 };
+        // a tangent of the offset at an interior point
+        let (p, du, _) = off.point_and_partials(1.7, 2.3);
+        let d = du.normalize();
+        assert!(ray_params(p - d * 3.0, d, &off, 1e-6).is_none());
     }
 }

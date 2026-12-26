@@ -4,7 +4,7 @@
 //! Frontend messages (app.pretty.js):
 //! - `{type:"measure", tag, refs:[{kind:"face",id}|{kind:"edge",faces,at}]}`
 //!   -> `{items:[{area|wedge|...}]}`
-//! - `{type:"massProps", tag:"main", bodies:true, densities:[...]}` — with
+//! - `{type:"massProps", tag:"main", bodies:true, densities:[...]}` - with
 //!   `densities` every `bodies[]` entry also carries `mass`; `densities`
 //!   alone implies `bodies:true` and must have one entry per lump.
 //! - `{type:"interference", tag:"main"}` -> `{bodies:n, pairs:[...]}`
@@ -80,6 +80,22 @@ pub fn import_sat(cx: &mut Cx) -> Result<Json, String> {
     }
     let tag = cx.tag();
     let Some(h) = cx.hooks.import_sat else { return Err(crate::session::todo("importSat")) };
+    let (reply, state) = h(cx)?;
+    if let Some(s) = state {
+        cx.session.put(&tag, s);
+    }
+    Ok(reply)
+}
+
+/// `{"type":"importXt","tag":t,"name":n?,"data":"<base64 of a .x_t or .x_b file>"}` -> regen-shaped result like
+/// `importStep` (`body`, `surfaces`, `errors`, `warnings`, plus `import`). The two encodings are told apart by content. A
+/// refused file answers `body:null` with a structured error and leaves the tag's state alone.
+pub fn import_xt(cx: &mut Cx) -> Result<Json, String> {
+    if cx.msg.get_str("data").is_none() {
+        return Err("importXt: data (the .x_t or .x_b file as base64) is required".to_string());
+    }
+    let tag = cx.tag();
+    let Some(h) = cx.hooks.import_xt else { return Err(crate::session::todo("importXt")) };
     let (reply, state) = h(cx)?;
     if let Some(s) = state {
         cx.session.put(&tag, s);

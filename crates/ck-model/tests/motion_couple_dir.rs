@@ -162,6 +162,14 @@ fn screw_doc() -> Vec<String> {
 
 // ------------------------------------------------------------------------------ unchanged replies (golden)
 
+/// The reply text without the poses' `values` (added after the goldens were taken; `motion_drive` checks them).
+fn no_values(mut s: String) -> String {
+    while let Some(a) = s.find(r#","values":{"#) {
+        let b = a + s[a..].find('}').unwrap();
+        s.replace_range(a..=b, "");
+    }
+    s
+}
 fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
@@ -183,7 +191,7 @@ fn deg_poses(id: &'static str, degs: impl Iterator<Item = f64>) -> Vec<Vec<(&'st
 fn golden_cases() -> Vec<(&'static str, String)> {
     let mut out = vec![];
     let gt = run_text(GEAR_TRAIN);
-    let rep = |r: &Run, m: Json| ck_json::to_string(&motion::reply(&r.body, &r.asm, &m));
+    let rep = |r: &Run, m: Json| no_values(ck_json::to_string(&motion::reply(&r.body, &r.asm, &m)));
     let sw = |r: &Run, m: &str| ck_json::to_string(&motion::sweep_reply(&r.body, &r.asm, &ck_json::parse(m).unwrap()));
     out.push(("train gear drive", rep(&gt, poses_msg(&deg_poses("F6", [0.0, 90.0, 360.0, -45.0, 725.0].into_iter()), ""))));
     out.push(("train driver hinge", rep(&gt, poses_msg(&deg_poses("F4", [30.0, 200.0, -400.0].into_iter()), r#","contact":false"#))));

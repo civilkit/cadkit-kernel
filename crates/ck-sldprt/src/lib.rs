@@ -7,6 +7,8 @@
 //! reported).
 //!
 //! The reader never panics on malformed input; failures are [`SldprtError`] values with stable codes.
+//! A bare Parasolid transmit (`.x_t`, `.x_b`) is read by [`xtfile`], which shares phases B and C.
+//!
 //! `SolidWorks` and `Parasolid` are trademarks of their owners; they are used here only to name the file formats read.
 
 #![forbid(unsafe_code)]
@@ -27,10 +29,12 @@ pub mod meta;
 pub mod sketch;
 pub mod states;
 pub mod xt;
+pub mod xtfile;
 
 pub use asm::{read_asm, AsmComponent, AsmConfig, AsmTree};
 pub use build::Approx;
 pub use mates::{Mate, MateList, MateOperand};
+pub use xtfile::{import_xt, XtImport};
 pub use container::Kind;
 pub use error::{Limits, SldprtError};
 pub use meta::{SwMassProps, SwMeta};
@@ -109,9 +113,14 @@ impl SldprtImport {
     /// Parasolid modeller version of the transmit read, from the schema name `SCH_<modeller>_<schema>_<base>`: the number
     /// (e.g. 3301247) and its `major.minor` form (`33.01`).
     pub fn parasolid_version(&self) -> Option<(u32, String)> {
-        let n: u32 = self.schema.strip_prefix("SCH_")?.split('_').next()?.parse().ok()?;
-        Some((n, format!("{}.{:02}", n / 100_000, (n / 1000) % 100)))
+        parasolid_version(&self.schema)
     }
+}
+
+/// [`SldprtImport::parasolid_version`] of a schema name.
+pub fn parasolid_version(schema: &str) -> Option<(u32, String)> {
+    let n: u32 = schema.strip_prefix("SCH_")?.split('_').next()?.parse().ok()?;
+    Some((n, format!("{}.{:02}", n / 100_000, (n / 1000) % 100)))
 }
 
 /// Only the metadata of a part file (no geometry is read): for a file whose body cannot be imported.

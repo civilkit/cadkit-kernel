@@ -74,13 +74,22 @@ fn valid(o: &Out, what: &str) -> f64 {
 /// edge's foot gives) and that plus both lean wedges: 5.309288 <= removed <= 5.323389. It removes 5.322652; a point grid over
 /// both ends found it inside the section everywhere, ending at the leaning planes (0.000695 mm3 of the wedges kept, where the
 /// tool's end meets the corner round). Before the leaning-end run-on it removed 4.302 (0.72 mm3 of the section left
-/// standing at the ends), the value this test used to pin.
+/// standing at the ends), the value this test used to pin. A hole in a corner of the plate comes between the corner rounds
+/// and this fillet: it ends the run of fillets (docs/blend-notes.md, "Fillets added one after another"), so the top edge is
+/// built on its own, on the rounded boss. Right after the corner rounds it is the corner one feature with all five edges
+/// gives (`top_edge_right_after_the_corner_rounds`).
 #[test]
 fn convex_top_edge_ends_on_leaning_spring_lines() {
-    let b0 = run(&boss());
+    let holed = || {
+        let mut f = boss();
+        f.push(square("H1", r#"{"kind":"std","id":"front"}"#, 2.0, 5.0));
+        f.push(r#"{"type":"extrude","id":"H2","op":"cut","sketch":"H1","end":"blind","depth":10,"flip":true}"#.into());
+        f
+    };
+    let b0 = run(&holed());
     let base = valid(&b0, "boss");
     let b0 = b0.body.unwrap();
-    let mut f = boss();
+    let mut f = holed();
     let top = 15.0 * T3;
     f.push(format!(r#"{{"type":"fillet","id":"F8","radius":1.5,"edges":[{{"faces":["F5.S.e1","F5.C1"],"at":[30,{},25]}}]}}"#, 20.0 + top));
     let v = valid(&run(&f), "top edge");
@@ -128,6 +137,32 @@ fn convex_top_edge_ends_on_leaning_spring_lines() {
     eprintln!("top edge removes {removed}; section x edge length {lo}, with the lean wedges {hi}");
     assert!(removed > lo && removed < hi + 1e-6, "removed {removed} outside [{lo}, {hi}]");
     assert!((removed - 5.322652).abs() < 1e-5, "removed {removed}, pinned 5.322652");
+}
+
+/// The same top edge right after the corner rounds (no feature between): the run of fillets rounds it with them as one
+/// fillet, so the part is the one a single fillet of the four corner edges (3) and the top edge (1.5) gives, with each
+/// fillet's rounds under its own name.
+#[test]
+fn top_edge_right_after_the_corner_rounds() {
+    let top = 15.0 * T3;
+    let edge = format!(r#"{{"faces":["F5.S.e1","F5.C1"],"at":[30,{},25],"radius":1.5}}"#, 20.0 + top);
+    let mut f = boss();
+    f.push(format!(r#"{{"type":"fillet","id":"F8","radius":1.5,"edges":[{edge}]}}"#));
+    let split = run(&f);
+    let v = valid(&split, "split");
+    let mut one = boss();
+    let f7 = one.pop().unwrap();
+    one.push(f7.replacen(r#""edges":["#, &format!(r#""edges":[{edge},"#), 1));
+    let one = run(&one);
+    let w = valid(&one, "one feature");
+    let (a, b) = (split.body.as_ref().unwrap(), one.body.as_ref().unwrap());
+    eprintln!("split {v}, one feature {w}; faces {} and {}", a.face_ids().count(), b.face_ids().count());
+    assert!((v - w).abs() < 5e-5, "split {v}, one feature {w}");
+    assert_eq!(a.face_ids().count(), b.face_ids().count());
+    let names: Vec<String> = a.face_ids().map(|f| a.face_id_str(f)).collect();
+    for n in ["F7.B0", "F7.B1", "F7.B2", "F7.B3", "F8.B0"] {
+        assert!(names.contains(&n.to_string()), "{n} missing: {names:?}");
+    }
 }
 
 /// The whole top outline of the drafted boss (four lines and the four arcs of the corner rounds), a tangent chain. Not built

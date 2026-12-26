@@ -1122,6 +1122,10 @@ The result's `import` is `{ solids, faces, unitScale, warnings, heal: { fixed, r
 
 `data` is the SAT file text (required: `importSat: data (the SAT file text) is required`); `name` is optional. A failure answers `body: null` and `errors` in the same pair shape as the other importers: `[ ["import", { "code": "sat.parse", "params": { "message": "bad SAT header (version)", "entity": null, "kind": "", "line": 1 } }] ]`. See [ACIS SAT](../io/sat.md).
 
+### importXt
+
+`data` is the base64 of a Parasolid `.x_t` or `.x_b` file (required: `importXt: data (the .x_t or .x_b file as base64) is required`); `name` is optional. The result is shaped like `importStep`, with `surfaces` for sheet bodies, and `import` describes what was read. A file that is not Parasolid answers `errors` `[ ["import", { "code": "xt.header", "params": { "message": "This is not a Parasolid file (.x_t or .x_b)." } }] ]`. See [Parasolid XT](../io/parasolid.md).
+
 ### importSldprt
 
 `data` is the base64 of a `.SLDPRT` file (required: `importSldprt: data (the .SLDPRT file as base64) is required`); `name` is optional. The result's `import` describes the body read (`solids`, `faces`, `container`, `schema`, ...) and the file's metadata: `features` (the feature tree with ids, types and dimension values), `configurations`, `material`, `customProperties`, `configurationProperties`, `units`, `versions`, `thumbnail` (base64 PNG or `null`), `faceAttributes` (colour and building feature of each face, by face id) and `bodyAttributes`. User names and paths recorded in the file are not returned. A failed import still carries the metadata in `import` when the file's container opens. A file that is not a SolidWorks part answers `errors` `[ ["import", { "code": "container.format", "params": { "message": "neither an OLE2 compound file nor a SolidWorks block container" } }] ]`. See [SolidWorks](../io/sldprt.md).

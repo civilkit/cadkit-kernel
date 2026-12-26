@@ -163,6 +163,12 @@ pub fn sort_step(imp: ck_io::step::Imported, rename: Option<&str>, heal: Option<
             _ => continue,
         };
         body.faces[fid.idx()].name = FaceName::other(id, &format!("I{solid}{role}"));
+        // the names of faces the heal pass merged into this one, the same way
+        for a in &mut body.faces[fid.idx()].absorbed {
+            if let Some(rest) = a.strip_prefix('I') {
+                *a = format!("{id}.I{}", rest.replacen('.', "", 1));
+            }
+        }
     }
     let parts: Vec<PartIn> = imp
         .parts

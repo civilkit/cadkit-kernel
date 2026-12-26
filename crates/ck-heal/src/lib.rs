@@ -43,7 +43,7 @@ pub struct HealOpts {
     pub tol: f64,
     /// Merge near vertices, close gaps and sew free edges.
     pub sew: bool,
-    /// Drop degenerate edges and sliver faces.
+    /// Drop degenerate edges and faces, merge slivers into the neighbour on the same surface.
     pub fix_small: bool,
     /// Make loop senses and shell orientation consistent.
     pub fix_orientation: bool,
@@ -131,6 +131,10 @@ fn heal_structure(b: &mut Body, o: &HealOpts) -> HealReport {
     if o.fix_orientation && issues.iter().any(|i| matches!(i.code, "SHELL_ORIENTATION" | "VOLUME_NONPOSITIVE")) {
         orient::fix_loop_senses(b, &mut fixed);
         orient::fix_orientation(b, &mut fixed);
+        issues = ck_check::validate_cap(b, chk, o.cap);
+    }
+    // a sliver breaks no rule by itself, so this does not wait for a finding
+    if o.fix_small && small::merge_slivers(b, &mut fixed) > 0 {
         issues = ck_check::validate_cap(b, chk, o.cap);
     }
     HealReport { fixed, remaining: issues }

@@ -60,6 +60,7 @@
 - [STEP](io/step.md)
 - [SketchUp](io/skp.md)
 - [SolidWorks](io/sldprt.md)
+- [Parasolid XT](io/parasolid.md)
 - [ACIS SAT](io/sat.md)
 - [Feature recognition](io/recognition.md)
 - [Cylinders and cones from facets](io/fit-quadrics.md)

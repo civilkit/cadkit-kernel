@@ -71,7 +71,7 @@ clock and can change a result under load:
 
 - `featureTimeMs` / `regenTimeMs` (the outer safety net: `featureBudgetExceeded`, `regenBudgetExceeded`, or
   `booleanBudgetExceeded` from a boolean they stop);
-- the blend's own 40 s feature scope (`blend/rounds.rs` `BLEND_BUILD_MS`), its 20 s retry gate (`RETRY_MS`) and the
+- the blend's own 120 s limit (`blend/rounds.rs` `BLEND_BUILD_MS`; its work limit `BLEND_BUILD_WORK` usually does not pass first), its 20 s retry gate (`RETRY_MS`) and the
   free-form blend's 1.5 / 2.5 s gates (`blend/freeform.rs`); these measure time including the booleans inside them;
 - the shell's wall search (`shell.rs` `SEARCH_SKIP_MS`, `SEARCH_MS`, 3 s);
 - the max-size search (`features/max_size.rs`: `SEARCH_MS`, `TRIAL_MS` and the others, alongside its deterministic
@@ -84,7 +84,7 @@ clock and can change a result under load:
 |---|---|---|
 | `featureBudgetExceeded` | a feature ran past `featureTimeMs`; its result is not applied | `budgetMs`, `elapsedMs`, `hint`, `stoppedIn` (the code the feature would have reported; not `cause`, which is the user-facing sentence) |
 | `regenBudgetExceeded` | the document ran past `regenTimeMs`; this and the following features were not run | same |
-| `booleanBudgetExceeded` | a boolean was stopped by a limit: `featureTimeMs` / `regenTimeMs`, a scope of its caller (the blend's 40 s scope, the max-size search's time and work scopes). The retry bound of a failing boolean does not report it (`booleanFailed` instead) | `budgetMs`, `elapsedMs`, `hint` |
+| `booleanBudgetExceeded` | a boolean was stopped by a limit: `featureTimeMs` / `regenTimeMs`, a scope of its caller (the blend's work and time scopes, the max-size search's time and work scopes). The retry bound of a failing boolean does not report it (`booleanFailed` instead) | `budgetMs`, `elapsedMs`, `hint` |
 | `thickenFailed` (new details) | thicken: an edge has no offset image, the offset boundary does not chain, the offset vertices do not weld (sheet extremely large or small against the tolerance), or the volume is not positive | `detail` (message plus hint) |
 
 ## Fixed in this work

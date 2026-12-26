@@ -458,6 +458,23 @@ three-sided loops are not offered (use `fill` with `patch: "nSided"`); there is 
 only: existing documents reply byte for byte as before. TypeScript: `BoundarySurfaceFeature` in
 `packages/part-model/src/features.ts`. Book: `book/src/format/features-surfaces.md#boundarysurface`.
 
+## `solvePoses`: `values`, each driver at the solved pose
+
+An ok pose carries `values`, an object `{"<mateId>": number}` with one entry for every hinge and slider mate (mate kinds
+`hinge`, `revolute`, `slot`, `slide`, `slider`), driven by the pose or not; degrees or mm, with the sign and turn convention of a
+request and of `drivers`, measured from the placed parts. A refused pose (`ok:false`) has no `values`. `distance`, `angle`,
+`gear`, `screw` and `rackPinion` mates are not listed (they have no value measured from the parts).
+
+```jsonc
+{"ok":true,"places":[...],"values":{"M1":90,"M2":90}}
+```
+
+A hinge value past 180 that the request set comes back as set. A hinge the pose did not set is counted on from the pose before:
+where its whole turns are not known (on a closed loop, on a moving part), by less than half a turn, so in one pose that sets M1
+to 200 a second hinge on the same axis reads -160. A mate whose value cannot be measured (no creation pose or connector frame,
+a slot with no direction) is left out. The values can be sent back as a pose, except both sides of a coupling (`couple`, gear,
+rack, screw): drive one side only.
+
 ## `stretch` mate: a spring that compresses and extends in motion studies
 
 Motion places parts rigidly. A `stretch` mate adds an optional, display-only axial scale of one part per motion pose, so a spring
@@ -541,7 +558,8 @@ first, then the mates involved (the driver, the loop's mates, the mates that mov
 keep using the rigid part; `sweepDriver` does not compute stretches. A uniform axial scale spaces the coils evenly but also thins or
 thickens the wire along the axis by the same factor.
 
-**Unchanged replies.** A document without a `stretch` mate replies byte for byte as before (no `stretch` or new `detail` keys): the
+**Unchanged replies.** A document without a `stretch` mate replies byte for byte as before (no `stretch` or new `detail` keys;
+`values`, added later, is stripped before hashing): the
 whole-reply FNV-1a goldens of the existing motion tests (`motion_face_index`, `motion_contact_tree`, `motion_couple_same`,
 `motion_couple_dir`, `motion_couple_refuse`) pass unchanged, and `motion_stretch` checks that the reply of the same document with
 the mate, its `stretch` entries removed, is the reply without the mate, byte for byte.

@@ -9,7 +9,7 @@ import type { F3dFeaturesResult } from '../../kernel-client/src/f3d-decoder.js';
 import type { FoldCheckEntry, FoldCheckIssue } from '../../kernel-client/src/index.js';
 export type { FoldCheckEntry, FoldCheckIssue };
 import {
-  angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importStep, massProps, sldasmTree, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
+  angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importXt, importStep, massProps, sldasmTree, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
   type BlendOptionsReport, type BrepImportReport, type CheckReport, type DescribeItem, type ExportMeshOpts, type ExportMeshReport, type HealReport, type ImportReport, type MeshDecimateOpts, type MeshDecimateResult, type MeshInput, type MeshToSolidOpts, type SkpUp, type MassReport, type ProbeReport,
   type AnglesReport, type ClearanceReport, type ClosestPointReport, type DistanceReport, type HausdorffReport, type MaxDistanceReport, type MeasureEntity,
   type SolvePosesReport, type SweepReport,
@@ -1300,6 +1300,11 @@ export class Session {
   /** A SolidWorks .SLDPRT part: `data` is the file bytes as base64. */
   importSldprt(data: string, name?: string): Promise<ImportReport> {
     return importSldprt(this.kernel, data, { name });
+  }
+
+  /** A bare Parasolid file (.x_t or .x_b): `data` is the file bytes as base64. */
+  importXt(data: string, name?: string): Promise<ImportReport> {
+    return importXt(this.kernel, data, { name });
   }
 
   /** A SolidWorks .SLDASM assembly: its tree, mates and (with `asPart`) a part document; read only (see `sldasmTree`). */

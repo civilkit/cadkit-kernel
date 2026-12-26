@@ -75,6 +75,8 @@ pub struct PartRead {
     /// fitting curves (`tolerant_edges`, the chordal cap of an intersection curve) is not counted. 0 when the file
     /// declares none.
     pub declared_tol: f64,
+    /// A shell of a bare Parasolid file encloses its volume the wrong way about: a face's sense is wrong in the file.
+    pub inside_out: bool,
 }
 
 /// How far (relative) a measured deviation may exceed a tolerance the file declares and still be that tolerance: the
@@ -413,7 +415,7 @@ impl<'a> B<'a> {
                 }
                 let lump = self.body.add_lump();
                 let mut shells: Vec<(ShellId, f64)> = vec![];
-                let mut part = PartRead { body: body.id, faces_total: 0, faces: vec![], face_xt: vec![], refused: vec![], refused_surfaces: vec![], sheet: body.kind == BodyKind::Sheet, declared_tol: 0.0 };
+                let mut part = PartRead { body: body.id, faces_total: 0, faces: vec![], face_xt: vec![], refused: vec![], refused_surfaces: vec![], sheet: body.kind == BodyKind::Sheet, declared_tol: 0.0, inside_out: false };
                 for sh in &reg.shells {
                     if sh.faces.is_empty() {
                         continue;
@@ -448,7 +450,9 @@ impl<'a> B<'a> {
                 // with the splits: its shells are not oriented, nor its edges given tolerances, for nothing)
                 if !sheet {
                     if self.need_split.is_empty() {
-                        self.orient_shells(&shells);
+                        // a bare Parasolid file says which way its faces point: a shell that comes out the other way
+                        // about is reported, not turned over (a part file's shells are turned: some need it)
+                        part.inside_out = self.orient_shells(&shells, part.refused.is_empty(), ir.import_sheets);
                     }
                     *solids += 1;
                 }
@@ -507,21 +511,34 @@ impl<'a> B<'a> {
         }
     }
 
-    fn orient_shells(&mut self, shells: &[(ShellId, f64)]) {
-        let mut order: Vec<(ShellId, f64)> = shells.to_vec();
-        order.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, (s, _)) in order.iter().enumerate() {
-            let faces: Vec<FaceId> = self.body.shell(*s).faces.clone();
-            // only the sign is used: the coarse memoised quadrature (good to about 1e-6 of the faces' shares)
-            // decides it unless the total is lost among the shares (then the exact integral does)
-            let vol = ck_topo::mass::signed_volume_quick(&self.body, &faces);
-            let want_pos = i == 0;
-            if vol.is_finite() && (vol > 0.0) != want_pos && vol.abs() > 1e-12 {
+    /// The outer shell is the one that holds the most: the largest volume where all the faces are there (the box of the
+    /// vertices says little of a curved shell), else the largest box.
+    /// With `keep`, nothing is turned over in a solid with all its faces, and `true` says a shell would have been.
+    fn orient_shells(&mut self, shells: &[(ShellId, f64)], whole: bool, keep: bool) -> bool {
+        // only the sign and the order are used: the coarse memoised quadrature (good to about 1e-6 of the faces' shares)
+        // decides unless the total is lost among the shares (then the exact integral does)
+        let mut order: Vec<(ShellId, f64, f64)> = shells
+            .iter()
+            .map(|&(s, size)| {
+                let faces: Vec<FaceId> = self.body.shell(s).faces.clone();
+                (s, size, ck_topo::mass::signed_volume_quick(&self.body, &faces))
+            })
+            .collect();
+        let held = |v: f64| if whole && shells.len() > 1 && v.is_finite() { v.abs() } else { 0.0 };
+        order.sort_by(|a, b| held(b.2).total_cmp(&held(a.2)).then(b.1.total_cmp(&a.1)));
+        let turned = |i: usize, vol: f64| vol.is_finite() && (vol > 0.0) != (i == 0) && vol.abs() > 1e-12;
+        if keep && whole && order.iter().enumerate().any(|(i, &(_, _, vol))| turned(i, vol)) {
+            return true;
+        }
+        for (i, &(s, _, vol)) in order.iter().enumerate() {
+            let faces: Vec<FaceId> = self.body.shell(s).faces.clone();
+            if turned(i, vol) {
                 for &f in &faces {
                     ck_topo::orient::flip_face(&mut self.body, f);
                 }
             }
         }
+        false
     }
 
     // ------------------------------------------------------------ curves
@@ -1156,40 +1173,9 @@ impl<'a> B<'a> {
             return None;
         }
         let o = |u: f64, v: f64| sup.eval(u, v) + sup.normal(u, v).normalize() * off;
-        let solve = |mut u: f64, mut v: f64| -> Option<(f64, f64)> {
-            let (hu, hv) = (1e-6 * (u1 - u0), 1e-6 * (v1 - v0));
-            let mut lam = 1e-3;
-            let mut r = o(u, v) - q;
-            for _ in 0..40 {
-                let ju = (o((u + hu).min(u1), v) - o((u - hu).max(u0), v)) / ((u + hu).min(u1) - (u - hu).max(u0));
-                let jv = (o(u, (v + hv).min(v1)) - o(u, (v - hv).max(v0))) / ((v + hv).min(v1) - (v - hv).max(v0));
-                let (a, b, c) = (ju.dot(ju), ju.dot(jv), jv.dot(jv));
-                let (g0, g1) = (ju.dot(r), jv.dot(r));
-                let (a2, c2) = (a * (1.0 + lam), c * (1.0 + lam));
-                let det = a2 * c2 - b * b;
-                if det.abs() < 1e-300 {
-                    return None;
-                }
-                let du = -(c2 * g0 - b * g1) / det;
-                let dv = -(a2 * g1 - b * g0) / det;
-                let (nu, nv) = ((u + du).clamp(u0, u1), (v + dv).clamp(v0, v1));
-                let nr = o(nu, nv) - q;
-                if nr.len() < r.len() {
-                    u = nu;
-                    v = nv;
-                    r = nr;
-                    lam = (lam * 0.3).max(1e-9);
-                    if r.len() < 1e-10 * (1.0 + q.len()) {
-                        break;
-                    }
-                } else {
-                    lam *= 10.0;
-                    if lam > 1e9 {
-                        break;
-                    }
-                }
-            }
-            (r.len() < 1e-7 * (1.0 + q.len())).then_some((u, v))
+        let solve = |u: f64, v: f64| -> Option<(f64, f64)> {
+            let (u, v, r) = Self::nearest_on_offset(sup, off, q, u, v)?;
+            (r < 1e-7 * (1.0 + q.len())).then_some((u, v))
         };
         // the hint first; the grid of starts only when it does not settle (the grid's offset points are the same for every
         // `q`: kept per support and offset)
@@ -1227,6 +1213,46 @@ impl<'a> B<'a> {
             }
         }
         None
+    }
+
+    /// The point of `sup`'s offset by `off` nearest `q`, by Gauss-Newton from `(u, v)` inside the domain, and how far
+    /// it is from `q` (zero where `q` is on the offset).
+    fn nearest_on_offset(sup: &Surface, off: f64, q: Vec3, mut u: f64, mut v: f64) -> Option<(f64, f64, f64)> {
+        let ((u0, u1), (v0, v1)) = sup.domain();
+        let o = |u: f64, v: f64| sup.eval(u, v) + sup.normal(u, v).normalize() * off;
+        let (hu, hv) = (1e-6 * (u1 - u0), 1e-6 * (v1 - v0));
+        let mut lam = 1e-3;
+        let mut r = o(u, v) - q;
+        for _ in 0..40 {
+            let ju = (o((u + hu).min(u1), v) - o((u - hu).max(u0), v)) / ((u + hu).min(u1) - (u - hu).max(u0));
+            let jv = (o(u, (v + hv).min(v1)) - o(u, (v - hv).max(v0))) / ((v + hv).min(v1) - (v - hv).max(v0));
+            let (a, b, c) = (ju.dot(ju), ju.dot(jv), jv.dot(jv));
+            let (g0, g1) = (ju.dot(r), jv.dot(r));
+            let (a2, c2) = (a * (1.0 + lam), c * (1.0 + lam));
+            let det = a2 * c2 - b * b;
+            if det.abs() < 1e-300 {
+                return None;
+            }
+            let du = -(c2 * g0 - b * g1) / det;
+            let dv = -(a2 * g1 - b * g0) / det;
+            let (nu, nv) = ((u + du).clamp(u0, u1), (v + dv).clamp(v0, v1));
+            let nr = o(nu, nv) - q;
+            if nr.len() < r.len() {
+                u = nu;
+                v = nv;
+                r = nr;
+                lam = (lam * 0.3).max(1e-9);
+                if r.len() < 1e-10 * (1.0 + q.len()) {
+                    break;
+                }
+            } else {
+                lam *= 10.0;
+                if lam > 1e9 {
+                    break;
+                }
+            }
+        }
+        Some((u, v, r.len()))
     }
 
     fn blend_foot_near(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>) -> (f64, f64, Vec3) {
@@ -1483,6 +1509,46 @@ impl<'a> B<'a> {
             }
         }
         Some(c)
+    }
+
+    /// The point of the ball-centre locus midway between the two centres `ca` and `cb` of it: in the plane through the
+    /// middle of their chord square to it, by Newton on the two offset tangent planes and that plane. The feet on a
+    /// spline support are followed from those at `ca`: where the ball touches it on the far side (a radius past the
+    /// support's own curvature), the nearest point to a centre off the locus is not the ball's foot, and projecting the
+    /// chord's middle ([`Self::project_offsets`]) slides along the locus past `ca` or `cb`.
+    fn locus_across(sup: &[Rc<Surface>; 2], off: [f64; 2], ca: Vec3, cb: Vec3) -> Option<Vec3> {
+        let (m, t) = (ca.lerp(cb, 0.5), (cb - ca).normalize());
+        let at_ca = [0, 1].map(|k| Self::blend_foot(&sup[k], off[k], ca, None, Self::fp_of(&sup[k]), true));
+        let mut uv = [(at_ca[0].0, at_ca[0].1), (at_ca[1].0, at_ca[1].1)];
+        let mut c = m;
+        for _ in 0..40 {
+            let mut n = [t; 2];
+            let mut d = [0.0; 2];
+            for k in 0..2 {
+                uv[k] = if matches!(*sup[k], Surface::BSpline(_)) {
+                    let f = Self::nearest_on_offset(&sup[k], off[k], c, uv[k].0, uv[k].1)?;
+                    (f.0, f.1)
+                } else {
+                    let f = Self::blend_foot(&sup[k], off[k], c, None, None, true);
+                    (f.0, f.1)
+                };
+                n[k] = sup[k].normal(uv[k].0, uv[k].1).normalize();
+                d[k] = n[k].dot(c - sup[k].eval(uv[k].0, uv[k].1)) - off[k];
+            }
+            let det = n[0].dot(n[1].cross(t));
+            if !(det.abs() >= 1e-6) {
+                return None;
+            }
+            let step = (n[1].cross(t) * -d[0] + t.cross(n[0]) * -d[1] + n[0].cross(n[1]) * -t.dot(c - m)) / det;
+            c = c + step;
+            if !(c.dist(m) <= ca.dist(cb)) {
+                return None;
+            }
+            if step.len() < 1e-10 {
+                return Some(c);
+            }
+        }
+        None
     }
 
     /// Cross-section arc points from `f0` to `f1` about `c` (n points, equal angle steps); `widen` > 0 continues the arc
@@ -1832,7 +1898,9 @@ impl<'a> B<'a> {
                     Some((c, t0, t1)) => Some(c.eval(t0 + (t1 - t0) * tm)),
                     None => Self::project_offsets_keyed(&sup, keys, off, m),
                 };
-                let Some(q) = q.filter(|q| !(q.dist(m) > 0.5 * ca.dist(cb) || q.dist(ca) < 1e-9 || q.dist(cb) < 1e-9)) else {
+                let between = |q: &Vec3| !(q.dist(m) > 0.5 * ca.dist(cb) || q.dist(ca) < 1e-9 || q.dist(cb) < 1e-9);
+                let q = q.filter(between).or_else(|| if analytic.is_none() { Self::locus_across(&sup, off, ca, cb).filter(between) } else { None });
+                let Some(q) = q else {
                     round_worst = f64::INFINITY;
                     continue;
                 };
@@ -2393,36 +2461,43 @@ impl<'a> B<'a> {
             }
         }
 
-        self.reaxis_sphere(&mut surface, &loops);
-        // A swept surface whose section is a closed spline is closed round the section, and a face with loops that run
-        // right round it (the wall of an extruded closed spline, between two rings) has no seam edge in the file. Such
-        // a face takes the same surface, over the face's own extent along the sweep, as a B-spline surface closed in
-        // u (same parameters), which gets its seam along the closing isoline like any closed spline face.
-        let (mut as_spline, asked) = (false, self.need_split.len());
-        if let Some(bs) = self.swept_closed_as_spline(&surface, &loops) {
-            surface = bs;
-            as_spline = true;
-        }
-        let loops = self.closed_spline_face(&mut surface, loops);
-        if as_spline {
-            // a split asked for where the edge is already split would be asked for again in every pass (the vertex made
-            // there is not taken as lying on the closing isoline) and fail the whole file: it is dropped, and this face
-            // comes in without its seam
-            let (splits, need) = (&self.splits, &mut self.need_split);
-            let mut k = asked;
-            while k < need.len() {
-                if splits.get(&need[k].0).is_some_and(|v| v.iter().any(|q| q.dist(need[k].1) < 1e-6)) {
-                    need.remove(k);
-                } else {
-                    k += 1;
+        // a sphere face bounded by holes only is taken first: what follows chooses axes and seams about the file's frame,
+        // whose pole may lie just inside a hole
+        let mut loops = loops;
+        let mut sense = sense;
+        let mut holed = self.close_holed_sphere(fid, &mut surface, sense, &mut loops)?;
+        if holed.is_none() {
+            self.reaxis_sphere(&mut surface, &loops);
+            // A swept surface whose section is a closed spline is closed round the section, and a face with loops that run
+            // right round it (the wall of an extruded closed spline, between two rings) has no seam edge in the file. Such
+            // a face takes the same surface, over the face's own extent along the sweep, as a B-spline surface closed in
+            // u (same parameters), which gets its seam along the closing isoline like any closed spline face.
+            let (mut as_spline, asked) = (false, self.need_split.len());
+            if let Some(bs) = self.swept_closed_as_spline(&surface, &loops) {
+                surface = bs;
+                as_spline = true;
+            }
+            let wound = self.closed_spline_face(&mut surface, std::mem::take(&mut loops));
+            if as_spline {
+                // a split asked for where the edge is already split would be asked for again in every pass (the vertex made
+                // there is not taken as lying on the closing isoline) and fail the whole file: it is dropped, and this face
+                // comes in without its seam
+                let (splits, need) = (&self.splits, &mut self.need_split);
+                let mut k = asked;
+                while k < need.len() {
+                    if splits.get(&need[k].0).is_some_and(|v| v.iter().any(|q| q.dist(need[k].1) < 1e-6)) {
+                        need.remove(k);
+                    } else {
+                        k += 1;
+                    }
                 }
             }
+            let seamed = self.seam_wrapping(fid, &mut surface, sense, wound)?;
+            loops = self.order_loops(fid, &surface, sense, seamed)?;
+            // a face on a torus (or any surface closed both ways) bounded by holes only is given the seams of the whole
+            // surface as its outer bound
+            holed = self.close_holed(fid, &mut surface, &mut sense, &mut loops)?;
         }
-        let loops = self.seam_wrapping(fid, &mut surface, sense, loops)?;
-        let mut loops = self.order_loops(fid, &surface, sense, loops)?;
-        // a sphere or torus face bounded by holes only is given the seams of the whole surface as its outer bound;
-        // the holes' pcurves then belong between those seams
-        let holed = self.close_holed(fid, &mut surface, sense, &mut loops)?;
 
         let name = FaceName::other("sldprt", &format!("F{fid}"));
         let face = self.body.add_face(shell, surface.clone(), sense, name);
@@ -2565,14 +2640,119 @@ impl<'a> B<'a> {
         Ok(pts)
     }
 
-    /// A sphere or torus face whose loops all cut holes out of it (none goes round the surface, and each runs the way a
-    /// hole does) has no outer bound in the file: the full surface's seams, placed clear of every hole, are put first.
-    /// Returns the (u, v) the seams start at.
-    fn close_holed(&mut self, fid: i64, surface: &mut Surface, sense: bool, loops: &mut Vec<Vec<Ce>>) -> R<Option<Vec2>> {
-        if !matches!(surface, Surface::Sphere { .. } | Surface::Torus { .. }) || loops.is_empty() || loops.iter().flatten().any(|c| c.pc.is_some()) {
+    /// A sphere face whose loops all cut holes out of it has no outer bound in the file: the full sphere's seam, on an axis
+    /// that misses every hole, is put first. Each loop is judged as a cap from its points alone, whatever axis the file
+    /// gives the sphere. Returns the (u, v) the seam starts at.
+    fn close_holed_sphere(&mut self, fid: i64, surface: &mut Surface, sense: bool, loops: &mut Vec<Vec<Ce>>) -> R<Option<Vec2>> {
+        let Surface::Sphere { frame, r } = surface.clone() else { return Ok(None) };
+        if loops.is_empty() || loops.iter().flatten().any(|c| c.pc.is_some()) {
             return Ok(None);
         }
-        let torus = matches!(surface, Surface::Torus { .. });
+        // each hole as a cap: the mean direction of its points and the largest angle from it
+        let (mut caps, mut coaxial, mut planes) = (vec![], loops.len() <= 2, vec![]);
+        for l in loops.iter() {
+            let dirs: Vec<Vec3> = l.iter().flat_map(|ce| self.ce_points(ce, self.samples(ce))).map(|p| (p - frame.o).normalize()).collect();
+            let sum = dirs.iter().fold(Vec3::ZERO, |s, &d| s + d);
+            if !(sum.len() > 1e-6) {
+                return Ok(None);
+            }
+            let mid = sum.normalize();
+            let angle = dirs.iter().map(|d| d.dot(mid).clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
+            // the solid angle to the left of the loop, signed: negative where the face is outside the small cap
+            let left: f64 = dirs
+                .iter()
+                .zip(dirs.iter().cycle().skip(1))
+                .map(|(&a, &b)| 2.0 * mid.dot(a.cross(b)).atan2(1.0 + mid.dot(a) + a.dot(b) + b.dot(mid)))
+                .sum();
+            if !(angle < FRAC_PI_2 - 1e-3) {
+                return Ok(None);
+            }
+            // (about pi times the square of the angle: a hole a ten-millionth of a radian across is still a hole)
+            if left * if sense { 1.0 } else { -1.0 } >= -1e-15 {
+                if loops.len() == 1 {
+                    self.cap_off_pole(surface, l, mid, angle);
+                }
+                return Ok(None);
+            }
+            let (lo, hi) = dirs.iter().map(|d| d.dot(frame.z)).fold((1.0f64, -1.0f64), |(lo, hi), z| (lo.min(z), hi.max(z)));
+            coaxial &= hi - lo < 1e-9;
+            // the normal of the loop's mean plane (exact for a circle, however its samples are spaced)
+            planes.push(dirs.iter().zip(dirs.iter().cycle().skip(1)).fold(Vec3::ZERO, |s, (&a, &b)| s + a.cross(b)).normalize());
+            caps.push((mid, angle + (0.5 * (FRAC_PI_2 - angle)).min(2e-3)));
+        }
+        // circles about the sphere's own axis (the flat of a ball, a hole drilled along it) take a seam to the pole, as ever
+        if coaxial {
+            return Ok(None);
+        }
+        let none = || uerr(format!("face #{fid}: a sphere face bounded by holes only, with no place for a seam between them"));
+        // axes spread evenly over the sphere (the ball is the same whatever its axis), each with a few azimuths
+        let golden = PI * (3.0 - 5f64.sqrt());
+        for k in 0..128 {
+            let h = 1.0 - (k as f64 + 0.5) / 64.0;
+            let (sn, cs) = (golden * k as f64).sin_cos();
+            let rho = (1.0 - h * h).max(0.0).sqrt();
+            let z = Vec3::new(rho * cs, rho * sn, h);
+            let other = if z.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+            let e1 = (other - z * other.dot(z)).normalize();
+            let e2 = z.cross(e1);
+            for j in 0..16 {
+                let (sj, cj) = (TAU * j as f64 / 16.0).sin_cos();
+                let x = e1 * cj + e2 * sj;
+                let y = z.cross(x);
+                // (angle from a cap's middle to the seam meridian, the half circle on the +x side)
+                let clear = caps.iter().all(|&(m, angle)| {
+                    let (mx, my, mz) = (m.dot(x), m.dot(y), m.dot(z));
+                    (if mx > 0.0 { my.abs().min(1.0).asin() } else { mz.abs().min(1.0).acos() }) > angle
+                });
+                if clear {
+                    *surface = Surface::Sphere { frame: ck_geom::Frame { o: frame.o, x, y, z }, r };
+                    let outer = self.full_periodic_loop(surface, sense).ok_or_else(none)?;
+                    loops.insert(0, outer);
+                    return Ok(Some(Vec2::new(0.0, 0.0)));
+                }
+            }
+        }
+        // the two rims of a zone between parallel flats have no room for a seam between their caps: as ever
+        if planes.len() == 2 && planes[0].dot(planes[1]).abs() > 1.0 - 1e-9 {
+            return Ok(None);
+        }
+        Err(none())
+    }
+
+    /// A cap of a sphere (one loop, the face inside it) with a pole of the frame inside it and close to its rim: the
+    /// boundary runs nearly through the pole, where its pcurve cannot follow. The sphere takes an axis that stands clear.
+    fn cap_off_pole(&self, surface: &mut Surface, rim: &[Ce], mid: Vec3, angle: f64) {
+        let Surface::Sphere { frame, r } = surface.clone() else { return };
+        let pole = if mid.dot(frame.z) >= 0.0 { frame.z } else { -frame.z };
+        if mid.dot(pole).clamp(-1.0, 1.0).acos() >= angle {
+            return;
+        }
+        let dirs: Vec<Vec3> = rim.iter().flat_map(|ce| self.ce_points(ce, 64)).map(|p| (p - frame.o).normalize()).collect();
+        // how close the rim comes to either pole of an axis, as the cosine
+        let near = |axis: Vec3| dirs.iter().map(|d| d.dot(axis).abs()).fold(0.0f64, f64::max);
+        if near(pole) < 5f64.to_radians().cos() {
+            return;
+        }
+        // an axis at right angles to the cap's middle, the seam meridian on the far side
+        let other = if mid.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+        let z = (other - mid * other.dot(mid)).normalize();
+        // (a cap of nearly half the sphere comes closer to the new poles than it came to the old one: it stays)
+        if near(z) >= near(pole) {
+            return;
+        }
+        let x = -mid;
+        *surface = Surface::Sphere { frame: ck_geom::Frame { o: frame.o, x, y: z.cross(x), z }, r };
+    }
+
+    /// A face of a surface closed both ways (a torus, however the file writes it) whose loops all cut holes out of it
+    /// (none goes round the surface, and each runs the way a hole does) has no outer bound in the file: the full surface's
+    /// seams, placed clear of every hole, are put first. A torus written as a spun circle becomes a torus; on another such
+    /// surface the face is refused, as its seams cannot be placed. Returns the (u, v) the seams start at.
+    fn close_holed(&mut self, fid: i64, surface: &mut Surface, sense: &mut bool, loops: &mut Vec<Vec<Ce>>) -> R<Option<Vec2>> {
+        let Some((pu, pv)) = closed_both_ways(surface) else { return Ok(None) };
+        if loops.is_empty() || loops.iter().flatten().any(|c| c.pc.is_some()) {
+            return Ok(None);
+        }
         let points: Vec<Vec<Vec3>> = loops.iter().map(|l| l.iter().flat_map(|ce| self.ce_points(ce, self.samples(ce))).collect()).collect();
         // each loop's extent in (u, v), and the area of all of them
         let (mut area, mut spans) = (0.0, vec![]);
@@ -2580,23 +2760,31 @@ impl<'a> B<'a> {
             let mut uv: Vec<Vec2> = Vec::with_capacity(l.len() + 1);
             for &p in l.iter().chain(l.first()) {
                 let (u, v) = surface.closest_param(p);
-                if !torus && v.abs() > FRAC_PI_2 - 1e-6 {
-                    return Ok(None);
-                }
-                let near = |x: f64, last: f64| last + (x - last + PI).rem_euclid(TAU) - PI;
-                uv.push(uv.last().map_or(Vec2::new(u, v), |q| Vec2::new(near(u, q.x), if torus { near(v, q.y) } else { v })));
+                let near = |x: f64, last: f64, per: f64| last + (x - last + 0.5 * per).rem_euclid(per) - 0.5 * per;
+                uv.push(uv.last().map_or(Vec2::new(u, v), |q| Vec2::new(near(u, q.x, pu), near(v, q.y, pv))));
             }
             let (Some(&a), Some(&z)) = (uv.first(), uv.last()) else { return Ok(None) };
-            if (z.x - a.x).abs() > 1.0 || (z.y - a.y).abs() > 1.0 {
+            if (z.x - a.x).abs() > 0.25 * pu || (z.y - a.y).abs() > 0.25 * pv {
                 return Ok(None);
             }
             area += uv.windows(2).map(|w| 0.5 * ((w[0].x - a.x) * (w[1].y - a.y) - (w[1].x - a.x) * (w[0].y - a.y))).sum::<f64>();
             let (lo, hi) = uv.iter().fold((a, a), |(lo, hi), q| (Vec2::new(lo.x.min(q.x), lo.y.min(q.y)), Vec2::new(hi.x.max(q.x), hi.y.max(q.y))));
             spans.push((lo, hi));
         }
-        if area * if sense { 1.0 } else { -1.0 } >= -1e-9 {
+        if area * if *sense { 1.0 } else { -1.0 } >= -1e-10 * pu * pv {
             return Ok(None);
         }
+        if let Some(torus) = spun_torus(surface) {
+            // the same points with the normal the other way about: the face's sense turns with it
+            let (p, n) = (surface.eval(0.0, 0.0), surface.normal(0.0, 0.0));
+            let (u, v) = torus.closest_param(p);
+            if torus.normal(u, v).dot(n) < 0.0 {
+                *sense = !*sense;
+            }
+            *surface = torus;
+            return self.close_holed(fid, surface, sense, loops);
+        }
+        let sense = *sense;
         let kind = surface.kind();
         let none = || uerr(format!("face #{fid}: a {kind} face bounded by holes only, with no place for a seam between them"));
         match surface.clone() {
@@ -2630,50 +2818,7 @@ impl<'a> B<'a> {
                 loops.insert(0, outer);
                 Ok(Some(Vec2::new(0.0, v0)))
             }
-            Surface::Sphere { frame, r } => {
-                // each hole as a cap: the mean direction of its points and the largest angle from it
-                let caps: Vec<(Vec3, f64)> = points
-                    .iter()
-                    .map(|l| {
-                        let dirs: Vec<Vec3> = l.iter().map(|&p| (p - frame.o).normalize()).collect();
-                        let mid = dirs.iter().fold(Vec3::ZERO, |s, &d| s + d).normalize();
-                        let angle = dirs.iter().map(|d| d.dot(mid).clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
-                        (mid, angle * 1.05 + 1e-4)
-                    })
-                    .collect();
-                if caps.iter().any(|c| !(c.0.is_finite() && c.1 < FRAC_PI_2)) {
-                    return Err(none());
-                }
-                // axes spread evenly over the sphere (the ball is the same whatever its axis), each with a few azimuths
-                let golden = PI * (3.0 - 5f64.sqrt());
-                for k in 0..128 {
-                    let h = 1.0 - (k as f64 + 0.5) / 64.0;
-                    let (sn, cs) = (golden * k as f64).sin_cos();
-                    let rho = (1.0 - h * h).max(0.0).sqrt();
-                    let z = Vec3::new(rho * cs, rho * sn, h);
-                    let other = if z.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-                    let e1 = (other - z * other.dot(z)).normalize();
-                    let e2 = z.cross(e1);
-                    for j in 0..16 {
-                        let (sj, cj) = (TAU * j as f64 / 16.0).sin_cos();
-                        let x = e1 * cj + e2 * sj;
-                        let y = z.cross(x);
-                        // (angle from a cap's middle to the seam meridian, the half circle on the +x side)
-                        let clear = caps.iter().all(|&(m, angle)| {
-                            let (mx, my, mz) = (m.dot(x), m.dot(y), m.dot(z));
-                            (if mx > 0.0 { my.abs().min(1.0).asin() } else { mz.abs().min(1.0).acos() }) > angle
-                        });
-                        if clear {
-                            *surface = Surface::Sphere { frame: ck_geom::Frame { o: frame.o, x, y, z }, r };
-                            let outer = self.full_periodic_loop(surface, sense).ok_or_else(none)?;
-                            loops.insert(0, outer);
-                            return Ok(Some(Vec2::new(0.0, 0.0)));
-                        }
-                    }
-                }
-                Err(none())
-            }
-            _ => Ok(None),
+            _ => Err(none()),
         }
     }
 
@@ -3961,6 +4106,40 @@ fn extended_support(s: &Surface) -> Option<Surface> {
     }
 }
 
+/// The periods of a surface that closes on itself in both parameters.
+fn closed_both_ways(s: &Surface) -> Option<(f64, f64)> {
+    match s {
+        Surface::Offset { base, .. } => closed_both_ways(base),
+        Surface::BSpline(b) => {
+            let ((u0, u1), (v0, v1)) = b.domain();
+            let meet = |a: Vec3, z: Vec3| a.dist(z) <= 1e-6 * (1.0 + a.len());
+            let closed = (0..=8).all(|k| {
+                let (u, v) = (u0 + (u1 - u0) * k as f64 / 8.0, v0 + (v1 - v0) * k as f64 / 8.0);
+                meet(s.eval(u0, v), s.eval(u1, v)) && meet(s.eval(u, v0), s.eval(u, v1))
+            });
+            closed.then_some((u1 - u0, v1 - v0))
+        }
+        _ => match s.periods() {
+            (Some(u), Some(v)) => Some((u, v)),
+            _ => None,
+        },
+    }
+}
+
+/// The torus a spun circle is, where the circle's plane holds the axis and stays clear of it.
+fn spun_torus(s: &Surface) -> Option<Surface> {
+    let Surface::Revolution { profile, axis_o, axis } = s else { return None };
+    let Curve::Circle { frame: c, r } = profile.as_ref() else { return None };
+    let from = c.o - *axis_o;
+    let along = *axis * from.dot(*axis);
+    let out = from - along;
+    let major = out.len();
+    if c.z.dot(*axis).abs() > 1e-9 || from.dot(c.z).abs() > 1e-9 * (1.0 + major) || major <= r * (1.0 + 1e-9) {
+        return None;
+    }
+    Some(Surface::Torus { frame: frame_from(*axis_o + along, *axis, out), major, minor: *r })
+}
+
 fn shift_pc(pc: &Curve2, du: f64, dv: f64) -> Curve2 {
     let d = Vec2::new(du, dv);
     match pc {
@@ -4497,6 +4676,50 @@ mod tests {
         // without the step it is the round
         let ir = floor_round_ir(&[]);
         assert!(builder(&ir).blend_surface(2, 0.0).is_ok());
+    }
+
+    #[test]
+    fn a_blend_touching_a_spline_support_on_its_far_side_is_measured_between_its_sections() {
+        // a ball of radius 3.5 mm on a floor and on the far side of a spline cylinder of radius 1: its centre runs on the
+        // circle of radius 2.5. The middle of a chord of that circle is off the cylinder's offset, where the nearest point
+        // of the cylinder is not the ball's foot, so no section was found there and the blend was refused as unmeasured
+        let (rc, r) = (0.001, 0.0035);
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [(1.0, 0.0, 1.0), (1.0, 1.0, h), (0.0, 1.0, 1.0), (-1.0, 1.0, h), (-1.0, 0.0, 1.0), (-1.0, -1.0, h), (0.0, -1.0, 1.0), (1.0, -1.0, h), (1.0, 0.0, 1.0)];
+        let (mut ctrl, mut weights) = (vec![], vec![]);
+        for (x, y, w) in circle {
+            for z in [-0.002, 0.012] {
+                ctrl.push([rc * x, rc * y, z]);
+                weights.push(w);
+            }
+        }
+        let uknots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let post = IrSurface::Nurbs(NurbsSurfIr { du: 2, dv: 1, nu: 9, nv: 2, ctrl, weights: Some(weights), uknots, vknots: vec![0.0, 0.0, 1.0, 1.0], u_periodic: false, v_periodic: false });
+        let surfaces = vec![
+            sn(1, post),
+            sn(2, IrSurface::Plane { o: [0.0; 3], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }),
+            sn(3, IrSurface::Blend { supports: [Some(0), Some(1)], support_plus: [false, true], spine: Some(0), spine_plus: true, range: [r, r], limits: [None, None] }),
+        ];
+        let pts: Vec<V3> = (0..5).map(|k| {
+            let a = (200.0 + 20.0 * k as f64).to_radians();
+            [(r - rc) * a.cos(), (r - rc) * a.sin(), r]
+        }).collect();
+        let curves = vec![cn(4, IrCurve::Intersection { pts, surfaces: [None, None], bounds: [None, None], chordal: 0.0 })];
+        let ir = Ir { schema: "test".into(), surfaces, curves, ..Default::default() };
+        let s = builder(&ir).blend_surface(2, 0.0).expect("the blend");
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for i in 0..=200 {
+            let u = u0 + (u1 - u0) * i as f64 / 200.0;
+            // the ball's centre at this section: on the circle, under the floor contact
+            let floor = [s.eval(u, v0), s.eval(u, v1)].into_iter().min_by(|a, b| a.z.abs().total_cmp(&b.z.abs())).unwrap();
+            assert!(floor.z.abs() < MAX_APPROX_MM, "floor contact {floor:?}");
+            let a = floor.y.atan2(floor.x);
+            let c = Vec3::new(2.5 * a.cos(), 2.5 * a.sin(), 3.5);
+            for j in 0..=12 {
+                let p = s.eval(u, v0 + (v1 - v0) * j as f64 / 12.0);
+                assert!((p.dist(c) - 3.5).abs() < MAX_APPROX_MM, "{p:?} is {} from the centre", p.dist(c));
+            }
+        }
     }
 
     #[test]
@@ -5355,41 +5578,114 @@ mod tests {
     /// A sphere face whose only loop is a hole, not round the sphere's axis: the face is all the rest of the sphere.
     #[test]
     fn a_sphere_face_bounded_by_a_hole_only_is_the_rest_of_the_sphere() {
-        let (r, d, tilt) = (10.0, 10.0 * 0.6f64.cos(), 0.2f64);
+        // a hole beside the poles of the file's sphere frame, and one over a pole with its rim a degree from it
+        for tilt in [0.2f64, FRAC_PI_2 - 0.6 + 1f64.to_radians()] {
+            let _ = holed_ball(tilt, 0.6, false);
+        }
+        // a hole a ten-millionth of a radian across is still a hole
+        let _ = holed_ball(0.2, 1e-7, false);
+        // and the cap itself, with the pole a degree inside its rim
+        let _ = holed_ball(FRAC_PI_2 - 0.6 + 1f64.to_radians(), 0.6, true);
+        // nearly half the ball, the pole just inside: another axis would bring the poles closer to the rim
+        // (its rim is 1.2 degrees from where the new poles would be, and 3 from the old one; in two arcs, to be read as a cap)
+        let b = holed_ball_of(FRAC_PI_2 - 1.55 + 3f64.to_radians(), 1.55, true, 2);
+        assert!(b.face_ids().all(|f| !matches!(b.face(f).surface, Surface::Sphere { frame, .. } if frame.z.z < 0.999)));
+    }
+
+    #[test]
+    fn a_zone_of_a_ball_between_two_parallel_flats() {
+        // the flats stand across an axis 1.87 from the frame's own; the outer rim is past that axis's equator
+        let (r, tilt, a, b) = (10.0f64, 1.869f64, 1.81f64, 0.34f64);
+        let n = [tilt.sin(), 0.0, tilt.cos()];
+        let x = [0.0, 1.0, 0.0];
+        let rim = |id: i64, th: f64| cn(id, IrCurve::Circle { c: [n[0] * r * th.cos(), 0.0, n[2] * r * th.cos()], n, x, r: r * th.sin() });
+        let at = |id: i64, th: f64| vtx(id, [n[0] * r * th.cos(), r * th.sin(), n[2] * r * th.cos()]);
+        let edge = |id, k| IrEdge { id, curve: Some(k), start: Some(k), end: Some(k), fin_curve: None, tol: None };
+        let ring = |id, edge, forward| IrLoop { id, fins: vec![IrFin { edge, forward }], vertex: None };
+        let faces = vec![IrFace { id: 40, surface: Some(0), same_sense: true, loops: vec![ring(50, 0, true), ring(51, 1, false)], back: false, colour: None, sw_id: None, sw_ids: vec![] }];
+        let body = IrBody { id: 70, kind: BodyKind::Sheet, regions: vec![IrRegion { solid: false, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
+        let surfaces = vec![IrSurfaceNode { id: 1, geom: IrSurface::Sphere { c: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r }, sense_plus: true }];
+        let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves: vec![rim(10, a), rim(11, b)], vertices: vec![at(20, a), at(21, b)], edges: vec![edge(30, 0), edge(31, 1)], notes: vec![], import_sheets: true };
+        let built = build(&[&ir], &Limits::default()).unwrap();
+        assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
+        let area: f64 = built.body.face_ids().map(|f| ck_topo::mass::face_area(&built.body, f)).sum();
+        let expect = TAU * r * r * (b.cos() - a.cos()) * 1e6; // the file's lengths are metres
+        assert!((area - expect).abs() < 2e-3 * expect, "area {area} vs {expect}");
+    }
+
+    /// A ball of radius 10 cut by a flat of angular radius `rim` whose axis stands `tilt` above the frame's equator: the
+    /// rest of the ball, or with `cap` the piece cut off.
+    fn holed_ball(tilt: f64, rim: f64, cap: bool) -> ck_topo::body::Body {
+        holed_ball_of(tilt, rim, cap, 1)
+    }
+
+    /// [`holed_ball`] with the rim written as `arcs` (1 or 2) edges.
+    fn holed_ball_of(tilt: f64, rim: f64, cap: bool, arcs: usize) -> ck_topo::body::Body {
+        let (r, d) = (10.0, 10.0 * rim.cos());
         let n = [tilt.cos(), 0.0, tilt.sin()];
         let x = [-tilt.sin(), 0.0, tilt.cos()];
         let o = [n[0] * d, 0.0, n[2] * d];
-        let a = 10.0 * 0.6f64.sin();
+        let a = 10.0 * rim.sin();
+        let out = if cap { [-n[0], -n[1], -n[2]] } else { n };
         let surfaces = vec![
             IrSurfaceNode { id: 1, geom: IrSurface::Sphere { c: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r }, sense_plus: true },
-            IrSurfaceNode { id: 2, geom: IrSurface::Plane { o, n, x }, sense_plus: true },
+            IrSurfaceNode { id: 2, geom: IrSurface::Plane { o, n: out, x }, sense_plus: true },
         ];
         let curves = vec![cn(10, IrCurve::Circle { c: o, n, x, r: a })];
-        let vertices = vec![vtx(20, [o[0] + a * x[0], 0.0, o[2] + a * x[2]])];
-        let edges = vec![IrEdge { id: 30, curve: Some(0), start: Some(0), end: Some(0), fin_curve: None, tol: None }];
-        let face = |id, surface, forward| IrFace { id, surface: Some(surface), same_sense: true, loops: vec![IrLoop { id: id + 10, fins: vec![IrFin { edge: 0, forward }], vertex: None }], back: false, colour: None, sw_id: None, sw_ids: vec![] };
-        let faces = vec![face(40, 0, false), face(41, 1, true)];
+        let mut vertices = vec![vtx(20, [o[0] + a * x[0], 0.0, o[2] + a * x[2]])];
+        if arcs == 2 {
+            vertices.push(vtx(21, [o[0] - a * x[0], 0.0, o[2] - a * x[2]]));
+        }
+        let edges = (0..arcs).map(|i| IrEdge { id: 30 + i as i64, curve: Some(0), start: Some(i), end: Some((i + 1) % arcs), fin_curve: None, tol: None }).collect();
+        let face = |id, surface, forward| {
+            let mut fins: Vec<IrFin> = (0..arcs).map(|edge| IrFin { edge, forward }).collect();
+            if !forward {
+                fins.reverse();
+            }
+            IrFace { id, surface: Some(surface), same_sense: true, loops: vec![IrLoop { id: id + 10, fins, vertex: None }], back: false, colour: None, sw_id: None, sw_ids: vec![] }
+        };
+        let faces = vec![face(40, 0, cap), face(41, 1, !cap)];
         let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
         let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: false };
         let built = build(&[&ir], &Limits::default()).unwrap();
         assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
         assert!(ck_check::validate(&built.body, 1e-6).is_empty(), "issues: {:?}", ck_check::validate(&built.body, 1e-6));
         let h = r - d;
-        let expect = 4.0 / 3.0 * PI * r * r * r - PI * h * h * (3.0 * r - h) / 3.0;
+        let piece = PI * h * h * (3.0 * r - h) / 3.0;
+        let expect = if cap { piece } else { 4.0 / 3.0 * PI * r * r * r - piece };
         let v = ck_topo::mass::mass_props(&built.body).volume;
         let expect = expect * 1e9; // the file's lengths are metres
         assert!((v - expect).abs() < 1e-4 * expect, "vol {v} vs {expect}");
+        built.body
     }
 
     /// The same on a torus: a window in the face, bounded by two arcs round the tube and two round the axis.
     #[test]
     fn a_torus_face_bounded_by_a_hole_only_is_the_rest_of_the_torus() {
+        // as a torus, and as a file that writes it as a spun circle
+        for spun in [false, true] {
+            windowed_ring(spun, 3.0);
+        }
+        // on a spun ellipse, closed both ways as well, there is no place for the seams: the face is refused
+        windowed_ring(true, 2.0);
+    }
+
+    /// A ring of radius 10 whose tube is 3 across and `high` up, with a window cut out of it.
+    fn windowed_ring(spun: bool, high: f64) {
         let (major, minor) = (10.0, 3.0);
         let (u0, u1, v0, v1) = (-0.3f64, 0.4f64, -0.5f64, 0.6f64);
-        let at = |u: f64, v: f64| [(major + minor * v.cos()) * u.cos(), (major + minor * v.cos()) * u.sin(), minor * v.sin()];
-        let ring = |v: f64| IrCurve::Circle { c: [0.0, 0.0, minor * v.sin()], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r: major + minor * v.cos() };
-        let tube = |u: f64| IrCurve::Circle { c: [major * u.cos(), major * u.sin(), 0.0], n: [u.sin(), -u.cos(), 0.0], x: [u.cos(), u.sin(), 0.0], r: minor };
-        let curves = vec![cn(10, ring(v0)), cn(11, tube(u1)), cn(12, ring(v1)), cn(13, tube(u0))];
+        let at = |u: f64, v: f64| [(major + minor * v.cos()) * u.cos(), (major + minor * v.cos()) * u.sin(), high * v.sin()];
+        let ring = |v: f64| IrCurve::Circle { c: [0.0, 0.0, high * v.sin()], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r: major + minor * v.cos() };
+        let tube = |u: f64| {
+            let (c, n, x) = ([major * u.cos(), major * u.sin(), 0.0], [u.sin(), -u.cos(), 0.0], [u.cos(), u.sin(), 0.0]);
+            if high == minor { IrCurve::Circle { c, n, x, r: minor } } else { IrCurve::Ellipse { c, n, x, a: minor, b: high } }
+        };
+        let curves = vec![cn(10, ring(v0)), cn(11, tube(u1)), cn(12, ring(v1)), cn(13, tube(u0)), // the spun profile, turning the way that gives the surface the torus's outward normal
+            cn(14, if high == minor {
+                IrCurve::Circle { c: [major, 0.0, 0.0], n: [0.0, 1.0, 0.0], x: [1.0, 0.0, 0.0], r: minor }
+            } else {
+                IrCurve::Ellipse { c: [major, 0.0, 0.0], n: [0.0, 1.0, 0.0], x: [1.0, 0.0, 0.0], a: minor, b: high }
+            })];
         let vertices = vec![vtx(20, at(u0, v0)), vtx(21, at(u1, v0)), vtx(22, at(u1, v1)), vtx(23, at(u0, v1))];
         let edge = |id, curve, a, b| IrEdge { id, curve: Some(curve), start: Some(a), end: Some(b), fin_curve: None, tol: None };
         let edges = vec![edge(30, 0, 0, 1), edge(31, 1, 1, 2), edge(32, 2, 3, 2), edge(33, 3, 0, 3)];
@@ -5397,8 +5693,13 @@ mod tests {
         let fins = vec![IrFin { edge: 3, forward: true }, IrFin { edge: 2, forward: true }, IrFin { edge: 1, forward: false }, IrFin { edge: 0, forward: false }];
         let faces = vec![IrFace { id: 40, surface: Some(0), same_sense: true, loops: vec![IrLoop { id: 50, fins, vertex: None }], back: false, colour: None, sw_id: None, sw_ids: vec![] }];
         let body = IrBody { id: 70, kind: BodyKind::Sheet, regions: vec![IrRegion { solid: false, shells: vec![IrShell { id: 60, faces }] }], density: None, last_feature: None };
-        let surfaces = vec![IrSurfaceNode { id: 1, geom: IrSurface::Torus { c: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], major, minor }, sense_plus: true }];
+        let geom = if spun { IrSurface::Spun { profile: Some(4), base: [0.0; 3], axis: [0.0, 0.0, 1.0] } } else { IrSurface::Torus { c: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], major, minor } };
+        let surfaces = vec![IrSurfaceNode { id: 1, geom, sense_plus: true }];
         let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: true };
+        if high != minor {
+            assert_eq!(build(&[&ir], &Limits::default()).unwrap_err().code, "unsupported.geometry");
+            return;
+        }
         let built = build(&[&ir], &Limits::default()).unwrap();
         assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
         assert!(ck_check::validate_edges(&built.body, 1e-6, ck_check::DEFAULT_TOL_CAP).is_empty());
@@ -5407,5 +5708,49 @@ mod tests {
         let a: f64 = built.body.face_ids().map(|f| ck_topo::mass::face_area(&built.body, f)).sum();
         let expect = expect * 1e6;
         assert!((a - expect).abs() < 1e-4 * expect, "area {a} vs {expect}");
+    }
+
+    /// A ball with a cube-shaped void: the ball has no vertex to speak of, so the box of the void's is the larger, and
+    /// the outer shell is still the ball.
+    #[test]
+    fn the_outer_shell_is_the_one_that_holds_the_most() {
+        let (r, h) = (0.01, 0.004);
+        let p = |k: usize| [if k & 1 == 0 { -h } else { h }, if k & 2 == 0 { -h } else { h }, if k & 4 == 0 { -h } else { h }];
+        let vertices: Vec<IrVertex> = (0..8).map(|k| vtx(20 + k as i64, p(k))).collect();
+        // the faces of the cube as seen from inside the void's solid: clockwise from outside the cube
+        let quads = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+        let mut pairs: Vec<(usize, usize)> = vec![];
+        let (mut edges, mut curves, mut surfaces, mut faces) = (vec![], vec![], vec![sn(1, IrSurface::Sphere { c: [0.0; 3], axis: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0], r })], vec![]);
+        let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let unit = |a: [f64; 3]| {
+            let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            [a[0] / l, a[1] / l, a[2] / l]
+        };
+        for (k, q) in quads.iter().enumerate() {
+            let mut fins = vec![];
+            for i in 0..4 {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                let e = pairs.iter().position(|&e| e == (b, a)).unwrap_or_else(|| {
+                    pairs.push((a, b));
+                    curves.push(cn(100 + curves.len() as i64, IrCurve::Line { o: p(a), d: unit(sub(p(b), p(a))) }));
+                    edges.push(IrEdge { id: 200 + edges.len() as i64, curve: Some(curves.len() - 1), start: Some(a), end: Some(b), fin_curve: None, tol: None });
+                    pairs.len() - 1
+                });
+                fins.push(IrFin { edge: e, forward: pairs[e] == (a, b) });
+            }
+            let (x, y) = (unit(sub(p(q[1]), p(q[0]))), unit(sub(p(q[2]), p(q[0]))));
+            let n = unit([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]);
+            surfaces.push(sn(2 + k as i64, IrSurface::Plane { o: p(q[0]), n, x }));
+            faces.push(IrFace { id: 40 + k as i64, surface: Some(1 + k), same_sense: true, loops: vec![IrLoop { id: 60 + k as i64, fins, vertex: None }], back: false, colour: None, sw_id: None, sw_ids: vec![] });
+        }
+        let ball = IrFace { id: 39, surface: Some(0), same_sense: true, loops: vec![], back: false, colour: None, sw_id: None, sw_ids: vec![] };
+        let shells = vec![IrShell { id: 80, faces }, IrShell { id: 81, faces: vec![ball] }];
+        let body = IrBody { id: 70, kind: BodyKind::Solid, regions: vec![IrRegion { solid: true, shells }], density: None, last_feature: None };
+        let ir = Ir { schema: "test".into(), bodies: vec![body], surfaces, curves, vertices, edges, notes: vec![], import_sheets: false };
+        let built = build(&[&ir], &Limits::default()).unwrap();
+        assert!(built.parts[0].refused.is_empty(), "refused: {:?}", built.parts[0].refused);
+        let want = 4.0 / 3.0 * PI * 1000.0 - 512.0;
+        let v = ck_topo::mass::mass_props(&built.body).volume;
+        assert!((v - want).abs() < 1e-4 * want, "vol {v} vs {want}");
     }
 }

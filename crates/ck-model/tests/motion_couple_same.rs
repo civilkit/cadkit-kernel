@@ -74,6 +74,14 @@ fn run(features: &[String]) -> Run {
     Run { body: ex.brep.body.clone().unwrap(), asm: ex.brep.asm.clone() }
 }
 
+/// The reply text without the poses' `values` (added after the goldens were taken; `motion_drive` checks them).
+fn no_values(mut s: String) -> String {
+    while let Some(a) = s.find(r#","values":{"#) {
+        let b = a + s[a..].find('}').unwrap();
+        s.replace_range(a..=b, "");
+    }
+    s
+}
 fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
@@ -132,7 +140,7 @@ fn distance_doc() -> Vec<String> {
 /// Whole replies of assemblies with no table couple and no slide, as (name, reply text).
 fn golden_cases() -> Vec<(&'static str, String)> {
     let mut out = vec![];
-    let rep = |r: &Run, m: Json| ck_json::to_string(&motion::reply(&r.body, &r.asm, &m));
+    let rep = |r: &Run, m: Json| no_values(ck_json::to_string(&motion::reply(&r.body, &r.asm, &m)));
     let sw = |r: &Run, m: &str| ck_json::to_string(&motion::sweep_reply(&r.body, &r.asm, &ck_json::parse(m).unwrap()));
     let off = r#","contact":false"#;
     let r = run(&couple_doc("", &[couple("F7", "F5", "F6", r#","ratio":-0.5,"offset":10"#)]));

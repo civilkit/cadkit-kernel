@@ -2,7 +2,7 @@
 //!
 //! Implemented (RECONSTRUCTED from oracle probes, not ported from the
 //! 2 MB of rolling-ball C in march.rs / rolling.rs / stripe.rs ...):
-//! [`build::fillet`] / [`build::chamfer`] — constant-radius fillets and
+//! [`build::fillet`] / [`build::chamfer`]: constant-radius fillets and
 //! equal-distance chamfers along straight edges between planar faces and
 //! along circle edges between coaxial plane / cylinder / cone faces
 //! (convex / concave), blend faces `B<k>`, as a boolean with a tool (extruded
@@ -105,4 +105,5 @@ impl BlendError {
 }
 
 pub use build::fillet;
+pub use rounds::{BLEND_BUILD_MS, BLEND_BUILD_WORK};
 pub use dispatch::{path_log, reset_path_log, BlendPath, Decline, PathTrace};

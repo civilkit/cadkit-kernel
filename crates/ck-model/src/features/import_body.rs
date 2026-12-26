@@ -8,7 +8,8 @@
 //!  "from":{"id":7,"name":"Loft1","kind":"Loft"},"reason":"feature type Loft","steps":[{"id":7,"name":"Loft1","kind":"Loft"}]}
 //! ```
 //!
-//! * `format`: `sldprt` (a SolidWorks part file, read with `ck-sldprt` as the `importSldprt` request reads it) or `f3d`
+//! * `format`: `sldprt` (a SolidWorks part file, read with `ck-sldprt` as the `importSldprt` request reads it), `xt` (a
+//!   bare Parasolid `.x_t` / `.x_b` file, read as the `importXt` request reads it) or `f3d`
 //!   (the ASM history blob, `.smbh`, of a Fusion 360 design, read with `ck-asm` at the history state `state`: the design's
 //!   stored bodies right after that operation, which a Fusion import puts in place of a timeline item it cannot rebuild,
 //!   so the items after it build on the file's own geometry). A missing or other value is `importBodyInvalid`.
@@ -45,7 +46,7 @@ pub const IMPORT_BODY_PARTS: &str = "importBodyParts";
 fn invalid(detail: impl Into<String>) -> FeatureError {
     FeatureError::new(IMPORT_BODY_INVALID).with("detail", Json::Str(detail.into())).with(
         "hint",
-        Json::Str("give the feature `format: \"sldprt\"` and a `blob` key that names the part file, as base64 text, in the part's `blobs` table (the key is the SHA-256 of the text)".into()),
+        Json::Str("give the feature `format: \"sldprt\"` (or `\"xt\"`) and a `blob` key that names the part file, as base64 text, in the part's `blobs` table (the key is the SHA-256 of the text)".into()),
     )
 }
 
@@ -120,6 +121,9 @@ pub fn sort_sldprt_named(mut body: Body, parts: &[ck_sldprt::build::PartRead], n
             faces_total: p.faces_total,
             reasons: {
                 let mut r: Vec<honest::Reason> = p.refused.iter().map(|(f, e)| honest::refused_face(e.code, format!("F{f}"), &e.message)).collect();
+                if p.inside_out {
+                    r.push(honest::inside_out());
+                }
                 if p.sheet {
                     // a sheet body is a surface whatever it encloses: it has an area and no volume
                     r.push(honest::Reason { code: "sheetBody".into(), faces: vec![], message: "the file holds this as a sheet body (a surface), not a solid".into() });
@@ -241,12 +245,13 @@ fn only_regions(s: Sorted, regions: &Json, id: &str) -> Result<Sorted, FeatureEr
 }
 
 pub fn exec_import_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    let xt = matches!(f.raw.get("format"), Some(Json::Str(s)) if s == "xt");
     let f3d = match f.raw.get("format") {
-        Some(Json::Str(s)) if s == "sldprt" => false,
+        Some(Json::Str(s)) if s == "sldprt" || s == "xt" => false,
         Some(Json::Str(s)) if s == "f3d" => true,
-        Some(Json::Str(s)) => return Err(invalid(format!("format `{s}` is not supported (`sldprt` or `f3d`)"))),
+        Some(Json::Str(s)) => return Err(invalid(format!("format `{s}` is not supported (`sldprt`, `xt` or `f3d`)"))),
         Some(_) => return Err(invalid("`format` must be a string")),
-        None => return Err(invalid("no `format` (`sldprt` or `f3d`)")),
+        None => return Err(invalid("no `format` (`sldprt`, `xt` or `f3d`)")),
     };
     let at_state = match (f3d, f.raw.get("state")) {
         (false, _) => None,
@@ -271,7 +276,12 @@ pub fn exec_import_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
         if let Some(n) = at_state {
             return sort_f3d_state(bytes, n, &f.id);
         }
-        let imp = ck_sldprt::import_sldprt(&bytes).map_err(|e| FeatureError::new(IMPORT_BODY_INVALID).with("detail", Json::Str(e.message.clone())).with("reason", Json::Str(e.code.to_string())))?;
+        let refused = |e: ck_sldprt::SldprtError| FeatureError::new(IMPORT_BODY_INVALID).with("detail", Json::Str(e.message.clone())).with("reason", Json::Str(e.code.to_string()));
+        if xt {
+            let imp = ck_sldprt::import_xt(&bytes).map_err(refused)?;
+            return Ok(sort_sldprt_named(imp.body, &imp.parts, &imp.part_names, &f.id, Some(&f.id)));
+        }
+        let imp = ck_sldprt::import_sldprt(&bytes).map_err(refused)?;
         Ok(sort_sldprt_named(imp.body, &imp.parts, &imp.part_names, &f.id, Some(&f.id)))
     })?;
     // `regions`: only these regions of the file (their places in it, from 1), each of which must be a solid

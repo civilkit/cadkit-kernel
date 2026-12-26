@@ -1,4 +1,4 @@
-//! Phase B (part 1): Parasolid XT neutral-binary transmit reader.
+//! Phase B (part 1): Parasolid XT transmit reader, neutral binary and text (the same node stream; see [`Rd`]).
 //!
 //! Physical layout (see the open sources listed in THIRD_PARTY.md; the structure of the reader, the base schema
 //! SCH_13006 field tables and the edit-script rules follow BlinkingSun/sldprt2step, Apache-2.0):
@@ -294,9 +294,19 @@ fn xerr(msg: impl Into<String>) -> SldprtError {
     SldprtError::new("xt.stream", msg)
 }
 
+/// The null values of the format (an integer and a double); a text transmit writes either as `?`.
+const NULL_INT: i64 = -32764;
+const NULL_REAL: f64 = -3.14158e13;
+
+/// The node stream in either encoding. `text`: `b` is a text transmit with its line breaks removed; numbers are written in
+/// characters and followed by one space, characters and logicals (`F` / `T`) by none, a null number is `?`, and in
+/// character data `\\0` `\\n` `\\r` `\\\\` and `\\9` (nine spaces) are escapes (XT Format Reference, "Text").
 struct Rd<'a> {
     b: &'a [u8],
     pos: usize,
+    text: bool,
+    /// Field values read into nodes so far.
+    vals: usize,
 }
 
 impl<'a> Rd<'a> {
@@ -306,28 +316,138 @@ impl<'a> Rd<'a> {
         self.pos = end;
         Ok(s)
     }
+    fn bytes<const N: usize>(&mut self) -> R<[u8; N]> {
+        let mut a = [0u8; N];
+        a.copy_from_slice(self.raw(N)?);
+        Ok(a)
+    }
+    fn skip_spaces(&mut self) {
+        while self.b.get(self.pos) == Some(&b' ') {
+            self.pos += 1;
+        }
+    }
+    /// The `?` of a null number (text only); consumed when there.
+    fn null(&mut self) -> bool {
+        if !self.text {
+            return false;
+        }
+        self.skip_spaces();
+        let null = self.b.get(self.pos) == Some(&b'?');
+        self.pos += null as usize;
+        null
+    }
+    /// One number of a text stream, up to and including its space.
+    fn token(&mut self) -> R<&'a str> {
+        self.skip_spaces();
+        let at = self.pos;
+        while self.b.get(self.pos).is_some_and(|&c| c != b' ') {
+            if self.pos - at > 64 {
+                return Err(xerr(format!("number too long at offset {at}")));
+            }
+            self.pos += 1;
+        }
+        let t = std::str::from_utf8(&self.b[at..self.pos]).map_err(|_| xerr(format!("bad number at offset {at}")))?;
+        if t.is_empty() {
+            return Err(xerr(format!("truncated stream at offset {at} (number expected)")));
+        }
+        self.pos += (self.pos < self.b.len()) as usize;
+        Ok(t)
+    }
+    fn int(&mut self, lo: i64, hi: i64) -> R<i64> {
+        let at = self.pos;
+        let t = self.token()?;
+        t.parse::<i64>().ok().filter(|v| (lo..=hi).contains(v)).ok_or_else(|| xerr(format!("bad integer `{t}` at offset {at}")))
+    }
     fn u8(&mut self) -> R<u8> {
+        if self.text {
+            return Ok(self.int(0, 255)? as u8);
+        }
         Ok(self.raw(1)?[0])
     }
+    /// A character.
+    fn ch(&mut self) -> R<u8> {
+        let c = self.raw(1)?[0];
+        if !self.text || c != b'\\' {
+            return Ok(c);
+        }
+        match self.raw(1)?[0] {
+            b'0' => Ok(0),
+            b'n' => Ok(b'\r'),
+            b'r' => Ok(b'\n'),
+            b'\\' => Ok(b'\\'),
+            o => Err(xerr(format!("unknown escape \\{} at offset {}", o as char, self.pos - 2))),
+        }
+    }
+    /// `n` characters.
+    fn chars(&mut self, n: usize) -> R<Vec<u8>> {
+        if !self.text {
+            return Ok(self.raw(n)?.to_vec());
+        }
+        let mut out = vec![];
+        while out.len() < n {
+            if self.b[self.pos.min(self.b.len())..].starts_with(b"\\9") {
+                self.pos += 2;
+                out.extend_from_slice(&[b' '; 9]);
+            } else {
+                out.push(self.ch()?);
+            }
+        }
+        if out.len() != n {
+            return Err(xerr(format!("a run of spaces runs past its string at offset {}", self.pos)));
+        }
+        Ok(out)
+    }
+    fn logical(&mut self) -> R<bool> {
+        if !self.text {
+            return Ok(self.raw(1)?[0] != 0);
+        }
+        self.skip_spaces();
+        match self.raw(1)?[0] {
+            b'T' => Ok(true),
+            b'F' => Ok(false),
+            _ => Err(xerr(format!("bad logical at offset {}", self.pos - 1))),
+        }
+    }
     fn i16(&mut self) -> R<i16> {
-        let s = self.raw(2)?;
-        Ok(i16::from_be_bytes([s[0], s[1]]))
+        if self.text {
+            return Ok(if self.null() { NULL_INT as i16 } else { self.int(i16::MIN as i64, i16::MAX as i64)? as i16 });
+        }
+        Ok(i16::from_be_bytes(self.bytes()?))
     }
     fn u16(&mut self) -> R<u16> {
-        let s = self.raw(2)?;
-        Ok(u16::from_be_bytes([s[0], s[1]]))
+        if self.text {
+            return Ok(self.int(0, u16::MAX as i64)? as u16);
+        }
+        Ok(u16::from_be_bytes(self.bytes()?))
     }
     fn i32(&mut self) -> R<i32> {
-        let s = self.raw(4)?;
-        Ok(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+        if self.text {
+            return Ok(if self.null() { NULL_INT as i32 } else { self.int(i32::MIN as i64, i32::MAX as i64)? as i32 });
+        }
+        Ok(i32::from_be_bytes(self.bytes()?))
     }
     fn f64(&mut self) -> R<f64> {
-        let s = self.raw(8)?;
-        let mut a = [0u8; 8];
-        a.copy_from_slice(s);
-        Ok(f64::from_be_bytes(a))
+        if self.text {
+            if self.null() {
+                return Ok(NULL_REAL);
+            }
+            let at = self.pos;
+            let t = self.token()?;
+            return t.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| xerr(format!("bad number `{t}` at offset {at}")));
+        }
+        Ok(f64::from_be_bytes(self.bytes()?))
+    }
+    /// A position or direction; a null one is a single `?` in text.
+    fn vec3(&mut self) -> R<[f64; 3]> {
+        if self.null() {
+            return Ok([NULL_REAL; 3]);
+        }
+        Ok([self.f64()?, self.f64()?, self.f64()?])
     }
     fn index(&mut self) -> R<i64> {
+        if self.text {
+            return self.int(0, i32::MAX as i64);
+        }
         let mut r = self.i16()? as i64;
         let mut q = 0i64;
         if r < 0 {
@@ -338,7 +458,7 @@ impl<'a> Rd<'a> {
     }
     fn short_string(&mut self) -> R<String> {
         let k = self.u8()? as usize;
-        Ok(self.raw(k)?.iter().map(|&c| c as char).collect())
+        Ok(self.chars(k)?.iter().map(|&c| c as char).collect())
     }
 }
 
@@ -353,7 +473,7 @@ fn read_field_def(r: &mut Rd) -> R<Field> {
         b'p'
     };
     let n = if n_elts == 1 {
-        r.u8()?;
+        r.logical()?;
         VAR
     } else if n_elts == 0 {
         1
@@ -380,7 +500,7 @@ fn read_schema_info(r: &mut Rd, ty: u16, log: &mut Vec<String>) -> R<Layout> {
         let mut out: Layout = vec![];
         let mut bi = 0usize;
         loop {
-            let op = r.u8()?;
+            let op = r.ch()?;
             match op {
                 b'Z' => break,
                 b'C' => {
@@ -424,7 +544,7 @@ fn read_value(r: &mut Rd, fld: &Field, count: usize, status: bool) -> R<Val> {
         return Err(xerr(format!("array of {n} elements in field {}", fld.name)));
     }
     let k = fld.kind;
-    Ok(match k {
+    let val = match k {
         b'p' => {
             // the deltas transmit follows every pointer by a status byte (00 or 01) that is not part of the reference
             let one = |r: &mut Rd| -> R<i64> {
@@ -446,7 +566,7 @@ fn read_value(r: &mut Rd, fld: &Field, count: usize, status: bool) -> R<Val> {
             if scalar { Val::I(r.u16()? as i64) } else { Val::AI((0..n).map(|_| r.u16().map(|x| x as i64)).collect::<R<_>>()?) }
         }
         b'u' => {
-            if scalar { Val::I(r.u8()? as i64) } else { Val::AI(r.raw(n)?.iter().map(|&b| b as i64).collect()) }
+            if scalar { Val::I(r.u8()? as i64) } else { Val::AI((0..n).map(|_| r.u8().map(|x| x as i64)).collect::<R<_>>()?) }
         }
         b'f' => {
             if scalar { Val::F(r.f64()?) } else { Val::AF((0..n).map(|_| r.f64()).collect::<R<_>>()?) }
@@ -463,7 +583,7 @@ fn read_value(r: &mut Rd, fld: &Field, count: usize, status: bool) -> R<Val> {
             if scalar { Val::V3(one(r)?) } else { Val::AV((0..n).map(|_| one(r)).collect::<R<_>>()?) }
         }
         b'v' | b'h' => {
-            let one = |r: &mut Rd| -> R<[f64; 3]> { Ok([r.f64()?, r.f64()?, r.f64()?]) };
+            let one = |r: &mut Rd| r.vec3();
             if scalar { Val::V3(one(r)?) } else { Val::AV((0..n).map(|_| one(r)).collect::<R<_>>()?) }
         }
         b'i' => {
@@ -473,17 +593,30 @@ fn read_value(r: &mut Rd, fld: &Field, count: usize, status: bool) -> R<Val> {
             if scalar { Val::V6([r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?]) } else { Val::AF((0..6 * n).map(|_| r.f64()).collect::<R<_>>()?) }
         }
         b'l' => {
-            if scalar { Val::B(r.u8()? != 0) } else { Val::AB(r.raw(n)?.iter().map(|&b| b != 0).collect()) }
+            if scalar { Val::B(r.logical()?) } else { Val::AB((0..n).map(|_| r.logical()).collect::<R<_>>()?) }
         }
         b'c' => {
-            if scalar { Val::C(r.u8()?) } else { Val::AS(r.raw(n)?.to_vec()) }
+            if scalar { Val::C(r.ch()?) } else { Val::AS(r.chars(n)?) }
         }
         o => return Err(xerr(format!("unknown field kind {:?} for field {}", o as char, fld.name))),
-    })
+    };
+    let finite = match &val {
+        Val::F(v) => v.is_finite(),
+        Val::V3(v) => v.iter().all(|x| x.is_finite()),
+        Val::V2(v) => v.iter().all(|x| x.is_finite()),
+        Val::V6(v) => v.iter().all(|x| x.is_finite()),
+        Val::AF(v) => v.iter().all(|x| x.is_finite()),
+        Val::AV(v) => v.iter().flatten().all(|x| x.is_finite()),
+        _ => true,
+    };
+    if !finite {
+        return Err(xerr(format!("a number that is not finite in field {}", fld.name)));
+    }
+    Ok(val)
 }
 
 fn read_header(buf: &[u8]) -> R<(Rd<'_>, XtFile)> {
-    let mut r = Rd { b: buf, pos: 0 };
+    let mut r = Rd { b: buf, pos: 0, text: false, vals: 0 };
     if r.raw(2)? != b"PS" {
         return Err(SldprtError::new("xt.header", "not a binary XT stream (no PS flag)"));
     }
@@ -496,12 +629,33 @@ fn read_header(buf: &[u8]) -> R<(Rd<'_>, XtFile)> {
         return Err(SldprtError::new("xt.header", "negative modeller string length"));
     }
     xt.modeller = r.raw(mlen as usize)?.iter().map(|&c| c as char).collect();
-    xt.partition = xt.modeller.contains("partition");
     let slen = r.i32()?;
+    read_schema_name(&mut r, &mut xt, slen as i64)?;
+    Ok((r, xt))
+}
+
+/// The header of a text transmit (line breaks already removed): `T`, the modeller string and the schema name, each after its
+/// length.
+fn read_text_header(buf: &[u8]) -> R<(Rd<'_>, XtFile)> {
+    let mut r = Rd { b: buf, pos: 0, text: true, vals: 0 };
+    if r.raw(1)? != b"T" {
+        return Err(SldprtError::new("xt.header", "not a text XT stream (no T flag)"));
+    }
+    let mut xt = XtFile::default();
+    let mlen = r.int(0, 4096)? as usize;
+    xt.modeller = r.chars(mlen)?.iter().map(|&c| c as char).collect();
+    let slen = r.int(0, 4096)?;
+    read_schema_name(&mut r, &mut xt, slen)?;
+    Ok((r, xt))
+}
+
+/// The rest of either header, from the schema name of length `slen`.
+fn read_schema_name(r: &mut Rd, xt: &mut XtFile, slen: i64) -> R<()> {
+    xt.partition = xt.modeller.contains("partition");
     if !(0..4096).contains(&slen) {
         return Err(SldprtError::new("xt.header", "bad schema name length"));
     }
-    xt.schema_id = r.raw(slen as usize)?.iter().map(|&c| c as char).collect();
+    xt.schema_id = r.chars(slen as usize)?.iter().map(|&c| c as char).collect();
     let parts: Vec<&str> = xt.schema_id.split('_').collect();
     if parts.len() >= 4 && parts[0] == "SCH" {
         let base: i64 = parts[3].parse().unwrap_or(0);
@@ -519,8 +673,10 @@ fn read_header(buf: &[u8]) -> R<(Rd<'_>, XtFile)> {
     if r.i32()? != 0 {
         return Err(SldprtError::new("xt.schema", "XT user fields are not supported"));
     }
-    Ok((r, xt))
+    Ok(())
 }
+
+const SPARE_VALS: usize = 1 << 18;
 
 fn read_node(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, log: &mut Vec<String>, status: bool, embedded: bool) -> R<Node> {
     let at = r.pos;
@@ -558,6 +714,12 @@ fn read_node_inner(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, 
         count = c as usize;
     }
     let idx = r.index()?;
+    // a field takes at least a byte of the file, but for empty arrays: a schema of many such fields must not turn a small
+    // file into gigabytes of nodes
+    r.vals = r.vals.saturating_add(layout.len());
+    if r.vals > r.b.len() + SPARE_VALS {
+        return Err(SldprtError::new("limit.nodes", "the nodes have far more fields than the file has bytes"));
+    }
     // PARTITION and PMARK carry no status bytes
     let st = status && ty != 3 && ty != 4;
     let mut vals = Vec::with_capacity(layout.len());
@@ -566,6 +728,77 @@ fn read_node_inner(r: &mut Rd, ty: u16, layouts: &mut HashMap<u16, Rc<Layout>>, 
         vals.push(v);
     }
     Ok(Node { index: idx, ty, layout, vals })
+}
+
+/// The base-schema fields [`crate::ir`] reads, per node type.
+const READ_FIELDS: &[(u16, &[&str])] = &[
+    (12, &["body_type", "region"]),
+    (13, &["node_id", "face", "front_face", "next"]),
+    (14, &["node_id", "next", "loop", "surface", "sense", "next_front"]),
+    (15, &["node_id", "halfedge", "next"]),
+    (16, &["node_id", "tolerance", "halfedge", "curve"]),
+    (17, &["forward", "vertex", "other", "edge", "curve", "sense"]),
+    (18, &["node_id", "point", "tolerance"]),
+    (19, &["next", "shell", "type"]),
+    (29, &["pvec"]),
+    (30, &["sense", "pvec", "direction"]),
+    (31, &["sense", "centre", "normal", "x_axis", "radius"]),
+    (32, &["sense", "centre", "normal", "x_axis", "major_radius", "minor_radius"]),
+    (38, &["sense", "surface", "chart", "start", "end"]),
+    (40, &["chordal_error", "hvec"]),
+    (41, &["type", "hvec"]),
+    (45, &["vertices"]),
+    (50, &["sense", "pvec", "normal", "x_axis"]),
+    (51, &["sense", "pvec", "axis", "radius", "x_axis"]),
+    (52, &["sense", "pvec", "axis", "radius", "sin_half_angle", "cos_half_angle", "x_axis"]),
+    (53, &["sense", "centre", "radius", "axis", "x_axis"]),
+    (54, &["sense", "centre", "axis", "major_radius", "minor_radius", "x_axis"]),
+    (56, &["sense", "blend_type", "surface", "spine", "range", "start", "end"]),
+    (59, &["boundary", "blend"]),
+    (60, &["sense", "surface", "offset"]),
+    (67, &["sense", "section", "sweep"]),
+    (68, &["sense", "profile", "base", "axis"]),
+    (80, &["identifier"]),
+    (81, &["definition", "owner", "fields"]),
+    (82, &["values"]),
+    (83, &["values"]),
+    (84, &["values"]),
+    (124, &["sense", "nurbs"]),
+    (126, &["u_periodic", "v_periodic", "u_degree", "v_degree", "n_u_vertices", "n_v_vertices", "rational", "vertex_dim", "bspline_vertices", "u_knot_mult", "v_knot_mult", "u_knots", "v_knots"]),
+    (127, &["mult"]),
+    (128, &["knots"]),
+    (133, &["sense", "basis_curve", "point_1", "point_2", "parm_1", "parm_2"]),
+    (134, &["sense", "nurbs"]),
+    (136, &["degree", "n_vertices", "vertex_dim", "periodic", "closed", "rational", "bspline_vertices", "knot_mult", "knots"]),
+    (137, &["sense", "surface", "b_curve"]),
+];
+
+/// Refuses a transmit whose own schema has removed or retyped a field the reader takes: it would read as zero, and a body
+/// built from it would be wrong rather than missing. A sense or a region type that is none of the values the format has
+/// is refused too: the reader takes anything but `+` as `-` and anything but `S` as void.
+pub fn check_read_fields(x: &XtFile) -> R<()> {
+    let mut seen = std::collections::HashSet::new();
+    for n in x.nodes.values() {
+        // (a fin of no edge, the fin of a loop that is one vertex, has no sense: `?`)
+        let unset = n.ty == 17 && n.i("edge") == 0;
+        let bad_sense = !unset && matches!(n.val("sense"), Some(Val::C(c)) if !matches!(c, b'+' | b'-'));
+        if bad_sense || (n.ty == 19 && !matches!(n.c("type"), b'S' | b'V')) {
+            return Err(xerr(format!("bad sense or region type in {} #{}", n.name(), n.index)));
+        }
+        if !seen.insert(n.ty) {
+            continue;
+        }
+        let Some((_, names)) = READ_FIELDS.iter().find(|r| r.0 == n.ty) else { continue };
+        let base = base_layout(n.ty).unwrap_or_default();
+        for name in *names {
+            let want = base.iter().find(|f| f.name == *name);
+            let got = n.layout.iter().find(|f| f.name == *name);
+            if !matches!((want, got), (Some(w), Some(g)) if w.kind == g.kind && w.n == g.n) {
+                return Err(SldprtError::new("xt.schema", format!("this schema ({}) changes the field `{name}` of {} nodes, which this reader does not know how to read", x.schema_id, n.name())));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One section of the `(deltas)` transmit.
@@ -783,14 +1016,27 @@ pub fn read_deltas(buf: &[u8], limits: &Limits) -> R<Deltas> {
 
 /// Parse one neutral-binary XT transmit (part or partition) stream.
 pub fn read_xt(buf: &[u8], limits: &Limits) -> R<XtFile> {
-    let (mut r, mut xt) = read_header(buf)?;
+    let (r, xt) = read_header(buf)?;
+    read_body(r, xt, limits)
+}
+
+/// [`read_xt`] for a text transmit: `buf` starts at the `T` flag (after the file's text preamble); line breaks are not
+/// significant and are removed here.
+pub fn read_xt_text(buf: &[u8], limits: &Limits) -> R<XtFile> {
+    let joined: Vec<u8> = buf.iter().copied().filter(|&c| c != b'\r' && c != b'\n').collect();
+    let (r, xt) = read_text_header(&joined)?;
+    read_body(r, xt, limits)
+}
+
+fn read_body(mut r: Rd, mut xt: XtFile, limits: &Limits) -> R<XtFile> {
     let mut layouts: HashMap<u16, Rc<Layout>> = HashMap::new();
     let mut first = true;
     loop {
         let ty = r.u16()?;
         if ty == 1 {
-            if r.u16()? != 1 {
-                return Err(xerr(format!("bad terminator at offset {}", r.pos - 4)));
+            // (the index 0: two bytes of value 1 in binary, the character 0 in text)
+            if r.index()? != 0 {
+                return Err(xerr(format!("bad terminator at offset {}", r.pos)));
             }
             break;
         }
@@ -807,7 +1053,7 @@ pub fn read_xt(buf: &[u8], limits: &Limits) -> R<XtFile> {
             first = false;
         }
     }
-    xt.trailing_bytes = buf.len() - r.pos;
+    xt.trailing_bytes = r.b.len() - r.pos;
     Ok(xt)
 }
 
@@ -1036,3 +1282,6 @@ mod tests {
         assert_eq!((e.c("sense"), e.v3("centre"), e.v3("normal"), e.f("major_radius"), e.f("minor_radius")), (b'-', [10.0, 20.0, 30.0], [0.0, 0.0, 1.0], 5.0, 2.0));
     }
 }
+
+#[cfg(test)]
+pub(crate) mod synth;

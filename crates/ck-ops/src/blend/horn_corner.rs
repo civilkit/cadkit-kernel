@@ -15,7 +15,7 @@ use super::model::{FilletProfile, Spec};
 use super::rounds::blend_edges;
 use super::torus_corner::edge_concave;
 use crate::boolean::Op;
-use ck_core::budget::{self, Scope, Which, WorkScope};
+use ck_core::budget::{self, WorkScope};
 use ck_geom::curve::Curve;
 use ck_geom::surface::Surface;
 use ck_geom::{Frame, Vec2, Vec3};
@@ -160,15 +160,33 @@ fn keep_region_names(out: &mut Body, got: &Body) {
     }
 }
 
+/// A feature or regen time limit passed while the horn joint was being built: the mitred rounds are not the answer then.
+#[derive(Debug)]
+pub struct OutOfTime;
+
 /// `got` (the ordinary, mitred rounds of `edges` at radius `r`, built as a tangent chain when `chain`) with the horn joint at every such vertex of the selection,
 /// or `None` to keep `got`: when there is no such vertex, when the budget does not allow the second blend, when the
 /// mitres' slivers are too small to tell the two bodies apart, or when the joint does not build to its closed form. The
 /// body then holds `(tan(a / 2) - a / 2) (5 / 3 - pi / 2) r^3` more than `got` for each swing of `a`.
-pub fn horn_fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, chain: bool, got: &Body, feature: &str, tol: f64) -> Option<Body> {
+pub fn horn_fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, chain: bool, got: &Body, feature: &str, tol: f64) -> Result<Option<Body>, OutOfTime> {
     let horns = horns(b, edges);
     if horns.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let out = join_horns(b, edges, &horns, r, chain, got, feature, tol);
+    // (every step that a passed limit cuts short declines the joint, and a success would be kept in the regen cache)
+    if out.is_none() {
+        budget::expired();
+        if budget::report().is_some() {
+            return Err(OutOfTime);
+        }
+    }
+    Ok(out)
+}
+
+/// The joint itself ([`horn_fillet`]): `None` to keep `got`.
+#[allow(clippy::too_many_arguments)]
+fn join_horns(b: &Body, edges: &[(String, String, Vec3)], horns: &[Horn], r: f64, chain: bool, got: &Body, feature: &str, tol: f64) -> Option<Body> {
     let slivers: Vec<f64> = horns
         .iter()
         .map(|h| {
@@ -181,12 +199,12 @@ pub fn horn_fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, chain: bo
     if first_work > REPEAT_WORK {
         return None;
     }
-    // at most half of what is left, so that running out here leaves the feature its time
+    // (not started when little time is left, which depends on the clock; once started it has no time limit of its own, only
+    // a work limit and those of the feature, the regen and the blend, and [`horn_fillet`] reports a feature or regen one)
     let left = budget::remaining_ms();
     if left.is_some_and(|l| l < 4.0 * first_ms + 2000.0) {
         return None;
     }
-    let _time = left.map(|l| Scope::start(Which::Feature, Some((4.0 * first_ms + 1000.0).min(0.5 * l))));
     let _work = WorkScope::start(4 * first_work + 1_000_000);
     // a volume difference this far below the slivers cannot pass for them; it must still be above the integrals' noise
     let close = 0.05 * slivers.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -202,7 +220,7 @@ pub fn horn_fillet(b: &Body, edges: &[(String, String, Vec3)], r: f64, chain: bo
     FLUSH.with(|f| f.borrow_mut().clear());
     let mut out = flush.ok()?;
     let mut names = vec![];
-    for h in &horns {
+    for h in horns {
         let mut tool = spike(h, r, feature).ok()?;
         // named by the two rounds it joins, so saved references stay with their corner whatever other corners there are
         let name = FaceName::other(feature, &format!("H{}_{}", h.rounds[0], h.rounds[1]));

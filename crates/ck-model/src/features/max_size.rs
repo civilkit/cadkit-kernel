@@ -75,7 +75,7 @@ impl BigBudget {
 }
 
 /// Longest one trial build of a size search may run, in ms of the host clock: a size that is not refused quickly
-/// is counted as refused (a build near a limit of the blend can run for the whole 40 s cap of a blend).
+/// is counted as refused (a build near a limit of the blend can run for the whole cap of a blend).
 pub const TRIAL_MS: f64 = 1500.0;
 
 /// The share of the time left on the feature / regen limit that one size search may spend.

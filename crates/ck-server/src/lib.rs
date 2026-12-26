@@ -7,7 +7,7 @@
 //! 1. `start = ck_now()` (always sampled first).
 //! 2. Body must parse as JSON, else `bad request: the body must be JSON {id, msg}`
 //!    with `"ms":0` (no second clock sample).
-//! 3. `msg` (first key wins) must be an object — top-level `null`, `[]`, `1`,
+//! 3. `msg` (first key wins) must be an object - top-level `null`, `[]`, `1`,
 //!    `{}`, `{"msg":[]}` all give `bad request: msg must be an object`, `"ms":0`.
 //!    `id` and every other envelope key (`session`, `debug`, ...) are ignored.
 //! 4. `msg.debug === true` (boolean only) enables the trace: origin sampled
@@ -76,6 +76,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("importSat", geometry::import_sat),
     // Extension: SolidWorks part (.SLDPRT, base64) import -> a body in the tag's state.
     ("importSldprt", geometry::import_sldprt),
+    // Extension: a bare Parasolid transmit (.x_t / .x_b) -> a body in the tag's state.
+    ("importXt", geometry::import_xt),
     // Extension: feature history of a SolidWorks part (ck-swedit), read only.
     ("sldprtHistory", geometry::sldprt_history),
     // Extension: component tree of a SolidWorks assembly (.SLDASM), read only.

@@ -7,7 +7,7 @@
 //!   own, distinct tag);
 //! - requests on a tag that was never regenerated fail with
 //!   `noState: nothing regenerated yet` (the frontend keys its restore logic
-//!   on the `noState` prefix — app.pretty.js `startsWith("noState")`);
+//!   on the `noState` prefix - app.pretty.js `startsWith("noState")`);
 //! - a failed regen (`invalid part: Format`) keeps the previous state.
 
 use crate::{reply::Buffers, trace::Trace};
@@ -64,7 +64,7 @@ impl Session {
 
 /// Engine hook for `regen` (and `matchEdges`, which regenerates its own
 /// part): gets the validated part object and must return the regen result
-/// JSON plus the state to store. Spans: the hook is called inside nothing —
+/// JSON plus the state to store. Spans: the hook is called inside nothing -
 /// it opens "regenerate N features" / "snapshot for the view (display
 /// meshes, edges)" itself (see [`regen`]'s default path for the pinned order).
 pub type RegenHook = fn(part: &Json, cx: &mut Cx) -> Result<(Json, State), String>;
@@ -93,6 +93,10 @@ pub type ImportSatHook = fn(cx: &mut Cx) -> Result<(Json, Option<State>), String
 /// Engine hook for `importSldprt`: parses `msg.data` (base64 of a SolidWorks part file) into a body.
 /// Same contract as [`ImportSatHook`].
 pub type ImportSldprtHook = fn(cx: &mut Cx) -> Result<(Json, Option<State>), String>;
+
+/// Engine hook for `importXt`: parses `msg.data` (base64 of a Parasolid `.x_t` / `.x_b` file) into bodies.
+/// Same contract as [`ImportSatHook`].
+pub type ImportXtHook = fn(cx: &mut Cx) -> Result<(Json, Option<State>), String>;
 
 /// Engine hook for `importSkp`: parses `msg.data` (base64 of a SketchUp file) into a body of planar faces.
 /// Same contract as [`ImportSatHook`].
@@ -132,6 +136,7 @@ pub struct Hooks {
     pub import_f3d: Option<ImportF3dHook>,
     pub mesh_to_solid: Option<MeshToSolidHook>,
     pub import_sldprt: Option<ImportSldprtHook>,
+    pub import_xt: Option<ImportXtHook>,
     pub import_step: Option<ImportHook>,
     pub import_brep: Option<ImportHook>,
     pub regen: Option<RegenHook>,

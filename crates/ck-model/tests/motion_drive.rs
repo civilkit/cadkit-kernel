@@ -185,6 +185,10 @@ fn slot_driver_slides_the_pin_along_the_slot() {
     let d2 = dist(&ps[2]);
     assert!(near(d2.z.abs(), 3.0, 1e-6) && d.z * d2.z < 0.0, "opposite sides: {d:?} {d2:?}");
     assert!(near(dist(&ps[0]).z, 0.0, 1e-9));
+    for (p, v) in ps.iter().zip([0.0, 7.5, -3.0]) {
+        values_are(p, &[("F3", v)]);
+    }
+    values_reproduce(&r, &ps);
     let _ = origin(&r, "F2.S.e1@F2.1");
 }
 
@@ -714,7 +718,79 @@ fn two_hinges_between_the_same_two_parts_are_driven_by_either() {
         assert!(p.error.is_none(), "{:?} {:?}", p.error, p.mates);
         let got = revolutes(&r, &p.places);
         assert!(near(got[0], door, 1e-6) && near(got[1], door, 1e-6), "{got:?} want {door}");
+        values_are(p, &[("M1", door), ("M2", door)]);
     }
+}
+
+/// The `values` of an ok pose: exactly these mates, in this order.
+fn values_are(p: &motion::Pose, want: &[(&str, f64)]) {
+    assert!(p.error.is_none(), "{:?} {:?}", p.error, p.mates);
+    let got = &p.values;
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && near(g.1, w.1, 1e-6)), "{got:?} want {want:?}");
+}
+
+/// Every pose's returned values sent back as a request (in one step from the assembled parts) give the same placements.
+fn values_reproduce(r: &Run, out: &[motion::Pose]) {
+    for p in out {
+        let back = motion::solve_poses(&r.body, &r.asm, std::slice::from_ref(&p.values)).unwrap();
+        values_are(&back[0], &p.values.iter().map(|(k, v)| (k.as_str(), *v)).collect::<Vec<_>>());
+        for (a, b) in back[0].places.iter().zip(&p.places) {
+            for q in [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(3.0, 8.0, 5.0)] {
+                assert!(a.1.point(q).dist(b.1.point(q)) < 1e-6, "{:?}: {} moved", p.values, a.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn each_pose_reports_the_value_of_every_hinge() {
+    let conns = [("L", [0.0, 0.0, 0.0], Z, X), ("H", [0.0, 0.0, 80.0], Z, X)];
+    // M2 as the first test writes it, then frame first
+    for frame_first in [false, true] {
+        let m2 = if frame_first { joint("M2", "revolute", ("F1", "H"), ("F2", "H")) } else { joint("M2", "revolute", ("F2", "H"), ("F1", "H")) };
+        let r = run(&[ins("F1", &jointed(10.0, &conns), r#","fixed":true"#), ins("F2", &jointed(10.0, &conns), ""), joint("M1", "revolute", ("F2", "L"), ("F1", "L")), m2]);
+        let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 90.0)])]).unwrap();
+        assert!(out[0].error.is_none(), "{:?} {:?}", out[0].error, out[0].mates);
+        let mut run_ = motion::Runner::new(&r.body, &r.asm);
+        run_.solve(&pose(&[("M1", 90.0)])).unwrap();
+        let m = run_.br.asm.mates.iter().find(|m| m.id == "M2").unwrap();
+        let m2v = ck_model::features::mate_kinds::drive_value(&run_.br, m).unwrap().to_degrees();
+        assert!(near(m2v.abs(), 90.0, 1e-6), "{m2v}");
+        if !frame_first {
+            assert!(near(m2v, 90.0, 1e-6), "{m2v}");
+        }
+        values_are(&out[0], &[("M1", 90.0), ("M2", m2v)]);
+        values_reproduce(&r, &out);
+        // past half a turn: the value asked for comes back as asked, the hinge that only follows by where it is
+        let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 200.0)]), pose(&[("M1", 360.0)])]).unwrap();
+        let s = m2v / 90.0;
+        assert!(out.iter().all(|p| p.error.is_none()));
+        assert_eq!((out[0].values[0].1, out[1].values[0].1), (200.0, 360.0));
+        for (p, want) in out.iter().zip([200.0, 360.0]) {
+            let off = (p.values[1].1 - s * want).rem_euclid(360.0);
+            assert!(off.min(360.0 - off) < 1e-6, "{:?}", p.values);
+        }
+        values_reproduce(&r, &out);
+    }
+}
+
+#[test]
+fn a_slider_reports_its_value_and_a_refused_pose_none() {
+    let conns = [("L", [0.0, 0.0, 0.0], Z, X)];
+    let ranged = joint("M1", "slider", ("F2", "L"), ("F1", "L")).replacen(r#""kind":"slider""#, r#""kind":"slider","max":30"#, 1);
+    let r = run(&[ins("F1", &jointed(10.0, &conns), r#","fixed":true"#), ins("F2", &jointed(10.0, &conns), ""), ranged]);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 12.5)]), pose(&[]), pose(&[("M1", -4.0)]), pose(&[("M1", 45.0)])]).unwrap();
+    values_are(&out[0], &[("M1", 12.5)]);
+    values_are(&out[1], &[("M1", 12.5)]);
+    values_are(&out[2], &[("M1", -4.0)]);
+    assert!(out[3].error.is_some() && out[3].values.is_empty());
+    values_reproduce(&r, &out[..3]);
+    // on the wire: an object on an ok pose, no key on a refused one
+    let m = ck_json::parse(r#"{"poses":[{"M1":12.5},{"M1":45}],"contact":false}"#).unwrap();
+    let reply = motion::reply(&r.body, &r.asm, &m);
+    let ps = reply.get_arr("poses").unwrap();
+    assert!(near(ps[0].get("values").and_then(|v| v.get_f64("M1")).unwrap(), 12.5, 1e-6));
+    assert!(ps[1].get("values").is_none());
 }
 
 /// A plate hinged on the frame, written as the `a` side of its hinge and of the joints to two pins it carries: the pins go with

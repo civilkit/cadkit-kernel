@@ -258,7 +258,8 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
             _ => out.surfaces.push((k, sub)),
         }
     }
-    let covered: usize = parts.iter().map(|p| p.faces.len()).sum();
+    // (faces the heal pass removed or merged away are not counted)
+    let covered: usize = parts.iter().flat_map(|p| &p.faces).filter(|f| f.idx() < body.faces.len() && body.face(**f).alive).count();
     if out.surfaces.is_empty() && covered == body.num_faces() {
         // every part is a solid: the body as it came in (face ids unchanged)
         out.solid = body.clone();
@@ -268,6 +269,11 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
         }
     }
     out
+}
+
+/// The reason of a part whose file gives faces the wrong way about.
+pub fn inside_out() -> Reason {
+    Reason { code: "volumeUnverified".into(), faces: vec![], message: "faces of this part point the wrong way in the file, so its volume cannot be trusted and it came in as surfaces".into() }
 }
 
 /// A reader's left-out face as a reason.

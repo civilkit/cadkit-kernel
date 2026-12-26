@@ -349,6 +349,10 @@ export interface MotionStretch { axis: [number, number, number]; about: [number,
 export interface MotionPose {
   ok: boolean;
   places: Array<{ id: string; place: { o: number[]; x: number[]; y: number[]; z: number[] }; stretch?: MotionStretch }>;
+  /** On ok poses: the value of every hinge and slider mate at this pose (degrees / mm, the sign and turn convention of a request),
+   *  measured from the placed parts, whether or not the pose drove it. A hinge value past 180 that was asked for comes back as asked;
+   *  a hinge that only followed may continue from the pose before by less than half a turn. A mate that cannot be measured is left out. */
+  values?: Record<string, number>;
   contact?: MotionContact;
   /** Why the mates could not hold at this pose (`mateConflict`, `outOfRange`, `coupleNotInvertible`, ...) and the driver last set
    *  (the couple for a couple refusal). */
@@ -933,6 +937,16 @@ export async function importSldprt(
   opts: { name?: string; tag?: string } = {},
 ): Promise<ImportReport> {
   const res = await call<ImportReport>(kernel, { type: 'importSldprt', tag: opts.tag ?? 'imp', name: opts.name ?? 'import', data });
+  return { ...res, errors: res.errors ?? [], warnings: res.warnings ?? [] };
+}
+
+/** Import a bare Parasolid file (.x_t or .x_b; base64 of the file bytes) into a fresh tag; reply is regen-shaped like importStep. */
+export async function importXt(
+  kernel: KernelTransport,
+  data: string,
+  opts: { name?: string; tag?: string } = {},
+): Promise<ImportReport> {
+  const res = await call<ImportReport>(kernel, { type: 'importXt', tag: opts.tag ?? 'imp', name: opts.name ?? 'import', data });
   return { ...res, errors: res.errors ?? [], warnings: res.warnings ?? [] };
 }
 

@@ -44,6 +44,8 @@ pub static TABLE: &[Msg] = &[
     mw("blendFailed", E, "in-place corner", "The fillet can't turn this corner.", "Fillet the edges at the corner in separate features."),
     mw("blendFailed", E, "did not join the body", "The fillet's shape could not be joined to the body here.", "Let the radius change more gently, or fillet this edge before the features it meets."),
     mw("blendFailed", E, "the chamfer line", "At this angle the chamfer never meets the face on the other side of the edge.", "Use another angle or distance."),
+    mw("blendFailed", E, "did not finish within its work limit", "This fillet or chamfer is too big to build in one step, so it was stopped.", "Round fewer edges at once, or round them in separate features."),
+    mw("blendFailed", E, "did not finish within", "This fillet or chamfer took too long to build, so it was stopped.", "Round fewer edges at once, or try again when the computer is less busy."),
     m("blendFailed", E, "This fillet or chamfer can't be built on the selected edges.", "Use a smaller size, or select fewer edges at once."),
     m("variableRadiusMismatch", E, "Two edges of this variable fillet meet at a corner with different radii there.", "Give the edges the same radius at the corner they share."),
     mw("blendRadiusMismatch", E, "at the end of the picked edges", "The fillet came out the wrong shape where the selected edges stop, so it was not used.", "Try selecting the whole smooth run of edges, or use a different radius."),

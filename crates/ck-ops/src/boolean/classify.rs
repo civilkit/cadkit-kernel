@@ -1329,32 +1329,49 @@ impl<'a> Solid<'a> {
 
     /// Point `p` (near face `i`'s surface) inside / on / outside face `i`, returning `(where, u, v)`.
     fn in_face_with_uv(&self, i: usize, p: Vec3) -> (Where, f64, f64) {
-        let b = self.body;
-        for &e in &self.edges[i] {
-            let ed = b.edge(e);
-            if !ed.curve.may_be_within(p, self.tol) || !near_hull(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
-                continue;
-            }
-            if super::imprint::near_in_range(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
-                return (Where::On, 0.0, 0.0);
-            }
+        if self.on_boundary(i, p) {
+            return (Where::On, 0.0, 0.0);
         }
-        let s = &b.face(self.faces[i]).surface;
+        let s = &self.body.face(self.faces[i]).surface;
         let (u, v, cp) = s.closest_point(p);
         if cp.dist(p) > self.tol * 10.0 {
             return (Where::Out, u, v);
         }
-        let fl = self.loops[i].get_or_init(|| FaceLoops::build(b, self.faces[i]));
-        if fl.all_open {
-            return (Where::In, u, v);
-        }
-        let inside = rim_side(b, self.faces[i], p, u, v).unwrap_or_else(|| fl.contains(s, Vec2::new(u, v)));
-        (if inside { Where::In } else { Where::Out }, u, v)
+        (self.in_loops_of(i, p, u, v), u, v)
     }
 
-    /// Point `p` (near face `i`'s surface) inside / on / outside face `i`.
-    fn in_face(&self, i: usize, p: Vec3) -> Where {
-        self.in_face_with_uv(i, p).0
+    /// Is `p` on the boundary of face `i`?
+    fn on_boundary(&self, i: usize, p: Vec3) -> bool {
+        let b = self.body;
+        self.edges[i].iter().any(|&e| {
+            let ed = b.edge(e);
+            ed.curve.may_be_within(p, self.tol) && near_hull(&ed.curve, (ed.t0, ed.t1), p, self.tol) && super::imprint::near_in_range(&ed.curve, (ed.t0, ed.t1), p, self.tol)
+        })
+    }
+
+    /// [`Self::in_face_with_uv`] for a point of face `i`'s surface whose parameters are known.
+    fn in_face_at(&self, i: usize, p: Vec3, u: f64, v: f64) -> Where {
+        if self.on_boundary(i, p) {
+            Where::On
+        } else {
+            self.in_loops_of(i, p, u, v)
+        }
+    }
+
+    /// Inside or outside the loops of face `i` at its surface point `p` = (`u`, `v`).
+    fn in_loops_of(&self, i: usize, p: Vec3, u: f64, v: f64) -> Where {
+        let b = self.body;
+        let s = &b.face(self.faces[i]).surface;
+        let fl = self.loops[i].get_or_init(|| FaceLoops::build(b, self.faces[i]));
+        if fl.all_open {
+            return Where::In;
+        }
+        let inside = rim_side(b, self.faces[i], p, u, v).unwrap_or_else(|| fl.contains(s, Vec2::new(u, v)));
+        if inside {
+            Where::In
+        } else {
+            Where::Out
+        }
     }
 
     /// Classify point `q` (with outward normal `n` of the fragment it
@@ -1523,18 +1540,26 @@ impl<'a> Solid<'a> {
         let mut ok = true;
         self.bvh.visit_ray(q, d, 0.0, f64::INFINITY, |i| {
             let s = &b.face(self.faces[i]).surface;
-            let Some(mut ts) = crate::intersect::cs::line_params(q, d, s, self.tol) else {
+            let Some(mut ts) = crate::intersect::cs::ray_params(q, d, s, self.tol) else {
                 ok = false;
                 return false;
             };
-            ts.sort_by(|a, b| a.total_cmp(b));
+            ts.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut prev: Option<f64> = None;
-            for t in ts {
+            // an offset surface's closest point can be on another sheet of its base: the face test takes the root's own
+            // parameters, and without them it must land back on the hit
+            let offset = matches!(s, Surface::Offset { .. });
+            let at = |p: Vec3, uv: Option<(f64, f64)>| match uv {
+                Some((u, v)) => Some((self.in_face_at(i, p, u, v), u, v)),
+                None => (!offset || s.closest_point(p).2.dist(p) <= self.tol * 10.0).then(|| self.in_face_with_uv(i, p)),
+            };
+            for (t, uv) in ts {
                 if t.abs() <= self.tol * 10.0 {
                     // q on this surface: outside the face there is no crossing
                     // at the start of the ray (the fallback to the winding
                     // number costs seconds); on its boundary / inside: ambiguous
-                    if self.in_face(i, q) == Where::Out {
+                    // (the root's parameters are those of the hit, which is `q` to within this band)
+                    if at(q, uv).is_some_and(|h| h.0 == Where::Out) {
                         continue;
                     }
                     ok = false;
@@ -1549,7 +1574,11 @@ impl<'a> Solid<'a> {
                 }
                 prev = Some(t);
                 let p = q + d * t;
-                match self.in_face_with_uv(i, p) {
+                let Some(hit) = at(p, uv) else {
+                    ok = false;
+                    return false;
+                };
+                match hit {
                     (Where::On, _, _) => {
                         ok = false;
                         return false;
@@ -1812,5 +1841,82 @@ mod tests {
             assert_eq!((a.x.to_bits(), a.y.to_bits()), (b.x.to_bits(), b.y.to_bits()), "{k}");
             prev = Some(a);
         }
+    }
+
+    /// A face on an offset spline surface takes part in ray parity: rays that reach it are decided, not all left
+    /// ambiguous (which sent every such sample to a winding number over the whole body).
+    #[test]
+    fn rays_through_an_offset_face_are_decided() {
+        use ck_geom::nurbs::bsurf::BSplineSurface;
+        let plain = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let mut b = plain.clone();
+        let cap = b.find_face("F2.C1").unwrap();
+        let Surface::Plane { frame } = b.face(cap).surface.clone() else { panic!("planar cap") };
+        // the same plane as the offset, by 2, of a flat patch 2 below it
+        let ctrl = [(-100.0, -100.0), (-100.0, 100.0), (100.0, -100.0), (100.0, 100.0)]
+            .iter()
+            .map(|&(x, y)| frame.o + frame.x * x + frame.y * y - frame.z * 2.0)
+            .collect();
+        let base = BSplineSurface::new(1, 1, vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0], 2, 2, ctrl, None).unwrap();
+        b.faces[cap.idx()].surface = Surface::Offset { base: Box::new(Surface::BSpline(Box::new(base))), dist: 2.0 };
+        let (with_offset, with_plane) = (Solid::new(&b, 1e-6), Solid::new(&plain, 1e-6));
+        let (lo, hi) = plain.bbox();
+        for (i, j, k) in [(1, 1, 1), (3, 2, 1), (1, 3, 3), (2, 2, 2), (5, 1, 2)] {
+            let at = |lo: f64, hi: f64, n: i32| lo + (hi - lo) * n as f64 / 6.0;
+            let q = Vec3::new(at(lo.x, hi.x, i), at(lo.y, hi.y, j), at(lo.z, hi.z, k));
+            let want = with_plane.ray_votes(q);
+            assert!(want.0 >= 4 && want.1 == 0, "{want:?}");
+            assert_eq!(with_offset.ray_votes(q), want, "{q:?}");
+        }
+    }
+
+    /// An offset face whose base comes back near itself behind the middle of the face: the closest point of a hit there
+    /// is on the other sheet, so the root's own parameters place it, and every point of the box stays inside.
+    #[test]
+    fn a_hit_is_placed_by_its_own_parameters_not_the_closest_sheet() {
+        let plain = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let mut b = plain.clone();
+        let cap = b.find_face("F2.C1").unwrap();
+        let Surface::Plane { frame } = b.face(cap).surface.clone() else { panic!() };
+        let (lo, hi) = plain.bbox();
+        let c = frame.to_local((lo + hi) * 0.5);
+        let line = |a: (f64, f64), b: (f64, f64)| [(a.0 + (b.0 - a.0) / 3.0, a.1 + (b.1 - a.1) / 3.0), (a.0 + (b.0 - a.0) * 2.0 / 3.0, a.1 + (b.1 - a.1) * 2.0 / 3.0), b];
+        // (x from the box centre, height above the cap): straight under the face, far round, and back close behind it
+        let mut prof = vec![(-100.0, 0.0)];
+        prof.extend(line((-100.0, 0.0), (100.0, 0.0)));
+        prof.extend([(130.0, 0.0), (130.0, 30.0), (100.0, 30.0)]);
+        prof.extend([(9.0, 30.0), (9.0, 3.0), (3.0, 3.0)]);
+        prof.extend(line((3.0, 3.0), (-3.0, 3.0)));
+        prof.extend([(-9.0, 3.0), (-9.0, 30.0), (-100.0, 30.0)]);
+        let segs = (prof.len() - 1) / 3;
+        let mut ku = vec![0.0; 4];
+        for k in 1..segs {
+            ku.extend([k as f64; 3]);
+        }
+        ku.extend([segs as f64; 4]);
+        let mut ctrl = vec![];
+        for &(x, h) in &prof {
+            // the other arm comes near only in the middle of the width: the face's edges see none of it
+            for (y, near) in [(-100.0, false), (-8.0, false), (-6.0, true), (6.0, true), (8.0, false), (100.0, false)] {
+                let h = if h == 3.0 && !near { 30.0 } else { h };
+                ctrl.push(frame.o + frame.x * (c.x + x) + frame.y * (c.y + y) + frame.z * (h - 2.0));
+            }
+        }
+        let base = ck_geom::nurbs::bsurf::BSplineSurface::new(3, 1, ku, vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0], prof.len(), 6, ctrl, None).unwrap();
+        b.faces[cap.idx()].surface = Surface::Offset { base: Box::new(Surface::BSpline(Box::new(base))), dist: 2.0 };
+        let solid = Solid::new(&b, 1e-6);
+        let mut decided = 0;
+        for i in 1..12 {
+            for j in 1..4 {
+                for k in 1..6 {
+                    let at = |lo: f64, hi: f64, n: i32, m: i32| lo + (hi - lo) * n as f64 / m as f64;
+                    let q = Vec3::new(at(lo.x, hi.x, i, 12), at(lo.y, hi.y, j, 4), at(lo.z, hi.z, k, 6));
+                    let (ins, outs) = solid.ray_votes(q);
+                    assert!(ins > outs || ins + outs == 0, "{q:?}: {ins} in, {outs} out");
+                    decided += (ins > 0) as usize;
+                }
+            }
+        }
+        assert!(decided > 150, "{decided}");
     }
 }

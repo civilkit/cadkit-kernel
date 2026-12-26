@@ -31,10 +31,14 @@ Anything else is built as it always was:
   between the fillets that changes the body (it ends the run, even one that fails or changes nothing);
 * picks that are not edges of the base body (an edge of an earlier round, a propagated chain through one), or an edge
   the run rounded already;
-* one edge that only stops where an earlier round begins, the third edge of the corner still sharp: an open tangent end,
-  as before (pinned by `blend_drafted_ends`);
-* a corner with a concave edge: a round of a wall rolls along the round of the rim made before it, as the reference
-  engine builds it (`blend_table`, `daisy-*-rim-then-wall`), which one fillet of both would not give;
+* a corner with a concave edge rounded after one of its convex edges: a round of a wall rolls along the round of the rim
+  made before it, as the reference engine builds it (`blend_table`, `daisy-*-rim-then-wall`), which one fillet of both
+  would not give. The other order, the concave edges of a step first and then a convex rim edge that ends at their corner,
+  is rounded as one fillet: the rim fillet failed there (with `propagate`, its tangent chain ran on along the end arc of
+  the step's round, "rim of a closed-spline wall") or left a step (`rim_after_the_step_rounds_is_the_one_feature_corner`).
+  An edge that `propagate` adds along a round of the run is left out of the run (one fillet from the base body builds that
+  corner); a fillet that loses such an edge joins the run only where it completes such a step corner (a rim that
+  propagates along the rounds of earlier convex edges, `rounded_fillet_propagate`, stays as built);
 * a body of several lumps.
 
 When the build of the run fails, comes out less valid than the base body, loses a round's name, or takes more than its
@@ -45,6 +49,17 @@ as it was built (which would make the shape depend on the machine's speed; the r
 A fillet that would take a run past 48 edges starts a new run, and the run before it is built first. A warning
 the group's fillet gives (`cornerNotTangent` at a corner of unequal radii) is given as it is: it is the corner one
 feature gives.
+
+Two convex edges of a three-edge corner in separate fillets, the third edge left sharp, are a corner too (2026-12-26):
+the later round stopped flush where the earlier one began, a lip over a ledge or an open tangent end, where one fillet of
+both mitres them. They are now rounded as one fillet, in either order and with different radii (with the one fillet's
+`cornerNotTangent`); a pair the one fillet refuses stays as built, with `filletCornerStep`
+(`two_edges_of_a_corner_in_either_order`, `two_edges_of_a_corner_with_different_radii`). A vertex of more than three
+edges needs all of them rounded. Two concave edges, or a concave and a convex one, with the third sharp stay as built: one
+fillet of two concave edges matches on a square pocket, but at a drafted pocket's corner rounds the run left part of a
+tool standing (`concave_floor_edge_ends_on_drafted_corner_rounds`), and a concave and a convex edge come out a face short
+of the one fillet in either order. `convex_top_edge_ends_on_leaning_spring_lines` now has a hole between the corner rounds
+and the top edge, so it still pins the open tangent end of a fillet built on its own.
 
 A spline rim rounded before the vertical edges of its corners (refused by name before, `blend_spline_corner`) now gives
 the corner the two in one feature give.

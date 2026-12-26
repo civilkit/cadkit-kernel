@@ -134,3 +134,52 @@ fn an_edge_in_line_with_a_horn_edge_across_a_slot_keeps_its_own_ends() {
     assert!((v - want).abs() < 1e-8 * want, "volume {v} vs {want}");
     assert_eq!(tori, 1);
 }
+
+thread_local! {
+    /// Clock readings left before [`jumping_clock`] is past every limit.
+    static READINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+fn jumping_clock() -> f64 {
+    READINGS.with(|r| {
+        r.set(r.get().saturating_sub(1));
+        if r.get() == 0 {
+            r.set(1);
+            1e9
+        } else {
+            0.0
+        }
+    })
+}
+
+/// A feature limit that passes at any point of a horn-jointed fillet stops the feature: it never succeeds with the mitred
+/// corner, which the regen cache would keep.
+#[test]
+fn a_time_limit_during_the_joint_is_an_error_not_a_mitred_corner() {
+    let edges = [pick("F2.S.e3", "F2.C1", [8.0, 4.0, 6.0]), pick("F2.S.e4", "F2.C1", [4.0, 7.0, 6.0])];
+    let part = Part::parse(&format!(r#"{{"format":"ck-part","version":1,"features":[{PRISM},{{"type":"fillet","id":"F3","radius":1.5,"edges":[{}]}}]}}"#, edges.join(","))).unwrap();
+    ck_core::budget::set_clock(jumping_clock);
+    let run = |readings: u64| {
+        READINGS.with(|r| r.set(readings));
+        let mut ex = Exec(Brep::new());
+        let res = regen::regen(&part, &RegenOpts { feature_time_ms: Some(1e6), regen_time_ms: Some(0.0), ..RegenOpts::default() }, &mut ex);
+        let left = READINGS.with(|r| r.get());
+        let codes: Vec<String> = res.errors.iter().map(|e| e.error.code.clone()).collect();
+        (codes, ex.0.body.map(|b| ck_topo::mass::mass_props(&b).volume), left)
+    };
+    let (codes, full, left) = run(u64::MAX);
+    assert!(codes.is_empty(), "{codes:?}");
+    let (full, total) = (full.unwrap(), u64::MAX - left);
+    let mut stopped = 0;
+    // every reading near the end, where the second build runs, and a sample of the earlier ones
+    for k in (1..=total).filter(|k| *k + 400 > total || k % 7 == 0) {
+        let (codes, v, _) = run(k);
+        if codes.is_empty() {
+            assert!((v.unwrap() - full).abs() < 1e-9 * full, "limit passed at reading {k} of {total}: volume {v:?} vs {full}");
+        } else {
+            assert_eq!(codes, ["featureBudgetExceeded"], "reading {k} of {total}");
+            stopped += 1;
+        }
+    }
+    assert!(stopped > 0, "no run was stopped ({total} readings)");
+}
