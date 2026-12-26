@@ -2531,15 +2531,279 @@ impl Rd<'_> {
         }
     }
 
+    /// A sphere face every edge of which it uses once each way has no bound at all: it is the whole sphere, however its
+    /// seam is drawn. The usual single meridian from pole to pole of the frame is read as written; any other seam (on
+    /// another frame, or in two arcs) left half the ball or nothing, so the frame's own seam takes its place.
+    fn whole_sphere(&mut self, surf: &Surface, sense: bool, loops: &[Vec<Co>]) -> Option<Vec<Vec<Co>>> {
+        let Surface::Sphere { frame, r } = surf else { return None };
+        let mut uses: HashMap<EdgeId, (u32, u32)> = HashMap::new();
+        for c in loops.iter().flatten() {
+            if c.pc.is_some() {
+                return None;
+            }
+            let u = uses.entry(c.edge).or_default();
+            if c.rev {
+                u.1 += 1;
+            } else {
+                u.0 += 1;
+            }
+        }
+        if uses.is_empty() || uses.values().any(|&u| u != (1, 1)) {
+            return None;
+        }
+        if uses.len() == 1 {
+            let e = self.b.edge(*uses.keys().next()?);
+            let pole = |t: f64, s: f64| e.curve.eval(t).dist(frame.o + frame.z * (s * *r)) <= 1e-6 * (1.0 + *r);
+            if [1.0, -1.0].iter().any(|&s| pole(e.t0, s) && pole(e.t1, -s)) {
+                return None;
+            }
+        }
+        let whole = self.full_periodic_loop(surf, sense)?;
+        for e in uses.keys() {
+            self.b.edges[e.idx()].alive = false;
+        }
+        Some(vec![whole])
+    }
+
+    fn drop_edges(&mut self, edges: &[EdgeId]) {
+        for e in edges {
+            self.b.edges[e.idx()].alive = false;
+        }
+    }
+
+    /// The closed loops that coedges make, each going on from the vertex the one before it ends at.
+    fn chain_bounds<'c>(&self, coedges: impl Iterator<Item = &'c Co>) -> Option<Vec<Vec<Co>>> {
+        let mut left: Vec<Co> = coedges.map(|c| Co { edge: c.edge, rev: c.rev, pc: None }).collect();
+        let mut loops = Vec::new();
+        while !left.is_empty() {
+            let mut l = vec![left.remove(0)];
+            let start = self.co_start_vertex(&l[0]);
+            loop {
+                let last = l.last()?;
+                let e = self.b.edge(last.edge);
+                let end = if last.rev { e.v0 } else { e.v1 };
+                if end == start {
+                    break;
+                }
+                let next = left.iter().position(|c| self.co_start_vertex(c) == end)?;
+                l.push(left.remove(next));
+            }
+            loops.push(l);
+        }
+        Some(loops)
+    }
+
+    /// A sphere face whose boundary runs through a pole of the file's sphere frame (the ball is the same whatever its axis, and
+    /// writers pick it freely). At a pole `u` says nothing, so such a bound has no clean walk in (u, v): the face was meshed
+    /// with a hole, left out of the mesh, or measured as another part of the sphere. It is put on a frame whose poles miss the
+    /// boundary, on the side the loops and the face sense say: the face left of each loop seen along its normal. `None` leaves
+    /// the face as it is (no pole on the boundary and not `force`d, or no frame found).
+    fn reframe_sphere(&mut self, id: u32, surf: &Surface, sense: bool, loops: &[Vec<Co>], force: bool) -> Option<(Surface, Vec<Vec<Co>>)> {
+        let Surface::Sphere { frame, r } = surf else { return None };
+        if loops.is_empty() || loops.iter().any(|l| l.is_empty() || l.iter().any(|c| c.pc.is_some())) {
+            return None;
+        }
+        let on_pole = |p: Vec3| [1.0, -1.0].iter().any(|&s| p.dist(frame.o + frame.z * (s * *r)) <= 1e-6 * (1.0 + *r));
+        let touches = loops.iter().flatten().any(|c| {
+            let e = self.b.edge(c.edge);
+            [1.0, -1.0].iter().any(|&s| {
+                let mut t = Self::param(&e.curve, frame.o + frame.z * (s * *r), Some(e.t0));
+                // (the parameter of the turn the edge runs in; a hair before its start is its start)
+                if let Some(per) = e.curve.period() {
+                    t = e.t0 + (t - e.t0).rem_euclid(per);
+                    if t > e.t1 && e.t0 + per - t < 1e-6 {
+                        t = e.t0;
+                    }
+                }
+                on_pole(e.curve.eval(clamp_to(t, e.t0, e.t1)))
+            })
+        });
+        // An edge the face uses twice is a seam: a slit in the face, not a bound of it. A seam on a meridian of the frame is
+        // the usual form and the walk that pairs it handles it (unless a pole is on the boundary, or that walk found no side,
+        // `force`). Any other is left
+        // out, and the bounds that stay are placed.
+        let mut uses: HashMap<EdgeId, u32> = HashMap::new();
+        for c in loops.iter().flatten() {
+            *uses.entry(c.edge).or_default() += 1;
+        }
+        let meridian = |e: EdgeId| {
+            let e = self.b.edge(e);
+            let at = |k: u32| e.curve.eval(e.t0 + (e.t1 - e.t0) * f64::from(k) / 8.0) - frame.o;
+            let n = (0..=8).map(|k| frame.z.cross(at(k))).max_by(|a, b| a.len().total_cmp(&b.len())).unwrap_or(frame.x).normalize();
+            (0..=8).all(|k| at(k).dot(n).abs() <= 1e-6 * (1.0 + *r))
+        };
+        let seams: Vec<EdgeId> = uses.iter().filter(|u| *u.1 > 1).map(|u| *u.0).collect();
+        let bare;
+        let loops = if seams.is_empty() {
+            if !touches && !force {
+                return None;
+            }
+            loops
+        } else {
+            if !touches && !force && seams.iter().all(|&e| meridian(e)) {
+                return None;
+            }
+            bare = self.chain_bounds(loops.iter().flatten().filter(|c| uses[&c.edge] == 1))?;
+            &bare[..]
+        };
+        // the boundary as unit directions from the centre, each loop a closed polygon fine enough for side tests
+        const N: usize = 96;
+        let rim: Vec<Vec<Vec3>> = loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .flat_map(|c| {
+                        let (a, z) = self.co_ts(c);
+                        let curve = &self.b.edge(c.edge).curve;
+                        (0..N).map(move |k| (curve.eval(a + (z - a) * k as f64 / N as f64) - frame.o).normalize())
+                    })
+                    .collect()
+            })
+            .collect();
+        // Is `p` on the face? The signed solid angle of the fan from -p is the area left of the loops, less the whole
+        // sphere when p is left of them.
+        let inside = |p: Vec3| {
+            let q = -p;
+            let mut omega = 0.0;
+            for l in &rim {
+                for i in 0..l.len() {
+                    let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                    omega += 2.0 * q.dot(a.cross(b)).atan2(1.0 + q.dot(a) + a.dot(b) + b.dot(q));
+                }
+            }
+            if sense {
+                omega < 0.0
+            } else {
+                omega > 0.0
+            }
+        };
+        // (a boundary that encloses nothing, or everything, has no side: the test below would be decided by rounding)
+        let q = Vec3::new(0.48, 0.6, 0.64);
+        let area: f64 = rim
+            .iter()
+            .flat_map(|l| (0..l.len()).map(move |i| (l[i], l[(i + 1) % l.len()])))
+            .map(|(a, b)| 2.0 * q.dot(a.cross(b)).atan2(1.0 + q.dot(a) + a.dot(b) + b.dot(q)))
+            .sum();
+        if area.rem_euclid(4.0 * PI).min(4.0 * PI - area.rem_euclid(4.0 * PI)) < 1e-6 {
+            return None;
+        }
+        // axis candidates: the middle of the boundary (the axis of a half ball), then spread evenly over the sphere
+        let mean = rim.iter().flatten().fold(Vec3::new(0.0, 0.0, 0.0), |s, &d| s + d);
+        let normal = rim.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, l| (0..l.len()).fold(s, |s, i| s + l[i].cross(l[(i + 1) % l.len()])));
+        let golden = PI * (3.0 - 5f64.sqrt());
+        let spread = (0..128).map(|k| {
+            let h = 1.0 - (k as f64 + 0.5) / 64.0;
+            let (sn, cs) = (golden * k as f64).sin_cos();
+            let rho = (1.0 - h * h).max(0.0).sqrt();
+            Vec3::new(rho * cs, rho * sn, h)
+        });
+        let axes = [mean, -mean, normal, -normal].into_iter().filter(|a| a.len() > 1e-3).map(|a| a.normalize()).chain(spread);
+        // (the angle a pole or the seam keeps from the boundary; the finer value for slivers)
+        for margin in [0.15_f64, 0.03] {
+            for z in axes.clone() {
+                if rim.iter().flatten().any(|p| p.dot(z).abs() > margin.cos()) {
+                    continue;
+                }
+                let (north, south) = (inside(z), inside(-z));
+                let other = if z.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+                let e1 = (other - z * other.dot(z)).normalize();
+                let e2 = z.cross(e1);
+                for j in 0..16 {
+                    let (sj, cj) = (TAU * j as f64 / 16.0).sin_cos();
+                    let x = e1 * cj + e2 * sj;
+                    let y = z.cross(x);
+                    // both poles on one side: the seam meridian (the half circle on the +x side) must miss the boundary,
+                    // and then lies on that side with them
+                    let clear = || rim.iter().flatten().all(|m| {
+                        let (mx, my, mz) = (m.dot(x), m.dot(y), m.dot(z));
+                        (if mx > 0.0 { my.abs().min(1.0).asin() } else { mz.abs().min(1.0).acos() }) > margin
+                    });
+                    if north == south && !clear() {
+                        continue;
+                    }
+                    let surface = Surface::Sphere { frame: ck_geom::Frame { o: frame.o, x, y, z }, r: *r };
+                    let mut out = loops.to_vec();
+                    let mut ok = true;
+                    for l in &mut out {
+                        for c in l.iter_mut() {
+                            c.pc = edge_pcurve(&self.b, c.edge, &surface);
+                            self.fold_far_meridian(c);
+                            ok &= c.pc.is_some();
+                        }
+                        if !ok {
+                            break;
+                        }
+                        self.unwrap_loop(l, Some(TAU), None);
+                        // whole periods over into the seam's (0, 2 pi)
+                        let u = self.co_uv(&l[0], true)?.x;
+                        let shift = Vec2::new(u.rem_euclid(TAU) - u, 0.0);
+                        for c in l.iter_mut() {
+                            c.pc = c.pc.as_ref().map(|p| translate(p, shift));
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    if north == south {
+                        if out.iter().any(|l| self.winding(l, 0, Some(TAU)) != Some(0)) {
+                            continue;
+                        }
+                        if north {
+                            // the face holds both poles and the seam: a full sphere with the bounds as holes
+                            let outer = self.full_periodic_loop(&surface, sense)?;
+                            out.insert(0, outer);
+                        }
+                        self.drop_edges(&seams);
+                        return Some((surface, out));
+                    }
+                    // one pole on the face: one boundary going once round, closed by a seam to that pole
+                    let [l] = &out[..] else { continue };
+                    let Some(wa @ (1 | -1)) = self.winding(l, 0, Some(TAU)) else { continue };
+                    let pole = if north { z } else { -z };
+                    for start in 0..l.len() {
+                        let mut turned = out[0][start..].to_vec();
+                        turned.extend_from_slice(&out[0][..start]);
+                        self.unwrap_loop(&mut turned, Some(TAU), None);
+                        // the seam from that vertex to the pole stays on the face
+                        let v = self.b.vertex(self.co_start_vertex(&turned[0])).p;
+                        let v = (v - frame.o).normalize();
+                        let angle = v.dot(pole).clamp(-1.0, 1.0).acos();
+                        let side = (v - pole * v.dot(pole)).normalize();
+                        if !(1..8).all(|k| {
+                            let (s, c) = (angle * k as f64 / 8.0).sin_cos();
+                            inside(pole * c + side * s)
+                        }) {
+                            continue;
+                        }
+                        if let Ok(joined) = self.close_at_pole(id, &surface, sense, 0, TAU, turned, wa) {
+                            self.drop_edges(&seams);
+                            return Some((surface, vec![joined]));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn finalize_face(&mut self, shell: ShellId, spec: FaceSpec, name: FaceName, rest: &mut [Option<(ShellId, FaceSpec)>]) -> R<()> {
         let FaceSpec { id, mut surface, mut sense, mut loops, .. } = spec;
         let (pu, pv) = periods_of(&surface);
-        let periodic = pu.is_some() || pv.is_some();
+        let mut periodic = pu.is_some() || pv.is_some();
+        if let Some(l) = self.whole_sphere(&surface, sense, &loops) {
+            (loops, periodic) = (l, false);
+        } else if let Some((s, l)) = self.reframe_sphere(id, &surface, sense, &loops, false) {
+            (surface, loops, periodic) = (s, l, false);
+        }
         // pcurves
+        let sphere = matches!(surface, Surface::Sphere { .. });
         for l in &mut loops {
             for c in l.iter_mut() {
                 if c.pc.is_none() {
                     c.pc = edge_pcurve(&self.b, c.edge, &surface);
+                    if sphere {
+                        self.fold_far_meridian(c);
+                    }
                 }
             }
         }
@@ -2624,7 +2888,12 @@ impl Rd<'_> {
                 self.settle_singular_points(&surface, sense, &mut loops);
             }
             if matches!(surface, Surface::Sphere { .. }) && self.only_holes(&loops, sense) {
-                (surface, loops) = self.close_holed_sphere(id, &surface, sense, loops)?;
+                // (holes too wide for a cap each, as the two half circles of a quarter: placed by the side test instead)
+                let bare: Vec<Vec<Co>> = loops.iter().map(|l| l.iter().map(|c| Co { edge: c.edge, rev: c.rev, pc: None }).collect()).collect();
+                (surface, loops) = match self.close_holed_sphere(id, &surface, sense, loops) {
+                    Ok(closed) => closed,
+                    Err(e) => self.reframe_sphere(id, &surface, sense, &bare, true).ok_or(e)?,
+                };
             }
             // A cone face whose outer loop runs against the face sense in uv
             // (SolidWorks writes FACE_OUTER_BOUND .F. with sense .F. on the half
@@ -3281,6 +3550,25 @@ impl Rd<'_> {
             dy = -dy;
         }
         c.pc = Some(Curve2::Line { o: Vec2::new(ox, oy), d: Vec2::new(0.0, dy) });
+    }
+
+    /// A meridian arc that lies wholly past a pole in `v` (the far half of its circle) is written on its own side of the
+    /// sphere, `v` in [-pi/2, pi/2], so that it joins the pcurves next to it. An arc that runs through a pole is left.
+    fn fold_far_meridian(&self, c: &mut Co) {
+        let Some(Curve2::Line { o, d }) = c.pc.clone() else { return };
+        if d.x.abs() > 1e-12 {
+            return;
+        }
+        let ed = self.b.edge(c.edge);
+        let v = |t: f64| o.y + d.y * t;
+        let m = (v(0.5 * (ed.t0 + ed.t1)) / TAU).round() * TAU;
+        let (a, z) = (v(ed.t0) - m, v(ed.t1) - m);
+        if a.abs().min(z.abs()) >= FRAC_PI_2 - 1e-9 && a * z > 0.0 {
+            self.fold_sphere_meridian(c);
+        } else if m != 0.0 && a.abs().max(z.abs()) <= FRAC_PI_2 + 1e-9 {
+            // (on the near side, a whole turn off)
+            c.pc = Some(Curve2::Line { o: Vec2::new(o.x, o.y - m), d });
+        }
     }
 
     /// Consecutive coedges whose uv ends differ by a whole period along `d`

@@ -1286,10 +1286,25 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
         // twins as they are written, see docs/dead-ends.md 2026-11-21.)
         let sphere = matches!(of.surface, Surface::Sphere { .. });
         let sheet_all: (Option<(f64, f64)>, Option<(f64, f64)>) = (None, if sphere { Some((0.0, TAU)) } else { None });
+        // A spline patch closed in u carries no period, but its seam edge still has a copy at each end of the domain, and
+        // the mass integral runs along u: both on one end, a drilled face counted for a fraction of itself.
+        let lap = matches!(of.surface, Surface::BSpline(_)).then(|| super::classify::closed_u_span(&of.surface)).flatten();
         for l in &of.loops {
             let lp = b.add_loop(f);
-            let (chain_pu, chain_pv) = (pu, pv.or(sphere.then_some(TAU)));
-            let sheet = sheet_all;
+            // (only a loop with a piece along the seam has two copies to tell apart; a cut can leave a face with just one
+            // of the seam's two traversals)
+            let seamed = lap.filter(|&(a, z)| {
+                l.iter().any(|&(e, _)| {
+                    let ae = &arr.edges[e];
+                    [0.25, 0.5, 0.75].iter().all(|&k| {
+                        let u = of.surface.closest_param(ae.curve.eval(ae.t0 + (ae.t1 - ae.t0) * k)).0;
+                        (u - a).min(z - u) <= 1e-4 * (z - a)
+                    })
+                })
+            });
+            let pinned_pu = pu.or(lap.map(|(a, b)| b - a));
+            let (chain_pu, chain_pv) = (of.surface.periods().0.or(seamed.map(|(a, b)| b - a)), pv.or(sphere.then_some(TAU)));
+            let sheet = (sheet_all.0.or(seamed.map(|(a, b)| (0.5 * (a + b), b - a))), sheet_all.1);
             let mut prev_end: Option<Vec2> = None;
             // (start, end) uv of every coedge's pcurve, for the pole fix below
             let mut ends: Vec<Option<(Vec2, Vec2)>> = vec![];
@@ -1328,13 +1343,13 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
                     let (ta, tb) = if rev { (ae.t1, ae.t0) } else { (ae.t0, ae.t1) };
                     let mut pc = pc;
                     if let Some(target) = forced.get(k).copied().flatten() {
-                        let du = pu.map_or(0.0, |p| ((target - pc.eval(ta).x) / p).round() * p);
+                        let du = pinned_pu.map_or(0.0, |p| ((target - pc.eval(ta).x) / p).round() * p);
                         // The first traversal of a spike met after coedges placed by continuity alone (a loop that opens on a
                         // seam traversal that is no part of a spike): the copy it is pinned to may be a period off the one the
                         // chain reached it on. The coedges before it move by whole periods onto the spike's copy, or the
                         // loop's image jumps a period there and closes on the wrong side of the seam (the face integrates
                         // as a sliver: ring-of-balls, a ball cut by a circle round one pole and by a cap against the other).
-                        if let (Some(prev), Some(p)) = (prev_end, pu) {
+                        if let (Some(prev), Some(p)) = (prev_end, pinned_pu) {
                             if opens_unanchored && k > 0 && forced[k - 1].is_none() && forced.get(k + 1).copied().flatten().is_some() {
                                 let lift = ((pc.eval(ta).x + du - prev.x) / p).round() * p;
                                 if lift != 0.0 {
@@ -1427,7 +1442,9 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
                 for &c in &cs {
                     if b.coedge(c).pcurve.is_some() {
                         let (ta, tb) = b.coedge_params(c);
-                        for t in [ta, tb] {
+                        // (a sliver whose ends are all on a spline's seam has only its middle to say which side it is on)
+                        let mid = seamed.map(|_| 0.5 * (ta + tb));
+                        for t in [ta, tb].into_iter().chain(mid) {
                             let q = b.coedge_uv(c, t, None);
                             sx += q.x;
                             sy += q.y;

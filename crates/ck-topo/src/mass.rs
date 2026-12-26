@@ -215,6 +215,9 @@ fn derived_pcurves(b: &Body, f: FaceId) -> Vec<Option<Curve2>> {
     out
 }
 
+/// How close (relative) two pcurve ends must be, a whole period apart, to count as one junction.
+const PERIOD_MEET: f64 = 1e-6;
+
 /// The whole-period offset that brings `start` onto `prev` (a coedge's pcurve start onto the end of the one before it), when
 /// they differ by a nonzero whole number of periods and nothing else; None when they already meet, or differ otherwise (a pole
 /// or apex jump). Not on spheres, whose pole folds are handled in [`face_pieces`].
@@ -222,13 +225,15 @@ fn period_shift(surf: &Surface, periods: (Option<f64>, Option<f64>), prev: Vec2,
     if matches!(surf, Surface::Sphere { .. }) {
         return None;
     }
+    // (pcurves fitted by another system meet only to the file's tolerance, about 1e-7 here, so "meet" is not exact; the
+    // shift itself is still a whole number of periods)
     let whole = |d: f64, per: Option<f64>| -> Option<f64> {
         match per {
             Some(p) if p > 0.0 => {
                 let k = (d / p).round();
-                ((d - k * p).abs() <= 1e-9 * (1.0 + p)).then_some(k * p)
+                ((d - k * p).abs() <= PERIOD_MEET * (1.0 + p)).then_some(k * p)
             }
-            _ => (d.abs() <= 1e-9 * (1.0 + prev.x.abs() + prev.y.abs())).then_some(0.0),
+            _ => (d.abs() <= PERIOD_MEET * (1.0 + prev.x.abs() + prev.y.abs())).then_some(0.0),
         }
     };
     let (du, dv) = (whole(prev.x - start.x, periods.0)?, whole(prev.y - start.y, periods.1)?);
@@ -2313,6 +2318,14 @@ pub fn face_area(b: &Body, f: FaceId) -> f64 {
 /// integrals of planes and quadrics in closed form: the cost goes with the boundary, not with the region.
 pub fn face_area_vector(b: &Body, f: FaceId) -> [f64; 4] {
     face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, None, Some(AnalyticInner::AreaVector))
+}
+
+/// [`face_area_vector`] at the resolution of the post-boolean volume check (wider panels and the cumulative tables of long
+/// spline faces): good to about 1e-3, and many times cheaper on a heavily knotted surface.
+pub fn face_area_vector_coarse(b: &Body, f: FaceId) -> [f64; 4] {
+    // (a key of its own: the tables hold this integrand's sums)
+    let key = face_content_key(b, f)[0] ^ 0xa4ea_7ec7_0000_0004;
+    face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, Some(key), Some(AnalyticInner::AreaVector))
 }
 
 /// Total surface area of all faces of `b`, matching `mass_props(b).area` without computing

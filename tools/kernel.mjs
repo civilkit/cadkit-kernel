@@ -7,18 +7,18 @@ export class Kernel {
     this.env = {
       ck_now: now, ck_unix_ms: unixMs,
       ck_host: () => 0,   // events from a running request (kind 1: progress); 0 = carry on
-      ck_panic: (p, l) => { this.panic = new TextDecoder().decode(new Uint8Array(this.x.memory.buffer, p, l)); },
+      ck_panic: (p, l) => { this.panic = new TextDecoder().decode(new Uint8Array(this.x.memory.buffer, p >>> 0, l >>> 0)); },
     };
     this.boot();
   }
   boot() { this.x = new WebAssembly.Instance(this.mod, { env: this.env }).exports; }
-  commit() { return new TextDecoder().decode(new Uint8Array(this.x.memory.buffer, this.x.ck_commit(), this.x.ck_commit_len())); }
+  commit() { return new TextDecoder().decode(new Uint8Array(this.x.memory.buffer, this.x.ck_commit() >>> 0, this.x.ck_commit_len() >>> 0)); }
   request(body) {
     const b = new TextEncoder().encode(body.replace(/"format"\s*:\s*"ck-part"/g, '"format":"ck-part"')); this.panic = null;   // the original kernel.wasm only accepts the format's old name; ours reads both
     try {
-      const p = this.x.ck_alloc(b.length);
+      const p = this.x.ck_alloc(b.length) >>> 0;
       new Uint8Array(this.x.memory.buffer, p, b.length).set(b);
-      const total = this.x.ck_request(p, b.length), o = this.x.ck_reply();
+      const total = this.x.ck_request(p, b.length) >>> 0, o = this.x.ck_reply() >>> 0;
       const bytes = new Uint8Array(this.x.memory.buffer.slice(o, o + total));
       const jl = new DataView(bytes.buffer).getUint32(0, true);
       return { total, bytes, json: new TextDecoder().decode(bytes.subarray(4, 4 + jl)) };

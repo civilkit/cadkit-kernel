@@ -64,6 +64,82 @@ pub struct CpPrep {
     tiles: Vec<(Vec3, Vec3)>,
     tile_start: Vec<u32>,
     tile_cells: Vec<u32>,
+    /// the net goes round more than once (`winds`): sheets lie close to each other, so the unbounded
+    /// query checks its foot against every cell (`nearer_sheet`)
+    wound: bool,
+}
+
+/// A wound net turns about one direction by more than this along u or v (a closed cylinder turns 2 pi).
+const WOUND_TURN: f64 = 2.5 * std::f64::consts::PI;
+/// `nearer_sheet` replaces a foot only by one nearer by more than this, relative and absolute.
+const SHEET_REL: f64 = 1e-3;
+const SHEET_ABS: f64 = 1e-7;
+/// Work one `nearer_sheet` query may do, in patches times control points per patch (2500 cubic patches):
+/// a count, not a time, so the answer is the same everywhere.
+const SHEET_WORK: usize = 40_000;
+
+/// A Bezier piece in homogeneous coordinates, `net[i * (q + 1) + j]`, over `u` x `v`.
+struct Patch {
+    lb: f64,
+    net: Vec<[f64; 4]>,
+    u: (f64, f64),
+    v: (f64, f64),
+    depth: u32,
+}
+
+/// Bezier points of the span `[t[s], t[s + 1]]` in terms of its `p + 1` control points (blossom values):
+/// row `k` holds the weights of control point `s - p + i` in Bezier point `k`.
+fn bezier_matrix(t: &[f64], s: usize, p: usize) -> Vec<Vec<f64>> {
+    let (a, b) = (t[s], t[s + 1]);
+    (0..=p)
+        .map(|k| {
+            let mut d: Vec<Vec<f64>> = (0..=p).map(|i| (0..=p).map(|j| f64::from(u8::from(i == j))).collect()).collect();
+            for r in 1..=p {
+                let x = if r <= p - k { a } else { b };
+                for j in (r..=p).rev() {
+                    let lo = t[s - p + j];
+                    let al = (x - lo) / (t[s + 1 + j - r] - lo);
+                    for i in 0..=p {
+                        d[j][i] = (1.0 - al) * d[j - 1][i] + al * d[j][i];
+                    }
+                }
+            }
+            d.pop().unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Halves of a Bezier row (de Casteljau), for the row of `n` points at `start`, `start + step`, ...
+fn split_row(net: &[[f64; 4]], start: usize, step: usize, n: usize, lo: &mut [[f64; 4]], hi: &mut [[f64; 4]]) {
+    // (degrees are at most 25 in STEP files; a larger row would be refused by the slice)
+    let mut buf = [[0.0; 4]; 32];
+    let w = &mut buf[..n];
+    for (i, x) in w.iter_mut().enumerate() {
+        *x = net[start + i * step];
+    }
+    for r in 0..n {
+        lo[start + r * step] = w[0];
+        hi[start + (n - 1 - r) * step] = w[n - 1 - r];
+        for i in 0..n - 1 - r {
+            w[i] = std::array::from_fn(|c| 0.5 * (w[i][c] + w[i + 1][c]));
+        }
+    }
+}
+
+/// A lower bound of the distance from `q` to the convex hull of the net: the larger of the distance to its
+/// box and the gap to a plane across the direction from `q` to the middle of the net.
+fn hull_dist(net: &[[f64; 4]], q: Vec3) -> f64 {
+    let pt = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let (mut lo, mut hi, mut sum) = (pt(&net[0]), pt(&net[0]), Vec3::ZERO);
+    for p in net.iter().map(pt) {
+        lo = lo.min(p);
+        hi = hi.max(p);
+        sum = sum + p;
+    }
+    let m = sum * (1.0 / net.len() as f64) - q;
+    let len = m.len();
+    let gap = if len > 0.0 { net.iter().map(|h| (pt(h) - q).dot(m) / len).fold(f64::INFINITY, f64::min) } else { 0.0 };
+    box_dist(lo, hi, q).max(gap)
 }
 
 /// Distance from `q` to the box `(lo, hi)`, infinite for an empty box (lo > hi): the lower bound of
@@ -687,10 +763,14 @@ impl BSplineSurface {
         if let Some(r) = hit {
             return r;
         }
-        let r = self.closest_param_within_with(&self.cp_prep(fp), q, f64::INFINITY).unwrap_or_else(|| {
+        let prep = self.cp_prep(fp);
+        let mut r = self.closest_param_within_with(&prep, q, f64::INFINITY).unwrap_or_else(|| {
             let ((u0, _), (v0, _)) = self.domain();
             (u0, v0)
         });
+        if prep.wound {
+            r = self.nearer_sheet(&prep, q, r);
+        }
         MEMO.with(|m| insert(&mut m.borrow_mut(), key, r));
         r
     }
@@ -829,6 +909,184 @@ impl BSplineSurface {
         let r = self.closest_param_within_scan(prep, q, maxd, &mut sc, best, None).unwrap_or(None);
         SCRATCH.with(|s| *s.borrow_mut() = sc);
         r
+    }
+
+    /// Whether the control net goes round more than once along u or v: the turns of its polygons, summed as
+    /// vectors (a zigzag cancels, a helix adds up).
+    fn winds(&self) -> bool {
+        let turn = |n: usize, at: &dyn Fn(usize) -> Vec3| {
+            let (mut sum, mut last) = (Vec3::ZERO, None::<Vec3>);
+            for i in 1..n {
+                let e = at(i) - at(i - 1);
+                if e.len() <= 1e-12 {
+                    continue;
+                }
+                if let Some(l) = last {
+                    let c = l.cross(e);
+                    let s = c.len();
+                    if s > 0.0 {
+                        sum = sum + c * (s.atan2(l.dot(e)) / s);
+                    }
+                }
+                last = Some(e);
+            }
+            sum.len()
+        };
+        let lines = |n: usize| [0, n / 3, 2 * n / 3, n - 1];
+        lines(self.nv).iter().any(|&j| turn(self.nu, &|i| self.cp(i, j)) > WOUND_TURN) || lines(self.nu).iter().any(|&i| turn(self.nv, &|j| self.cp(i, j)) > WOUND_TURN)
+    }
+
+    /// A foot of `q` clearly nearer than `r`, else `r` itself. A wound surface has sheets closer to each
+    /// other than the seed samples, so the Newton polish can end a turn away from the closest point. Here
+    /// every cell that could hold a nearer point (its control hull is nearer) is halved until its hull is
+    /// not, with a descent from the middle of each piece that is nearer than the best foot.
+    fn nearer_sheet(&self, prep: &CpPrep, q: Vec3, r: (f64, f64)) -> (f64, f64) {
+        let old = self.eval(r.0, r.1).dist(q);
+        let below = |d: f64| d - (SHEET_REL * d).max(SHEET_ABS);
+        let mut thr = below(old);
+        if !(thr > 0.0) {
+            return r;
+        }
+        let (pu, pv) = (self.deg_u, self.deg_v);
+        if pu >= 32 || pv >= 32 {
+            return r;
+        }
+        let w = pv + 1;
+        let cap = SHEET_WORK / ((pu + 1) * w);
+        let mut order: Vec<(f64, usize)> = prep
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, &(_, iu, iv, _, _))| {
+                let (lo, hi) = prep.boxes[iu * prep.cv + iv];
+                let d = box_dist(lo, hi, q);
+                (d < thr).then_some((d, ci))
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut best = r;
+        let mut nodes = 0;
+        for &(d, ci) in &order {
+            if d >= thr || nodes >= cap {
+                break;
+            }
+            let (su, _, iv, _, _) = prep.cells[ci];
+            // the v span of this cell index
+            let Some(sv) = (pv..self.nv).filter(|&s| self.knots_v[s] < self.knots_v[s + 1]).nth(iv) else { continue };
+            let (mu, mv) = (bezier_matrix(&self.knots_u, su, pu), bezier_matrix(&self.knots_v, sv, pv));
+            let mut net = vec![[0.0; 4]; (pu + 1) * w];
+            for a in 0..=pu {
+                for b in 0..=pv {
+                    let h = &mut net[a * w + b];
+                    for i in 0..=pu {
+                        for j in 0..=pv {
+                            let (ki, kj) = (su - pu + i, sv - pv + j);
+                            let c = mu[a][i] * mv[b][j] * self.weight(ki, kj);
+                            let p = self.cp(ki, kj);
+                            *h = [h[0] + c * p.x, h[1] + c * p.y, h[2] + c * p.z, h[3] + c];
+                        }
+                    }
+                }
+            }
+            let root = Patch { lb: hull_dist(&net, q), net, u: (self.knots_u[su], self.knots_u[su + 1]), v: (self.knots_v[sv], self.knots_v[sv + 1]), depth: 0 };
+            let mut stack = vec![root];
+            while let Some(n) = stack.pop() {
+                if n.lb >= thr {
+                    continue;
+                }
+                if nodes >= cap {
+                    break;
+                }
+                nodes += 1;
+                ck_core::budget::tick(1);
+                let mid = (0.5 * (n.u.0 + n.u.1), 0.5 * (n.v.0 + n.v.1));
+                if self.eval(mid.0, mid.1).dist(q) < thr {
+                    let (uv, d) = self.descend(q, mid);
+                    if d < thr {
+                        best = uv;
+                        thr = below(d);
+                        if !(thr > 0.0) {
+                            return best;
+                        }
+                    }
+                }
+                let pt = |k: usize| Vec3::new(n.net[k][0] / n.net[k][3], n.net[k][1] / n.net[k][3], n.net[k][2] / n.net[k][3]);
+                let lu = (0..w).map(|j| pt(pu * w + j).dist(pt(j))).fold(0.0, f64::max);
+                let lv = (0..=pu).map(|i| pt(i * w + pv).dist(pt(i * w))).fold(0.0, f64::max);
+                if n.depth >= 30 || lu.max(lv) <= SHEET_ABS {
+                    continue;
+                }
+                let (mut a, mut b) = (n.net.clone(), n.net.clone());
+                let along_u = lu >= lv;
+                if along_u {
+                    for j in 0..w {
+                        split_row(&n.net, j, w, pu + 1, &mut a, &mut b);
+                    }
+                } else {
+                    for i in 0..=pu {
+                        split_row(&n.net, i * w, 1, w, &mut a, &mut b);
+                    }
+                }
+                let (ua, ub) = if along_u { ((n.u.0, mid.0), (mid.0, n.u.1)) } else { (n.u, n.u) };
+                let (va, vb) = if along_u { (n.v, n.v) } else { ((n.v.0, mid.1), (mid.1, n.v.1)) };
+                let a = Patch { lb: hull_dist(&a, q), net: a, u: ua, v: va, depth: n.depth + 1 };
+                let b = Patch { lb: hull_dist(&b, q), net: b, u: ub, v: vb, depth: n.depth + 1 };
+                // the nearer half is looked at first
+                let (first, second) = if b.lb < a.lb { (b, a) } else { (a, b) };
+                stack.push(second);
+                stack.push(first);
+            }
+        }
+        best
+    }
+
+    /// Damped Newton from `seed` that only ever gets nearer to `q`; the foot and its distance.
+    fn descend(&self, q: Vec3, seed: (f64, f64)) -> ((f64, f64), f64) {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let (mut u, mut v) = seed;
+        let mut s = self.derivs2(u, v);
+        let mut f = s.p.dist(q);
+        let mut lam = 1e-3;
+        for _ in 0..40 {
+            let res = s.p - q;
+            let (e, h) = (s.du.dot(res), s.dv.dot(res));
+            let (a, b, c) = (s.du.dot(s.du), s.du.dot(s.dv), s.dv.dot(s.dv));
+            let (mut j11, mut j12, mut j22) = (a + res.dot(s.duu), b + res.dot(s.duv), c + res.dot(s.dvv));
+            // the Gauss-Newton matrix where the full one is not positive
+            if !(j11 > 0.0 && j11 * j22 - j12 * j12 > 0.0) {
+                (j11, j12, j22) = (a, b, c);
+            }
+            let (j11, j22) = (j11 + lam * a, j22 + lam * c);
+            // a parameter held at its bound by the gradient leaves the step to the other one
+            let fu = (u <= u0 && e > 0.0) || (u >= u1 && e < 0.0);
+            let fv = (v <= v0 && h > 0.0) || (v >= v1 && h < 0.0);
+            let det = j11 * j22 - j12 * j12;
+            let (du, dv) = if !fu && !fv && det.abs() > 1e-300 {
+                (-(e * j22 - h * j12) / det, -(h * j11 - e * j12) / det)
+            } else {
+                (if !fu && j11 > 1e-300 { -e / j11 } else { 0.0 }, if !fv && j22 > 1e-300 { -h / j22 } else { 0.0 })
+            };
+            let (nu, nv) = ((u + du).clamp(u0, u1), (v + dv).clamp(v0, v1));
+            if nu == u && nv == v {
+                break;
+            }
+            let t = self.derivs2(nu, nv);
+            let d = t.p.dist(q);
+            if d < f {
+                let small = f - d <= 1e-13 * (1.0 + f);
+                (u, v, s, f) = (nu, nv, t, d);
+                lam *= 0.2;
+                if small {
+                    break;
+                }
+            } else {
+                lam = (lam * 10.0).max(1e-3);
+                if lam > 1e8 {
+                    break;
+                }
+            }
+        }
+        ((u, v), f)
     }
 
     /// The unbounded query by the full scan only (what `closest_param_within_with` must reproduce),
@@ -1370,7 +1628,7 @@ impl BSplineSurface {
             tile_cells.extend(m);
             tile_start.push(tile_cells.len() as u32);
         }
-        let prep = Rc::new(CpPrep { nu, cv, boxes: (*boxes).clone(), vs, bv, cols, cells, ubas, cell_scale: self.cell_scale(), hull, grid: Default::default(), grid_ok, uses: Default::default(), tiles, tile_start, tile_cells });
+        let prep = Rc::new(CpPrep { wound: self.winds(), nu, cv, boxes: (*boxes).clone(), vs, bv, cols, cells, ubas, cell_scale: self.cell_scale(), hull, grid: Default::default(), grid_ok, uses: Default::default(), tiles, tile_start, tile_cells });
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() >= 24 {
@@ -1835,6 +2093,41 @@ mod tests {
             }
         }
         BSplineSurface::new(2, 1, vec![0., 0., 0., 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1., 1., 1.], vec![0., 0., 1., 1.], 9, 2, ctrl, Some(ws)).unwrap()
+    }
+
+    /// A thin ribbon wound three times, its turns 0.2 apart: points on it and 0.02 off it, where the seed
+    /// samples are farther apart than the turns and the polish used to end on another turn.
+    #[test]
+    fn closest_param_on_a_wound_ribbon_finds_the_near_turn() {
+        let (turns, per_turn, pitch) = (3.0, 2usize, 0.2);
+        let nu = 3 * per_turn + 3;
+        let mut ku = vec![0.0; 4];
+        ku.extend((1..nu - 3).map(|i| i as f64 / (nu - 3) as f64));
+        ku.extend([1.0; 4]);
+        let mut ctrl = vec![];
+        for i in 0..nu {
+            let g = (ku[i + 1] + ku[i + 2] + ku[i + 3]) / 3.0;
+            let a = g * turns * std::f64::consts::TAU;
+            for r in [20.0, 20.001] {
+                ctrl.push(Vec3::new(r * a.cos(), r * a.sin(), pitch * a / std::f64::consts::TAU));
+            }
+        }
+        let s = BSplineSurface::new(3, 1, ku, vec![0.0, 0.0, 1.0, 1.0], nu, 2, ctrl, None).unwrap();
+        assert!(s.winds());
+        for k in 0..60 {
+            let (u, v) = ((k as f64 * 0.618_033_988_7).fract(), (k as f64 * 0.754_877_666_2).fract());
+            let off = if k % 2 == 0 { 0.0 } else { 0.02 };
+            let q = s.eval(u, v) + s.normal(u, v) * off;
+            let (a, b) = s.closest_param(q);
+            let d = s.eval(a, b).dist(q);
+            assert!(d <= off * 1.001 + 1e-6, "query {k}: {d} from a point {off} off the surface");
+        }
+    }
+
+    /// A closed cylinder turns once: not wound, so its queries are as before.
+    #[test]
+    fn a_closed_tube_is_not_wound() {
+        assert!(!closed_tube().winds());
     }
 
     #[test]

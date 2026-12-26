@@ -123,6 +123,7 @@ dependencies = [
  "ck-core",
  "ck-geom",
  "ck-json",
+ "ck-ops",
  "ck-tess",
  "ck-topo",
 ]

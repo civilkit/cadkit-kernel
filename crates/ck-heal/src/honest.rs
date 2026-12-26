@@ -146,11 +146,18 @@ fn whole_surface(s: &Surface, area: f64) -> bool {
 /// The tolerances are fractions of the part's area, so an error smaller than that is not seen: a few per cent of the
 /// volume of a part of 0.1 mm3 can pass.
 pub fn volume_unverified(b: &Body) -> Option<Reason> {
+    // The coarse integral costs a small part of the full one on spline faces. It may only accept, and only with half the
+    // margin to spare; whatever it does not accept is judged by the full integral.
+    closure_fault(b, ck_topo::mass::face_area_vector_coarse, 0.5)?;
+    closure_fault(b, ck_topo::mass::face_area_vector, 1.0)
+}
+
+fn closure_fault(b: &Body, area_vector: fn(&Body, FaceId) -> [f64; 4], margin: f64) -> Option<Reason> {
     let mut sum = [0.0; 3];
     let mut total = 0.0;
     let mut areas = vec![];
     for f in b.face_ids() {
-        let v = ck_topo::mass::face_area_vector(b, f);
+        let v = area_vector(b, f);
         for k in 0..3 {
             sum[k] += v[k];
         }
@@ -160,12 +167,63 @@ pub fn volume_unverified(b: &Body) -> Option<Reason> {
     if matches!(areas[..], [(f, a)] if whole_surface(&b.face(f).surface, a)) {
         return None;
     }
-    let against: Vec<String> = areas.iter().filter(|a| a.1 < -AGAINST_TOL * total).map(|a| b.face(a.0).name.id()).take(MAX_NAMED).collect();
+    let against: Vec<String> = areas.iter().filter(|a| a.1 < -margin * AGAINST_TOL * total).map(|a| b.face(a.0).name.id()).take(MAX_NAMED).collect();
     let gap = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
-    if against.is_empty() && gap <= GAP_TOL * total && total.is_finite() {
+    if against.is_empty() && gap <= margin * GAP_TOL * total && total.is_finite() {
         return None;
     }
     Some(Reason { code: "volumeUnverified".into(), faces: against, message: "the volume of this part cannot be trusted (its faces do not enclose it consistently), so it came in as surfaces".into() })
+}
+
+/// Whether a B-spline surface's two ends meet within `cap` in either direction: then the face's bounds have a complement
+/// on it, seam edge or not. (`ck_geom::pcurve::closed_periods` asks for 1e-7, which a fitted surface can miss.)
+fn closes_within(s: &ck_geom::nurbs::bsurf::BSplineSurface, cap: f64) -> bool {
+    let ((u0, u1), (v0, v1)) = s.domain();
+    let at = |a: f64, z: f64, k: usize| a + (z - a) * k as f64 / 8.0;
+    (0..=8).all(|k| s.eval(u0, at(v0, v1, k)).dist(s.eval(u1, at(v0, v1, k))) <= cap) || (0..=8).all(|k| s.eval(at(u0, u1, k), v0).dist(s.eval(at(u0, u1, k), v1)) <= cap)
+}
+
+/// Whether every loop of `f` comes back to where it started in the surface's parameters (a loop that runs once round a
+/// closed direction does not).
+fn loops_close_in_uv(b: &Body, f: FaceId, s: &ck_geom::nurbs::bsurf::BSplineSurface) -> bool {
+    let ((u0, u1), (v0, v1)) = s.domain();
+    b.face(f).loops.iter().all(|&l| {
+        let mut ends = vec![];
+        for &c in &b.lp(l).coedges {
+            let (ta, tb) = b.coedge_params(c);
+            let start = b.coedge_uv(c, ta, None);
+            ends.push((start, b.coedge_uv(c, tb, Some(start))));
+        }
+        (0..ends.len()).all(|i| {
+            let d = ends[(i + 1) % ends.len()].0 - ends[i].1;
+            d.x.abs() <= 0.01 * (u1 - u0) && d.y.abs() <= 0.01 * (v1 - v0)
+        })
+    })
+}
+
+/// Faces of a closed, valid body whose sense flag contradicts their own bounds where that can only be a wrong flag: the
+/// surface is a B-spline patch whose ends do not meet within `cap` and every loop closes in its parameters, so no other
+/// region has the same bounds (on a sphere or torus, or a surface that closes on itself, the complement does, and the
+/// face stays in doubt). The bounds agree with the neighbours' (the validator's orientation check) and give the volume;
+/// the flag alone turns the face's triangles and normals inwards. `Some` only when turning those flags over leaves
+/// nothing for the closure check to find, by the coarse integral with half its margin to spare and by the full one.
+fn turned_flags(b: &Body, cap: f64) -> Option<Vec<FaceId>> {
+    let areas: Vec<(FaceId, f64)> = b.face_ids().map(|f| (f, ck_topo::mass::face_area_vector_coarse(b, f)[3])).collect();
+    let total: f64 = areas.iter().map(|a| a.1.abs()).sum();
+    let wrong: Vec<FaceId> = areas.iter().filter(|&&(f, a)| (if b.face(f).sense { a } else { -a }) < -AGAINST_TOL * total).map(|a| a.0).collect();
+    let open_patch = |f: &FaceId| match &b.face(*f).surface {
+        surf @ Surface::BSpline(s) => surf.periods() == (None, None) && !closes_within(s, cap) && loops_close_in_uv(b, *f, s),
+        _ => false,
+    };
+    if wrong.is_empty() || !wrong.iter().all(open_patch) {
+        return None;
+    }
+    let mut t = b.clone();
+    for f in &wrong {
+        t.faces[f.idx()].sense = !t.faces[f.idx()].sense;
+    }
+    let sound = closure_fault(&t, ck_topo::mass::face_area_vector_coarse, 0.5).is_none() && closure_fault(&t, ck_topo::mass::face_area_vector, 1.0).is_none();
+    sound.then_some(wrong)
 }
 
 /// A new body made of `faces` of `body` (only the entities they use are copied; lumps rebuilt from connectivity).
@@ -230,6 +288,8 @@ pub fn sort(body: &Body, parts: &[PartIn], cap: f64) -> Sorted {
 pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
     let mut out = Sorted { solid: Body::new(), surfaces: vec![], parts: vec![] };
     let mut solids: Vec<Body> = vec![];
+    // faces of `body` whose sense flag was turned over (see `turned_flags`)
+    let mut turned: Vec<FaceId> = vec![];
     for (k, p) in parts.iter().enumerate() {
         let alive: Vec<FaceId> = p.faces.iter().copied().filter(|f| f.idx() < body.faces.len() && body.face(*f).alive).collect();
         let mut reasons = p.reasons.clone();
@@ -240,10 +300,22 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
             out.parts.push(Part { label: p.label.clone(), outcome: Outcome::Refused, faces: 0, faces_total: p.faces_total, reasons });
             continue;
         }
-        let sub = extract_faces(body, &alive);
+        let mut sub = extract_faces(body, &alive);
         let issues = ck_check::validate_cap(&sub, 1e-6, caps[k]);
         // (only a part that would otherwise count as a solid: a volume that does not add up is not one)
-        let unverified = if issues.is_empty() && reasons.iter().all(|r| r.code == SURFACE_MODEL) { volume_unverified(&sub) } else { None };
+        let mut unverified = None;
+        if issues.is_empty() && reasons.iter().all(|r| r.code == SURFACE_MODEL) {
+            // (asked first: it needs only the coarse integral, where refusing a part takes the full one)
+            if let Some(wrong) = turned_flags(&sub, caps[k]) {
+                // (`sub` holds the faces in the order of `alive`)
+                for f in wrong {
+                    sub.faces[f.idx()].sense = !sub.faces[f.idx()].sense;
+                    turned.push(alive[f.idx()]);
+                }
+            } else {
+                unverified = volume_unverified(&sub);
+            }
+        }
         // `surfaceModel` (the file gives the part as surfaces) only explains: a closed, valid surface model is a solid
         let blocking = reasons.iter().any(|r| r.code != SURFACE_MODEL);
         let outcome = if issues.is_empty() && !blocking && unverified.is_none() { Outcome::Solid } else { Outcome::Surface };
@@ -263,6 +335,9 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
     if out.surfaces.is_empty() && covered == body.num_faces() {
         // every part is a solid: the body as it came in (face ids unchanged)
         out.solid = body.clone();
+        for f in turned {
+            out.solid.faces[f.idx()].sense = !out.solid.faces[f.idx()].sense;
+        }
     } else {
         for s in &solids {
             out.solid.append(s);

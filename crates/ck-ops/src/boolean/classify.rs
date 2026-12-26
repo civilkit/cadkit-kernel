@@ -67,7 +67,17 @@ pub fn uv_near_fp(s: &Surface, fp: Option<u64>, p: Vec3, prev: Option<Vec2>) -> 
     // by a local Gauss-Newton projection from it
     let closed_v = closed_v_span(s);
     if let (Surface::BSpline(bs), Some(q), None) = (s, prev, closed_v) {
-        if let Some(uv) = local_project(bs, p, q) {
+        // (a spline closed in u is searched from the previous sample's place in the domain, and the foot is put on the
+        // copy next to that sample)
+        let lap = closed_u_span(s).map(|(a, b)| (a, b - a));
+        let from = match lap {
+            Some((a, per)) if q.x < a || q.x > a + per => Vec2::new(a + (q.x - a).rem_euclid(per), q.y),
+            _ => q,
+        };
+        if let Some(mut uv) = local_project(bs, p, from) {
+            if let Some((_, per)) = lap {
+                uv.x = unwrap_near(uv.x, q.x, per);
+            }
             return uv;
         }
     }
@@ -354,8 +364,10 @@ pub(crate) fn seam_spike_u(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bo
     forced
 }
 
-/// An extrusion of a closed B-spline profile without a declared period (such as an offset elliptic wall): its seam is the
-/// iso-u line at either end of the profile domain, and the two sides of a seam edge sit one `u` span apart.
+/// A surface closed in u without a declared period: an extrusion of a closed B-spline profile (such as an offset
+/// elliptic wall), or a B-spline surface whose first and last rows of control points coincide (a swept or revolved face
+/// as other systems write it). Its seam is the iso-u line at either end of the domain, and the two sides of a seam edge
+/// sit one `u` span apart. A spline closed in both directions is read through [`closed_v_span`] alone.
 pub(crate) fn closed_u_span(s: &Surface) -> Option<(f64, f64)> {
     if s.periods().0.is_some() {
         return None;
@@ -369,6 +381,16 @@ pub(crate) fn closed_u_span(s: &Surface) -> Option<(f64, f64)> {
             }
             _ => None,
         },
+        Surface::BSpline(bs) => {
+            let (nu, nv) = (bs.nu, bs.nv);
+            let same = |i: usize, k: usize| (0..nv).all(|j| bs.ctrl[i * nv + j].dist(bs.ctrl[k * nv + j]) <= 1e-6);
+            // (rows in the middle that all sit on the first one close nothing: the net is flat there)
+            if nu < 3 || !same(0, nu - 1) || same(0, nu / 2) || closed_v_span(s).is_some() {
+                return None;
+            }
+            let ((u0, u1), _) = bs.domain();
+            (u1 > u0).then_some((u0, u1))
+        }
         _ => None,
     }
 }

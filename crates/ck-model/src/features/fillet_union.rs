@@ -91,11 +91,12 @@ pub fn exec(br: &mut Brep, state: &mut RegenState, f: &Feature, plain: impl Fn(&
         .zip(own.as_ref())
         .and_then(|(c, (_, own))| map_onto(&c.base, &c.members, own))
         .filter(|m| m.len() + chain.as_ref().map_or(0, |c| c.members.iter().map(|x| x.picks.len()).sum()) <= MAX_EDGES);
+    let mut unmatched = false;
     let joined = chain.as_ref().zip(mapped).and_then(|(c, mapped)| {
         let mut members = c.members.clone();
         members.push(Member { id: f.id.clone(), picks: mapped, group: 0 });
         // (without the continuation it left out, this fillet is only the same as built on its own where it completes a
-        // corner of the step's walls and its rim; a rim that runs on along earlier convex rounds stays as it was built)
+        // corner with a concave edge; a rim that runs on along earlier convex rounds stays as it was built)
         match rounded_together(&c.base, &members).filter(|_| !dropped || completes_step(&c.base, &members)) {
             Some(together) => {
                 // the new group: the fillets at the corner and every group one of them was in
@@ -107,7 +108,10 @@ pub fn exec(br: &mut Brep, state: &mut RegenState, f: &Feature, plain: impl Fn(&
                 }
                 Some(members)
             }
-            None if dropped => None,
+            None if dropped => {
+                unmatched = meets_unmatched(&c.base, &members);
+                None
+            }
             None => Some(members),
         }
     });
@@ -116,14 +120,41 @@ pub fn exec(br: &mut Brep, state: &mut RegenState, f: &Feature, plain: impl Fn(&
         if let Some(c) = chain.as_ref().filter(|c| c.unbuilt) {
             settle(br, state, c)?;
         }
-        return start(br, state, f, &plain);
+        let r = start(br, state, f, &plain);
+        if r.is_ok() && unmatched {
+            unmatched_warning(state, &f.id);
+        }
+        return r;
     };
     let unbuilt = c.unbuilt || members.last().is_some_and(|m| m.group != 0);
     let pending = |members: Vec<Member>, unbuilt: bool, work: u64| Pending { base: c.base.clone(), base_faults: Some(c.base_faults), members, unbuilt, work };
     if unbuilt && last_of_run(state, f) {
         let (spans, warnings) = (br.spans.len(), state.result.warnings.len());
+        // the fillet on its own after the others as they were built: where that is already the run's part (a tangent
+        // chain round the foot of a boss whose vertical edges an earlier fillet rounded), it is kept, with the names each
+        // fillet gave its faces, so references to them do not move
+        let input = br.body.clone();
+        let alone = match plain(br, state) {
+            Ok(()) => br.body.take().map(|b| (b, br.spans[spans..].to_vec(), state.result.warnings[warnings..].to_vec())),
+            Err(_) => None,
+        };
+        br.body = input;
+        br.spans.truncate(spans);
+        state.result.warnings.truncate(warnings);
         if let Some(out) = rebuild(br, state, c, &members, &f.id) {
+            if let Some((a, sp, wa)) = alone.filter(|(a, _, _)| same_part(a, &out)) {
+                br.body = Some(a);
+                br.spans.truncate(spans);
+                br.spans.extend(sp);
+                state.result.warnings.truncate(warnings);
+                state.result.warnings.extend(wa);
+                br.fillet_pending = Some(pending(members, false, c.work));
+                return Ok(());
+            }
             br.body = Some(out);
+            if run_unmatched(&c.base, &members) {
+                unmatched_warning(state, &f.id);
+            }
             br.fillet_pending = Some(pending(members, false, c.work));
             return Ok(());
         }
@@ -141,9 +172,33 @@ pub fn exec(br: &mut Brep, state: &mut RegenState, f: &Feature, plain: impl Fn(&
         }
         return r;
     }
+    let closes = dropped && members.last().is_some_and(|m| m.group != 0);
+    let input = if closes { br.body.clone() } else { None };
     let w0 = ck_core::budget::work();
     let r = plain(br, state);
+    if r.is_ok() && closes {
+        // a fillet whose own tangent chain ran on along earlier rounds of the run and closed a corner with them: where it
+        // gives the run's part on its own (the foot of a boss whose vertical edges an earlier fillet rounded), the run ends
+        // here as it was built, with the names each fillet gave its faces, whatever fillet follows; decided now, as the
+        // run built again later would rename this fillet's faces
+        let (spans, warnings) = (br.spans.len(), state.result.warnings.len());
+        // (built again from the body before this fillet, as at the end of the run)
+        let built = std::mem::replace(&mut br.body, input);
+        let same = rebuild(br, state, c, &members, &f.id).zip(built.as_ref()).is_some_and(|(out, built)| same_part(built, &out));
+        br.body = built;
+        br.spans.truncate(spans);
+        state.result.warnings.truncate(warnings);
+        if same {
+            return r;
+        }
+        if let Some(e) = timed_out() {
+            return Err(e);
+        }
+    }
     if r.is_ok() {
+        if last_of_run(state, f) && run_unmatched(&c.base, &members) {
+            unmatched_warning(state, &f.id);
+        }
         let work = c.work.saturating_add(ck_core::budget::work().saturating_sub(w0));
         br.fillet_pending = Some(pending(members, unbuilt, work));
         return r;
@@ -188,7 +243,12 @@ fn settle(br: &mut Brep, state: &mut RegenState, c: &Chain) -> Result<(), Featur
     let Some(last) = c.members.last() else { return Ok(()) };
     let (spans, warnings) = (br.spans.len(), state.result.warnings.len());
     match rebuild(br, state, c, &c.members, &last.id) {
-        Some(out) => br.body = Some(out),
+        Some(out) => {
+            br.body = Some(out);
+            if run_unmatched(&c.base, &c.members) {
+                unmatched_warning(state, &last.id);
+            }
+        }
         None => {
             br.spans.truncate(spans);
             state.result.warnings.truncate(warnings);
@@ -206,6 +266,21 @@ fn settle(br: &mut Brep, state: &mut RegenState, c: &Chain) -> Result<(), Featur
 /// speed (and the regen cache does not store a state that a time limit cut short). The run itself is bounded by work only.
 fn timed_out() -> Option<FeatureError> {
     ck_core::budget::report().map(|_| FeatureError::new(crate::regen::codes::FEATURE_BUDGET))
+}
+
+/// The same solid: the same number of faces and the same volume (to 1e-9 of it).
+fn same_part(a: &Body, b: &Body) -> bool {
+    let (va, vb) = (ck_topo::mass::mass_props(a).volume, ck_topo::mass::mass_props(b).volume);
+    a.face_ids().count() == b.face_ids().count() && (va - vb).abs() <= 1e-9 * va.abs().max(1.0)
+}
+
+/// `filletCornerStep` where members of the run meet at a corner the run does not round as one fillet.
+fn unmatched_warning(state: &mut RegenState, id: &str) {
+    let e = FeatureError::new(CORNER_STEP).with(
+        "detail",
+        Json::Str("these edges meet the edges of an earlier fillet at a corner that is not rounded as one fillet: the corner may differ from one fillet of all of them".into()),
+    );
+    state.result.warnings.push(crate::regen::RegenError { feature: id.to_string(), error: e });
 }
 
 fn step_warning(state: &mut RegenState, id: &str) {
@@ -303,11 +378,9 @@ fn edges_at(b: &Body, v: VertexId) -> Vec<EdgeId> {
 }
 
 /// Which members are rounded together now, or `None` when the last member completes no corner. A corner it completes is
-/// a convex corner of the base body whose every edge the run rounds, some of them by an earlier member: the members with
-/// an edge there are rounded together, with every member of a group one of them is in. One edge that only stops where an
-/// earlier round begins, the third edge still sharp, completes no corner, and neither does a corner with a concave edge: a
-/// round of a wall rolls along a round of the rim made before it, as a reference engine builds it (`blend_table`,
-/// `daisy-*-rim-then-wall`).
+/// a vertex of the base body whose every edge the run rounds, or two of its three edges (the third left sharp), some of
+/// them by an earlier member, and whose edges are all convex or some convex and some concave (see [`corner_kinds`]): the
+/// members with an edge there are rounded together, with every member of a group one of them is in.
 fn rounded_together(base: &Body, members: &[Member]) -> Option<Vec<bool>> {
     let edges: Vec<Vec<EdgeId>> = members.iter().map(|m| m.picks.iter().filter_map(|((a, b, at), _)| ck_ops::blend::build::find_edge(base, a, b, *at)).collect()).collect();
     let last = edges.len().checked_sub(1)?;
@@ -322,7 +395,7 @@ fn rounded_together(base: &Body, members: &[Member]) -> Option<Vec<bool>> {
             // every edge rounded, or two of the three edges of a vertex, the third left sharp (one fillet mitres the two)
             let all = rounded == here.len();
             let corner = all || (here.len() == 3 && rounded == 2);
-            if here.len() >= 3 && corner && owners.iter().any(|o| o.is_some_and(|o| o != last)) && (convex(base, &here) || (all && walls_first(base, &here, &owners))) {
+            if here.len() >= 3 && corner && owners.iter().any(|o| o.is_some_and(|o| o != last)) && groupable(base, &here, &owners) {
                 for o in owners.into_iter().flatten() {
                     together[o] = true;
                 }
@@ -347,51 +420,113 @@ fn rounded_together(base: &Body, members: &[Member]) -> Option<Vec<bool>> {
     }
 }
 
-/// Does the last member complete a corner of concave and convex edges rounded walls first (see [`walls_first`])?
+/// Does the last member complete a corner with a concave edge (see [`rounded_together`])?
 fn completes_step(base: &Body, members: &[Member]) -> bool {
     let edges: Vec<Vec<EdgeId>> = members.iter().map(|m| m.picks.iter().filter_map(|((a, b, at), _)| ck_ops::blend::build::find_edge(base, a, b, *at)).collect()).collect();
-    let Some(last) = edges.last() else { return false };
+    let Some(last) = edges.len().checked_sub(1) else { return false };
     let owner = |e: EdgeId| edges.iter().position(|es| es.contains(&e));
-    last.iter().any(|&e| {
+    edges[last].iter().any(|&e| {
         [base.edge(e).v0, base.edge(e).v1].into_iter().any(|v| {
             let here = edges_at(base, v);
             let owners: Vec<Option<usize>> = here.iter().map(|&x| owner(x)).collect();
-            here.len() >= 3 && walls_first(base, &here, &owners)
+            let rounded = owners.iter().filter(|o| o.is_some()).count();
+            let corner = rounded == here.len() || (here.len() == 3 && rounded == 2);
+            here.len() >= 3 && corner && owners.iter().any(|o| o.is_some_and(|o| o != last)) && groupable(base, &here, &owners) && kinds(base, &here).is_some_and(|(_, cc)| cc > 0)
         })
     })
 }
 
-/// A corner of concave and convex edges, every one rounded, whose concave edges were all rounded no later than its convex
-/// ones (the step's walls, then the rim): one fillet of them all gives the corner. The other order (a wall rounded after
-/// the rim) rolls along the rim's round, as a reference engine builds it, and is left as built.
-fn walls_first(b: &Body, edges: &[EdgeId], owners: &[Option<usize>]) -> bool {
-    let mut last_concave = None;
-    let mut first_convex = None;
-    for (&e, o) in edges.iter().zip(owners) {
-        let fs = b.edge_faces(e);
-        let (Some(o), &[f0, f1]) = (*o, &fs[..]) else { return false };
-        let (cv, cc) = ck_ops::blend::validity::convexity(b, &[(b.face_id_str(f0), b.face_id_str(f1), b.edge_mid(e))]);
-        if cv {
-            first_convex = Some(first_convex.map_or(o, |x: usize| x.min(o)));
-        } else if cc {
-            last_concave = Some(last_concave.map_or(o, |x: usize| x.max(o)));
-        } else {
-            return false;
-        }
+/// Is a vertex whose edges `owners` says the run rounds (all, or two of three) a corner the run rounds as one fillet? Every
+/// edge rounded: all convex, or some convex and some concave: a step's two inside edges and the rim that ends at them in
+/// any order and split, but one concave edge between two convex ones only when it was rounded first (rounded after the
+/// rim, the wall's round rolls along the rim's round, as the reference engine builds it: `blend_table`,
+/// `daisy-*-rim-then-wall`; one fillet of them all would differ from it, so that order stays as built, without a
+/// warning). Two of three: both convex with the third convex, or both concave with the third convex (a step's two
+/// inside edges, its rim sharp). Not a corner of concave edges only (at a drafted pocket's corner rounds a later floor
+/// round as one fillet left part of a tool standing), nor a rounded convex and concave pair with the third edge sharp:
+/// the part is well defined, but our one fillet of that pair is not (it depends on the order of its picks and, the
+/// convex edge first, leaves a tool face standing), so the run does not round them as one until that build is fixed.
+fn groupable(b: &Body, edges: &[EdgeId], owners: &[Option<usize>]) -> bool {
+    let Some((cv, cc)) = kinds(b, edges) else { return false };
+    if owners.iter().all(Option::is_some) {
+        return cv > 0 && (cc != 1 || walls_first(b, edges, owners));
     }
-    matches!((last_concave, first_convex), (Some(c), Some(v)) if c <= v)
+    let sharp: Vec<EdgeId> = edges.iter().zip(owners).filter(|(_, o)| o.is_none()).map(|(&e, _)| e).collect();
+    let rounded: Vec<EdgeId> = edges.iter().zip(owners).filter(|(_, o)| o.is_some()).map(|(&e, _)| e).collect();
+    let third_convex = kinds(b, &sharp) == Some((1, 0));
+    third_convex && matches!(kinds(b, &rounded), Some((2, 0)) | Some((0, 2)))
 }
 
-/// Is every one of `edges` convex?
-fn convex(b: &Body, edges: &[EdgeId]) -> bool {
-    let picks: Vec<Pick> = edges
-        .iter()
-        .filter_map(|&e| {
-            let fs = b.edge_faces(e);
-            (fs.len() == 2).then(|| (b.face_id_str(fs[0]), b.face_id_str(fs[1]), b.edge_mid(e)))
+/// Is the corner as built the intended part, so not one that differs? A corner of one concave edge between two convex
+/// ones, all rounded, the concave one after a convex one: the wall's round rolls along the rim's round, which is what
+/// the reference engine gives. (A rounded concave and convex pair with the third edge sharp is not: built one after the
+/// other it leaves part of a tool standing, and so does our one fillet of the pair, see [`groupable`].)
+fn rolled_as_reference(b: &Body, edges: &[EdgeId], owners: &[Option<usize>]) -> bool {
+    owners.iter().all(Option::is_some) && kinds(b, edges) == Some((2, 1)) && !walls_first(b, edges, owners)
+}
+
+/// Do two members of the run meet at a vertex (all its edges rounded, or two of three) that they are not rounded
+/// together at? The run as built may differ there from one fillet of them all: it ends with `filletCornerStep`.
+fn run_unmatched(base: &Body, members: &[Member]) -> bool {
+    let edges: Vec<Vec<EdgeId>> = members.iter().map(|m| m.picks.iter().filter_map(|((a, b, at), _)| ck_ops::blend::build::find_edge(base, a, b, *at)).collect()).collect();
+    let owner = |e: EdgeId| edges.iter().position(|es| es.contains(&e));
+    edges.iter().flatten().any(|&e| {
+        [base.edge(e).v0, base.edge(e).v1].into_iter().any(|v| {
+            let here = edges_at(base, v);
+            let all: Vec<Option<usize>> = here.iter().map(|&x| owner(x)).collect();
+            let owners: Vec<usize> = all.iter().flatten().copied().collect();
+            let corner = owners.len() == here.len() || (here.len() == 3 && owners.len() == 2);
+            let apart = owners.iter().any(|&o| o != owners[0]);
+            let together = owners.iter().all(|&o| members[o].group != 0 && members[o].group == members[owners[0]].group);
+            here.len() >= 3 && corner && apart && !together && !rolled_as_reference(base, &here, &all)
         })
-        .collect();
-    picks.len() == edges.len() && ck_ops::blend::validity::convexity(b, &picks).0
+    })
+}
+
+/// Were the concave edges among `edges` all rounded no later than the convex ones (by member order)?
+fn walls_first(b: &Body, edges: &[EdgeId], owners: &[Option<usize>]) -> bool {
+    let (mut last_concave, mut first_convex) = (0, usize::MAX);
+    for (&e, o) in edges.iter().zip(owners) {
+        let Some(o) = *o else { return false };
+        match kinds(b, &[e]) {
+            Some((1, 0)) => first_convex = first_convex.min(o),
+            Some((0, 1)) => last_concave = last_concave.max(o),
+            _ => return false,
+        }
+    }
+    last_concave <= first_convex
+}
+
+/// Does the last member meet an earlier one at a vertex (all its edges rounded, or two of three) that is not a corner the
+/// run rounds as one fillet? Built on its own there, it may differ from one fillet of both: it is given `filletCornerStep`.
+fn meets_unmatched(base: &Body, members: &[Member]) -> bool {
+    let edges: Vec<Vec<EdgeId>> = members.iter().map(|m| m.picks.iter().filter_map(|((a, b, at), _)| ck_ops::blend::build::find_edge(base, a, b, *at)).collect()).collect();
+    let Some(last) = edges.len().checked_sub(1) else { return false };
+    let owner = |e: EdgeId| edges.iter().position(|es| es.contains(&e));
+    edges[last].iter().any(|&e| {
+        [base.edge(e).v0, base.edge(e).v1].into_iter().any(|v| {
+            let here = edges_at(base, v);
+            let owners: Vec<Option<usize>> = here.iter().map(|&x| owner(x)).collect();
+            let rounded = owners.iter().filter(|o| o.is_some()).count();
+            let corner = rounded == here.len() || (here.len() == 3 && rounded == 2);
+            here.len() >= 3 && corner && owners.iter().any(|o| o.is_some_and(|o| o != last)) && !groupable(base, &here, &owners) && !rolled_as_reference(base, &here, &owners)
+        })
+    })
+}
+
+/// How many of `edges` are convex and how many concave (`None` when one is neither, a smooth edge).
+fn kinds(b: &Body, edges: &[EdgeId]) -> Option<(usize, usize)> {
+    let (mut cv, mut cc) = (0, 0);
+    for &e in edges {
+        let fs = b.edge_faces(e);
+        let &[f0, f1] = &fs[..] else { return None };
+        match ck_ops::blend::validity::convexity(b, &[(b.face_id_str(f0), b.face_id_str(f1), b.edge_mid(e))]) {
+            (true, _) => cv += 1,
+            (_, true) => cc += 1,
+            _ => return None,
+        }
+    }
+    Some((cv, cc))
 }
 
 /// A plain fillet `id` with these picks and radii.

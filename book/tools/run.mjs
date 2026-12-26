@@ -15,16 +15,16 @@ const env = {
   ck_now: () => 0,
   ck_unix_ms: () => Date.now(),
   ck_host: () => 0,   // events from a running request (kind 1: progress); 0 = carry on
-  ck_panic: (p, l) => console.error('kernel panic:', new TextDecoder().decode(new Uint8Array(inst.memory.buffer, p, l))),
+  ck_panic: (p, l) => console.error('kernel panic:', new TextDecoder().decode(new Uint8Array(inst.memory.buffer, p >>> 0, l >>> 0))),
 };
 inst = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(wasmPath)), { env }).exports;
 
 function call(id, msg) {
   const body = new TextEncoder().encode(JSON.stringify({ id, msg }));
-  const p = inst.ck_alloc(body.length);
+  const p = inst.ck_alloc(body.length) >>> 0;
   new Uint8Array(inst.memory.buffer, p, body.length).set(body);
-  const total = inst.ck_request(p, body.length);
-  const o = inst.ck_reply();
+  const total = inst.ck_request(p, body.length) >>> 0;
+  const o = inst.ck_reply() >>> 0;
   const bytes = new Uint8Array(inst.memory.buffer.slice(o, o + total));
   const jl = new DataView(bytes.buffer).getUint32(0, true);
   return JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + jl)));

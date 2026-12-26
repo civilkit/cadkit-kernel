@@ -13,3 +13,5 @@ ck-check = { path = "../ck-check" }
 [dev-dependencies]
 ck-json = { path = "../ck-json" }
 ck-tess = { path = "../ck-tess" }
+# (reading a file and then asking the solid about it)
+ck-ops = { path = "../ck-ops" }

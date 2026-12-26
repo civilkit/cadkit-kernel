@@ -125,3 +125,173 @@ fn the_closed_form_area_vector_is_the_integral() {
         }
     }
 }
+
+/// A 10 mm cylinder of two half faces.
+fn two_half_cylinder() -> ck_topo::body::Body {
+    use ck_geom::{Frame, Vec2};
+    use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    let (a, b) = (Vec2::new(5.0, 0.0), Vec2::new(-5.0, 0.0));
+    let outer = ProfileLoop::new(vec![ProfileSeg::arc("e1", Vec2::new(0.0, 0.0), a, b), ProfileSeg::arc("e2", Vec2::new(0.0, 0.0), b, a)]);
+    extrude("F1", &Profile::new(Frame::identity(), vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(10.0)).unwrap()
+}
+
+/// Parameter curves fitted by another system meet only to the file's tolerance. One written a whole turn away from its
+/// neighbour (and a hair off) is still put beside it: the area and the closure come out as for the exact ones.
+#[test]
+fn a_parameter_curve_a_turn_away_and_a_hair_off_is_put_back() {
+    use ck_geom::{curve2::Curve2, surface::Surface, Vec2};
+    let mut b = two_half_cylinder();
+    let f = b.face_ids().find(|&f| matches!(b.face(f).surface, Surface::Cylinder { .. })).unwrap();
+    let area = ck_topo::mass::face_area(&b, f);
+    let ring = b.lp(b.face(f).loops[0]).coedges.clone();
+    let mut prev: Option<Vec2> = None;
+    for &c in &ring {
+        let (ta, tb) = b.coedge_params(c);
+        let near = prev;
+        let start = b.coedge_uv(c, ta, near);
+        let end = b.coedge_uv(c, tb, Some(start));
+        let d = (end - start) * (1.0 / (tb - ta));
+        b.coedges[c.idx()].pcurve = Some(Curve2::Line { o: start - d * ta, d });
+        prev = Some(end);
+    }
+    assert!((ck_topo::mass::face_area(&b, f) - area).abs() < 1e-9 * area);
+    // (the last side line: its `dv` is what the boundary integral runs over)
+    let last = *ring.last().unwrap();
+    if let Some(Curve2::Line { o, .. }) = &mut b.coedges[last.idx()].pcurve {
+        o.x += std::f64::consts::TAU + 2e-8;
+    }
+    assert!((ck_topo::mass::face_area(&b, f) - area).abs() < 1e-6 * area, "{} vs {area}", ck_topo::mass::face_area(&b, f));
+    assert!(ck_heal::honest::volume_unverified(&b).is_none());
+}
+
+/// A 10 mm block whose first face is a flat B-spline patch.
+fn block_with_a_patch() -> ck_topo::body::Body {
+    use ck_geom::{nurbs::bsurf::BSplineSurface, surface::Surface};
+    let mut b = ck_io::step::read::read_step(include_str!("../../ck-io/tests/golden/box.step")).unwrap().body;
+    let f = b.face_ids().next().unwrap();
+    let Surface::Plane { frame } = b.face(f).surface.clone() else { panic!("a box face is a plane") };
+    let at = |u: f64, v: f64| frame.o + frame.x * u + frame.y * v;
+    let k = vec![-100.0, -100.0, 100.0, 100.0];
+    let ctrl = vec![at(-100.0, -100.0), at(-100.0, 100.0), at(100.0, -100.0), at(100.0, 100.0)];
+    b.faces[f.idx()].surface = Surface::BSpline(Box::new(BSplineSurface::new(1, 1, k.clone(), k, 2, 2, ctrl, None).unwrap()));
+    for l in b.face(f).loops.clone() {
+        for c in b.lp(l).coedges.clone() {
+            b.coedges[c.idx()].pcurve = None;
+        }
+    }
+    b
+}
+
+fn sorted(b: &ck_topo::body::Body) -> ck_heal::honest::Sorted {
+    let faces: Vec<_> = b.face_ids().collect();
+    let part = ck_heal::honest::PartIn { label: "A".into(), faces_total: faces.len(), faces, reasons: vec![] };
+    ck_heal::honest::sort(b, &[part], ck_check::DEFAULT_TOL_CAP)
+}
+
+/// An open patch has no other region with the same bounds, so a sense flag against them is the flag's fault: the part is a
+/// solid and the flag is turned, so its triangles face outwards.
+#[test]
+fn a_wrong_sense_flag_on_an_open_patch_is_turned() {
+    let good = block_with_a_patch();
+    let f = good.face_ids().next().unwrap();
+    assert!(ck_check::validate(&good, 1e-6).is_empty());
+    assert!(ck_heal::honest::volume_unverified(&good).is_none());
+    let mut bad = good.clone();
+    bad.faces[f.idx()].sense = !bad.faces[f.idx()].sense;
+    let s = sorted(&bad);
+    assert_eq!(s.parts[0].outcome, ck_heal::honest::Outcome::Solid, "{:?}", s.parts[0].reasons);
+    assert_eq!(s.solid.face(f).sense, good.face(f).sense);
+    assert!((mass_props(&s.solid).volume - mass_props(&good).volume).abs() < 1e-6);
+}
+
+/// The same on a plane is left as it is found: surfaces, with the reason.
+#[test]
+fn a_wrong_sense_flag_elsewhere_is_still_surfaces() {
+    let mut b = ck_io::step::read::read_step(include_str!("../../ck-io/tests/golden/box.step")).unwrap().body;
+    let f = b.face_ids().next().unwrap();
+    b.faces[f.idx()].sense = !b.faces[f.idx()].sense;
+    assert_eq!(sorted(&b).parts[0].outcome, ck_heal::honest::Outcome::Surface);
+}
+
+/// A D-section ring about z whose outer face is a B-spline torus with a gap of `eps` at both seams (as a fitted surface
+/// has), bounded by the two rings and no seam edge.
+fn ring_with_a_fitted_torus(eps: f64) -> (ck_topo::body::Body, ck_topo::body::FaceId) {
+    use ck_geom::{curve2::Curve2, surface::Surface, Frame, Vec2, Vec3};
+    use ck_topo::make::revolve::revolve;
+    use ck_topo::make::{Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+    use std::f64::consts::TAU;
+    let p = Vec2::new;
+    let outer = ProfileLoop::new(vec![
+        ProfileSeg::line("a", p(5.0, -1.0), p(10.0, -1.0)),
+        ProfileSeg::arc("arc", p(10.0, 0.0), p(10.0, -1.0), p(10.0, 1.0)),
+        ProfileSeg::line("b", p(10.0, 1.0), p(5.0, 1.0)),
+        ProfileSeg::line("c", p(5.0, 1.0), p(5.0, -1.0)),
+    ]);
+    let frame = Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Z, z: Vec3::new(0.0, -1.0, 0.0) };
+    let mut b = revolve("F1", &Profile::new(frame, vec![ProfileRegion { outer, holes: vec![] }]), Vec3::ZERO, Vec3::Z, 0.0, TAU).unwrap();
+    let f = b.face_ids().find(|&f| matches!(b.face(f).surface, Surface::Torus { .. })).unwrap();
+    let Surface::Torus { frame: tf, major, minor } = b.face(f).surface.clone() else { unreachable!() };
+    let circle = ck_geom::convert::conic_arc(&Frame { o: tf.o + tf.x * major, x: tf.x, y: tf.z, z: tf.x.cross(tf.z) }, minor, minor, 0.0, TAU);
+    let mut s = ck_geom::convert::revolve(&circle, tf.o, tf.z, 0.0, TAU);
+    for i in 0..s.nu {
+        s.ctrl[i * s.nv] = s.ctrl[i * s.nv] + (s.ctrl[i * s.nv] - tf.o) * (eps / 11.0);
+    }
+    for j in 0..s.nv {
+        s.ctrl[j] = s.ctrl[j] + tf.z * eps;
+    }
+    // transposed: u round the tube, v round the axis
+    let (w, mut ctrl, mut weights) = (s.weights.clone().unwrap(), vec![], vec![]);
+    for j in 0..s.nv {
+        for i in 0..s.nu {
+            ctrl.push(s.ctrl[i * s.nv + j]);
+            weights.push(w[i * s.nv + j]);
+        }
+    }
+    let t = ck_geom::nurbs::bsurf::BSplineSurface { deg_u: s.deg_v, deg_v: s.deg_u, knots_u: s.knots_v.clone(), knots_v: s.knots_u.clone(), nu: s.nv, nv: s.nu, ctrl, weights: Some(weights) };
+    let (u0, u1) = (t.knots_u[0], *t.knots_u.last().unwrap());
+    let l0 = b.face(f).loops[0];
+    let cs = b.lp(l0).coedges.clone();
+    let (rings, seam): (Vec<_>, Vec<_>) = cs.iter().copied().partition(|&c| cs.iter().filter(|&&d| b.coedge(d).edge == b.coedge(c).edge).count() == 1);
+    assert_eq!(rings.len(), 2);
+    let se = b.coedge(seam[0]).edge;
+    b.edges[se.idx()].alive = false;
+    b.edges[se.idx()].coedges.clear();
+    for &c in &seam {
+        b.coedges[c.idx()].alive = false;
+    }
+    b.loops[l0.idx()].coedges = vec![rings[0]];
+    let l1 = b.add_loop(f);
+    b.loops[l1.idx()].coedges = vec![rings[1]];
+    b.coedges[rings[1].idx()].lp = l1;
+    b.faces[f.idx()].surface = Surface::BSpline(Box::new(t));
+    for &c in &rings {
+        let (ta, tb) = b.coedge_params(c);
+        let e = b.coedge(c).edge;
+        let cv = b.edge(e).curve.clone();
+        let (p0, p1) = (cv.eval(ta), cv.eval(ta + (tb - ta) * 0.01));
+        let dir = (p0.x * p1.y - p0.y * p1.x).signum();
+        // the top ring is the tube angle 90, the bottom one 270
+        let u = u0 + (u1 - u0) * if p0.z > 0.0 { 0.25 } else { 0.75 };
+        let a0 = p0.y.atan2(p0.x).rem_euclid(TAU);
+        let a0 = if a0 > TAU - 1e-6 { 0.0 } else { a0 };
+        let k = dir * (tb - ta).signum();
+        let v0 = if dir < 0.0 && a0 == 0.0 { TAU } else { a0 };
+        b.edges[e.idx()].tol = 0.01;
+        b.coedges[c.idx()].pcurve = Some(Curve2::Line { o: Vec2::new(u, v0 - k * ta), d: Vec2::new(0.0, k) });
+    }
+    (b, f)
+}
+
+/// Two rings on a surface that closes only to a fitting gap bound either side of it: the sense flag says which. With the
+/// flag for the outer side (574.12) the volume integral reads the inner one (376.73), so the part must stay surfaces: turning
+/// the flag over would call that other solid the answer.
+#[test]
+fn a_band_on_a_nearly_closed_patch_keeps_its_flag() {
+    for eps in [3e-6, 1e-4] {
+        let (mut b, f) = ring_with_a_fitted_torus(eps);
+        assert!(ck_check::validate(&b, 1e-6).is_empty(), "{:?}", ck_check::validate(&b, 1e-6));
+        b.faces[f.idx()].sense = false;
+        let s = sorted(&b);
+        assert_eq!(s.parts[0].outcome, ck_heal::honest::Outcome::Surface, "eps {eps}: a solid of volume {}", mass_props(&s.solid).volume);
+    }
+}
