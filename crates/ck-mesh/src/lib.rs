@@ -403,7 +403,7 @@ pub(crate) fn drop_duplicates(tris: &mut Vec<[u32; 3]>) -> usize {
 
 /// Steps 1 to 3: weld, clean, check, orient, classify components. `positions` xyz, `indices` triangle corners (None: soup).
 pub fn close_mesh(positions: &[f64], indices: Option<&[u32]>, o: &Opts, rep: &mut Report) -> Result<Closed, Refusal> {
-    if positions.len() % 3 != 0 {
+    if !positions.len().is_multiple_of(3) {
         return Err(Refusal::new("meshBadInput", format!("{} position values is not a multiple of 3", positions.len()), "send x, y, z per vertex"));
     }
     let nv = positions.len() / 3;
@@ -422,7 +422,7 @@ pub fn close_mesh(positions: &[f64], indices: Option<&[u32]>, o: &Opts, rep: &mu
             ix.to_vec()
         }
         None => {
-            if nv % 3 != 0 {
+            if !nv.is_multiple_of(3) {
                 return Err(Refusal::new("meshBadInput", format!("{nv} vertices of a triangle soup is not a multiple of 3"), "send nine values per triangle, or indices"));
             }
             (0..nv as u32).collect()
@@ -947,7 +947,7 @@ pub fn build_body(m: &Closed, faces: &[PlanarFace]) -> Body {
     let mut shell_of: Vec<Option<ShellId>> = vec![None; ncomp];
     let mut lump_of = vec![None; ncomp];
     for c in 0..ncomp {
-        if m.comps[c].depth % 2 == 0 {
+        if m.comps[c].depth.is_multiple_of(2) {
             let l = b.add_lump();
             lump_of[c] = Some(l);
             shell_of[c] = Some(b.add_shell(l));

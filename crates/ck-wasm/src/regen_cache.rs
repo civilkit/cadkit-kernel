@@ -127,6 +127,8 @@ pub fn refresh_cosmetic(r: &mut RegenResult, feats: &[ck_model::Feature]) {
 /// document key; `keys.len() == n + 1`). Each key chains the previous one
 /// with the full JSON of one more feature, so equal keys mean equal
 /// documents up to that feature (SHA-256, collisions are not a concern).
+/// One state depends on a later feature: a fillet's, on whether a plain fillet comes next (the run of fillets goes on,
+/// docs/blend-notes.md); that bit is part of the fillet's key, within the `n` features the run covers.
 ///
 /// Document level: only `format`, `version`, `kind` and
 /// `variables` (the part fields the engine reads besides `features`);
@@ -155,8 +157,14 @@ pub fn chain_keys(part: &Json, o: &KeyOpts, n: usize) -> Vec<Key> {
     let mut keys = Vec::with_capacity(n + 1);
     keys.push(sha256(&[head.as_bytes()]));
     let feats = part.get("features").and_then(|f| f.as_arr()).unwrap_or(&[]);
-    for f in feats.iter().take(n) {
+    let feats = &feats[..n.min(feats.len())];
+    for (i, f) in feats.iter().enumerate() {
         let mut s = hashed_form(f);
+        // a fillet that a plain fillet follows leaves the run of fillets for the next one to build: its state is not the
+        // state of the same fillet at the end of its run (ck-model `fillet_union::run_ends_after`)
+        if f.get("type").and_then(|t| t.as_str()) == Some("fillet") && !ck_model::features::fillet_union::run_ends_after(&feats[i + 1..]) {
+            s.push_str("\u{0}filletRunGoesOn");
+        }
         // lettering: the content hash of every font the feature names (a loaded font can change under its name)
         let mut fonts = vec![];
         text_fonts(f, &mut fonts);
@@ -284,6 +292,11 @@ fn snap_pieces(s: &BrepSnap) -> Vec<(usize, usize)> {
     v.push((ptr(&s.surfs), 64 + s.surfs.iter().map(|(_, b)| b.est_bytes()).sum::<usize>()));
     for (_, t) in &s.tools {
         v.push((ptr(t), 1024 + t.body.est_bytes()));
+    }
+    // (the run of fillets: its base body is shared by every state of the run)
+    if let Some(c) = &s.fillet_chain {
+        v.push((ptr(c), 256 + c.members.iter().map(|m| 64 + m.id.len() + m.picks.iter().map(|p| 64 + p.0 .0.len() + p.0 .1.len()).sum::<usize>()).sum::<usize>()));
+        v.push((ptr(&c.base), c.base.est_bytes()));
     }
     v
 }
@@ -460,7 +473,7 @@ impl Checkpoint for Recorder {
         }
         let key = self.keys[i + 1];
         // positions are absolute, so a later run of the same document stores at the same places
-        if (i + 1) % self.stride != 0 && i + 2 < self.keys.len() {
+        if !(i + 1).is_multiple_of(self.stride) && i + 2 < self.keys.len() {
             return;
         }
         // an identical prefix is already stored: just continue from it

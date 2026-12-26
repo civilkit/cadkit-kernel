@@ -74,7 +74,7 @@ impl Out {
         self.errors[0].error.params.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.as_str().map(str::to_string))
     }
     fn explained(&self) -> bool {
-        self.param("detail").map_or(false, |d| !d.is_empty()) && self.param("hint").map_or(false, |h| !h.is_empty())
+        self.param("detail").is_some_and(|d| !d.is_empty()) && self.param("hint").is_some_and(|h| !h.is_empty())
     }
 }
 

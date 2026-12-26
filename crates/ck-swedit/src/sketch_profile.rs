@@ -181,7 +181,7 @@ pub fn mid_probe(s: &Seg2) -> P2 {
 
 /// True when `p` lies on the piece `s` (to a micrometre or so).
 pub fn on_piece(s: &Seg2, p: P2) -> bool {
-    dist_to(s, p).map_or(false, |d| d < 1e-5 * (1.0 + p.0.abs() + p.1.abs()))
+    dist_to(s, p).is_some_and(|d| d < 1e-5 * (1.0 + p.0.abs() + p.1.abs()))
 }
 
 /// True when every piece of `a` lies on a piece of `b` and the two have the same length: the same outline, whichever way
@@ -195,7 +195,7 @@ pub fn same_profile(a: &[Loop2], b: &[Loop2]) -> bool {
     let cover = |x: &[Loop2], y: &[Loop2]| {
         x.iter().flat_map(|l| l.segs.iter()).all(|(s, _)| {
             let pr = probes(s);
-            !pr.is_empty() && pr.iter().all(|&p| y.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).map_or(false, |d| d < tol)))
+            !pr.is_empty() && pr.iter().all(|&p| y.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).is_some_and(|d| d < tol)))
         })
     };
     cover(a, b) && cover(b, a)
@@ -221,7 +221,7 @@ pub(crate) fn inside(loops: &[Loop2], p: P2) -> Option<bool> {
                 }
             }
             Seg2::Circle { c, r } => n += ring(*c, *r, &|_| true),
-            Seg2::Arc { a, c, .. } => n += ring(*c, (a.0 - c.0).hypot(a.1 - c.1), &|q| dist_to(s, q).map_or(false, |d| d < 1e-9)),
+            Seg2::Arc { a, c, .. } => n += ring(*c, (a.0 - c.0).hypot(a.1 - c.1), &|q| dist_to(s, q).is_some_and(|d| d < 1e-9)),
             _ => return None,
         }
     }
@@ -239,7 +239,7 @@ pub fn explains(face: &[Loop2], sk: &[Loop2]) -> bool {
         return false;
     }
     let tol = 1e-5 * (1.0 + scale.abs());
-    let on = |p: P2| sk.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).map_or(false, |d| d < tol));
+    let on = |p: P2| sk.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).is_some_and(|d| d < tol));
     let (mut total, mut mine) = (0usize, 0usize);
     for (s, _) in face.iter().flat_map(|l| l.segs.iter()) {
         let pr = probes(s);
@@ -379,12 +379,12 @@ fn build_for(sk: Sketch, fr: &Fr, face: Option<&[Loop2]>) -> Result<Built, Strin
         let placed = place(sk.clone(), fr, pl, Some(m0), false, allow_uncertain);
         // (the frame of a standard plane is taken by the plane's number, and a plane reference is taken for the sketch's own by
         // elimination: where the sketch so placed does not draw what the faces show, the placement is searched for as with no frame)
-        let draws = |b: &Built| face.map_or(true, |l| same_profile(l, &b.loops) || (takes_wider() && explains(l, &b.loops)));
+        let draws = |b: &Built| face.is_none_or(|l| same_profile(l, &b.loops) || (takes_wider() && explains(l, &b.loops)));
         if face.is_some() && std::env::var("SKETCH_DEBUG").is_ok() {
             // (a note for the research runs: does the frame read from the stream draw what the faces show)
-            eprintln!("SKETCH_FRAME {} {} {}", sk.name, if sk.own_frame.is_some() { "own" } else { "plane" }, if placed.as_ref().map_or(false, draws) { "draws" } else { "misses" });
+            eprintln!("SKETCH_FRAME {} {} {}", sk.name, if sk.own_frame.is_some() { "own" } else { "plane" }, if placed.as_ref().is_ok_and(draws) { "draws" } else { "misses" });
         }
-        if face.is_none() || placed.as_ref().map_or(false, draws) {
+        if face.is_none() || placed.as_ref().is_ok_and(draws) {
             return placed;
         }
         return match build_matched(sk, fr, face.unwrap_or(&[]), allow_uncertain) {
@@ -453,7 +453,7 @@ fn build_matched(sk: Sketch, fr: &Fr, face: &[Loop2], allow_uncertain: bool) -> 
                 let pl = Placement { m: *m, t };
                 if let (1, false, Some(e)) = (pass, wide, pivot_end) {
                     let q = pl.map(e.0, e.1);
-                    if !face.iter().flat_map(|l| l.segs.iter()).any(|(s, _)| dist_to(s, q).map_or(false, |d| d < face_tol)) {
+                    if !face.iter().flat_map(|l| l.segs.iter()).any(|(s, _)| dist_to(s, q).is_some_and(|d| d < face_tol)) {
                         continue;
                     }
                 }
@@ -471,7 +471,7 @@ fn build_matched(sk: Sketch, fr: &Fr, face: &[Loop2], allow_uncertain: bool) -> 
                 // (a wider sketch: the placement that puts most of the faces' pieces on the sketch, then the relations)
                 let cover = if wide { face.iter().flat_map(|l| l.segs.iter()).filter(|(s, _)| probes(s).iter().all(|&p| b.loops.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| on_piece(t, p)))).count() } else { 0 };
                 let score = 1000 * cover + w.rels + w.dims;
-                if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                if best.as_ref().is_none_or(|(s, _)| score > *s) {
                     best = Some((score, b));
                 }
             }
@@ -534,7 +534,7 @@ fn place_on(mut sk: Sketch, fr: &Fr, pl: Placement, origin: Option<Vec3>, matche
         let tol = 1e-5 * (1.0 + perimeter(face).abs());
         let on_face = |s: &Seg2| {
             let pr = probes(s);
-            !pr.is_empty() && pr.iter().all(|&p| face.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).map_or(false, |d| d < tol)))
+            !pr.is_empty() && pr.iter().all(|&p| face.iter().flat_map(|l| l.segs.iter()).any(|(t, _)| dist_to(t, p).is_some_and(|d| d < tol)))
         };
         let (keep, drop): (Vec<_>, Vec<_>) = segs.into_iter().partition(|(s, _)| on_face(s));
         for (_, ci) in &drop {
@@ -568,7 +568,7 @@ fn place_on(mut sk: Sketch, fr: &Fr, pl: Placement, origin: Option<Vec3>, matche
         let mut idxs = vec![fi];
         let mut at = ends(&first).ok_or("piece")?.1;
         while !near(at, start) {
-            let k = left.iter().position(|(s, _)| ends(s).map_or(false, |(a, b)| near(a, at) || near(b, at))).ok_or("the sketch outline does not close")?;
+            let k = left.iter().position(|(s, _)| ends(s).is_some_and(|(a, b)| near(a, at) || near(b, at))).ok_or("the sketch outline does not close")?;
             let (s, si) = left.remove(k);
             let (a, _) = ends(&s).ok_or("piece")?;
             let s = if near(a, at) {

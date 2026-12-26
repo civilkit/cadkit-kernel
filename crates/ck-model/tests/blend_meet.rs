@@ -85,7 +85,7 @@ fn run_once(base: &str, feats: &[String]) -> Out {
     let params = res
         .errors
         .iter()
-        .map(|e| e.error.params.iter().map(|(k, v)| format!("{k}={}", v.to_string())).collect::<Vec<_>>().join("; "))
+        .map(|e| e.error.params.iter().map(|(k, v)| format!("{k}={}", v)).collect::<Vec<_>>().join("; "))
         .collect();
     let b = br.body.as_ref().expect("a body");
     let mesh = ck_tess::mesh::tessellate(b).mesh;
@@ -102,7 +102,7 @@ fn run_once(base: &str, feats: &[String]) -> Out {
         warns: res
             .warnings
             .iter()
-            .map(|w| format!("{}: {} {}", w.feature, w.error.code, w.error.params.iter().map(|(k, v)| format!("{k}={}", v.to_string())).collect::<Vec<_>>().join("; ")))
+            .map(|w| format!("{}: {} {}", w.feature, w.error.code, w.error.params.iter().map(|(k, v)| format!("{k}={}", v)).collect::<Vec<_>>().join("; ")))
             .collect(),
     }
 }
@@ -129,7 +129,7 @@ fn v_fillet(w: f64, h: f64, l: f64, r1: f64, r2: f64) -> f64 {
 }
 
 /// Both top edges in one fillet feature.
-fn both(w: f64, h: f64, l: f64, deg: f64, r: f64) -> Vec<String> {
+fn both(w: f64, _h: f64, l: f64, deg: f64, r: f64) -> Vec<String> {
     vec![fillet("F3", r, &[top_left(w, l, deg, None), top_right(w, l, deg, None)])]
 }
 

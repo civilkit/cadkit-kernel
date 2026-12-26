@@ -162,7 +162,7 @@ pub fn curvature_map_checked(body: &Body, tess: &Tess) -> (CurvMap, Vec<(usize, 
             if why.borrow().is_none() {
                 if c.singular {
                     *why.borrow_mut() = Some(format!("singular point of the surface at (u, v) = ({u:.6}, {v:.6}) (a pole, apex or collapsed edge): the curvature is not defined there"));
-                } else if i % stride == 0 || i + 1 == nverts {
+                } else if i.is_multiple_of(stride) || i + 1 == nverts {
                     if let Err(e) = ck_geom::curvature_check::confirm(s, !face.sense, u, v, &c, d.p) {
                         *why.borrow_mut() = Some(format!("curvature not confirmed at {:?}: {e}", [d.p.x, d.p.y, d.p.z]));
                     }

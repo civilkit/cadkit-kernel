@@ -158,7 +158,7 @@ fn continuity_request(target: &ck_topo::body::Body, reference: &ck_topo::body::B
         let gap = samples.iter().filter_map(|s| s.get_f64("gap")).fold(0.0f64, f64::max);
         out[0] = Some(out[0].map_or(gap, |g| g.max(gap)));
         let score = angle - rates as f64 * 1000.0;
-        if best.map_or(true, |(s, _)| score < s) {
+        if best.is_none_or(|(s, _)| score < s) {
             best = Some((score, out));
         }
     }

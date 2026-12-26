@@ -73,7 +73,7 @@ fn l_bracket_thickness_and_angles() {
     load("l", &part(&p, &e, 10.0));
     let r = call(r#"{"type":"thickness","tag":"l"}"#);
     assert!((num(&r, "minThickness") - 3.0).abs() < 1e-6, "{}", ck_json::to_string(&r));
-    assert!(r.get_arr("thin").unwrap().len() >= 1);
+    assert!(!r.get_arr("thin").unwrap().is_empty());
     // every measurement reply says how long it took and whether it is partial
     assert!(r.get("elapsedMs").is_some());
     assert_eq!(r.get("truncated"), Some(&Json::Bool(false)));

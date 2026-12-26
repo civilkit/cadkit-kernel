@@ -13,7 +13,7 @@ fn collect(p: &PathBuf, out: &mut Vec<PathBuf>) {
         for c in v {
             collect(&c, out);
         }
-    } else if p.extension().map_or(false, |e| e.eq_ignore_ascii_case("skp")) {
+    } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("skp")) {
         out.push(p.clone());
     }
 }

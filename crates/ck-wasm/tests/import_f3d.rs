@@ -43,7 +43,7 @@ fn import(data: &str, opts: Option<Json>) -> Json {
 fn a_bare_smb_blob_comes_in_as_a_solid_with_a_report() {
     let r = import(&b64(&ck_asm::testdata::cube_blob()), None);
     let res = r.get("result").unwrap();
-    assert!(res.get("errors").and_then(|e| e.as_arr()).map_or(true, |e| e.is_empty()), "{res:?}");
+    assert!(res.get("errors").and_then(|e| e.as_arr()).is_none_or(|e| e.is_empty()), "{res:?}");
     let imp = res.get("import").unwrap();
     assert_eq!(imp.get_str("format"), Some("f3d"));
     assert_eq!(imp.get_str("container"), Some("blob"));
@@ -53,7 +53,7 @@ fn a_bare_smb_blob_comes_in_as_a_solid_with_a_report() {
     let report = imp.get("report").unwrap().as_arr().unwrap();
     assert!(report[0].as_str().unwrap().starts_with("Read 1 body blob(s) holding 1 ASM body: 1 valid solid(s)"), "{:?}", report[0]);
     // a solid: no warning
-    assert!(res.get("warnings").and_then(|w| w.as_arr()).map_or(true, |w| w.is_empty()));
+    assert!(res.get("warnings").and_then(|w| w.as_arr()).is_none_or(|w| w.is_empty()));
     assert_eq!(res.get("body").unwrap().get("faces").unwrap().as_arr().unwrap().len(), 6);
 }
 

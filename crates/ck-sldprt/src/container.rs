@@ -98,15 +98,13 @@ pub(crate) fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     let last = hay.len() - needle.len();
     while i <= last {
-        match hay[i..=last].iter().position(|&b| b == first) {
-            None => return None,
-            Some(k) => {
-                i += k;
-                if &hay[i..i + needle.len()] == needle {
-                    return Some(i);
-                }
-                i += 1;
+        {
+            let k = hay[i..=last].iter().position(|&b| b == first)?;
+            i += k;
+            if &hay[i..i + needle.len()] == needle {
+                return Some(i);
             }
+            i += 1;
         }
     }
     None
@@ -136,12 +134,12 @@ pub fn open(bytes: &[u8], limits: &Limits) -> R<Container> {
 }
 
 fn unswap_name(raw: &[u8]) -> String {
-    raw.iter().map(|&b| (b << 4) | (b >> 4)).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '?' }).collect()
+    raw.iter().map(|&b| b.rotate_right(4)).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '?' }).collect()
 }
 
 /// A block name as the container writes it: printable ASCII only (anything else means the header is not one).
 fn plausible_name(raw: &[u8]) -> bool {
-    !raw.is_empty() && raw.iter().map(|&b| (b << 4) | (b >> 4)).all(|b| (0x20..0x7f).contains(&b))
+    !raw.is_empty() && raw.iter().map(|&b| b.rotate_right(4)).all(|b| (0x20..0x7f).contains(&b))
 }
 
 /// Read only the streams `want` names (the name as [`Stream::name`] gives it). The modern container inflates just those
@@ -189,7 +187,7 @@ fn open_modern_only(buf: &[u8], limits: &Limits, want: &dyn Fn(&str) -> bool, ju
         };
         let (csz, dsz, nl) = (csz as usize, dsz as usize, nl as usize);
         let start = at + 26 + nl;
-        if nl == 0 || nl >= 1024 || csz == 0 || dsz > limits.max_stream || start > buf.len() || start.checked_add(csz).map_or(true, |e| e > buf.len()) {
+        if nl == 0 || nl >= 1024 || csz == 0 || dsz > limits.max_stream || start > buf.len() || start.checked_add(csz).is_none_or(|e| e > buf.len()) {
             skipped += 1;
             continue;
         }
@@ -248,7 +246,7 @@ fn open_modern(buf: &[u8], limits: &Limits) -> R<Container> {
         let name_raw = &buf[at + 26..at + 26 + nl];
         let clean = plausible_name(name_raw);
         let cell = dsz == csz.saturating_mul(2) || dsz == csz.saturating_mul(2).saturating_add(1);
-        if start.checked_add(csz).map_or(true, |e| e > buf.len()) {
+        if start.checked_add(csz).is_none_or(|e| e > buf.len()) {
             if clean && !cell {
                 bad.push(Damage { name: unswap_name(name_raw), why: format!("the block is cut off: {csz} bytes are announced, {} are left in the file", buf.len() - start) });
             }
@@ -263,11 +261,10 @@ fn open_modern(buf: &[u8], limits: &Limits) -> R<Container> {
             Ok(_) => None,
         };
         if let Some(why) = why {
-            if clean {
-                if !cell {
+            if clean
+                && !cell {
                     bad.push(Damage { name: unswap_name(name_raw), why });
                 }
-            }
             skipped += 1;
             continue;
         }
@@ -500,7 +497,7 @@ fn decode_blob(d: &[u8], h: usize, limits: &Limits) -> R<Option<Vec<u8>>> {
     let mut csz = csz as usize;
     let mut payload: Vec<u8> = vec![];
     loop {
-        if csz == 0 || pos.checked_add(csz).map_or(true, |e| e > d.len()) {
+        if csz == 0 || pos.checked_add(csz).is_none_or(|e| e > d.len()) {
             break;
         }
         match inflate_zlib(&d[pos..pos + csz], limits.max_stream.saturating_sub(payload.len())) {

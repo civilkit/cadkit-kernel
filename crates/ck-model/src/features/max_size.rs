@@ -54,6 +54,12 @@ pub struct BigBudget {
     started: Option<f64>,
 }
 
+impl Default for BigBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BigBudget {
     pub fn new() -> BigBudget {
         BigBudget { n: 0, started: ck_core::budget::mark() }
@@ -104,6 +110,12 @@ pub struct SearchClock {
     started: Option<f64>,
     total: f64,
     work0: u64,
+}
+
+impl Default for SearchClock {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SearchClock {
@@ -423,7 +435,7 @@ mod tests {
             x >= 0.08
         })
         .unwrap();
-        assert!(v >= 0.08 && v < 0.2, "{v}");
+        assert!((0.08..0.2).contains(&v), "{v}");
         assert!(tried.contains(&v), "the answer is a value that was built: {tried:?}");
         assert_eq!(smallest_that_builds(0.001, |_| false), None);
         assert_eq!(smallest_that_builds(f64::NAN, |_| true), None);
@@ -441,7 +453,7 @@ mod tests {
         assert!(calls <= MAX_BUILDS, "{calls}");
         // a named size that works is the start; one that does not is an upper bound
         let v = largest_that_builds(12.0, Some(9.5), |x| x <= 10.0).unwrap();
-        assert!(v >= 9.5 && v <= 10.0, "{v}");
+        assert!((9.5..=10.0).contains(&v), "{v}");
         let v = largest_that_builds(12.0, Some(11.0), |x| x <= 4.0).unwrap();
         assert!(v <= 4.0 && v > 3.8, "{v}");
         assert_eq!(largest_that_builds(12.0, None, |_| false), None);
@@ -453,7 +465,7 @@ mod tests {
         // builds below 1.87 and from 3.2 up (the tee case), asked 5
         let ok = |x: f64| x <= 1.87 || x >= 3.2;
         let mut calls = 0;
-        let found = largest_that_builds(5.0, None, |x| ok(x)).unwrap();
+        let found = largest_that_builds(5.0, None, &ok).unwrap();
         let sw = sweep_around(5.0, found, |x| {
             calls += 1;
             ok(x)

@@ -15,12 +15,14 @@
 //! below [`POS_TOL`]; the components off the loops are then placed by the Gauss-Seidel pass as before. When it does not
 //! converge the pose is refused, naming the mates with the largest misfit. An assembly without a closed loop never comes here.
 //!
+//! [`move_sides`] places the parts of a driven connector joint directly, without a solve, where one side of it can move as a body.
+//!
 //! [`verify`] is the independent check of a pose before it is returned: every mate's records evaluated afresh from the placed
 //! body, positional misfit at most [`POS_TOL`] mm and angular misfit at most [`ANG_TOL`] radians, and no `limits` mate or joint
 //! range passed.
 
 use super::mate::{comp_box, mate_recs, rows, Rec, Row, Xf, MATE_CONFLICT};
-use super::mate_kinds::{limit_violation, recs_ext};
+use super::mate_kinds::{axis_rot, joint_frames, limit_violation, recs_ext};
 use super::{Brep, MateKind as K};
 use crate::regen::FeatureError;
 use ck_core::linalg::Vec3;
@@ -269,6 +271,123 @@ fn worst(mut v: Vec<(f64, usize)>, br: &Brep, tol: f64) -> Vec<String> {
     out
 }
 
+/// Driven connector revolutes and sliders (`(mate, radians or mm)`) applied without a solve: the parts on one side of the joint
+/// are turned or slid about it as one rigid body, whichever way round the joints were written. Every joint inside the side and
+/// outside it keeps its value exactly, the free motions of cylindrical and planar ones included, at any size of assembly and for
+/// any size of turn.
+///
+/// The side is what hangs together once the joints between the two driven parts are left out. Where the sides are still tied,
+/// planar, then also cylindrical, joints that the motion does not disturb (a washer on a pin) are left out, and then put back one
+/// at a time while the sides stay apart, so only those tying the two sides are dropped. The side without a fixed part moves (the
+/// `a` side when neither has one). Any other joint to a fixed part grounds a side, a planar one too: a part laid on the frame by a
+/// planar joint stays, and the other side of the driven joint turns. A driver already at its value moves nothing.
+///
+/// `false`: the assembly has mates other than connector joints and limits, or the two sides stay tied or are both grounded; the
+/// parts may then have moved (the caller undoes it). `true`: the caller still runs [`verify`].
+pub(crate) fn move_sides(br: &mut Brep, driven: &[(usize, f64)]) -> bool {
+    let n = br.asm.components.len();
+    if br.asm.mates.iter().any(|m| m.kind != K::Limits && !m.kind.is_connector_joint()) {
+        return false;
+    }
+    // fixed parts and the world are one node, past the parts
+    let ground = n;
+    for &(mi, want) in driven {
+        let node = |k: usize| if k >= n || br.asm.components[k].fixed { ground } else { k };
+        let ends: Vec<Option<(usize, usize)>> = br.asm.mates.iter().enumerate().map(|(i, m)| Some((node(m.mover), node(far_end(br, i)?)))).collect();
+        let m = &br.asm.mates[mi];
+        let (Some((a, b)), Some((fm, ft))) = (ends[mi], joint_frames(&br.asm, m)) else { return false };
+        // the motion that takes the `a` side to the value: a turn about, or a slide along, the target's z
+        let (turn, by) = match m.kind {
+            K::Revolute => (true, want - ft.z.dot(ft.x.cross(fm.x)).atan2(ft.x.dot(fm.x))),
+            K::Slider => (false, want - ft.z.dot(fm.o - ft.o)),
+            _ => return false,
+        };
+        if if turn { by.sin().atan2(by.cos()).abs() <= ANG_TOL } else { by.abs() <= POS_TOL } {
+            continue;
+        }
+        // whether that motion leaves a planar (cylindrical) joint met with only one of its two parts moved
+        let undisturbed = |i: usize, kind: K| {
+            let other = &br.asm.mates[i];
+            let Some((_, g)) = joint_frames(&br.asm, other).filter(|_| other.kind == kind) else { return false };
+            let parallel = ft.z.cross(g.z).len() < ANG_TOL;
+            match (kind, turn) {
+                (K::Planar, true) => parallel,
+                (K::Planar, false) => ft.z.dot(g.z).abs() < ANG_TOL,
+                (K::Cylindrical, true) => parallel && (g.o - ft.o).cross(ft.z).len() < POS_TOL,
+                (K::Cylindrical, false) => parallel,
+                _ => false,
+            }
+        };
+        // the side to move and its sense, with the mates `out` left out: `None` while the two sides are tied or both grounded
+        let separate = |out: &[usize]| {
+            let ties: Vec<(usize, usize)> = (0..br.asm.mates.len())
+                .filter(|&i| br.asm.mates[i].kind != K::Limits && !out.contains(&i))
+                .filter_map(|i| ends[i])
+                .filter(|&p| p != (a, b) && p != (b, a))
+                .collect();
+            let reach = |from: usize| {
+                let mut seen = vec![false; n + 1];
+                seen[from] = true;
+                let mut todo = vec![from];
+                while let Some(x) = todo.pop() {
+                    for &(p, q) in &ties {
+                        for (u, v) in [(p, q), (q, p)] {
+                            if u == x && !seen[v] {
+                                seen[v] = true;
+                                todo.push(v);
+                            }
+                        }
+                    }
+                }
+                seen
+            };
+            let (near, far) = (reach(a), reach(b));
+            match (near[b], near[ground], far[ground]) {
+                (false, false, _) => Some((near, 1.0)),
+                (false, true, false) => Some((far, -1.0)),
+                _ => None,
+            }
+        };
+        let mut found = separate(&[]);
+        for kinds in [&[K::Planar][..], &[K::Planar, K::Cylindrical]] {
+            if found.is_some() {
+                break;
+            }
+            let mut out: Vec<usize> = (0..br.asm.mates.len()).filter(|&i| kinds.iter().any(|&k| undisturbed(i, k))).collect();
+            found = separate(&out);
+            if found.is_none() {
+                continue;
+            }
+            // put back what does not tie the sides: joints between free parts first (those parts travel together), and of
+            // those the cylindrical ones first
+            let mut back = out.clone();
+            back.sort_by_key(|&i| (ends[i].is_some_and(|(p, q)| p == ground || q == ground), br.asm.mates[i].kind == K::Planar));
+            for i in back {
+                let fewer: Vec<usize> = out.iter().copied().filter(|&o| o != i).collect();
+                // the side that moves must not change, or the order the mates are listed in would pick the part that turns
+                if let Some(f) = separate(&fewer).filter(|f| found.as_ref().is_some_and(|g| g.1 == f.1)) {
+                    (out, found) = (fewer, Some(f));
+                }
+            }
+        }
+        let Some((side, sign)) = found else { return false };
+        let x = if turn { axis_rot(ft.o, ft.z, sign * by) } else { Xf::translation(ft.z.scale(sign * by)) };
+        for k in (0..n).filter(|&k| side[k]) {
+            place(br, k, &x);
+        }
+    }
+    true
+}
+
+/// Move component `k` by `x` (journalled).
+fn place(br: &mut Brep, k: usize, x: &Xf) {
+    super::mate::journal(br, k);
+    let range = br.asm.components[k].range.clone();
+    x.range(br.body.as_mut().unwrap(), &range);
+    let comp = &mut br.asm.components[k];
+    comp.place = x.compose(&comp.place);
+}
+
 /// Joint solve of the components on closed loops (motion studies, see the module doc). A frozen part held by one drive of its own
 /// on a loop part ([`rides_on`]: a driven or held hinge, slot or slide) is solved as that part (the drive fixes it to it), so a
 /// loop driven from a joint inside it closes here too. `Ok(false)`: no loop, or one this solver does not take (a gear, screw or
@@ -472,11 +591,7 @@ pub(crate) fn solve_loops(br: &mut Brep, order: &[usize]) -> Result<bool, Featur
         }
         // the part, then the frozen parts that ride on it (their drives hold them to it, so they move as it does)
         for c in std::iter::once(k).chain((0..n).filter(|&c| c != k && carrier[c] == k)) {
-            super::mate::journal(br, c);
-            let range = br.asm.components[c].range.clone();
-            x.range(br.body.as_mut().unwrap(), &range);
-            let comp = &mut br.asm.components[c];
-            comp.place = x.compose(&comp.place);
+            place(br, c, &x);
         }
     }
     Ok(true)

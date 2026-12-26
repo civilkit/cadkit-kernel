@@ -258,7 +258,7 @@ pub fn thicken_freeform_by(
         let wf = out.add_face(shell, Surface::BSpline(Box::new(bs)), !rev, wname);
         let wl = out.add_loop(wf);
         // lower layer edge as the lower face walks it reversed, then up the connector, the upper edge, down
-        let (rev_lo, rev_hi) = (!(rev != true), !(rev != false));
+        let (rev_lo, rev_hi) = (!(!rev), !(rev));
         let end_of = |v: (VertexId, VertexId), r: bool| if r { v.0 } else { v.1 };
         let (lo, hi) = (*need(&emap[0], &e, "edge")?, *need(&emap[1], &e, "edge")?);
         let lo_end = end_of((out.edge(lo).v0, out.edge(lo).v1), rev_lo);
@@ -591,7 +591,7 @@ fn thicken_creased(sheet: &Body, feature: &str, faces: &[FaceId], rims: &[(EdgeI
             let dp = d_at(p);
             // a shallow crease's miter point lies many thicknesses from the corner (its two
             // offset faces meet far past `p + n·d`, and a varying thickness tilts them further):
-            // seed it where `offset_spline_edge` seeds its edge samples — the point at distance
+            // seed it where `offset_spline_edge` seeds its edge samples - the point at distance
             // dp from both original faces along their normals, none along the crease
             let mut seed = p + nrm * dp;
             if crease.is_some() {
@@ -666,7 +666,7 @@ fn thicken_creased(sheet: &Body, feature: &str, faces: &[FaceId], rims: &[(EdgeI
         // edge runs the way its coedge does, and into it when the coedge is reversed: that wall is a reversed-sense face
         let wf = out.add_face(shell, surf, !rev, wname);
         let wl = out.add_loop(wf);
-        let (rev_lo, rev_hi) = (!(rev != true), !(rev != false));
+        let (rev_lo, rev_hi) = (!(!rev), !(rev));
         let (lo, hi) = (*need(&emap[0], &e, "edge")?, *need(&emap[1], &e, "edge")?);
         // sheet vertices at the end / start of the lower layer's edge as the wall walks it
         let (s_end, s_start) = if rev_lo { (ed.v0, ed.v1) } else { (ed.v1, ed.v0) };

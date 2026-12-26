@@ -140,7 +140,7 @@ fn documents_without_face_ids_keep_their_names() {
         let j = ck_json::parse(doc).unwrap();
         let f = j.get_arr("features").unwrap()[0].clone();
         assert!(f.get("cage").unwrap().get("faceIds").is_none());
-        let o = regen(&[f.clone()]);
+        let o = regen(std::slice::from_ref(&f));
         assert!(o.errors.is_empty(), "{name}: {:?}", o.codes);
         let b = o.body.unwrap();
         let (_, names, l) = leaves(&f);
@@ -164,7 +164,7 @@ fn documents_without_face_ids_keep_their_names() {
 fn default_ids_rename_only() {
     let c = case("loop");
     let old = legacy(&c.base);
-    let (a, b) = (regen(&[old.clone()]), regen(&[c.base.clone()]));
+    let (a, b) = (regen(std::slice::from_ref(&old)), regen(std::slice::from_ref(&c.base)));
     assert!(a.errors.is_empty() && b.errors.is_empty(), "{:?} {:?}", a.codes, b.codes);
     assert_eq!(a.vol.to_bits(), b.vol.to_bits(), "{} {}", a.vol, b.vol);
     let (_, on, ol) = leaves(&old);
@@ -239,7 +239,7 @@ fn an_edge_loop_leaves_the_other_faces_named() {
         assert!(o.errors.is_empty(), "{:?}", o.errors.iter().map(|e| e.1.describe()).collect::<Vec<_>>());
     }
     // the split faces: 6 kept their id, 6 are new (48..53), all 54 named
-    let o = regen(&[c.after.clone()]);
+    let o = regen(std::slice::from_ref(&c.after));
     assert!(o.errors.is_empty(), "{:?}", o.codes);
     let names = names_of(&o.body.unwrap());
     assert_eq!(names.len(), 54 * 4);
@@ -252,7 +252,7 @@ fn an_edge_loop_leaves_the_other_faces_named() {
 fn an_extrusion_leaves_the_other_faces_named() {
     let c = case("extrude");
     assert_eq!(untouched_keep(&c, "extrude"), 30 * 4);
-    let o = regen(&[c.after.clone()]);
+    let o = regen(std::slice::from_ref(&c.after));
     assert!(o.errors.is_empty(), "{:?}", o.codes);
     // the extruded face keeps id 2, the side quads are 48..51
     let names = names_of(&o.body.unwrap());
@@ -330,7 +330,7 @@ fn symmetry_names_the_mirror_images_m_id() {
             assert!(b.iter().any(|q| q.dist(r) < 1e-9), "Sm{id}: no reflection of {p:?}");
         }
     }
-    let o = regen(&[c.after.clone()]);
+    let o = regen(std::slice::from_ref(&c.after));
     assert!(o.errors.is_empty(), "{:?}", o.codes);
     let keys = o.report.unwrap().get_arr("faceKeys").unwrap().to_vec();
     assert_eq!(keys.len(), 72);
@@ -342,7 +342,7 @@ fn symmetry_names_the_mirror_images_m_id() {
     assert_eq!(all, want);
     // with a thickness: a valid solid with the skin and wall faces named after the sheet's faces
     let t = case("thickness");
-    let o = regen(&[t.after.clone()]);
+    let o = regen(std::slice::from_ref(&t.after));
     assert!(o.errors.is_empty(), "{:?}", o.errors.iter().map(|e| e.1.describe()).collect::<Vec<_>>());
     assert!(o.vol > 0.0);
     let names = names_of(&o.body.unwrap());
@@ -359,7 +359,7 @@ fn symmetry_names_the_mirror_images_m_id() {
 fn a_rebuild_from_sections_keeps_the_far_rows() {
     let c = case("sections");
     assert!(untouched_keep(&c, "sections") >= 24 * 4 / 2);
-    let o = regen(&[c.after.clone()]);
+    let o = regen(std::slice::from_ref(&c.after));
     assert!(o.errors.is_empty(), "{:?}", o.codes);
 }
 

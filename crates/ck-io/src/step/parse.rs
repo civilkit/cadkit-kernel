@@ -518,7 +518,7 @@ pub fn default_knots(kind: &str, n: usize, deg: usize) -> Vec<f64> {
             for i in 1..=interior {
                 k.push(i as f64);
             }
-            k.extend(std::iter::repeat((interior + 1) as f64).take(deg + 1));
+            k.extend(std::iter::repeat_n((interior + 1) as f64, deg + 1));
             k
         }
     }

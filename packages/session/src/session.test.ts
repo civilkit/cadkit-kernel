@@ -1099,6 +1099,23 @@ describe('session repair of lost references', { skip: !existsSync(wasmPath()) &&
     }
   });
 
+  it('a redrawn revolve axis is re-pointed in the same edit', async () => {
+    const line = (id: string, p1: string, p2: string) => ({ type: 'line', id, p1, p2 });
+    const points = [[10, 0], [20, 0], [20, 30], [10, 30], [0, 0], [0, 30]].map(([x, y], i) => ({ id: `p${i}`, x, y }));
+    const sides = [0, 1, 2, 3].map((i) => line(`e${i + 1}`, `p${i}`, `p${(i + 1) % 4}`));
+    const sketch = { type: 'sketch', id: 'F1', plane: { kind: 'std', id: 'top' }, points, entities: [...sides, line('a1', 'p4', 'p5')], constraints: [] };
+    const doc = { format: 'ck-part', version: 1, features: [sketch, { type: 'revolve', id: 'F2', op: 'add', sketch: 'F1', axis: 'a1', angle: 360 }] } as never;
+    const s = await Session.open(doc, { author: 'agent' });
+    try {
+      const redrawn = { ...sketch, entities: [...sides, line('a2', 'p4', 'p5')] };
+      const r = await s.edit([{ op: 'replace', id: 'F1', feature: redrawn }], 'redraw the axis', { repair: true });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.deepEqual(r.repairs, [{ feature: 'F2', from: 'a1', to: 'a2' }]);
+    } finally {
+      await s.close();
+    }
+  });
+
   it('a rejected edit with nothing that fits has no repairs', async () => {
     const { doc } = await plate();
     const s = await Session.open(doc, { author: 'agent' });

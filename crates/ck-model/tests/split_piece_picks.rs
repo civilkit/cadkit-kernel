@@ -165,7 +165,7 @@ fn a_fillet_picked_on_one_piece_rounds_that_piece() {
 fn a_target_by_a_split_face_name_reaches_the_piece_the_tool_meets() {
     for (x0, piece) in [(1.0, 450.0), (50.0, 8370.0)] {
         let poly = rect(x0, x0 + 2.0, 10.0, 20.0);
-        let r = run(&wall_and_split(&format!(",{}", extrude(20, &[poly.clone()], "cut", 10.0, r#","target":{"face":"F1.C1"}"#))));
+        let r = run(&wall_and_split(&format!(",{}", extrude(20, std::slice::from_ref(&poly), "cut", 10.0, r#","target":{"face":"F1.C1"}"#))));
         r.clean();
         let got = r.volumes_of("wall");
         assert!(got.iter().any(|v| near(*v, piece - 60.0)) && got.iter().any(|v| near(*v, 8820.0 - piece)), "extrude x {x0}: {:?}", r.lumps());

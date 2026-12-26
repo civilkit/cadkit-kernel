@@ -273,7 +273,7 @@ pub fn inflate_raw(data: &[u8], max_out: usize) -> R<(Vec<u8>, usize)> {
 /// Inflate a zlib stream (2-byte header, adler trailer ignored). Returns output and bytes consumed (header + deflate data,
 /// not counting the 4 byte trailer).
 pub fn inflate_zlib(data: &[u8], max_out: usize) -> R<(Vec<u8>, usize)> {
-    if data.len() < 2 || data[0] & 0x0F != 8 || ((data[0] as u16) << 8 | data[1] as u16) % 31 != 0 {
+    if data.len() < 2 || data[0] & 0x0F != 8 || !((data[0] as u16) << 8 | data[1] as u16).is_multiple_of(31) {
         return Err(SldprtError::new("inflate.header", "not a zlib stream"));
     }
     let (out, used) = inflate_raw(&data[2..], max_out)?;

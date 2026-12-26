@@ -40,7 +40,7 @@ pub fn run(features: &str) -> Out {
 
 /// Cylinder of radius `r` and height `h` on the front plane (axis z, z in 0..h), with an optional bore, then `k`.
 pub fn knurled(r: f64, h: f64, bore: f64, k: &str) -> Out {
-    let hole = if bore > 0.0 { format!(r#",{{"id":"p2","x":0,"y":0}}"#) } else { String::new() };
+    let hole = if bore > 0.0 { r#",{"id":"p2","x":0,"y":0}"#.to_string() } else { String::new() };
     let hole_e = if bore > 0.0 { format!(r#",{{"type":"circle","id":"e2","c":"p2","r":{bore}}}"#) } else { String::new() };
     run(&format!(
         r#"{{"type":"sketch","id":"S1","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"p1","x":0,"y":0}}{hole}],"entities":[{{"type":"circle","id":"e1","c":"p1","r":{r}}}{hole_e}],"constraints":[]}},

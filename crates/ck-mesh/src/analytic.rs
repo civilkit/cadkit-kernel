@@ -1684,7 +1684,7 @@ fn emit(bd: &Builder, m: &Closed) -> (Body, Vec<ck_topo::body::FaceId>) {
     let mut shell_of: Vec<Option<ShellId>> = vec![None; ncomp];
     let mut lump_of = vec![None; ncomp];
     for c in 0..ncomp {
-        if m.comps[c].depth % 2 == 0 {
+        if m.comps[c].depth.is_multiple_of(2) {
             let l = b.add_lump();
             lump_of[c] = Some(l);
             shell_of[c] = Some(b.add_shell(l));

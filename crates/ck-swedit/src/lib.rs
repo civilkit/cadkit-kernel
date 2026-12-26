@@ -174,10 +174,10 @@ pub struct Outcome {
 impl Outcome {
     /// The rebuild reproduces the imported body (symmetric difference and area below 1e-6 relative).
     pub fn exact(&self) -> bool {
-        self.fallback.is_none() && self.verify.as_ref().map_or(false, |v| v.exact)
+        self.fallback.is_none() && self.verify.as_ref().is_some_and(|v| v.exact)
     }
     pub fn close(&self) -> bool {
-        self.fallback.is_none() && self.verify.as_ref().map_or(false, |v| v.close)
+        self.fallback.is_none() && self.verify.as_ref().is_some_and(|v| v.close)
     }
 
     /// The steps of the editable prefix that are close, not exact: each gives the file's solid after its feature only within
@@ -405,7 +405,7 @@ impl<'a> Cx<'a> {
 
     /// The file tags the face as an end cap of feature `feat`.
     pub fn is_cap(&self, f: FaceId, feat: i64) -> bool {
-        self.tags.get(f.idx()).map_or(false, |v| v.iter().any(|t| t.0 == feat && t.1 == KIND_CAP))
+        self.tags.get(f.idx()).is_some_and(|v| v.iter().any(|t| t.0 == feat && t.1 == KIND_CAP))
     }
 
     /// The feature that made a face of the imported body (its smallest tag).
@@ -425,7 +425,7 @@ impl<'a> Cx<'a> {
         if let Some(n) = self.names.get(&f) {
             return Some(n.clone());
         }
-        let split_only = |g: FaceId| self.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.1 == KIND_SPLIT));
+        let split_only = |g: FaceId| self.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.1 == KIND_SPLIT));
         if !split_only(f) {
             return None;
         }
@@ -941,9 +941,9 @@ if sheet::read_early_done(f.id) {
         return Ok("cut before the mirror of the sheet that copies it (the file rebuilds it there)".into());
     }
     match class {
-        Class::Extrude { cut } => match if *cut { sheet::cut(cx, f, &faces) } else { None } {
+        Class::Extrude { cut } => match if *cut { sheet::cut(cx, f, faces) } else { None } {
             Some(r) => r,
-            None => draft::plain_or_drafted(cx, f, &faces, *cut),
+            None => draft::plain_or_drafted(cx, f, faces, *cut),
         },
         Class::Fillet => match sheet::rounds_onto_bends(cx, faces, features) {
             // (a round that runs from a leg onto a bend: the leg's outline has its corner back, the round is a fillet of it;
@@ -963,16 +963,16 @@ if sheet::read_early_done(f.id) {
                 }
             }
             Some(Err(e)) => Err(e),
-            None => match sheet::fold_round(cx, &faces, features) {
+            None => match sheet::fold_round(cx, faces, features) {
                 Some(note) => Ok(note),
-                None => blend::blend(cx, f, &faces, false),
+                None => blend::blend(cx, f, faces, false),
             },
         },
-        Class::Chamfer => blend::blend(cx, f, &faces, true),
+        Class::Chamfer => blend::blend(cx, f, faces, true),
         Class::Hole => {
             // (a slot that opens to the rim of the sheet of a sheet metal part is part of the plate's outline; a round hole through
             // it is a cut of its flat pattern, which later flanges can follow)
-            let sheet_note = sheet::rim_cut(cx, &faces).or_else(|| match sheet::round_hole_cut(cx, f, &faces) {
+            let sheet_note = sheet::rim_cut(cx, faces).or_else(|| match sheet::round_hole_cut(cx, f, faces) {
                 Some(Ok(note)) => Some(note),
                 _ => None,
             });
@@ -981,30 +981,30 @@ if sheet::read_early_done(f.id) {
                 None => {
                     let hs = holes.get_or_insert_with(|| ck_recog::holes::find_holes(cx.m, &mut Default::default()));
                     // a hole whose mouth is no plain circle (it breaks through an edge) is still a round cut
-                    hole::hole(cx, f, &faces, hs)
-                        .or_else(|e| profile::extrude(cx, f, &faces, true).map(|n| format!("as a cut ({e}): {n}")))
-                        .or_else(|e| hole::hole_own(cx, f, &faces).map_err(|g| format!("{e}; from its own faces: {g}")))
+                    hole::hole(cx, f, faces, hs)
+                        .or_else(|e| profile::extrude(cx, f, faces, true).map(|n| format!("as a cut ({e}): {n}")))
+                        .or_else(|e| hole::hole_own(cx, f, faces).map_err(|g| format!("{e}; from its own faces: {g}")))
                 }
             }
         }
-        Class::Shell => shell::shell(cx, f, &faces),
-        Class::Split => split_body(cx, &faces),
-        Class::Rib => rib::rebuild(cx, f, &faces),
-        Class::BaseFlange => sheet::base_flange(cx, f, &faces),
-        Class::EdgeFlange => sheet::edge_flange(cx, f, &faces, features),
-        Class::SweptFlange => sheet::swept_flange(cx, f, &faces, features),
-        Class::Revolve { cut } => revolve::revolve(cx, f, &faces, *cut),
+        Class::Shell => shell::shell(cx, f, faces),
+        Class::Split => split_body(cx, faces),
+        Class::Rib => rib::rebuild(cx, f, faces),
+        Class::BaseFlange => sheet::base_flange(cx, f, faces),
+        Class::EdgeFlange => sheet::edge_flange(cx, f, faces, features),
+        Class::SweptFlange => sheet::swept_flange(cx, f, faces, features),
+        Class::Revolve { cut } => revolve::revolve(cx, f, faces, *cut),
         // (a thread that made faces of its own is modelled: swept along a helix, `thread.rs`)
-        Class::Cosmetic => cosmetic(cx, f, &faces).or_else(|e| thread::rebuild(cx, f, &faces).map_err(|w| format!("{e}; {w}"))),
+        Class::Cosmetic => cosmetic(cx, f, faces).or_else(|e| thread::rebuild(cx, f, faces).map_err(|w| format!("{e}; {w}"))),
         // (after an imported starting body a mirror is undone only as a mirror of the whole body)
         // (a mirror of the whole sheet: joined to the sheet at the free end of a flange)
         Class::Unsupported(why) if start.is_none() && f.kind == "Mirror" && cx.tree.feats.iter().any(|j| j.get_str("type") == Some("baseFlange")) => {
             sheet_mirror(cx, f, features).unwrap_or_else(|| Err(format!("{why}; no plane mirrors the sheet onto the mirror's faces")))
         }
         Class::Unsupported(why) if start.is_some() && f.kind == "Mirror" => body_mirror(cx, f, &start.expect("checked").src).unwrap_or_else(|| Err(format!("{why}; no plane mirrors the body onto the mirror's faces"))),
-        Class::Unsupported(why) => match pattern::rebuild(cx, f, &faces, &pattern::Env { groups: groups, made: made, features: features })
-            .or_else(|| loft::rebuild(cx, f, &faces))
-            .or_else(|| sweep::rebuild(cx, f, &faces))
+        Class::Unsupported(why) => match pattern::rebuild(cx, f, faces, &pattern::Env { groups, made, features })
+            .or_else(|| loft::rebuild(cx, f, faces))
+            .or_else(|| sweep::rebuild(cx, f, faces))
         {
             // (a mirror whose faces are the image of the whole body, joined to it across the plane: a mirror of the body)
             Some(Err(e)) if f.kind == "Mirror" && start.is_none() => whole_mirror(cx, f).unwrap_or(Err(e)),
@@ -1165,10 +1165,7 @@ fn sheet_mirror(cx: &mut Cx, f: &SwFeature, features: &[SwFeature]) -> Option<Re
 }
 
 fn sheet_mirror_in(cx: &mut Cx, f: &SwFeature, features: &[SwFeature], fd: &unmirror::Found) -> Result<String, String> {
-    let cut = match sheet::clip_legs(cx, fd.n, fd.c, -fd.side) {
-        Ok(k) => k,
-        Err(e) => return Err(e),
-    };
+    let cut = sheet::clip_legs(cx, fd.n, fd.c, -fd.side)?;
     let mut note = format!("mirror of the sheet in the plane n=({:.4}, {:.4}, {:.4}) at {:.4}; {cut} flange leg(s) cut back to the plane", fd.n.x, fd.n.y, fd.n.z, fd.c);
     // a hole or cut listed after the mirror whose walls the mirror copied: the file cuts it before the mirror, so it is
     // read here (a sheet cut is drawn in the flat layout, where the image's plate is not under its 3D place)
@@ -1280,7 +1277,7 @@ pub(crate) fn full_regen_in(t: &Tagged, out: &mut Outcome, sess: &std::cell::Ref
 /// the group's size less one.
 fn split_merges(t: &Tagged) -> usize {
     let m = Model::new(t.body);
-    let split_only = |g: FaceId| t.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|x| x.1 == KIND_SPLIT));
+    let split_only = |g: FaceId| t.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|x| x.1 == KIND_SPLIT));
     let mut seen: std::collections::HashSet<FaceId> = Default::default();
     let mut merges = 0;
     for &f in m.faces.iter().filter(|&&f| split_only(f)) {

@@ -91,7 +91,7 @@ fn pt_sketch(id: &str, x: f64, y: f64) -> String {
 }
 fn grid(n: usize, w: f64, d: f64) -> Vec<(f64, f64)> {
     let cols = ((n as f64 * w / d).sqrt()).ceil() as usize;
-    let rows = (n + cols - 1) / cols;
+    let rows = n.div_ceil(cols);
     (0..n).map(|i| (-w / 2.0 + w / cols as f64 * (0.5 + (i % cols) as f64), -d / 2.0 + d / rows as f64 * (0.5 + (i / cols) as f64))).collect()
 }
 fn part(features: &str) -> Part {
@@ -152,7 +152,7 @@ fn bench_boolean_cyl() {
         ));
     }
     for n in [10usize, 50] {
-        let (c, r) = (10, (n + 9) / 10);
+        let (c, r) = (10, n.div_ceil(10));
         let dir2 = if r > 1 { format!(r#","dir2":{{"kind":"axis","axis":"y"}},"spacing2":25,"count2":{r}"#) } else { String::new() };
         rows.push((
             format!("plate, {n} holes: hole feature + linear pattern"),

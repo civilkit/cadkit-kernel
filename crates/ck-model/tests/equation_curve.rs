@@ -190,7 +190,7 @@ fn regen_builds_the_points_from_the_formula_and_follows_a_variable() {
         let Some(ck_model::sketch::SketchEntity::Spline { pts, closed, .. }) = sk.entity("e1") else { panic!("spline e1") };
         assert!(*closed && pts.len() >= 8, "{pts:?}");
         assert_eq!(pts[0], "e1_start");
-        assert!(pts.iter().all(|id| sk.point(id).map_or(false, |p| p.fixed && (p.x.hypot(p.y) - r).abs() < 1e-9)));
+        assert!(pts.iter().all(|id| sk.point(id).is_some_and(|p| p.fixed && (p.x.hypot(p.y) - r).abs() < 1e-9)));
         let vol = ck_topo::mass::mass_props(brep.body.as_ref().unwrap()).volume;
         let exact = PI * r * r * 10.0;
         assert!((vol - exact).abs() / exact < 3e-4, "volume {vol} vs {exact}");

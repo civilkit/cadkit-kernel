@@ -94,7 +94,7 @@ fn run_once(base: &str, feats: &[String]) -> Out {
     let mut br = Brep::new();
     let res = regen::regen(&part, &RegenOpts::default(), &mut br);
     let errs = res.errors.iter().map(|e| format!("{}: {}", e.feature, e.error.code)).collect();
-    let params = res.errors.iter().map(|e| e.error.params.iter().map(|(k, v)| format!("{k}={}", v.to_string())).collect::<Vec<_>>().join("; ")).collect();
+    let params = res.errors.iter().map(|e| e.error.params.iter().map(|(k, v)| format!("{k}={}", v)).collect::<Vec<_>>().join("; ")).collect();
     let b = br.body.as_ref().expect("a body");
     let mesh = ck_tess::mesh::tessellate(b).mesh;
     Out {
@@ -107,7 +107,7 @@ fn run_once(base: &str, feats: &[String]) -> Out {
         open_edges: b.edge_ids().filter(|&e| b.edge_coedges(e).len() != 2).count(),
         tess_failed: mesh.failed.len(),
         names: b.face_ids().map(|f| b.face_id_str(f)).collect(),
-        warns: res.warnings.iter().map(|w| format!("{}: {} {}", w.feature, w.error.code, w.error.params.iter().map(|(k, v)| format!("{k}={}", v.to_string())).collect::<Vec<_>>().join("; "))).collect(),
+        warns: res.warnings.iter().map(|w| format!("{}: {} {}", w.feature, w.error.code, w.error.params.iter().map(|(k, v)| format!("{k}={}", v)).collect::<Vec<_>>().join("; "))).collect(),
     }
 }
 
@@ -227,7 +227,7 @@ fn oracle_self_checks() {
     let walls = [0, 1, 2, 3];
     let m = 3.0;
     assert!((moved_in(&BOX, &walls, m) - (40.0 - 2.0 * m) * (30.0 - 2.0 * m)).abs() < 1e-9);
-    let (a0, p) = (area(&QUAD), (0..4).map(|i| ((QUAD[(i + 1) % 4].0 - QUAD[i].0).hypot(QUAD[(i + 1) % 4].1 - QUAD[i].1))).sum::<f64>());
+    let (a0, p) = (area(&QUAD), (0..4).map(|i| (QUAD[(i + 1) % 4].0 - QUAD[i].0).hypot(QUAD[(i + 1) % 4].1 - QUAD[i].1)).sum::<f64>());
     let cot_sum: f64 = (0..4)
         .map(|i| {
             let (a, b, c) = (QUAD[(i + 3) % 4], QUAD[i], QUAD[(i + 1) % 4]);

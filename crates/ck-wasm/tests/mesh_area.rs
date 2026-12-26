@@ -98,7 +98,7 @@ fn audit() {
         };
         let (te, tm, mut rows) = audit_body(&body);
         eprintln!("PART {p} exact {te:.3} mesh {tm:.3} rel {:+.3e} faces {}", (tm - te) / te, rows.len());
-        rows.sort_by(|a, b| ((a.mesh - a.exact)).partial_cmp(&(b.mesh - b.exact)).unwrap());
+        rows.sort_by(|a, b| (a.mesh - a.exact).partial_cmp(&(b.mesh - b.exact)).unwrap());
         for r in rows.iter().take(6).chain(rows.iter().rev().take(3)) {
             if (r.mesh - r.exact).abs() > 1e-3 * r.exact + 1e-3 {
                 eprintln!("   #{} {} {} exact {:.4} mesh {:.4} ({:+.2e})", r.id, r.name, r.kind, r.exact, r.mesh, (r.mesh - r.exact) / r.exact);

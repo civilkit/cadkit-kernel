@@ -82,7 +82,7 @@ impl Varints<'_> {
 }
 
 fn unzig(z: u64) -> i64 {
-    if z % 2 == 0 {
+    if z.is_multiple_of(2) {
         (z / 2) as i64
     } else {
         -((z as i64 + 1) / 2)
@@ -97,7 +97,7 @@ fn decode_ckm2(b: &[u8]) -> Result<MeshData, Refusal> {
     let (nv, nt) = (u32_at(b, 8) as usize, u32_at(b, 12) as usize);
     let step = f64::from_le_bytes(b[16..24].try_into().unwrap());
     let (vl, il, ml) = (u32_at(b, 24) as usize, u32_at(b, 28) as usize, u32_at(b, 32) as usize);
-    if HEADER.checked_add(vl).and_then(|x| x.checked_add(il)).and_then(|x| x.checked_add(ml)).map_or(true, |t| t > b.len()) {
+    if HEADER.checked_add(vl).and_then(|x| x.checked_add(il)).and_then(|x| x.checked_add(ml)).is_none_or(|t| t > b.len()) {
         return Err(bad("the packed mesh is cut short"));
     }
     if nv > 0x1fff_ffff || nt > 0x1fff_ffff {

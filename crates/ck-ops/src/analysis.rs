@@ -375,7 +375,7 @@ fn refine_n(ca: &Ctx, pa: Prim, cb: &Ctx, pb: Prim, start: Vec3, iters: usize) -
         let (mut d, x2) = prim_nearest(ca, pa, y)?;
         let step = x2 - x;
         x = x2;
-        if best.map_or(true, |h| d < h.d) {
+        if best.is_none_or(|h| d < h.d) {
             best = Some(Hit { d, a: x2, b: y });
         }
         if prev - d <= 1e-15 * (1.0 + d) {
@@ -407,7 +407,7 @@ fn line_line(ca: &Ctx, ea: EdgeId, cb: &Ctx, eb: EdgeId) -> Option<Hit> {
     let mut best: Option<Hit> = None;
     let mut push = |pa: Vec3, pb: Vec3| {
         let d = pa.dist(pb);
-        if best.map_or(true, |h| d < h.d) {
+        if best.is_none_or(|h| d < h.d) {
             best = Some(Hit { d, a: pa, b: pb });
         }
     };
@@ -480,7 +480,7 @@ pub fn pair_min(ca: &Ctx, pa: Prim, cb: &Ctx, pb: Prim, n: usize) -> Option<Hit>
         }
         used.push(s);
         if let Some(h) = refine(ca, pa, cb, pb, s) {
-            if best.map_or(true, |b| h.d < b.d) {
+            if best.is_none_or(|b| h.d < b.d) {
                 best = Some(h);
             }
         }
@@ -547,7 +547,7 @@ impl<'a> Ent<'a> {
                 break;
             }
             if let Some((d, p)) = prim_nearest(self.ctx, self.prims[i], q) {
-                if best.map_or(true, |b| d < b.0) {
+                if best.is_none_or(|b| d < b.0) {
                     best = Some((d, p, i));
                 }
             }
@@ -591,11 +591,11 @@ fn ent_min(a: &Ent, b: &Ent, n: usize) -> Option<(Hit, usize, usize)> {
         if over() {
             break;
         }
-        if best.map_or(false, |(h, _, _)| lb > h.d + 1e-12) {
+        if best.is_some_and(|(h, _, _)| lb > h.d + 1e-12) {
             break;
         }
         if let Some(h) = pair_min(a.ctx, a.prims[i], b.ctx, b.prims[j], n) {
-            if best.map_or(true, |(bh, _, _)| h.d < bh.d) {
+            if best.is_none_or(|(bh, _, _)| h.d < bh.d) {
                 best = Some((h, i, j));
             }
         }
@@ -747,7 +747,7 @@ fn distance_inner(body: &Body, other: Option<&Body>, msg: &Json) -> Result<Json,
                 }
                 checked += 1;
                 let sm = prim_samples(&ca, ea.prims[pi], n);
-                let near = sm.iter().filter(|&&s| prim_nearest(cb, eb.prims[pj], s).map_or(false, |(d, _)| d <= 1e-7)).count();
+                let near = sm.iter().filter(|&&s| prim_nearest(cb, eb.prims[pj], s).is_some_and(|(d, _)| d <= 1e-7)).count();
                 let r = if near <= 1 { 1 } else if (near as f64) < 0.5 * sm.len() as f64 { 2 } else { 3 };
                 rank = rank.max(r);
             }
@@ -757,8 +757,8 @@ fn distance_inner(body: &Body, other: Option<&Body>, msg: &Json) -> Result<Json,
         // one solid inside the other: no boundary contact, but the solids intersect
         let sa0 = prim_samples(&ca, ea.prims[i], 3).first().copied();
         let sb0 = prim_samples(cb, eb.prims[j], 3).first().copied();
-        let ina = sa0.map_or(false, |p| cb.c.classify_point(p, TOL) == Loc::In);
-        let inb = sb0.map_or(false, |p| ca.c.classify_point(p, TOL) == Loc::In);
+        let ina = sa0.is_some_and(|p| cb.c.classify_point(p, TOL) == Loc::In);
+        let inb = sb0.is_some_and(|p| ca.c.classify_point(p, TOL) == Loc::In);
         if ina || inb {
             intersects = true;
             kind = Some("containment");
@@ -1091,7 +1091,7 @@ fn thickness_at_inner(body: &Body, msg: &Json) -> Result<Json, String> {
                     mx = mx.max(t.t);
                     sum += t.t;
                     cnt += 1;
-                    if mn.as_ref().map_or(true, |m| t.t < m.t) {
+                    if mn.as_ref().is_none_or(|m| t.t < m.t) {
                         mn = Some(t);
                     }
                 }

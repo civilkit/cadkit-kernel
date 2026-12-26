@@ -387,11 +387,11 @@ mod tests {
     fn scale_turn_stretch_match_the_oracle() {
         let p = circle(3.0);
         let g = line((3.0, 0.0), (6.0, 20.0));
-        let b = guided_sweep("F5", &p, &path(20.0), &[g.clone()], GuideMode::Scale).unwrap();
+        let b = guided_sweep("F5", &p, &path(20.0), std::slice::from_ref(&g), GuideMode::Scale).unwrap();
         assert_eq!(b.body.num_faces(), 4);
         assert!(ck_topo::check::check(&b.body, 1e-6).is_empty());
         assert!((vol(&b) - PI * 20.0 / 3.0 * 63.0).abs() < 2e-3 * 1319.47, "{}", vol(&b));
-        let b = guided_sweep("F5", &p, &path(20.0), &[g.clone()], GuideMode::Turn).unwrap();
+        let b = guided_sweep("F5", &p, &path(20.0), std::slice::from_ref(&g), GuideMode::Turn).unwrap();
         assert!((vol(&b) - 565.48668).abs() < 1e-2, "{}", vol(&b));
         let g2 = line((-3.0, 0.0), (-6.0, 20.0));
         let b = guided_sweep("F5", &p, &path(20.0), &[g.clone(), g2], GuideMode::Stretch).unwrap();
@@ -414,7 +414,7 @@ mod tests {
         let p = circle(3.0);
         let g = line((3.0, 0.0), (6.0, 20.0));
         let code = |r: Result<Guided, GuideError>| r.err().unwrap().code;
-        assert_eq!(code(guided_sweep("F5", &p, &path(20.0), &[g.clone()], GuideMode::Stretch)), STRETCH_TWO);
+        assert_eq!(code(guided_sweep("F5", &p, &path(20.0), std::slice::from_ref(&g), GuideMode::Stretch)), STRETCH_TWO);
         assert_eq!(code(guided_sweep("F5", &p, &path(20.0), &[g.clone(), g.clone(), g.clone()], GuideMode::Scale)), GUIDES_COUNT);
         assert_eq!(code(guided_sweep("F5", &p, &path(20.0), &[g.clone(), g.clone()], GuideMode::Stretch)), SAME_POINT);
         assert_eq!(code(guided_sweep("F5", &p, &path(20.0), &[line((4.0, 0.0), (6.0, 20.0))], GuideMode::Scale)), NOT_TOUCHING);

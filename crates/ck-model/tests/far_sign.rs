@@ -150,7 +150,8 @@ fn far_coaxial_cut_leaves_a_thin_wall() {
 /// short before the cone was kept).
 #[test]
 fn far_countersink_2e_5_wider_than_its_hole() {
-    for o in [[1000.0, -2000.0, 500.0]] {
+    {
+        let o = [1000.0, -2000.0, 500.0];
         let f = format!(
             r#"[{{"id":"F1","type":"box","op":"newBody","body":"A","name":"A","center":[{},{},{}],"size":[0.6,0.4,0.25]}},{},
 {{"id":"F3","type":"sketch","name":"Hole","plane":{{"kind":"feature","id":"F2"}},"points":[{{"id":"h1","x":0,"y":0,"fixed":true}}],"entities":[{{"id":"e1","type":"point","p":"h1"}}],"constraints":[]}},
@@ -172,7 +173,8 @@ fn far_countersink_2e_5_wider_than_its_hole() {
 /// the origin, turned: the shell between two hemispheres, 2/3 pi ((r + d)^3 - r^3).
 #[test]
 fn far_offset_dome_sheet_knits_into_a_shell() {
-    for (r, d, o) in [(0.2f64, 0.03f64, [100000.0, -200000.0, 50000.0])] {
+    {
+        let (r, d, o) = (0.2f64, 0.03f64, [100000.0, -200000.0, 50000.0]);
         let f = format!(
             r#"[{p1},
 {{"id":"F2","type":"sketch","name":"S","plane":{{"kind":"feature","id":"F1"}},"points":[{{"id":"p1","x":{r},"y":0}},{{"id":"p2","x":0,"y":0}},{{"id":"p3","x":0,"y":{r}}},{{"id":"a1","x":0,"y":{a}}},{{"id":"a2","x":0,"y":{b}}}],"entities":[{{"id":"e1","type":"arc","c":"p2","p1":"p1","p2":"p3"}},{{"id":"ax","type":"line","p1":"a1","p2":"a2","construction":true}}],"constraints":[]}},

@@ -761,9 +761,9 @@ fn emit_corpus() {
         let feat = object_at(&src, src[..src.find(&format!("\"type\": \"{tname}\"")).unwrap()].rfind('{').unwrap());
         let o = run(&src, false);
         let (reference, exp) = if let Some(e) = o.errs.first() {
-            ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("refused: {e}")).to_string()))
+            ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("refused: {e}"))))
         } else if !o.issues.is_empty() {
-            ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("invalid: {}", o.issues[0])).to_string()))
+            ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("invalid: {}", o.issues[0]))))
         } else {
             (format!(r#"{{"ok":true,"volume":{},"base_volume":{v0},"source":"baseline"}}"#, o.vol), format!(r#""{id}":{{"expect":"pass","observed":"passes"}}"#))
         };
@@ -924,7 +924,7 @@ fn mixed_probe() {
             }
         };
         let (da, db) = (desc(&a), desc(&b));
-        let bad = |o: &Res, d: &str| d.starts_with("REFUSED") || !o.issues.is_empty() || o.body.as_ref().map_or(false, |bd| !loose_faces(bd).is_empty() || !flipped(bd, 0.05).is_empty());
+        let bad = |o: &Res, d: &str| d.starts_with("REFUSED") || !o.issues.is_empty() || o.body.as_ref().is_some_and(|bd| !loose_faces(bd).is_empty() || !flipped(bd, 0.05).is_empty());
         let dep = (a.vol - b.vol).abs() > 1e-6 || (a.errs.is_empty() != b.errs.is_empty());
         if bad(&a, &da) || bad(&b, &db) || dep {
             println!("MIX [{}] {}\n    fwd {da}\n    rev {db}", label(&which.iter().copied().filter(|i| core.contains(i)).collect::<Vec<_>>()) + if mask >> core.len() & 1 == 1 { " +rest" } else { "" }, if dep { "ORDER-DEPENDENT" } else { "" });

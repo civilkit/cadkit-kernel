@@ -197,15 +197,13 @@ fn blend_edges_paths(b: &Body, edges: &[(String, String, Vec3)], spec: Spec, fea
     // the first attempt (on these same picks) that built a round and refused it as off its radius
     let off_radius: std::cell::RefCell<Option<BlendError>> = std::cell::RefCell::new(None);
     let attempt = || {
-        let out = blend_edges_inner(b, edges, spec, feature, tol).map_err(|e| {
+        let out = blend_edges_inner(b, edges, spec, feature, tol).inspect_err(|e| {
             if e.code == "blendRadiusMismatch" {
                 off_radius.borrow_mut().get_or_insert_with(|| e.clone());
             }
-            e
         })?;
-        super::validity::check(b, out, edges, spec, tol).map_err(|e| {
+        super::validity::check(b, out, edges, spec, tol).inspect_err(|e| {
             rejected.borrow_mut().get_or_insert_with(|| e.clone());
-            e
         })
     };
     // A fillet or chamfer along a chain of edges that continue each other tangentially (a line into an arc of a rounded outline) must

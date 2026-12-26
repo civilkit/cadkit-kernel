@@ -1,7 +1,6 @@
 //! The size a refused chamfer or fillet offers as `maxSize` builds cleanly: no `blendRanOffFace` warning, valid result.
 //! A 20 x 10 x 8 block asked for 30 on an edge between the 10 mm and the 8 mm faces used to answer 9.83 (right for the
 //! 10 mm face), which runs off the 8 mm face.
-use ck_json::Json;
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts, Tracer};
 use ck_model::Part;
@@ -41,8 +40,8 @@ fn run(features: &str) -> regen::RegenResult {
     let src = format!(r#"{{"format":"ck-part","version":1,"features":[{features}]}}"#);
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
-    let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
-    r
+    
+    regen::regen(&part, &RegenOpts::default(), &mut ex)
 }
 
 fn blend(kind: &str, size: f64, a: &str, b: &str) -> String {

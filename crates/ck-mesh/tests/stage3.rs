@@ -179,7 +179,7 @@ fn timing(src: &str, target: usize) -> (usize, f64, String) {
         s = soup_tol(&b, &t);
     }
     let t = std::time::Instant::now();
-    let c = mesh_to_solid(&s, None, &Opts::default()).ok().expect("converted");
+    let c = mesh_to_solid(&s, None, &Opts::default()).expect("converted");
     (s.len() / 9, t.elapsed().as_secs_f64() * 1e3, kinds(&c.body))
 }
 

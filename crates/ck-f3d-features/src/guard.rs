@@ -202,11 +202,10 @@ struct Capture {
 
 impl regen::Checkpoint for Capture {
     fn after(&mut self, index: usize, _ran: bool, state: &regen::RegenState, exec: &mut dyn FeatureExec) {
-        if index == self.last || (index >= self.from && (index + 1) % self.every == 0) {
-            if let Some(s) = exec.save(None) {
+        if (index == self.last || (index >= self.from && (index + 1).is_multiple_of(self.every)))
+            && let Some(s) = exec.save(None) {
                 self.at.push((index, s, state.result.clone(), state.axes.clone()));
             }
-        }
     }
 }
 

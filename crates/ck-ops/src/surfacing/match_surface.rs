@@ -414,7 +414,7 @@ fn find_side(body: &Body, face: FaceId, edge: EdgeId, bs: &BSplineSurface, size:
         };
         let c = ck_geom::curve::Curve::BSpline(iso);
         let dev = pts.iter().map(|p| c.closest_point(*p).1.dist(*p)).fold(0.0f64, f64::max);
-        if best.map_or(true, |(_, d)| dev < d) {
+        if best.is_none_or(|(_, d)| dev < d) {
             best = Some((side, dev));
         }
     }
@@ -836,7 +836,7 @@ fn attempt(t: Pick, bs: &BSplineSurface, side: Side, r: &Reference, spec: &Spec,
 }
 
 fn passes(m: &Measured, level: u8) -> bool {
-    m.reached.map_or(false, |r| r >= level)
+    m.reached.is_some_and(|r| r >= level)
 }
 
 fn level_name(l: u8) -> String {

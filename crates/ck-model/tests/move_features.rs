@@ -389,7 +389,7 @@ fn bldc() -> String {
     j.get_arr("features")
         .unwrap()
         .iter()
-        .map(|f| ck_json::to_string(f))
+        .map(ck_json::to_string)
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -509,7 +509,7 @@ fn face_references_after_a_bldc_transform() {
 }
 
 /// Task 6b: `bodies` selects by FEATURE id (`{"feature":"F4"}` / a bare id
-/// that is not a face name) — the lumps holding any face made by that feature.
+/// that is not a face name) - the lumps holding any face made by that feature.
 /// Two disjoint solids; only the second (F4's) lump rotates about +Z, the
 /// first is untouched, volumes and centres of gravity match the rotation.
 #[test]

@@ -96,7 +96,7 @@ fn tube_step(ta: f64, tb: f64, reseam: bool) -> String {
     };
     let ea = ring(&mut w, &lo, ta);
     let eb = ring(&mut w, &hi, tb);
-    let mut bound = |w: &mut W, e: usize, fwd: bool| -> usize {
+    let bound = |w: &mut W, e: usize, fwd: bool| -> usize {
         let oe = w.ent(&format!("ORIENTED_EDGE('',*,*,#{e},{})", if fwd { ".T." } else { ".F." }));
         let l = w.ent(&format!("EDGE_LOOP('',(#{oe}))"));
         w.ent(&format!("FACE_BOUND('',#{l},.T.)"))

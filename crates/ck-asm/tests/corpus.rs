@@ -173,8 +173,8 @@ fn every_body_builds_and_the_solids_are_valid() {
             imp.bodies.len(),
             solids.len()
         );
-        if !update {
-            if let Some(b) = base.as_ref().and_then(|b| b.get("files")).and_then(|b| b.get(f)) {
+        if !update
+            && let Some(b) = base.as_ref().and_then(|b| b.get("files")).and_then(|b| b.get(f)) {
                 for k in ["blobs", "bodies", "solids", "faces"] {
                     assert_eq!(b.get_f64(k), entry.get_f64(k), "{f}: {k} differs from the baseline");
                 }
@@ -189,7 +189,6 @@ fn every_body_builds_and_the_solids_are_valid() {
                     }
                 }
             }
-        }
         files_json.push((f.to_string(), entry));
     }
     if !any {

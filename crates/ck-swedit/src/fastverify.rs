@@ -346,8 +346,8 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
             None => v(false, false),
         };
     }
-    let r = ck_recog::rebuild::verify(orig, new);
-    r
+    
+    ck_recog::rebuild::verify(orig, new)
 }
 
 /// [`verify`] lump by lump: the lumps of the two bodies paired by volume (to 1e-3) and centre of mass (to 1e-3 of the

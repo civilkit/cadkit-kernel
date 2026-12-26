@@ -378,15 +378,15 @@ struct Huf {
 fn read_huf(data: &[u8]) -> R<(Huf, usize)> {
     let h = *data.first().ok_or_else(|| bad("truncated"))? as usize;
     let mut w: Vec<u8> = Vec::new();
-    let used;
-    if h >= 128 {
+    
+    let used = if h >= 128 {
         let n = h - 127;
         let bytes = slice(data, 1, n.div_ceil(2))?;
         for i in 0..n {
             let b = bytes[i / 2];
             w.push(if i % 2 == 0 { b >> 4 } else { b & 15 });
         }
-        used = 1 + n.div_ceil(2);
+        1 + n.div_ceil(2)
     } else {
         let comp = slice(data, 1, h)?;
         let (tab, took) = read_fse(comp, 6, 12)?;
@@ -412,8 +412,8 @@ fn read_huf(data: &[u8]) -> R<(Huf, usize)> {
                 return Err(bad("too many Huffman weights"));
             }
         }
-        used = 1 + h;
-    }
+        1 + h
+    };
     if w.len() > 255 {
         return Err(bad("too many Huffman weights"));
     }

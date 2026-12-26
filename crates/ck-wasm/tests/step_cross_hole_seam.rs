@@ -50,7 +50,7 @@ fn hole_straddling_cylinder_seam_exports_closed_loops() {
     let path = format!("{}/../../tools/bench/benchcad/shaft_collar_000553.ckpart.json", env!("CARGO_MANIFEST_DIR"));
     let part = std::fs::read_to_string(path).unwrap();
     let r = call(&format!(r#"{{"type":"regen","tag":"main","part":{part}}}"#));
-    assert!(!r.get("result").and_then(|r| r.get("body")).map_or(true, |b| matches!(b, Json::Null)));
+    assert!(!r.get("result").and_then(|r| r.get("body")).is_none_or(|b| matches!(b, Json::Null)));
     let step = call(r#"{"type":"step","tag":"main","name":"rt"}"#);
     let text = step.get("result").and_then(Json::as_str).unwrap().to_string();
     assert_eq!(open_loops(&text), 0, "open EDGE_LOOPs in the exported STEP");
@@ -61,11 +61,11 @@ fn hole_straddling_cylinder_seam_exports_closed_loops() {
         ("data".into(), Json::Str(text)),
     ]));
     let imp = call(&msg);
-    assert!(!imp.get("result").and_then(|r| r.get("body")).map_or(true, |b| matches!(b, Json::Null)));
+    assert!(!imp.get("result").and_then(|r| r.get("body")).is_none_or(|b| matches!(b, Json::Null)));
     let (a, b) = (call(r#"{"type":"massProps","tag":"main"}"#), call(r#"{"type":"massProps","tag":"imp"}"#));
     let (a, b) = (a.get("result").unwrap(), b.get("result").unwrap());
     assert!((num(a, "volume") - num(b, "volume")).abs() < 1e-6 * num(a, "volume"));
     assert!((num(a, "area") - num(b, "area")).abs() < 1e-6 * num(a, "area"));
     let v = call(r#"{"type":"validate","tag":"imp"}"#);
-    assert!(v.get("result").and_then(|r| r.get_arr("issues")).map_or(false, |i| i.is_empty()), "{:?}", v.get("result"));
+    assert!(v.get("result").and_then(|r| r.get_arr("issues")).is_some_and(|i| i.is_empty()), "{:?}", v.get("result"));
 }

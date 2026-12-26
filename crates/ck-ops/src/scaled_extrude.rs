@@ -47,7 +47,7 @@ pub fn scaled_extrude(feature: &str, profile: &Profile, o: ExtrudeOpts, end_scal
     }
     profile.validate()?;
     let n = profile.frame.z;
-    if o.dir.map_or(false, |d| d.normalize().cross(n).len() > 1e-9) {
+    if o.dir.is_some_and(|d| d.normalize().cross(n).len() > 1e-9) {
         return Err("scaleUnsupported".into());
     }
     let (s0, s1) = (o.s0.min(o.s1), o.s0.max(o.s1));

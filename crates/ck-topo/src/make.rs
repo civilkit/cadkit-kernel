@@ -132,7 +132,7 @@ impl ProfileLoop {
         a
     }
     /// Reverse travel. GUESS (ordering): the reversed loop keeps segment 0
-    /// first (`[s0', s(n-1)', …, s1']`) — the oracle's own profile builder
+    /// first (`[s0', s(n-1)', …, s1']`) - the oracle's own profile builder
     /// decides the order, callers should pass loops already oriented.
     pub fn reversed(&self) -> ProfileLoop {
         let mut segs: Vec<ProfileSeg> = self.segs.iter().rev().map(|s| s.reversed()).collect();
@@ -216,7 +216,7 @@ pub fn curve2_to_3d(frame: &Frame, c: &Curve2, off: Vec3) -> Curve {
             let (x3, y3) = (vv(*x), vv(y));
             Curve::Ellipse { frame: Frame { o: pv(*c), x: x3, y: y3, z: x3.cross(y3) }, a: *a, b: *b }
         }
-        Curve2::BSpline(b) => Curve::BSpline(b.map(|p| pv(p))),
+        Curve2::BSpline(b) => Curve::BSpline(b.map(pv)),
     }
 }
 
@@ -340,7 +340,7 @@ pub fn build_sweep_with(
         if caps_last {
             cap_faces = mk_caps(&mut b);
         }
-        for (li, (pl, lg)) in ploops.iter().zip(lgs.into_iter()).enumerate() {
+        for (li, (pl, lg)) in ploops.iter().zip(lgs).enumerate() {
             let m = pl.segs.len();
             // vertices
             let mut vb: Vec<VertexId> = vec![];

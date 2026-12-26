@@ -15,7 +15,7 @@ fn container_with(streams: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&((5 + data.len()) as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend(name.bytes().map(|b| (b << 4) | (b >> 4)));
+        out.extend(name.bytes().map(|b| b.rotate_right(4)));
         out.push(1);
         out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
@@ -123,7 +123,7 @@ fn find(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             find(&p, out);
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldasm")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldasm")) {
             out.push(p);
         }
     }
@@ -168,7 +168,7 @@ fn corpus_mates_read_and_hold() {
                 assert_ne!(ck.status, "violated", "{}: mate {} of list {} is violated by the tree's transforms (residual {:?})", f.display(), m.name, l.config_id, ck.residual);
                 for o in &m.operands {
                     operands_n += 1;
-                    resolved += o.component.as_ref().map_or(false, |p| worlds.contains_key(p)) as usize;
+                    resolved += o.component.as_ref().is_some_and(|p| worlds.contains_key(p)) as usize;
                 }
             }
         }

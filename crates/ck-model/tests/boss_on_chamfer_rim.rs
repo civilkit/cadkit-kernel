@@ -65,7 +65,7 @@ fn near(a: (f64, f64), b: (f64, f64)) -> bool {
 /// per boundary edge (the two-spline outline of a split closed spline).
 fn spline_sketch(id: &str, plane: &str, loops: &[Vec<(f64, f64)>], merge: bool) -> String {
     let mut pts: Vec<(f64, f64)> = vec![];
-    let mut pid = |p: (f64, f64), pts: &mut Vec<(f64, f64)>| -> usize {
+    let pid = |p: (f64, f64), pts: &mut Vec<(f64, f64)>| -> usize {
         if let Some(i) = pts.iter().position(|q| near(*q, p)) { return i + 1; }
         pts.push(p);
         pts.len()

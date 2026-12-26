@@ -81,7 +81,7 @@ pub fn parse_views(msg: &Json) -> Vec<ViewReq> {
 
 /// `{type:"drawing"}` reply for a regenerated body.
 pub fn reply(body: &Body, msg: &Json) -> Json {
-    let hidden = msg.get("hidden").map_or(true, |h| h.as_bool().unwrap_or(true));
+    let hidden = msg.get("hidden").is_none_or(|h| h.as_bool().unwrap_or(true));
     let views = parse_views(msg);
     let views: Vec<Json> = views.iter().map(|v| view_json(body, v, hidden)).collect();
     Obj::new().put("views", Json::Arr(views)).build()
@@ -268,7 +268,7 @@ fn view_json(body: &Body, view: &ViewReq, hidden: bool) -> Json {
     // body edges (the view's edges array follows body edge order); the `e`
     // index of a piece = the edge's ARENA index (pinned: the two-part probe,
     // where dead slots leave gaps), outlines continue after the arena.
-    let arena_base = body.edge_ids().map(|e| e.idx()).max().map_or(0, |m| m + 1);
+    let _arena_base = body.edge_ids().map(|e| e.idx()).max().map_or(0, |m| m + 1);
     for e in body.edge_ids() {
         let ed = body.edge(e);
         if !ed.alive || body.is_seam(e) {
@@ -276,7 +276,7 @@ fn view_json(body: &Body, view: &ViewReq, hidden: bool) -> Json {
         }
         // the piece index = the key's `#N` suffix = the oracle's arena index
         // (our own arena numbering is compressed; the regen keys pin the
-        // oracle's) — the two-part probe: our idx 4 carries the key "#8".
+        // oracle's) - the two-part probe: our idx 4 carries the key "#8".
         let seq = body.wire_numbered().0.iter().find(|(_, c)| c[0] == e).map_or(e.idx(), |(n, _)| *n);
         let eidx = seq;
         let fs: Vec<FaceId> = body.edge_faces(e);
@@ -284,7 +284,7 @@ fn view_json(body: &Body, view: &ViewReq, hidden: bool) -> Json {
         ids.sort();
         let faces: Vec<Json> = ids.into_iter().map(Json::Str).collect();
         // tangent ("t") when the two face normals are parallel at the edge
-        // (G1: fillet boundaries; chamfer terminations stay "e") — pinned on
+        // (G1: fillet boundaries; chamfer terminations stay "e") - pinned on
         // the bracket (F11.B0 edges "t", F12.B0-to-bottom edge "e").
         let tangent = match fs.as_slice() {
             [fa, fb] => {
@@ -555,7 +555,7 @@ fn view_json(body: &Body, view: &ViewReq, hidden: bool) -> Json {
         // span start along the piece direction (pinned: bracket front family
         // order e59, e42 = left span before right span)
         let (a, b) = (pc.p[0], pc.p[pc.p.len() - 1]);
-        let (mut dx, mut dy) = (b.u - a.u, b.v - a.v);
+        let (dx, dy) = (b.u - a.u, b.v - a.v);
         let l = dx.hypot(dy);
         let start = if l > 0.0 { a.u * (dx / l) + a.v * (dy / l) } else { 0.0 };
         resolved.push((ang, off, start, len, seq, pc));
@@ -779,7 +779,7 @@ impl Occluders {
     /// Is the point covered by any of the candidate triangles (see `runs_line`)?
     fn covered_in(cand: &[&[P2; 3]], p: &P2, tol: f64) -> bool {
         cand.iter().any(|t| {
-            bary(t, p, tol).map_or(false, |s| t[0].w * s[0] + t[1].w * s[1] + t[2].w * s[2] > p.w + tol)
+            bary(t, p, tol).is_some_and(|s| t[0].w * s[0] + t[1].w * s[1] + t[2].w * s[2] > p.w + tol)
         })
     }
 
@@ -925,7 +925,7 @@ impl Occluders {
                     let h = a.u + (b.u - a.u) * t_hint;
                     let hy = a.v + (b.v - a.v) * t_hint;
                     let d = (x - h).hypot(y - hy);
-                    if d <= tol * 8.0 && best.map_or(true, |(bd, _)| d < bd) {
+                    if d <= tol * 8.0 && best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, s));
                     }
                 }
@@ -945,7 +945,7 @@ fn bary(t: &[P2; 3], p: &P2, tol: f64) -> Option<[f64; 3]> {
     let l2 = ((b.u - a.u) * (p.v - a.v) - (b.v - a.v) * (p.u - a.u)) / d;
     let l0 = 1.0 - l1 - l2;
     // strictly inside (pinned: the oracle does not let an occluder cover a
-    // grazing ray on its own boundary — the bracket's e72 stays visible) with
+    // grazing ray on its own boundary - the bracket's e72 stays visible) with
     // a half-tolerance shrink against noise
     // heights from each vertex to the opposite edge (2*area / edge length)
     let h0 = d.abs() / (t[1].u - t[2].u).hypot(t[1].v - t[2].v).max(1e-12);
@@ -969,7 +969,7 @@ fn seg_isect(a: P2, b: P2, c: P2, d: P2) -> Option<f64> {
     }
     let t = ((c.u - a.u) * s.1 - (c.v - a.v) * s.0) / den;
     let q = ((c.u - a.u) * r.1 - (c.v - a.v) * r.0) / den;
-    (t >= -1e-12 && t <= 1.0 + 1e-12 && q >= -1e-12 && q <= 1.0 + 1e-12).then_some(t.clamp(0.0, 1.0))
+    ((-1e-12..=1.0 + 1e-12).contains(&t) && (-1e-12..=1.0 + 1e-12).contains(&q)).then_some(t.clamp(0.0, 1.0))
 }
 
 /// Canonical direction for a piece's points (pinned: the oracle's pieces run
@@ -979,7 +979,7 @@ fn canonicalize(p: &mut [P2]) {
         return;
     }
     let (a, b) = (p[0], p[p.len() - 1]);
-    let (mut dx, mut dy) = (b.u - a.u, b.v - a.v);
+    let (dx, dy) = (b.u - a.u, b.v - a.v);
     if dx == 0.0 && dy == 0.0 {
         return;
     }

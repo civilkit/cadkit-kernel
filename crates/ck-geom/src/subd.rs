@@ -1495,8 +1495,8 @@ fn normal_jump(m: &Mesh, p: &[Bezier], exact: &[bool], want: &[usize]) -> f64 {
 
 /// Signed volume enclosed by closed patches (divergence theorem, 8 x 8 Gauss points per patch).
 pub fn volume(p: &[Bezier]) -> f64 {
-    const X: [f64; 4] = [0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
-    const W: [f64; 4] = [0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+    const X: [f64; 4] = [0.1834346424956498, 0.525_532_409_916_329, 0.7966664774136267, 0.9602898564975363];
+    const W: [f64; 4] = [0.362_683_783_378_362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
     let mut gx = [0.0; 8];
     let mut gw = [0.0; 8];
     for i in 0..4 {
@@ -1758,7 +1758,7 @@ pub fn thicken_cage(sheet: &Cage, t: f64, back: bool) -> Result<Thick, String> {
     let (lp, ln) = (&op, &on);
     let s = if back { -t } else { t };
     let target: Vec<Vec3> = (0..nv).map(|v| lp[v] + ln[v] * s).collect();
-    if (0..nv).any(|v| ln[v] == Vec3::ZERO && m.vedges(v as u32).len() > 0) {
+    if (0..nv).any(|v| ln[v] == Vec3::ZERO && !m.vedges(v as u32).is_empty()) {
         return Err("the sheet has a point with no limit normal (a degenerate face)".into());
     }
     // the inner skin: the same faces, creases and corners; its open boundary is a crease as in the closed cage, so its
@@ -1771,7 +1771,7 @@ pub fn thicken_cage(sheet: &Cage, t: f64, back: bool) -> Result<Thick, String> {
     let tol = 1e-7 * t.max(1.0);
     for it in 0..=2000u32 {
         let l = mi.limit_points();
-        residual = (0..nv).filter(|&v| m.vedges(v as u32).len() > 0).map(|v| target[v].dist(l[v])).fold(0.0, f64::max);
+        residual = (0..nv).filter(|&v| !m.vedges(v as u32).is_empty()).map(|v| target[v].dist(l[v])).fold(0.0, f64::max);
         iterations = it;
         if residual <= tol || !residual.is_finite() {
             break;

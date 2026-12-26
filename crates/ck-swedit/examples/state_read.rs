@@ -57,7 +57,7 @@ fn main() {
         if std::env::var("DUMP_FEATS").is_ok() {
             if let Some(r) = o.ranges.last() {
                 for j in o.features.get(r.0..r.1).unwrap_or(&[]) {
-                    println!("      {}", j.to_string());
+                    println!("      {}", j);
                 }
             }
         }

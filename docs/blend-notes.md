@@ -1,5 +1,62 @@
 # Blend notes
 
+## Fillets added one after another at one corner (2026-12-25)
+
+A tool per edge stops flush where its edge ends, so rounding the three edges of a box corner in separate features left a
+step and part of the earlier round standing (a valid body with slivers, no error), where one feature with all three
+edges gives the rolling-ball corner. Every order was wrong.
+
+The regen still has the body from before the earlier fillets, so the corner is now built as if its edges had been picked
+together (`features/fillet_union.rs`). The executor keeps a "run" of plain fillets: the body before the first of them
+(shared, `Rc`, by every state of the run and counted once by the regen cache), the edges each one rounded on that body
+(with their radii), and which of them are rounded together. A fillet whose picks complete a convex corner of that base
+body (every edge at one of its vertices is convex and rounded by the run, some by an earlier fillet of it) puts the
+fillets with an edge at that corner in one group, with every group one of them is already in. Only those are rounded
+together: a fillet of the run that meets none of them at a completed corner stays as it was built (a two-edge junction
+elsewhere keeps its open tangent end).
+
+The run is built once, at its last fillet (the next feature the regen runs, with `upTo` and rollback, is not a plain
+fillet): from the base body, each group as one fillet (where its first fillet stood), each edge with its own radius, and
+every other fillet of the run on its own, in their order. The rounds of each fillet get that feature's id and numbers
+back (`B<k>`, by pick order), and the corner balls belong to the fillet that completed the group. Before the last fillet
+the fillets are built as they always were, so a run costs its fillets plus about one feature with all their edges, not a
+rebuild at every corner (`rounding_edge_by_edge_costs_a_small_multiple_of_one_feature`: the box's twelve edges one per
+feature, equal and mixed radii, 1.8 times the work of one feature; a hexagonal prism's top and vertical edges taken
+alternately, 2.7 times). A fillet that fails on its own but completes a group is built with the run instead, and a run
+that ends at a fillet that cannot join it (or fails) is built first.
+
+Anything else is built as it always was:
+
+* a fillet with options (a type other than constant radius, a profile, offsets, setback, smooth corners), and any feature
+  between the fillets that changes the body (it ends the run, even one that fails or changes nothing);
+* picks that are not edges of the base body (an edge of an earlier round, a propagated chain through one), or an edge
+  the run rounded already;
+* one edge that only stops where an earlier round begins, the third edge of the corner still sharp: an open tangent end,
+  as before (pinned by `blend_drafted_ends`);
+* a corner with a concave edge: a round of a wall rolls along the round of the rim made before it, as the reference
+  engine builds it (`blend_table`, `daisy-*-rim-then-wall`), which one fillet of both would not give;
+* a body of several lumps.
+
+When the build of the run fails, comes out less valid than the base body, loses a round's name, or takes more than its
+share of work (20 times what the run's fillets took on their own, at least 2,000,000 work units: a work count, the same on
+every machine), the run stays as it was built, with the warning `filletCornerStep`. When the feature's or the regen's time
+limit runs out while the run is built, the fillet stops with that limit's error, as any feature does, rather than stay
+as it was built (which would make the shape depend on the machine's speed; the regen cache does not store such a state).
+A fillet that would take a run past 48 edges starts a new run, and the run before it is built first. A warning
+the group's fillet gives (`cornerNotTangent` at a corner of unequal radii) is given as it is: it is the corner one
+feature gives.
+
+A spline rim rounded before the vertical edges of its corners (refused by name before, `blend_spline_corner`) now gives
+the corner the two in one feature give.
+
+The run is part of the executor's state and of the regen cache snapshots, so a regen continued from the cache builds what
+a cold one builds; suppressing or editing either fillet rebuilds from that feature on as any edit does. The state after a
+fillet depends on one fact about the features after it: whether the next feature that changes the body (passing over
+sketches, planes, axes, connectors and suppressed features, within `upTo` and `rollback`) is a plain fillet. That bit is
+part of the fillet's regen cache key (`fillet_union::run_ends_after`, used by `regen_cache::chain_keys`), so adding a
+fillet after the last one, or suppressing, deleting or replacing the fillet after it, or rolling back to it, builds that
+fillet again instead of reusing its state from where the run ended (or went on) there.
+
 ## The end of a concave edge left sharp: the rolled-ball corner, not a mitre (2026-12-23)
 
 Two equal convex rounds that meet where an unpicked concave edge ends (the top edges of an L at its inside corner) used

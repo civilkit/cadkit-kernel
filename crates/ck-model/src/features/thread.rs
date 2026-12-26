@@ -829,7 +829,7 @@ pub mod model {
                 continue;
             }
             let (ot, nt) = (ov / pitch, ov / spec.pitch);
-            if best.as_ref().map_or(true, |b| ot * nt > b.1 * b.2) {
+            if best.as_ref().is_none_or(|b| ot * nt > b.1 * b.2) {
                 best = Some((tid.clone(), ot, nt));
             }
         }

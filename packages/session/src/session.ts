@@ -172,7 +172,7 @@ export interface RepairInfo {
 export interface EditResult {
   ok: boolean;
   record: EditRecord | null;
-  /** On a rejected edit that left references pointing at nothing (`missingReference`, `missingEdge`): the unambiguous
+  /** On a rejected edit that left references pointing at nothing (`missingReference`, `missingEdge`, `missingAxis`): the unambiguous
    *  re-pointings the kernel found that make the same batch build, and the `replace` ops that apply them. Pass
    *  `[...ops, ...repairOps]`, or call `edit(ops, reason, { repair: true })`. On an edit applied with `repair: true`: what was
    *  re-pointed (the ops are part of the record). */
@@ -834,7 +834,7 @@ export class Session {
 
   /** Apply `ops` to a copy of the document and regen it on a scratch tag: the
    *  document, the edit stack and this session's tag are untouched. A newer
-   *  preview supersedes an older one — the stale call resolves with `stale:true`
+   *  preview supersedes an older one - the stale call resolves with `stale:true`
    *  and no body, so it can never overwrite a newer result. `opts.upTo` regens
    *  only the first N features (the kernel's sketch-mode partial regen);
    *  `opts.featureTimeMs` / `opts.regenTimeMs` bound one feature / the whole regen; `opts.foldFraction` / `opts.foldUnion`
@@ -933,7 +933,7 @@ export class Session {
       // Atomicity: the document stays unchanged; report what failed.
       await this.regen(this.doc).catch(() => null); // restore tag state
       // an edit that left a reference pointing at nothing: when exactly one face or edge can be what it meant, say so
-      const lostRef = regenRes.errors.some(([, err]) => err.code === 'missingReference' || err.code === 'missingEdge');
+      const lostRef = regenRes.errors.some(([, err]) => err.code === 'missingReference' || err.code === 'missingEdge' || err.code === 'missingAxis');
       const fix = lostRef && opts?.refCheck !== 'none' ? await this.repairOpsFor(before, candidate) : null;
       if (fix && opts?.repair === true) {
         const again = await this.editNow([...ops, ...fix.ops], reason, { ...opts, repair: false });
@@ -968,7 +968,7 @@ export class Session {
     this.stack.push({ record, before });
 
     // Intent: a document carrying expectations flags breaks automatically.
-    // Flagged, not reverted — redesigning away from stated intent is legal.
+    // Flagged, not reverted - redesigning away from stated intent is legal.
     let intent: EditResult['intent'] = null;
     const hints: ReturnType<typeof hintFor>[] = [];
     if (candidate.expect?.length) {
@@ -982,7 +982,7 @@ export class Session {
               hints.push({
                 feature: '',
                 code: `expect:${item.kind}`,
-                hint: `document expectation ${item.kind} broken by ${record.id} — measured ${JSON.stringify(item.measured)} vs expected ${JSON.stringify(item.expected)}${item.detail ? ` (${item.detail})` : ''}`,
+                hint: `document expectation ${item.kind} broken by ${record.id} \u2014 measured ${JSON.stringify(item.measured)} vs expected ${JSON.stringify(item.expected)}${item.detail ? ` (${item.detail})` : ''}`,
               });
             }
           }

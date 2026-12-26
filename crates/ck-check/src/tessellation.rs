@@ -82,7 +82,7 @@ fn point_tri_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 /// Whether the faces `a` and `b` may explain a hairline crack between them: always when `adj` is `None`, else when `adj` says
 /// they are neighbours in the B-rep.
 fn may_pair(adj: Option<&dyn Fn(i32, i32) -> bool>, a: i32, b: i32) -> bool {
-    a != b && adj.map_or(true, |f| f(a, b))
+    a != b && adj.is_none_or(|f| f(a, b))
 }
 
 /// For each open edge `(face, a, b)`: `None` when some of nine samples along it lie farther than `crack` from every triangle of
@@ -163,19 +163,47 @@ fn uncovered_edges(positions: &[f32], tri_face: &[i32], edges: &[(i32, [f64; 3],
 /// Every mesh edge (between two distinct vertices, matched by their exact f32 coordinates, -0 = 0) is used by at least two
 /// triangles.
 fn exact_closed(positions: &[f32]) -> bool {
+    let nt = positions.len() / 9;
+    if nt == 0 {
+        return true;
+    }
     let key = |i: usize| [0, 1, 2].map(|k| (positions[3 * i + k] + 0.0).to_bits());
-    let mut uses: FxHashMap<([u32; 3], [u32; 3]), u32> = FxHashMap::default();
-    for t in 0..positions.len() / 9 {
-        let v = [key(3 * t), key(3 * t + 1), key(3 * t + 2)];
+    let mut vmap: FxHashMap<[u32; 3], u32> = FxHashMap::with_capacity_and_hasher(nt, Default::default());
+    let mut edges: Vec<u64> = Vec::with_capacity(nt * 3);
+    let mut next_id = 0u32;
+    let mut vid = |i: usize| -> u32 {
+        let k = key(i);
+        *vmap.entry(k).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        })
+    };
+    for t in 0..nt {
+        let v = [vid(3 * t), vid(3 * t + 1), vid(3 * t + 2)];
         for e in 0..3 {
             let (a, b) = (v[e], v[(e + 1) % 3]);
             if a == b {
                 continue;
             }
-            *uses.entry(if a < b { (a, b) } else { (b, a) }).or_insert(0) += 1;
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            edges.push(((lo as u64) << 32) | (hi as u64));
         }
     }
-    uses.values().all(|&u| u >= 2)
+    edges.sort_unstable();
+    let mut i = 0;
+    while i < edges.len() {
+        let e = edges[i];
+        let mut j = i + 1;
+        while j < edges.len() && edges[j] == e {
+            j += 1;
+        }
+        if j - i < 2 {
+            return false;
+        }
+        i = j;
+    }
+    true
 }
 
 /// [`open_mesh_edges`], not counting an open edge both of whose ends lie within `crack` of an open edge of ANOTHER face: two
@@ -264,7 +292,7 @@ pub fn open_mesh_edges_detail(positions: &[f32], tri_face: &[i32], q: f64, crack
         .filter(|(_, u)| u.0 == 1)
         .map(|(k, u)| (u.1, reps[k.0 as usize], reps[k.1 as usize]))
         .collect();
-    if crack > 0.0 && std::env::var("CK_OPEN_DBG").map_or(false, |v| v == "2") {
+    if crack > 0.0 && std::env::var("CK_OPEN_DBG").is_ok_and(|v| v == "2") {
         for (f, a, b) in &open_edges {
             eprintln!("RAWOPEN face {f} {:.4?} -> {:.4?}", a, b);
         }
@@ -299,7 +327,7 @@ pub fn open_mesh_edges_detail(positions: &[f32], tri_face: &[i32], q: f64, crack
                                 let (f, a, b) = &open_edges[j as usize];
                                 if may_pair(adj, face, *f) {
                                     let d = seg_dist(p, *a, *b);
-                                    if d <= crack && best.map_or(true, |m| d < m) {
+                                    if d <= crack && best.is_none_or(|m| d < m) {
                                         best = Some(d);
                                     }
                                 }
@@ -423,7 +451,7 @@ fn check_mesh_inner(b: &Body, positions: &[f32], tri_face: &[i32], failed: &[usi
             }
             // the area element of a cylinder or cone is a polynomial in v: the tabulated path costs a tenth on a face with a long
             // or tangled boundary (an invalid body), and is the same number on the rest
-            let exact = ck_topo::mass::face_integral_vpoly::<1>(b, f, 1, &|_, n| [n.len()])[0].abs();
+            let exact = ck_topo::mass::face_area(b, f);
             if exact.is_finite() && exact > 0.0 && (mesh_area[i] < 0.9 * exact || mesh_area[i] > 1.1 * exact) && (mesh_area[i] - exact).abs() > floor {
                 out.push(Issue {
                     code: "TESSELLATION_OPEN",
@@ -480,6 +508,111 @@ fn check_mesh_inner(b: &Body, positions: &[f32], tri_face: &[i32], failed: &[usi
         });
     }
     (out, notes)
+}
+
+/// Two faces of one lump (`across_lumps`: of any lumps) that share no edge or vertex and pass through each other, found on the mesh: offset or moved
+/// faces that ran past each other (the floor of a blind hole inset beyond the bottom of the plate) pass the loop checks and
+/// mesh closed, because no edge marks the crossing. A pair counts only when a triangle of each reaches both sides of the
+/// other's plane by more than that face's sagitta (`2 chord` on a curved face, rounding on a plane), so two faces that are
+/// merely close, or tangent, do not count. `chord` is the chord height the mesh was made with.
+pub fn crossing_faces(b: &Body, positions: &[f32], tri_face: &[i32], chord: f64, across_lumps: bool) -> Option<(FaceId, FaceId)> {
+    let ids: Vec<FaceId> = b.face_ids().collect();
+    let mut lump = vec![usize::MAX; ids.len()];
+    let at: FxHashMap<FaceId, usize> = ids.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    for (k, l) in b.lump_ids().enumerate() {
+        for f in ck_topo::mass::lump_faces(b, l) {
+            if let Some(&i) = at.get(&f) {
+                lump[i] = k;
+            }
+        }
+    }
+    let verts: Vec<Vec<u32>> = ids
+        .iter()
+        .map(|&f| {
+            let mut v: Vec<u32> = b.face_edges(f).iter().flat_map(|&e| [b.edge(e).v0.0, b.edge(e).v1.0]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect();
+    let size = positions.iter().fold(1.0f64, |m, &x| m.max((x as f64).abs()));
+    let flat = 1e-5 + 4e-7 * size; // the mesh is f32
+    let margin: Vec<f64> = ids.iter().map(|&f| if matches!(b.face(f).surface, Surface::Plane { .. }) { flat } else { flat.max(2.0 * chord) }).collect();
+
+    struct Tri {
+        p: [[f64; 3]; 3],
+        lo: [f64; 3],
+        hi: [f64; 3],
+        n: [f64; 3],
+        face: usize,
+    }
+    let mut tris: Vec<Tri> = Vec::with_capacity(tri_face.len());
+    for (t, &w) in positions.chunks_exact(9).zip(tri_face) {
+        let face = w as usize;
+        if w < 0 || face >= ids.len() {
+            continue;
+        }
+        let p: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[3 * i + k] as f64));
+        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+        let len = dot(n, n).sqrt();
+        if !(len > flat * flat) {
+            continue;
+        }
+        let n = [n[0] / len, n[1] / len, n[2] / len];
+        let lo = std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k]));
+        let hi = std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]));
+        tris.push(Tri { p, lo, hi, n, face });
+    }
+    tris.sort_by(|a, c| a.lo[0].total_cmp(&c.lo[0]));
+
+    // the parameters along `d` of the two points where `t` crosses the plane its vertices are `h` away from
+    let span = |t: &Tri, h: [f64; 3], d: [f64; 3]| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if (h[i] > 0.0) != (h[j] > 0.0) {
+                let s = h[i] / (h[i] - h[j]);
+                let v = dot(t.p[i], d) + s * (dot(t.p[j], d) - dot(t.p[i], d));
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        (lo, hi)
+    };
+    let both_sides = |h: [f64; 3], m: f64| h.iter().any(|&x| x > m) && h.iter().any(|&x| x < -m);
+    for (i, a) in tris.iter().enumerate() {
+        for c in &tris[i + 1..] {
+            if c.lo[0] > a.hi[0] {
+                break;
+            }
+            let (f, g) = (a.face, c.face);
+            if f == g || (!across_lumps && lump[f] != lump[g]) || (1..3).any(|k| c.lo[k] > a.hi[k] || a.lo[k] > c.hi[k]) {
+                continue;
+            }
+            if verts[f].iter().any(|v| verts[g].binary_search(v).is_ok()) {
+                continue;
+            }
+            let ha: [f64; 3] = std::array::from_fn(|k| dot(c.n, sub(a.p[k], c.p[0])));
+            if !both_sides(ha, margin[g]) {
+                continue;
+            }
+            let hc: [f64; 3] = std::array::from_fn(|k| dot(a.n, sub(c.p[k], a.p[0])));
+            if !both_sides(hc, margin[f]) {
+                continue;
+            }
+            let d = cross(a.n, c.n);
+            let len = dot(d, d).sqrt();
+            if !(len > 1e-6) {
+                continue;
+            }
+            let d = [d[0] / len, d[1] / len, d[2] / len];
+            let (x, y) = (span(a, ha, d), span(c, hc, d));
+            if x.1.min(y.1) - x.0.max(y.0) > margin[f].max(margin[g]) {
+                return Some((ids[f], ids[g]));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -640,109 +773,4 @@ mod tests {
         assert_eq!(open_mesh_edges_detail(&pos, &[0, 1, 2, 3], 1.67e-4, 0.0, None).0, 0);
         assert_eq!(open_mesh_edges_detail(&pos[..27], &[0, 1, 2], 1.67e-4, 0.0, None).0, 3);
     }
-}
-
-/// Two faces of one lump (`across_lumps`: of any lumps) that share no edge or vertex and pass through each other, found on the mesh: offset or moved
-/// faces that ran past each other (the floor of a blind hole inset beyond the bottom of the plate) pass the loop checks and
-/// mesh closed, because no edge marks the crossing. A pair counts only when a triangle of each reaches both sides of the
-/// other's plane by more than that face's sagitta (`2 chord` on a curved face, rounding on a plane), so two faces that are
-/// merely close, or tangent, do not count. `chord` is the chord height the mesh was made with.
-pub fn crossing_faces(b: &Body, positions: &[f32], tri_face: &[i32], chord: f64, across_lumps: bool) -> Option<(FaceId, FaceId)> {
-    let ids: Vec<FaceId> = b.face_ids().collect();
-    let mut lump = vec![usize::MAX; ids.len()];
-    let at: FxHashMap<FaceId, usize> = ids.iter().enumerate().map(|(i, &f)| (f, i)).collect();
-    for (k, l) in b.lump_ids().enumerate() {
-        for f in ck_topo::mass::lump_faces(b, l) {
-            if let Some(&i) = at.get(&f) {
-                lump[i] = k;
-            }
-        }
-    }
-    let verts: Vec<Vec<u32>> = ids
-        .iter()
-        .map(|&f| {
-            let mut v: Vec<u32> = b.face_edges(f).iter().flat_map(|&e| [b.edge(e).v0.0, b.edge(e).v1.0]).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        })
-        .collect();
-    let size = positions.iter().fold(1.0f64, |m, &x| m.max((x as f64).abs()));
-    let flat = 1e-5 + 4e-7 * size; // the mesh is f32
-    let margin: Vec<f64> = ids.iter().map(|&f| if matches!(b.face(f).surface, Surface::Plane { .. }) { flat } else { flat.max(2.0 * chord) }).collect();
-
-    struct Tri {
-        p: [[f64; 3]; 3],
-        lo: [f64; 3],
-        hi: [f64; 3],
-        n: [f64; 3],
-        face: usize,
-    }
-    let mut tris: Vec<Tri> = Vec::with_capacity(tri_face.len());
-    for (t, &w) in positions.chunks_exact(9).zip(tri_face) {
-        let face = w as usize;
-        if w < 0 || face >= ids.len() {
-            continue;
-        }
-        let p: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|k| t[3 * i + k] as f64));
-        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-        let len = dot(n, n).sqrt();
-        if !(len > flat * flat) {
-            continue;
-        }
-        let n = [n[0] / len, n[1] / len, n[2] / len];
-        let lo = std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k]));
-        let hi = std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]));
-        tris.push(Tri { p, lo, hi, n, face });
-    }
-    tris.sort_by(|a, c| a.lo[0].total_cmp(&c.lo[0]));
-
-    // the parameters along `d` of the two points where `t` crosses the plane its vertices are `h` away from
-    let span = |t: &Tri, h: [f64; 3], d: [f64; 3]| {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for i in 0..3 {
-            let j = (i + 1) % 3;
-            if (h[i] > 0.0) != (h[j] > 0.0) {
-                let s = h[i] / (h[i] - h[j]);
-                let v = dot(t.p[i], d) + s * (dot(t.p[j], d) - dot(t.p[i], d));
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-        }
-        (lo, hi)
-    };
-    let both_sides = |h: [f64; 3], m: f64| h.iter().any(|&x| x > m) && h.iter().any(|&x| x < -m);
-    for (i, a) in tris.iter().enumerate() {
-        for c in &tris[i + 1..] {
-            if c.lo[0] > a.hi[0] {
-                break;
-            }
-            let (f, g) = (a.face, c.face);
-            if f == g || (!across_lumps && lump[f] != lump[g]) || (1..3).any(|k| c.lo[k] > a.hi[k] || a.lo[k] > c.hi[k]) {
-                continue;
-            }
-            if verts[f].iter().any(|v| verts[g].binary_search(v).is_ok()) {
-                continue;
-            }
-            let ha: [f64; 3] = std::array::from_fn(|k| dot(c.n, sub(a.p[k], c.p[0])));
-            if !both_sides(ha, margin[g]) {
-                continue;
-            }
-            let hc: [f64; 3] = std::array::from_fn(|k| dot(a.n, sub(c.p[k], a.p[0])));
-            if !both_sides(hc, margin[f]) {
-                continue;
-            }
-            let d = cross(a.n, c.n);
-            let len = dot(d, d).sqrt();
-            if !(len > 1e-6) {
-                continue;
-            }
-            let d = [d[0] / len, d[1] / len, d[2] / len];
-            let (x, y) = (span(a, ha, d), span(c, hc, d));
-            if x.1.min(y.1) - x.0.max(y.0) > margin[f].max(margin[g]) {
-                return Some((ids[f], ids[g]));
-            }
-        }
-    }
-    None
 }

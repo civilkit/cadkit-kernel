@@ -43,7 +43,7 @@ fn run(features: &[String]) -> Out {
     let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
     let wire = r.to_json();
     // the entry of the last feature that made one (entries are sorted by id)
-    let last_id = features.iter().rev().filter_map(|f| ck_json::parse(f).ok()).find(|j| j.get_str("type").map_or(false, |t| ["baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert"].contains(&t))).and_then(|j| j.get_str("id").map(str::to_string));
+    let last_id = features.iter().rev().filter_map(|f| ck_json::parse(f).ok()).find(|j| j.get_str("type").is_some_and(|t| ["baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert"].contains(&t))).and_then(|j| j.get_str("id").map(str::to_string));
     let last = wire.get_arr("sheetMetal").and_then(|a| a.iter().find(|e| e.get("flatPattern").is_some() && e.get_str("id").map(str::to_string) == last_id).cloned());
     Out {
         brep: ex.0,
@@ -276,7 +276,7 @@ fn flange_after_fold_on_the_folded_panel() {
     ok(&o);
     let roles = o.last.as_ref().unwrap().get("roles").unwrap().get_arr("faces").unwrap().iter().filter_map(|f| f.get_str("role")).map(str::to_string).collect::<Vec<_>>();
     assert!(roles.contains(&"P1.side.e3".to_string()) || roles.contains(&"P1.side.e2".to_string()), "{roles:?}");
-    let fl = format!(r#"{{"type":"edgeFlange","id":"E1","edges":[{{"role":"P1.side.e2"}}],"height":15,"angle":90}}"#);
+    let fl = r#"{"type":"edgeFlange","id":"E1","edges":[{"role":"P1.side.e2"}],"height":15,"angle":90}"#.to_string();
     let o = part(&[fold("F1", (70.0, 0.0, 2.0), (70.0, 60.0, 2.0), r#""angle":90"#), fl]);
     ok(&o);
     let bs = bends(&o);
@@ -485,7 +485,7 @@ fn round_relief_is_an_arc_in_the_dxf() {
     let o = four_flanges("round", "");
     ok(&o);
     let reply = ck_model::features::sheet_export::dxf_reply(
-        &ck_json::parse(&format!(r#"{{"type":"sheetDxf","flatPattern":{}}}"#, flat(&o).to_string())).unwrap(),
+        &ck_json::parse(&format!(r#"{{"type":"sheetDxf","flatPattern":{}}}"#, flat(&o))).unwrap(),
     );
     let reply = reply.expect("dxf");
     let dxf = reply.get_str("dxf").unwrap().to_string();
@@ -507,7 +507,7 @@ fn roles_and_picks_work_on_every_panel() {
     let rf = role_faces(&o);
     for name in ["P0.front", "P1.front", "P1.back", "P2.front", "P2.tip", "P3.front", "B1.front", "B2.front", "B3.front"] {
         let hit = rf.iter().find(|r| r.0 == name);
-        assert!(hit.map_or(false, |r| r.1.is_some()), "role {name} missing or unmatched: {:?}", rf.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
+        assert!(hit.is_some_and(|r| r.1.is_some()), "role {name} missing or unmatched: {:?}", rf.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
     }
     assert_eq!(bends(&o).len(), 3);
     valid_one_lump(&o);
@@ -556,7 +556,7 @@ fn corner_round_and_chamfer() {
     close(valid_one_lump(&o), (6000.0 - 4.0 * d * d / 2.0) * 2.0, "chamfered volume");
     // a corner of a flange's bend is refused; no sheet; a missing size
     let fl = flange("E1", &[(50.0, 0.0, 2.0)], r#""height":20"#);
-    let o = part(&[fl, format!(r#"{{"type":"sheetCorner","id":"K1","corners":[{{"panel":0,"vertex":0}}],"radius":3}}"#)]);
+    let o = part(&[fl, r#"{"type":"sheetCorner","id":"K1","corners":[{"panel":0,"vertex":0}],"radius":3}"#.to_string()]);
     assert_eq!(o.errors, vec![("K1".to_string(), "sheetMetalUnsupported".to_string())]);
     let o = part(&[r#"{"type":"sheetCorner","id":"K1","corners":[[0,0,0]]}"#.to_string()]);
     assert_eq!(o.errors, vec![("K1".to_string(), "invalidValue".to_string())]);
@@ -568,7 +568,7 @@ fn corner_round_and_chamfer() {
 fn corner_on_the_leg_of_a_flange() {
     // the tip corners of a flange leg are free walls
     let fl = flange("E1", &[(50.0, 0.0, 2.0)], r#""height":20"#);
-    let k = format!(r#"{{"type":"sheetCorner","id":"K1","corners":[{{"panel":1,"vertex":0}},{{"panel":1,"vertex":1}}],"mode":"chamfer","distance":3}}"#);
+    let k = r#"{"type":"sheetCorner","id":"K1","corners":[{"panel":1,"vertex":0},{"panel":1,"vertex":1}],"mode":"chamfer","distance":3}"#.to_string();
     let o = part(&[fl, k]);
     ok(&o);
     valid_one_lump(&o);
@@ -625,7 +625,7 @@ fn cut_across_a_bend() {
     // the bend table keeps the full bend line
     close(bends(&o)[0].get_f64("length").unwrap(), 60.0, "bend length");
     // a round hole across the bend: staircase wedges, a valid single lump, less material than the uncut sheet
-    let uncut = part(&[fo.clone()]);
+    let uncut = part(std::slice::from_ref(&fo));
     let vu = valid_one_lump(&uncut);
     let o = part(&[fo.clone(), circle_sketch("S2", 40.0, 30.0, 4.0), cut("S2")]);
     ok(&o);
@@ -643,7 +643,7 @@ fn cut_across_a_bend() {
 fn cut_across_a_flange_bend() {
     // a slot across the bend of an edge flange: the flat pattern shows it, the solid has it
     let fl = flange("E1", &[(50.0, 0.0, 2.0)], r#""height":20"#);
-    let uncut = part(&[fl.clone()]);
+    let uncut = part(std::slice::from_ref(&fl));
     let vu = valid_one_lump(&uncut);
     let o = part(&[fl, rect_sketch("S2", 40.0, -12.0, 60.0, 8.0), cut("S2")]);
     ok(&o);
@@ -1111,10 +1111,11 @@ fn plain_extrude_cut_the_panel_tree_cannot_take_is_still_a_cut() {
     let slot = rect_sketch("S2", 20.0, -5.0, 30.0, 65.0);
     let sheet = part(&[fo.clone(), slot.clone(), cut("S2")]);
     assert!(!sheet.errors.is_empty(), "the sheet cut itself refuses a cut that splits a panel: {:?}", sheet.errors);
-    let plain = part(&[fo.clone()]);
+    let plain = part(std::slice::from_ref(&fo));
     ok(&plain);
     let whole = ck_topo::mass::mass_props(plain.body()).volume;
-    for end in [r#""end":"throughBoth""#] {
+    {
+        let end = r#""end":"throughBoth""#;
         let x = format!(r#"{{"type":"extrude","id":"X1","op":"cut","sketch":"S2",{end}}}"#);
         let o = part(&[fo.clone(), slot.clone(), x]);
         assert!(o.errors.is_empty(), "{end}: {:?}", o.errors);

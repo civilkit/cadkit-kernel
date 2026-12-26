@@ -1152,14 +1152,13 @@ impl B<'_> {
                 }
                 self.out.add_coedge(lp, ce.edge, ce.rev, pc);
             }
-            if closed_bs.is_some() {
-                if let (Some(a), Some(b)) = (loop_start, prev_end) {
+            if closed_bs.is_some()
+                && let (Some(a), Some(b)) = (loop_start, prev_end) {
                     seam_gap = Some(seam_gap.unwrap_or(0.0).max(gap(a, b)));
                 }
-            }
         }
-        if let (Some((u, v)), Some(g)) = (closed_bs, seam_gap) {
-            if g > 1e-2 {
+        if let (Some((u, v)), Some(g)) = (closed_bs, seam_gap)
+            && g > 1e-2 {
                 return Err(why(
                     "seam",
                     format!(
@@ -1172,7 +1171,6 @@ impl B<'_> {
                     ),
                 ));
             }
-        }
         Ok(())
     }
 
@@ -1299,6 +1297,23 @@ impl B<'_> {
         (0..=n)
             .map(|i| e.curve.eval(a + (b - a) * i as f64 / n as f64))
             .collect()
+    }
+
+    /// The angle a ring of coedges turns through about the axis at `c` (a whole turn, signed,
+    /// for a loop that goes round it once).
+    fn turn_about(&self, ring: &[Ce], c: Vec3, axis: Vec3) -> f64 {
+        let radial = |p: Vec3| (p - c) - axis * (p - c).dot(axis);
+        ring.iter()
+            .flat_map(|ce| {
+                let pts = self.ce_points(ce, 8);
+                pts.windows(2)
+                    .map(|p| {
+                        let (a, b) = (radial(p[0]), radial(p[1]));
+                        a.cross(b).dot(axis).atan2(a.dot(b))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .sum()
     }
 
     fn ce_start(&self, ce: &Ce) -> VertexId {
@@ -1430,7 +1445,7 @@ impl B<'_> {
         let vb = self.ce_start(&bl[0]);
         let pb = self.vpos(vb);
         let (seam, fwd_rev) = if let Some((major, minor)) = torus {
-            self.torus_seam(&frame, major, minor, sense, &a[0], (va, pa), (vb, pb))?
+            self.torus_seam(&frame, major, minor, sense, &a, (va, pa), (vb, pb))?
         } else {
             let len = pa.dist(pb);
             if !(len > 1e-9) {
@@ -1498,12 +1513,11 @@ impl B<'_> {
                         }
                     }
                     let t = 0.5 * (lo + hi);
-                    if t > e.t0 + 1e-9 * (e.t1 - e.t0) && t < e.t1 - 1e-9 * (e.t1 - e.t0) {
-                        if let Some(n) = neutral_of(ce.edge) {
+                    if t > e.t0 + 1e-9 * (e.t1 - e.t0) && t < e.t1 - 1e-9 * (e.t1 - e.t0)
+                        && let Some(n) = neutral_of(ce.edge) {
                             self.split.push((n, t));
                             return why("split", "an edge is split so that the loops of a periodic face can be joined");
                         }
-                    }
                 }
             }
         }
@@ -1523,7 +1537,7 @@ impl B<'_> {
         major: f64,
         minor: f64,
         sense: bool,
-        first: &Ce,
+        first: &[Ce],
         (va, pa): (VertexId, Vec3),
         (vb, pb): (VertexId, Vec3),
     ) -> Result<(EdgeId, bool), Why> {
@@ -1540,10 +1554,9 @@ impl B<'_> {
         let centre = frame.o + e * major;
         let ang = |p: Vec3| (p - centre).dot(axis).atan2((p - centre).dot(e));
         let (ta, mut tb) = (ang(pa), ang(pb));
-        // which way round the tube the face lies from `a`: to the left of the first coedge
-        // against the face's material normal
-        let pts = self.ce_points(first, 8);
-        let tangent = pts[1] - pts[0];
+        // which way round the tube the face lies from `a`: to the left of the loop seen along
+        // the face's material normal, the loop's direction being its net turn about the axis
+        let tangent = axis.cross(ra) * self.turn_about(first, frame.o, axis).signum();
         let nrm = {
             let n = (pa - centre).normalize();
             if sense { n } else { -n }
@@ -1660,14 +1673,11 @@ impl B<'_> {
             let ring = loops[wrap[0]].clone();
             let va = self.ce_start(&ring[0]);
             let pa = self.vpos(va);
-            let pts = self.ce_points(&ring[0], 8);
-            let tan = pts[1] - pts[0];
-            let nrm = if sense {
-                (pa - c).normalize()
-            } else {
-                -(pa - c).normalize()
-            };
-            let north = nrm.cross(tan).dot(axis) > 0.0;
+            // the face lies to the left of the loop seen along its normal: north of a loop that
+            // goes round the axis the positive way on an outward face. The way round is that of the
+            // whole loop, not of one edge's tangent (on a notched rim an edge can run along a
+            // meridian, or back against the rim)
+            let north = (self.turn_about(&ring, c, axis) > 0.0) == sense;
             let xdir = if north { axis } else { -axis };
             let e = azimuth(pa)?;
             let t0 = (pa - c).dot(e).atan2((pa - c).dot(xdir));
@@ -1780,14 +1790,13 @@ impl B<'_> {
             })
             .collect();
         areas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        if let Some((a, _)) = areas.first() {
-            if *a < 0.0 && a.abs() > 1e-9 {
+        if let Some((a, _)) = areas.first()
+            && *a < 0.0 && a.abs() > 1e-9 {
                 return Err(why(
                     "orientation",
                     "a planar face's boundary runs clockwise about its outward normal",
                 ));
             }
-        }
         Ok(areas.into_iter().map(|(_, r)| r).collect())
     }
 }

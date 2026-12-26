@@ -340,7 +340,7 @@ fn refused(src: &str, detail: &str, allowed: Option<&str>) {
             assert!(action.contains(&format!("1 to {last}")), "action {action:?}");
         }
     }
-    assert_eq!(get("fields").map(|f| f.to_string()).filter(|f| f.contains("skip")).is_some(), true);
+    assert!(get("fields").map(|f| f.to_string()).filter(|f| f.contains("skip")).is_some());
 }
 
 #[test]

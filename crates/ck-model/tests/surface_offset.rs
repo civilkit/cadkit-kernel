@@ -183,11 +183,9 @@ fn refusals_have_stable_codes() {
 
 #[test]
 fn a_free_form_face_is_refused_not_approximated() {
-    let r = run(&format!(
-        r#"{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"a","x":0,"y":0}},{{"id":"b","x":30,"y":0}},{{"id":"c","x":15,"y":20}}],
-        "entities":[{{"type":"spline","id":"e1","pts":["a","c","b"]}},{{"type":"line","id":"e2","p1":"b","p2":"a"}}],"constraints":[]}},
-        {{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}},
-        {{"type":"surfaceOffset","id":"F3","faces":["F2.S.e1"],"distance":1}}"#
-    ));
+    let r = run(&r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"a","x":0,"y":0},{"id":"b","x":30,"y":0},{"id":"c","x":15,"y":20}],
+        "entities":[{"type":"spline","id":"e1","pts":["a","c","b"]},{"type":"line","id":"e2","p1":"b","p2":"a"}],"constraints":[]},
+        {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10},
+        {"type":"surfaceOffset","id":"F3","faces":["F2.S.e1"],"distance":1}"#.to_string());
     assert_eq!(r.errors(), vec!["F3:offsetUnsupported"], "{:?}", r.full());
 }

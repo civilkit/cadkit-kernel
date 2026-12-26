@@ -1,11 +1,11 @@
 //! `projectCurve` (ck-model/src/features/project_curve.rs): project a sketch
-//! (or a planar curve feature) perpendicular to its plane onto faces — a 3D
+//! (or a planar curve feature) perpendicular to its plane onto faces - a 3D
 //! curve on the surface (groove path, guide curve). Faces stay unsplit.
 //!
 //! Payload: `sketch` | `curve` (feature id of an earlier curve: editCurve,
 //! projectCurve, ...), `faces[]` (face names; empty = every face of the
 //! body and of the surface bodies), `degree` (3), `tolerance` (0.001),
-//! `direction` (`both` | `forward` | `reverse` — along / against the sketch
+//! `direction` (`both` | `forward` | `reverse` - along / against the sketch
 //! plane normal; the normal of a `curve` input is the plane normal with its
 //! largest component positive).
 //!
@@ -429,7 +429,7 @@ fn chain_up(mut runs: Vec<Vec<Vec3>>) -> Vec<Chain> {
                 ] {
                     if d < JOIN {
                         cands += 1;
-                        let better = best.map_or(true, |x| if (x.0 - sm).abs() > 1e-6 { sm > x.0 } else { d < x.1 });
+                        let better = best.is_none_or(|x| if (x.0 - sm).abs() > 1e-6 { sm > x.0 } else { d < x.1 });
                         if better {
                             best = Some((sm, d, i, rev, at_tail));
                         }
@@ -462,7 +462,7 @@ fn poly_len(pts: &[Vec3]) -> f64 {
 pub(super) fn normalise_samples(pts: Vec<Vec3>) -> Vec<Vec3> {
     let mut v: Vec<Vec3> = Vec::with_capacity(pts.len());
     for p in pts {
-        if v.last().map_or(true, |q: &Vec3| q.dist(p) > 1e-12) {
+        if v.last().is_none_or(|q: &Vec3| q.dist(p) > 1e-12) {
             v.push(p);
         }
     }
@@ -473,7 +473,7 @@ pub(super) fn normalise_samples(pts: Vec<Vec3>) -> Vec<Vec3> {
         let k = v.len().div_ceil(DENSE_MAX - 8).max(2);
         let last = *v.last().unwrap();
         let mut t: Vec<Vec3> = v.iter().step_by(k).copied().collect();
-        if t.last().map_or(true, |q| q.dist(last) > 1e-12) {
+        if t.last().is_none_or(|q| q.dist(last) > 1e-12) {
             t.push(last);
         }
         return t;

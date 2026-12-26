@@ -29,7 +29,7 @@ fn blocks(b: &[u8]) -> Vec<(String, usize, usize)> {
         if nl == 0 || nl > 200 || csz == 0 || s + csz > b.len() {
             continue;
         }
-        let name: String = b[at + 26..s].iter().map(|&c| ((c << 4) | (c >> 4)) as char).collect();
+        let name: String = b[at + 26..s].iter().map(|&c| c.rotate_right(4) as char).collect();
         if let Ok((d, _)) = inflate_raw(&b[s..s + csz], dsz.max(1)) {
             if d.len() == dsz && crc32(&d) == crc {
                 out.push((name, s, csz));
@@ -41,7 +41,7 @@ fn blocks(b: &[u8]) -> Vec<(String, usize, usize)> {
 }
 
 fn block(b: &[u8], name: &str) -> (usize, usize) {
-    let f = blocks(b).into_iter().filter(|x| x.0 == name).last().unwrap_or_else(|| panic!("no block {name}"));
+    let f = blocks(b).into_iter().filter(|x| x.0 == name).next_back().unwrap_or_else(|| panic!("no block {name}"));
     (f.1, f.2)
 }
 

@@ -597,7 +597,7 @@ pub(super) fn run_spec(b: &Body, edges: &[(String, String, Vec3)], wall: &[bool]
         // (the whole-chain build takes every piece of the arc: the round's foot may be split on the wall)
         let tower_top = !chamfer && WHOLE_CHAIN.with(|c| c.get()) > 0 && find_edge(b, &edges[w].0, &edges[w].1, edges[w].2).and_then(|e| line_edge_concave(b, e)) == Some(false);
         let pieces = if tower_top { arcs.clone() } else { vec![arc] };
-        arc_owner.extend(std::iter::repeat(top_i).take(pieces.len()));
+        arc_owner.extend(std::iter::repeat_n(top_i, pieces.len()));
         for arc in pieces {
             let ed = body1.edge(arc);
             let at = ed.curve.eval(0.5 * (ed.t0 + ed.t1));
@@ -1212,7 +1212,7 @@ pub(super) fn guard_corners(b: &Body, edges: &[(String, String, Vec3)], d: f64, 
         return Ok(());
     }
     // the corner nearest to the leftover face (or the first corner when only a patch is missing)
-    let at = |p: Vec3| corners.iter().copied().fold(None::<(f64, Vec3)>, |m, c| if m.map_or(true, |(dm, _)| p.dist(c) < dm) { Some((p.dist(c), c)) } else { m });
+    let at = |p: Vec3| corners.iter().copied().fold(None::<(f64, Vec3)>, |m, c| if m.is_none_or(|(dm, _)| p.dist(c) < dm) { Some((p.dist(c), c)) } else { m });
     let probe = tool.first().and_then(|&f| out.face_edges(f).first().map(|&e| out.vertex(out.edge(e).v0).p));
     let v = probe.and_then(at).map(|(_, c)| c).unwrap_or(corners[0]);
     let why = if tool.is_empty() { "the corner patch is missing" } else { "a face of the cutting tool is left in the part there (a planar flap where two strips were cut apart)" };

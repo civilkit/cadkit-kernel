@@ -723,7 +723,9 @@ impl Runner {
                 }
             }
         }
-        let r: Result<(), FeatureError> = solve_all(&mut self.br, first.unwrap_or(0));
+        // a driven connector joint with a side that can move as a body needs no solve (the pass below only ever moves the `a` side of a joint, so it
+        // cannot take a part that has to follow from the other side)
+        let r: Result<(), FeatureError> = if self.move_driven(pose) { Ok(()) } else { solve_all(&mut self.br, first.unwrap_or(0)) };
         if let Err(e) = &r {
             if let Some((_, Json::Arr(a))) = e.params.iter().find(|(k, _)| k == "mates") {
                 self.loop_conflict = a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect();
@@ -744,6 +746,36 @@ impl Runner {
             return Err(("mateConflict".to_string(), Some(id)));
         }
         Ok(())
+    }
+    /// A pose that drives only connector revolutes and sliders of an assembly without couples, applied by moving the parts
+    /// ([`super::motion_loop::move_sides`]) and checked (every mate and limit, and every driven value). `false`: not such a pose
+    /// or not reached that way; the parts are where the pose started.
+    fn move_driven(&mut self, pose: &[(String, f64)]) -> bool {
+        if pose.is_empty() || !self.br.asm.couples.is_empty() {
+            return false;
+        }
+        let mut driven = vec![];
+        for (id, v) in pose {
+            let Some(i) = self.mates.iter().position(|m| m.0 == *id) else { return false };
+            match self.mates[i].1 {
+                K::Revolute => driven.push((i, v.to_radians())),
+                K::Slider => driven.push((i, *v)),
+                _ => return false,
+            }
+        }
+        let ok = super::motion_loop::move_sides(&mut self.br, &driven)
+            && super::motion_loop::verify(&self.br).is_ok()
+            && driven.iter().all(|&(i, want)| {
+                let m = &self.br.asm.mates[i];
+                drive_value(&self.br, m).is_some_and(|got| {
+                    let off = got - want;
+                    if m.kind == K::Revolute { off.sin().atan2(off.cos()).abs() <= ANG_TOL } else { off.abs() <= POS_TOL }
+                })
+            });
+        if !ok {
+            super::mate::undo(&mut self.br);
+        }
+        ok
     }
     /// The measured value of drivable mate `id` in its pose unit (degrees for a hinge or revolute, mm otherwise) and that unit's
     /// tolerance; `None` for a mate that is not placed by a drive of its own.

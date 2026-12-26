@@ -538,7 +538,7 @@ pub fn rebuild(t: &Tagged) -> Option<Outcome> {
     let mut best: Option<(Outcome, usize, (Vec<Json>, usize))> = None;
     for (o, n, from) in passes.into_iter().rev() {
         if let Some(o) = finish(t, o, n, &src) {
-            if best.as_ref().map_or(true, |b| kept(&o) > kept(&b.0)) {
+            if best.as_ref().is_none_or(|b| kept(&o) > kept(&b.0)) {
                 best = Some((o, n, from));
             }
         }

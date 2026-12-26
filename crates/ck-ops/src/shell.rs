@@ -91,7 +91,7 @@ fn diagnose_cut_failure(body: &Body, is_open: &dyn Fn(FaceId) -> bool, t: f64, o
                 }
                 let gap = (of - og).dot(nf);
                 let allowed = if is_open(f) || is_open(g) { gap } else { 0.5 * gap };
-                if gap > 0.0 && t >= allowed * 0.999 && narrow.as_ref().map_or(true, |x| allowed < x.0) {
+                if gap > 0.0 && t >= allowed * 0.999 && narrow.as_ref().is_none_or(|x| allowed < x.0) {
                     narrow = Some((allowed, gap, body.face_id_str(f), body.face_id_str(g)));
                 }
             }
@@ -118,7 +118,7 @@ fn diagnose_cut_failure(body: &Body, is_open: &dyn Fn(FaceId) -> bool, t: f64, o
             _ => crate::offset::face_min_radius(body, f, nat),
         };
         if let Some(r) = r {
-            if tightest.as_ref().map_or(true, |(x, _)| r < *x) {
+            if tightest.as_ref().is_none_or(|(x, _)| r < *x) {
                 tightest = Some((r, body.face_id_str(f)));
             }
         }
@@ -220,7 +220,7 @@ fn shell_search(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol
     match first {
         Err(mut e)
             if matches!(e.code.as_str(), "shellTooThick" | "shellFailed" | "offsetTooLarge")
-                && e.limit.as_ref().map_or(true, |l| l.max_thickness <= 0.0)
+                && e.limit.as_ref().is_none_or(|l| l.max_thickness <= 0.0)
                 && (outward || near_pole_cuts(body, thickness, 6.0 * thickness).is_empty()) =>
         {
             if let Some(ok) = largest_working(body, open, thickness, outward, tol) {
@@ -402,7 +402,7 @@ fn shell_once_built(body: &Body, open: &[FaceId], thickness: f64, outward: bool,
                 }
                 // report the failure that names the largest wall that works (a curvature limit), else the first
                 let better = |a: &ShellError| if a.detail.as_deref().is_some_and(|d| d.contains("too blunt")) { 1e6 } else { a.limit.as_ref().map_or(0.0, |l| l.max_thickness) };
-                if first.as_ref().map_or(true, |f| better(&e) > better(f)) {
+                if first.as_ref().is_none_or(|f| better(&e) > better(f)) {
                     first = Some(e);
                 }
             }
@@ -1135,7 +1135,7 @@ fn shell_try_ov(body: &Body, open: &[FaceId], thickness: f64, outward: bool, tol
 pub fn shell_with_cavity_of(body: &Body, sharp: &Body, sharp_open: &[FaceId], wall: &dyn Fn(FaceId) -> f64, tol: f64) -> Result<Body, ShellError> {
     let freeform = body.face_ids().any(|f| matches!(body.face(f).surface, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Revolution { .. } | Surface::Extrusion { .. } | Surface::Offset { .. }));
     let tol = if freeform { tol.max(1e-3) } else { tol };
-    let tmax = sharp.face_ids().filter(|f| !sharp_open.contains(f)).map(|f| wall(f)).fold(0.0f64, f64::max);
+    let tmax = sharp.face_ids().filter(|f| !sharp_open.contains(f)).map(wall).fold(0.0f64, f64::max);
     if !(tmax > 0.0) || !tmax.is_finite() {
         return Err(ShellError::code("invalidValue"));
     }

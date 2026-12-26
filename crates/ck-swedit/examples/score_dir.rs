@@ -16,7 +16,7 @@ fn walk(d: &Path, out: &mut Vec<PathBuf>) {
     for p in es {
         if p.is_dir() {
             walk(&p, out);
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
             out.push(p);
         }
     }

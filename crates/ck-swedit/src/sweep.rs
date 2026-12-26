@@ -266,7 +266,7 @@ fn sweep_line_arc(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Re
     let why = |e: String| format!("sweep: as an extrude along a straight path: {straight}; along a line and an arc: {e}");
     // the axis of the arc and the direction of the line
     let Some((ao, a)) = faces.iter().find_map(|&g| rev_axis(cx, g)) else { return Err(why("no surface of revolution".into())) };
-    let on_axis = |cx: &Cx, g: FaceId| rev_axis(cx, g).map_or(false, |(o, d)| d.cross(a).len() < 1e-7 && ck_recog::model::dist_to_line(o, ao, a) < crate::TOL * (1.0 + ao.len()));
+    let on_axis = |cx: &Cx, g: FaceId| rev_axis(cx, g).is_some_and(|(o, d)| d.cross(a).len() < 1e-7 && ck_recog::model::dist_to_line(o, ao, a) < crate::TOL * (1.0 + ao.len()));
     // (from a surface of extrusion, else from a plane along the line: square to the axis and to its normal; a plane
     // through the axis is an end cap of the arc piece)
     let through_axis = |n: Vec3, dd: f64| (n.dot(ao) - dd).abs() < crate::TOL * (1.0 + ao.len());
@@ -285,7 +285,7 @@ fn sweep_line_arc(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Re
     for &g in faces {
         if on_axis(cx, g) {
             rev.push(g);
-        } else if ext_dir(cx, g).map_or(false, |e| e.cross(d).len() < 1e-7) {
+        } else if ext_dir(cx, g).is_some_and(|e| e.cross(d).len() < 1e-7) {
             ext.push(g);
         } else if let Kind::Plane { n, .. } = cx.m.kind(g) {
             let (along, square) = (n.dot(d).abs() < 1e-7, n.cross(a).len() < 1e-7);
@@ -312,7 +312,7 @@ fn sweep_line_arc(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Re
     let mut junction = None;
     for &g in &rev {
         for e in cx.m.edges(g) {
-            if cx.m.across(e, g).map_or(false, |h| ext.contains(&h)) {
+            if cx.m.across(e, g).is_some_and(|h| ext.contains(&h)) {
                 let p = cx.m.mid(e);
                 if ck_recog::model::dist_to_line(p, ao, a) > 1e-6 {
                     junction = Some(p);
@@ -425,7 +425,7 @@ fn dome(cx: &mut Cx, f: &SwFeature, faces: &[FaceId]) -> Result<String, String> 
     let mut base: Option<Vec3> = None;
     for &g in &own {
         for e in cx.m.edges(g) {
-            if cx.m.across(e, g).map_or(true, |h| own.contains(&h)) {
+            if cx.m.across(e, g).is_none_or(|h| own.contains(&h)) {
                 continue;
             }
             let Curve::Circle { frame, .. } = &cx.m.b.edge(e).curve else { return Err("dome: a rim piece that is no circle (a dome on a face that is no disc)".into()) };
@@ -484,7 +484,7 @@ fn extend_end(ctrl: &[P2], knots: &[f64], p: usize, delta: f64) -> (Vec<P2>, Vec
         span -= 1;
     }
     let mut nk: Vec<f64> = knots[..n].to_vec();
-    nk.extend(std::iter::repeat(b + delta).take(p + 1));
+    nk.extend(std::iter::repeat_n(b + delta, p + 1));
     let mut out = ctrl.to_vec();
     for (i, slot) in out.iter_mut().enumerate().skip(n - p) {
         *slot = blossom(ctrl, knots, p, span, &nk[i + 1..i + p + 1]);
@@ -577,7 +577,7 @@ fn extend_spline_ends(sk: &mut Json) -> usize {
     if count == 0 {
         return 0;
     }
-    new_ents.retain(|e| !e.get_str("id").map_or(false, |i| drop.iter().any(|d| d == i)));
+    new_ents.retain(|e| !e.get_str("id").is_some_and(|i| drop.iter().any(|d| d == i)));
     let mut new_pts: Vec<Json> = sk.get_arr("points").unwrap_or(&[]).to_vec();
     for pj in new_pts.iter_mut() {
         if let Some((_, q)) = pj.get_str("id").and_then(|i| moved.iter().find(|m| m.0 == i)) {

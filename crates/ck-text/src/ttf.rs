@@ -370,7 +370,7 @@ impl Liga {
             }
             if gids[i + 1..i + 1 + rest.len()] == rest[..] {
                 let len = 1 + rest.len();
-                if best.map_or(true, |(b, _)| len > b) {
+                if best.is_none_or(|(b, _)| len > b) {
                     best = Some((len, *lig));
                 }
             }
@@ -606,7 +606,7 @@ impl Font {
                 (0, _) => 1,
                 _ => 0,
             };
-            if rank > 0 && best.map_or(true, |b| rank > b.0) {
+            if rank > 0 && best.is_none_or(|b| rank > b.0) {
                 best = Some((rank, st, fmt));
             }
         }
@@ -742,7 +742,7 @@ impl Font {
             for cp in a..=b {
                 if let Some(c) = char::from_u32(cp) {
                     // cmap segments are ascending; a damaged one that is not just loses the out-of-order characters
-                    if out.last().map_or(true, |&l| c > l) && self.glyph_index(c).is_some() {
+                    if out.last().is_none_or(|&l| c > l) && self.glyph_index(c).is_some() {
                         out.push(c);
                     }
                 }
@@ -774,7 +774,7 @@ impl Font {
                 _ => continue,
             };
             let rank = (if id == 4 { 2 } else { 0 }) + (if plat == 3 { 1 } else { 0 });
-            if !s.is_empty() && best.as_ref().map_or(true, |b| rank > b.0) {
+            if !s.is_empty() && best.as_ref().is_none_or(|b| rank > b.0) {
                 best = Some((rank, s));
             }
         }
@@ -949,7 +949,7 @@ impl Font {
         for &c in chars.iter().chain(&['H']) {
             if let Some(g) = self.glyph_index(c) {
                 let at = want.partition_point(|w| w.0 < c);
-                if want.get(at).map_or(true, |w| w.0 != c) {
+                if want.get(at).is_none_or(|w| w.0 != c) {
                     want.insert(at, (c, g));
                 }
             }
@@ -1322,7 +1322,7 @@ impl Cff {
         let gsubrs = Index::read(d, strings.end).ok_or_else(bad)?;
         let top = parse_dict(tops.get(d, 0).ok_or_else(bad)?);
         let find = |op: u16| top.iter().find(|t| t.0 == op).map(|t| t.1.clone());
-        if find(0x0c06).map_or(false, |v| v.first().map_or(false, |&t| t != 2.0)) {
+        if find(0x0c06).is_some_and(|v| v.first().is_some_and(|&t| t != 2.0)) {
             return Err("CFF font uses Type 1 charstrings, not supported".into());
         }
         let cs_off = find(17).and_then(|v| v.first().copied()).ok_or_else(bad)? as usize;
@@ -1415,7 +1415,7 @@ fn bias(n: usize) -> i64 {
 impl St {
     fn close(&mut self) {
         let mut c = std::mem::take(&mut self.cur);
-        if c.len() > 1 && c[0].on && c.last().map_or(false, |l| l.on && l.x == c[0].x && l.y == c[0].y) {
+        if c.len() > 1 && c[0].on && c.last().is_some_and(|l| l.on && l.x == c[0].x && l.y == c[0].y) {
             c.pop();
         }
         if c.len() >= 3 {
@@ -1532,7 +1532,7 @@ impl Ctx<'_> {
                     st.width_done = true;
                     st.nstems += st.stack.len() / 2;
                     st.stack.clear();
-                    i += (st.nstems + 7) / 8;
+                    i += st.nstems.div_ceil(8);
                 }
                 21 => {
                     if !st.width_done && st.stack.len() > 2 {

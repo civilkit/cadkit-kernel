@@ -77,7 +77,7 @@ pub fn entity_curve(sk: &Sketch, frame: &Frame, id: &str) -> Option<(Curve, f64,
                     for i in 1..spans {
                         k.push(i as f64 / spans as f64);
                     }
-                    k.extend(std::iter::repeat(1.0).take(p + 1));
+                    k.extend(std::iter::repeat_n(1.0, p + 1));
                     k
                 }
             };
@@ -109,7 +109,7 @@ pub fn ref_curve(sketches: &[SketchResult], r: &ck_json::Json) -> ck_json::Json 
 
 /// The sketch `featureId` names for `sketchAnalyze`/`sketchFreedoms`: from
 /// the request's inline `part` (a private regen through the incremental
-/// cache, the `checkProfile` pattern — also the way to analyse a document
+/// cache, the `checkProfile` pattern - also the way to analyse a document
 /// whose regen produced no body, e.g. one failing `noClosedProfile`), else
 /// from the tag's snapshot.
 fn sketch_for(cx: &Cx, q: &str) -> Result<Sketch, String> {
@@ -140,7 +140,7 @@ pub fn analyze_q(cx: &Cx) -> Result<Json, String> {
 }
 
 /// `{type:"sketchFreedoms", featureId, part?}`: what the solver can still
-/// move — per point 0/1/2 directions, per radius, per entity (see
+/// move - per point 0/1/2 directions, per radius, per entity (see
 /// `analyze::freedoms`; the `dof` matches the regen `status` block).
 pub fn freedoms_q(cx: &Cx) -> Result<Json, String> {
     let sk = sketch_for(cx, "sketchFreedoms")?;

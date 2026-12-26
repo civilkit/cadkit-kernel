@@ -3,7 +3,6 @@
 
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts, RegenResult, Tracer};
-use ck_core::linalg::Vec3;
 use ck_model::Part;
 use std::f64::consts::PI;
 
@@ -147,7 +146,7 @@ fn has_error(r: &Run, code: &str) -> bool {
     r.errors().iter().any(|e| e.contains(code))
 }
 
-const TAN5: f64 = 0.087_488_663_525_923_99; // tan(5 degrees)
+const TAN5: f64 = 0.087_488_663_525_924; // tan(5 degrees)
 
 #[test]
 fn names_of_the_fixtures() {
@@ -395,7 +394,7 @@ fn refusals_say_why_and_leave_the_body_alone() {
     let e = &r.result.errors[0].error;
     let ms = e.params.iter().find(|(k, _)| k == "maxSize").expect("maxSize");
     let v = ms.1.get("value").and_then(|v| v.as_f64()).unwrap();
-    assert!(v < 0.0 && v >= -10.0, "{v}");
+    assert!((-10.0..0.0).contains(&v), "{v}");
     unchanged(&r, &blk);
     // along is not built yet
     let r = with(ROD, r#"{"type":"pressPull","id":"F9","faces":["F2.C1"],"continue":"along","distance":5}"#);

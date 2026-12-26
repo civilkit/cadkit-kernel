@@ -1,6 +1,5 @@
 //! `offsetBody`: the grown / shrunk solid (Minkowski sum with a ball) against closed forms.
 
-use ck_core::linalg::Vec3;
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts, RegenResult, Tracer};
 use ck_model::Part;

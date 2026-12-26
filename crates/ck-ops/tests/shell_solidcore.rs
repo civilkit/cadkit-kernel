@@ -67,7 +67,7 @@ fn reduced_1457() -> (Body, FaceId) {
 #[test]
 fn walls_that_touch_are_refused() {
     let (b, open) = reduced_1457();
-    let e = shell(&b, &[open], 2.0, false, 1e-6).err().expect("pinched cavity must be refused");
+    let e = shell(&b, &[open], 2.0, false, 1e-6).expect_err("pinched cavity must be refused");
     assert_eq!(e.code, "shellTooThick", "{e:?}");
     let d = e.detail.clone().unwrap_or_default();
     assert!(d.contains("walls touch") && d.contains("use at most"), "{d}");

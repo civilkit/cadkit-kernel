@@ -206,7 +206,7 @@ fn boss_flush_with_pocket_wall() {
 }
 #[test]
 fn two_extrusions_sharing_a_face() {
-    let f = vec![e("F2", "add", 10.0, r#"["e6"]"#, ""), e("F3", "add", 10.0, r#"["e6"]"#, r#","flip":true"#)];
+    let f = [e("F2", "add", 10.0, r#"["e6"]"#, ""), e("F3", "add", 10.0, r#"["e6"]"#, r#","flip":true"#)];
     let (er, v, ids) = run(&plate(&f.join(",")));
     assert!(er.is_empty(), "{er:?}");
     close(v, CIRC * 20.0);
@@ -214,12 +214,12 @@ fn two_extrusions_sharing_a_face() {
 }
 #[test]
 fn cut_tool_side_on_an_existing_wall() {
-    let f = vec![e("F2", "add", 10.0, r#"["e6"]"#, ""), e("F3", "cut", 4.0, r#"["e6"]"#, FL)];
+    let f = [e("F2", "add", 10.0, r#"["e6"]"#, ""), e("F3", "cut", 4.0, r#"["e6"]"#, FL)];
     let (er, v, ids) = run(&plate(&f.join(",")));
     assert!(er.is_empty(), "{er:?}");
     close(v, CIRC * 6.0);
     assert_eq!(ids.len(), 3, "{ids:?}");
-    let f = vec![e("F2", "add", 10.0, r#"["e6"]"#, ""), e("F3", "cut", 4.0, r#"["e6"]"#, "")];
+    let f = [e("F2", "add", 10.0, r#"["e6"]"#, ""), e("F3", "cut", 4.0, r#"["e6"]"#, "")];
     let (er, _, _) = run(&plate(&f.join(",")));
     assert!(er.iter().all(|s| s.contains("cutNoEffect")), "{er:?}");
 }

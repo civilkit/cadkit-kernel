@@ -22,7 +22,6 @@
 use super::vertex::polyhedron;
 use super::BlendError;
 use ck_geom::curve::Curve;
-use ck_geom::pcurve::pcurve_of;
 use ck_geom::surface::Surface;
 use ck_geom::{frame_from, Frame, Vec3};
 use ck_topo::body::{Body, EdgeId, FaceId, FaceName, VertexId};
@@ -569,7 +568,7 @@ fn build_rounded(b: &Body, faces: &[(FaceId, Half)], picked: &[EdgeId], poly: &P
     }
     // cylinders
     for (ei, &(a, c, _, _)) in pedges.iter().enumerate() {
-        let (fx, fy, th, fr) = cyl[ei];
+        let (fx, fy, _th, fr) = cyl[ei];
                 let surf = Surface::Cylinder { frame: fr, r };
         let face = body.add_face(shell, surf.clone(), true, cyl_name[ei].clone());
         let lp = body.add_loop(face);

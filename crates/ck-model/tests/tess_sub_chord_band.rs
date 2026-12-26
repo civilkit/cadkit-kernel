@@ -99,7 +99,7 @@ fn small_cups_with_inner_rounds_of_1e_4_and_2e_5() {
 #[test]
 fn large_cup_with_an_inner_round_of_2e_5_is_past_the_mesh_budget() {
     let json = cup(20000.0, 30000.0, 3000.00002, 3000.0);
-    let p = issues(&json, 12950687414845.434029532, 1e-12);
+    let p = issues(&json, 12_950_687_414_845.434, 1e-12);
     assert!(p.iter().any(|x| x.starts_with("TESSELLATION_OPEN")), "{p:?}");
     assert!(unchecked(&build(&json).unwrap()) > 0);
 }
@@ -137,7 +137,7 @@ fn cone_cap_with_a_round_just_over_the_wall() {
 {"id":"F3","type":"revolve","name":"A","op":"newBody","body":"A","sketch":"F2","axis":"ax","end":"blind","angle":360},
 {"id":"F4","type":"fillet","name":"Fillet","radius":2.0001,"edges":[{"faces":["F3.S.e2","F3.S.e3"],"at":[0,-21,40]}]},
 {"id":"F5","type":"shell","name":"Shell","faces":["F3.S.e1"],"thickness":2}],"seq":6,"rollback":null,"material":"steel","counters":{}}"#;
-    let p = issues(json, 14855.0858873447384306074, 1e-12);
+    let p = issues(json, 14_855.085_887_344_738, 1e-12);
     assert!(p.is_empty(), "{p:?}");
 }
 

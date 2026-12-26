@@ -78,7 +78,7 @@ fn packed_mesh_of_the_app_decodes() {
     }
     let m = decode_bytes(&unhex(CKM2_LOSSLESS)).unwrap();
     assert_eq!(m.indices, ix);
-    assert_eq!(m.positions[1] as f32, 0.123456789f32);
+    assert_eq!(m.positions[1] as f32, 0.123_456_79_f32);
     assert_eq!(m.positions[0], 0.0);
     // and it converts
     let c = mesh_to_solid(&decode_bytes(&unhex(CKM2)).unwrap().positions, Some(&ix), &opts_faceted()).unwrap();

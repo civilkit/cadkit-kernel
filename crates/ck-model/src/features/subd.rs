@@ -347,10 +347,10 @@ pub fn body_named(id: &str, l: &subd::Leaves, names: Option<&[String]>) -> Resul
     for lf in &l.leaves {
         for k in 0..4 {
             let key = key_of(m, l.res, lf.base, lf.uv[k]);
-            if !verts.contains_key(&key) {
-                let v = body.add_vertex(corner_pos(&lf.bez, k));
-                verts.insert(key, v);
-            }
+            verts.entry(key).or_insert_with(|| {
+                
+                body.add_vertex(corner_pos(&lf.bez, k))
+            });
         }
     }
     let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];

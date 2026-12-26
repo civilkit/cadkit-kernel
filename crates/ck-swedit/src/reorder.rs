@@ -111,7 +111,7 @@ fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Vec3> {
 /// corner of the end plane with the two supports and the strip. The ck-ops chamfer caps such a strip square instead.
 fn ramp(t: &Tagged, cx: &mut Cx, sw_id: i64, dist: f64) -> Option<Vec<Json>> {
     let m = Model::new(t.body);
-    let has = |f: ck_topo::body::FaceId, id: i64| t.tags.get(f.idx()).map_or(false, |v| v.iter().any(|x| x.0 == id));
+    let has = |f: ck_topo::body::FaceId, id: i64| t.tags.get(f.idx()).is_some_and(|v| v.iter().any(|x| x.0 == id));
     let strip = m.faces.iter().copied().filter(|&f| has(f, sw_id) && matches!(m.kind(f), Kind::Plane { .. })).max_by(|&a, &b| m.area(a).total_cmp(&m.area(b)))?;
     let Kind::Plane { n: ns, d: ds } = m.kind(strip).clone() else { return None };
     let line = |e: ck_topo::body::EdgeId| matches!(m.curve(e), ck_geom::curve::Curve::Line { .. });
@@ -152,7 +152,7 @@ fn ramp(t: &Tagged, cx: &mut Cx, sw_id: i64, dist: f64) -> Option<Vec<Json>> {
     for &e in es.iter().filter(|&&e| !par(e)) {
         let Some(g) = m.across(e, strip) else { continue };
         let Some(p) = plane_of(g) else { continue };
-        let meets = m.edges(g).into_iter().any(|x| m.across(x, g).and_then(plane_of).map_or(false, |q| same(q, (na, da)) || same(q, (nb, db))));
+        let meets = m.edges(g).into_iter().any(|x| m.across(x, g).and_then(plane_of).is_some_and(|q| same(q, (na, da)) || same(q, (nb, db))));
         if p.0.dot(d).abs() > 1.0 - 1e-3 || p.0.dot(d).abs() < 1e-3 || !meets || same(p, (na, da)) || same(p, (nb, db)) || ends.iter().any(|q| same(*q, p)) {
             continue;
         }
@@ -257,7 +257,7 @@ fn groove(cx: &mut Cx, feats: &[Json], si: usize, nt: &Notch) -> Option<(Vec<Jso
 
 /// Some face of step `a` borders a face of step `b` on the final body.
 pub(crate) fn touches(t: &Tagged, m: &Model, a: i64, b: i64) -> bool {
-    let has = |f: ck_topo::body::FaceId, id: i64| t.tags.get(f.idx()).map_or(false, |v| v.iter().any(|x| x.0 == id));
+    let has = |f: ck_topo::body::FaceId, id: i64| t.tags.get(f.idx()).is_some_and(|v| v.iter().any(|x| x.0 == id));
     m.faces.iter().any(|&f| has(f, a) && m.edges(f).into_iter().filter_map(|e| m.across(e, f)).any(|g| has(g, b)))
 }
 

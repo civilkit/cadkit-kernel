@@ -295,7 +295,7 @@ fn knots_for(n: usize, p: usize, corners: &[f64]) -> Option<Vec<f64>> {
             }
         }
     }
-    k.extend(std::iter::repeat(1.0).take(p + 1));
+    k.extend(std::iter::repeat_n(1.0, p + 1));
     (k.len() == n + p + 1).then_some(k)
 }
 
@@ -470,7 +470,7 @@ fn fit_refined(pts: &[Vec3], u0: &[f64], corner_idx: &[usize], n: usize, o: &Edi
                 next[i] = t;
             }
         }
-        if best.as_ref().map_or(true, |(w, _)| worst < *w) {
+        if best.as_ref().is_none_or(|(w, _)| worst < *w) {
             best = Some((worst, f));
         }
         // keep the parameters non-decreasing
@@ -589,13 +589,13 @@ pub fn edit_curve(pieces: &[PieceIn], o: &EditOpts) -> Result<EditOut, EditError
             Some(deviation(&ch.pts, &u, &c).0)
         };
         let (mut lo, mut hi) = (min, COUNT_MAX);
-        if dev_of(hi).map_or(true, |d| d > o.tolerance) {
+        if dev_of(hi).is_none_or(|d| d > o.tolerance) {
             hi = COUNT_MAX; // best effort: the largest count
             lo = hi;
         }
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if dev_of(mid).map_or(false, |d| d <= o.tolerance) {
+            if dev_of(mid).is_some_and(|d| d <= o.tolerance) {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -743,10 +743,10 @@ mod tests {
         assert!(out.deviation < 1e-9, "polyline through a C0 knot is reproduced: {}", out.deviation);
         let mut o = opts();
         o.degree = 1;
-        assert_eq!(edit_curve(&[a.clone()], &o).unwrap_err().code, "editCurveDegree");
+        assert_eq!(edit_curve(std::slice::from_ref(&a), &o).unwrap_err().code, "editCurveDegree");
         o.degree = 3;
         o.count = 500;
-        assert_eq!(edit_curve(&[a.clone()], &o).unwrap_err().code, "editCurveTooManyPoints");
+        assert_eq!(edit_curve(std::slice::from_ref(&a), &o).unwrap_err().code, "editCurveTooManyPoints");
         o.count = 3;
         assert_eq!(edit_curve(&[a], &o).unwrap_err().code, "editCurveTooFewPoints");
     }
@@ -756,7 +756,7 @@ mod tests {
         let c = arc(10.0, 0.0, std::f64::consts::PI, 256);
         let mut o = opts();
         o.count = 8;
-        let out = edit_curve(&[c.clone()], &o).unwrap();
+        let out = edit_curve(std::slice::from_ref(&c), &o).unwrap();
         assert!(out.deviation < 5e-3, "{}", out.deviation);
         // ends stay put
         assert!(out.cvs[0].dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-12);
@@ -771,7 +771,7 @@ mod tests {
         let c = arc(10.0, 0.0, std::f64::consts::PI, 256);
         let mut o = opts();
         o.count = 6;
-        let base = edit_curve(&[c.clone()], &o).unwrap();
+        let base = edit_curve(std::slice::from_ref(&c), &o).unwrap();
         o.entries = vec![
             EntryIn { cv: 2, of: Some(6), d: Vec3::new(0.0, 1.0, 0.0), ..Default::default() },
             EntryIn { cv: 2, of: Some(4), d: Vec3::new(1.0, 0.0, 0.0), ..Default::default() }, // 2 of 4 -> 3 of 6
@@ -794,10 +794,10 @@ mod tests {
         let c = arc(10.0, 0.0, 3.0, 128);
         let mut o = opts();
         o.entries = vec![EntryIn { cv: 2, weight: Some(0.0), ..Default::default() }];
-        assert_eq!(edit_curve(&[c.clone()], &o).unwrap_err().code, "editCurveWeight");
+        assert_eq!(edit_curve(std::slice::from_ref(&c), &o).unwrap_err().code, "editCurveWeight");
         o.entries.clear();
         o.planar = true;
-        assert_eq!(edit_curve(&[c.clone()], &o).unwrap_err().code, "editCurveNoPlane");
+        assert_eq!(edit_curve(std::slice::from_ref(&c), &o).unwrap_err().code, "editCurveNoPlane");
         o.plane = Some((Vec3::ZERO, Vec3::Y));
         let out = edit_curve(&[c], &o).unwrap();
         assert!(out.cvs.iter().all(|p| p.y.abs() < 1e-12));

@@ -93,7 +93,7 @@ fn blend_results_tessellate_without_panicking() {
     let bases = cases.get("bases").unwrap();
     let filter = std::env::var("BLEND_CASE").ok().filter(|v| !v.is_empty());
     let picked: Vec<&Json> =
-        cases.get_arr("cases").unwrap().iter().filter(|c| filter.as_deref().map_or(true, |f| selected(c.get_str("id").unwrap(), f))).collect();
+        cases.get_arr("cases").unwrap().iter().filter(|c| filter.as_deref().is_none_or(|f| selected(c.get_str("id").unwrap(), f))).collect();
     let mut scales = vec![1.0];
     scales.extend(std::env::var("BLEND_TESS_SCALES").unwrap_or_default().split(',').filter_map(|x| x.trim().parse::<f64>().ok()));
     let list: Vec<(&Json, f64)> = picked.iter().flat_map(|&c| scales.iter().map(move |&k| (c, k))).collect();

@@ -90,3 +90,38 @@ fn legacy_format_name_still_reads() {
         assert!((mass_props(&a).volume - mass_props(&b).volume).abs() <= 1e-9);
     }
 }
+
+#[test]
+fn a_face_on_the_wrong_side_of_its_bounds_is_not_called_a_solid() {
+    let text = include_str!("../../ck-io/tests/golden/box.step");
+    let mut body = ck_io::step::read::read_step(text).unwrap().body;
+    assert!(ck_heal::honest::volume_unverified(&body).is_none());
+    // one side of the box turned over: the area vectors no longer add up to nothing
+    let f = body.face_ids().next().unwrap();
+    body.faces[f.idx()].sense = !body.faces[f.idx()].sense;
+    let r = ck_heal::honest::volume_unverified(&body).expect("turned face");
+    assert_eq!(r.code, "volumeUnverified");
+}
+
+/// The closed-form area vector the check integrates with agrees with the general integral on every surface kind.
+#[test]
+fn the_closed_form_area_vector_is_the_integral() {
+    let files = [
+        include_str!("../../ck-io/tests/golden/box.step"),
+        include_str!("../../ck-io/tests/golden/cyl.step"),
+        include_str!("../../ck-io/tests/golden/cone.step"),
+        include_str!("../../ck-io/tests/golden/sphere.step"),
+        include_str!("../../ck-io/tests/golden/torus.step"),
+        include_str!("../../ck-io/tests/golden/rev90.step"),
+    ];
+    for text in files {
+        let body = ck_io::step::read::read_step(text).unwrap().body;
+        for f in body.face_ids() {
+            let a = ck_topo::mass::face_area_vector(&body, f);
+            let b = ck_topo::mass::face_integral::<4>(&body, f, 1, &|_, n| [n.x, n.y, n.z, n.len()]);
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() <= 1e-6 * b[3].abs().max(1.0), "{a:?} {b:?}");
+            }
+        }
+    }
+}

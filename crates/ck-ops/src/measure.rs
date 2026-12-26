@@ -180,7 +180,7 @@ fn closest_on_face(body: &Body, f: FaceId, loops: &[Vec<Vec2>], q: Vec3) -> Vec3
     for e in body.face_edges(f) {
         let ed = body.edge(e);
         let (t, d) = dist_in_range(&ed.curve, (ed.t0, ed.t1), q);
-        if best.map_or(true, |(bd, _)| d < bd) {
+        if best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, ed.curve.eval(t)));
         }
     }

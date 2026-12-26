@@ -31,7 +31,7 @@ pub fn find_span(n: usize, p: usize, u: f64, knots: &[f64]) -> usize {
     if hi - lo > 4 {
         let (k0, k1) = (knots[p], knots[n + 1]);
         let t = (u - k0) / (k1 - k0);
-        if t >= 0.0 && t < 1.0 {
+        if (0.0..1.0).contains(&t) {
             let g = (p + (t * (n + 1 - p) as f64) as usize).min(n);
             if knots[g] <= u {
                 if u < knots[g + 1] {
@@ -364,7 +364,7 @@ fn ders_basis_funs2_n<const N: usize, const W: usize>(span: usize, u: f64, p: us
     ders
 }
 
-/// Single basis function N_{i,p}(u) (A2.4) — for tests / sparse use.
+/// Single basis function N_{i,p}(u) (A2.4) - for tests / sparse use.
 pub fn one_basis_fun(p: usize, knots: &[f64], i: usize, u: f64) -> f64 {
     let m = knots.len() - 1;
     if (i == 0 && u == knots[0]) || (i == m - p - 1 && u == knots[m]) {
@@ -404,7 +404,7 @@ pub fn multiplicity(knots: &[f64], u: f64, tol: f64) -> usize {
 pub fn distinct_knots(knots: &[f64]) -> Vec<f64> {
     let mut out: Vec<f64> = Vec::new();
     for &k in knots {
-        if out.last().map_or(true, |&l| l != k) {
+        if out.last().is_none_or(|&l| l != k) {
             out.push(k);
         }
     }
@@ -427,13 +427,13 @@ pub fn clamped_uniform(n_ctrl: usize, p: usize) -> Vec<f64> {
     for i in 1..spans {
         k.push(i as f64 / spans as f64);
     }
-    k.extend(std::iter::repeat(1.0).take(p + 1));
+    k.extend(std::iter::repeat_n(1.0, p + 1));
     k
 }
 
 /// Validate a knot vector: length = n_ctrl + p + 1, non-decreasing,
 /// interior multiplicity <= p+1. Returns an error message on failure.
-/// GUESS: wording is ours — no knot-validation message found in kernel.strings.
+/// GUESS: wording is ours - no knot-validation message found in kernel.strings.
 pub fn validate(knots: &[f64], n_ctrl: usize, p: usize) -> Result<(), String> {
     if knots.len() != n_ctrl + p + 1 {
         return Err(format!("knot count {} != control points {} + degree {} + 1", knots.len(), n_ctrl, p));
@@ -504,7 +504,7 @@ mod tests {
             inner.sort_by(f64::total_cmp);
             let mut k = vec![0.0; p + 1];
             k.extend(inner);
-            k.extend(std::iter::repeat(1.0).take(p + 1));
+            k.extend(std::iter::repeat_n(1.0, p + 1));
             let n = k.len() - p - 2;
             let mut us: Vec<f64> = (0..300).map(|_| rnd() * 1.2 - 0.1).collect();
             us.extend(k.iter().copied());
@@ -574,7 +574,7 @@ mod tests {
                     k.push(v);
                 }
                 let end = v + 0.5;
-                k.extend(std::iter::repeat(end).take(p + 1));
+                k.extend(std::iter::repeat_n(end, p + 1));
                 for i in 0..60 {
                     let u = if i % 3 == 0 { k[(rnd() * k.len() as f64) as usize] } else { rnd() * end };
                     let s = find_span(n - 1, p, u, &k);

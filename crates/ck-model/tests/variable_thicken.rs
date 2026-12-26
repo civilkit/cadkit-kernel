@@ -4,7 +4,7 @@
 //! under a ramp 1..3 along x is exactly 10000 mm3; the cap7 blade sheet under a root-4 / tip-1
 //! taper is 1.25x the constant t=2 body (the field is linear in z and the loft's sections are pure
 //! translates, so its sheet-average is 2.5 against the constant's 2); a constant stop list routes
-//! to the plain `thicken` path — bit-identical volume and face names. Stop lists the kernel cannot
+//! to the plain `thicken` path - bit-identical volume and face names. Stop lists the kernel cannot
 //! use (short of the sheet, non-positive, beyond the sheet's curvature) are structured errors with
 //! a `hint`, never a trap.
 use ck_json::Json;
@@ -73,7 +73,7 @@ fn case_part_edit(id: &str, edit: impl FnOnce(&mut Json)) -> String {
     )
 }
 
-fn find_thicken<'a>(j: &'a mut Json) -> Option<&'a mut Json> {
+fn find_thicken(j: &mut Json) -> Option<&mut Json> {
     let hit = matches!(j, Json::Obj(m) if m.iter().any(|(k, v)| k == "type" && v.as_str() == Some("thicken")));
     if hit {
         return Some(j);
@@ -222,7 +222,7 @@ fn zero_or_negative_stop_thickness_is_refused() {
 
 /// Thickness larger than the sheet's local curvature allows: whichever `side` the plain
 /// `thickness: 50` refuses (the extrude's natural normal decides), the ramp reaching 50 there
-/// refuses the same way — `offsetTooLarge` with `minRadius`, `maxThickness` and a hint.
+/// refuses the same way - `offsetTooLarge` with `minRadius`, `maxThickness` and a hint.
 #[test]
 fn ramp_beyond_local_curvature_is_refused_with_a_hint() {
     let mut refusals = 0;

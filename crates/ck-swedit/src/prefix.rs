@@ -389,7 +389,7 @@ pub fn check_steps(inp: &Input) -> Vec<Check> {
             };
             'faces: for &g in &m.faces {
                 let Some(ts) = inp.tags.get(g.idx()).filter(|v| !v.is_empty()) else { continue };
-                if tilted_by.get(&g).map_or(false, |&pd| pj < pd) {
+                if tilted_by.get(&g).is_some_and(|&pd| pj < pd) {
                     continue;
                 }
                 let last = ts.iter().map(|t| tpos(t.0)).max().unwrap();
@@ -425,7 +425,7 @@ pub fn check_steps(inp: &Input) -> Vec<Check> {
                     continue;
                 }
                 c.faces.0 += 1;
-                let tols: Vec<f64> = pts.iter().map(|&q| PTOL + surface_dev(&k, q)).collect();
+                let tols: Vec<f64> = pts.iter().map(|&q| PTOL + surface_dev(k, q)).collect();
                 // (a sample the file's own edge storage put off the surface lies on the boundary shared with a tangent blend,
                 // where a few 1e-4 normal gap is a slide of 1e-2 along the surface: it must lie on the step's body
                 // boundary (any face of it) within that deviation)

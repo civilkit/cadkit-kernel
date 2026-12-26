@@ -224,7 +224,7 @@ fn every_single_face_either_heals_to_a_valid_solid_or_is_refused() {
     let before = vol(&c.body);
     for f in c.body.face_ids() {
         let n = c.body.face_id_str(f);
-        let (b, errs) = heal(&c, &[n.clone()]);
+        let (b, errs) = heal(&c, std::slice::from_ref(&n));
         let b = b.unwrap();
         if errs.is_empty() {
             clean(&b);

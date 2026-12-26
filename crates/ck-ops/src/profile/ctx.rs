@@ -190,7 +190,7 @@ impl<'a> Ctx<'a> {
             }
             let t = &m.tris[i];
             if let Some(h) = ray_triangle(o, d, t.a, t.b, t.c) {
-                if h <= tmax && best.map_or(true, |(bt, _)| h < bt) {
+                if h <= tmax && best.is_none_or(|(bt, _)| h < bt) {
                     best = Some((h, i));
                 }
             }

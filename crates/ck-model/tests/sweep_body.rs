@@ -66,7 +66,7 @@ fn run(features: &str) -> Run {
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     let result = regen::regen(&part, &RegenOpts::default(), &mut ex);
-    let mp = ex.brep.body.as_ref().map(|b| ck_topo::mass::mass_props(b));
+    let mp = ex.brep.body.as_ref().map(ck_topo::mass::mass_props);
     Run { result, body: ex.brep.body.clone(), volume: mp.as_ref().map_or(0.0, |m| m.volume) }
 }
 
@@ -485,7 +485,7 @@ fn screwed_box_volume(theta: f64, rise: f64) -> f64 {
         }
         turned_rect_area(4.0, 8.0, 2.0, (s1 - s0) * theta)
     };
-    let mut bz = vec![0.0, rise, 3.0, 3.0 + rise];
+    let mut bz = [0.0, rise, 3.0, 3.0 + rise];
     bz.sort_by(f64::total_cmp);
     bz.windows(2).filter(|w| w[1] > w[0]).map(|w| gauss(w[0], w[1], 64, &slice)).sum()
 }
@@ -504,7 +504,7 @@ fn a_rounded_box_slid_aslant_matches_steiner_formula() {
     let sw = r#"{"type":"sweepBody","id":"F3","translate":[8,5,3]}"#;
     let r = run(&format!("{bx},{fl},{sw}"));
     expect_ok(&r);
-    let want_v = 694.65445273044353;
+    let want_v = 694.654_452_730_443_5;
     let want_a = 474.11451085738198;
     let got_a = ck_topo::mass::mass_props(r.body.as_ref().unwrap()).area;
     assert!(close(r.volume, want_v, 1e-6), "vol {} vs {want_v}", r.volume);

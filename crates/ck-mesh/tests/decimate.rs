@@ -317,7 +317,7 @@ fn decimated_blob_converts() {
     // with opts.decimate it converts under the default limits
     o.decimate = Some(DecimateOpts { tol: 0.1, target_triangles: Some(15_000), keep_angle_deg: None });
     let t0 = Instant::now();
-    let c = ck_mesh::mesh_to_solid(&pos, Some(&idx), &o).ok().expect("converts");
+    let c = ck_mesh::mesh_to_solid(&pos, Some(&idx), &o).expect("converts");
     eprintln!("blob meshToSolid with decimate: {:?}, {} faces, issues {}", t0.elapsed(), c.body.num_faces(), c.report.issues);
     assert!(c.body.num_faces() <= 15_000);
     if c.report.issues != 0 {
@@ -392,7 +392,7 @@ fn van_probe() {
         let mut o = ck_mesh::Opts::default();
         o.decimate = Some(DecimateOpts::new(tol));
         let t0 = Instant::now();
-        let c = ck_mesh::mesh_to_solid(&pos, Some(&idx), &o).ok().expect("converts");
+        let c = ck_mesh::mesh_to_solid(&pos, Some(&idx), &o).expect("converts");
         let d = c.report.decimation.as_ref().unwrap();
         eprintln!("PROBE tol {tol} no target, default opts (analytic on): {} tris (stopped by {}), max {:.4} rms {:.5}, crossings {}, whole meshToSolid {:?}, faces {}, issues {}, volume {:.2}, refused {:?}", d.triangles, d.stopped_by, d.dev_max, d.dev_rms, d.self_intersections, t0.elapsed(), c.body.num_faces(), c.report.issues, c.report.body_volume, (d.refused_topology, d.refused_flip, d.refused_deviation, d.refused_clearance));
     }
@@ -400,6 +400,6 @@ fn van_probe() {
     o.max_faces = 200_000;
     o.close = Some(Default::default());
     let t0 = Instant::now();
-    let c = ck_mesh::mesh_to_solid(&pos, Some(&idx), &o).ok().expect("converts");
+    let c = ck_mesh::mesh_to_solid(&pos, Some(&idx), &o).expect("converts");
     eprintln!("PROBE undecimated 120k, maxFaces 200000, close: {} faces, issues {}, volume {:.2}, {:?}", c.body.num_faces(), c.report.issues, c.report.body_volume, t0.elapsed());
 }

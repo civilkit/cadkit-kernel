@@ -87,7 +87,7 @@ fn gear_sketch(z: usize, m: f64, pa_deg: f64, beta_deg: f64) -> String {
     let root_arc = tau - 2.0 * plan[0].1;
     let cnt = (((root_arc * plan[0].0) / (0.45 * m)).ceil() as i64 - 1).clamp(0, 6) as usize;
     let mut pts: Vec<(f64, f64)> = vec![(0.0, 0.0)];
-    let mut push = |rho: f64, a: f64, pts: &mut Vec<(f64, f64)>| -> usize {
+    let push = |rho: f64, a: f64, pts: &mut Vec<(f64, f64)>| -> usize {
         pts.push((rho * a.cos(), rho * a.sin()));
         pts.len()
     };
@@ -251,7 +251,7 @@ fn herringbone_exact_zero_bounds_compare_by_hand() {
     for z in list.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
         let (e_old, b_old, ms_old) = build(z, true);
         let (e_new, b_new, ms_new) = build(z, false);
-        let valid = |b: &Option<Body>| b.as_ref().map_or(false, |b| ck_check::validate(b, 1e-6).is_empty());
+        let valid = |b: &Option<Body>| b.as_ref().is_some_and(|b| ck_check::validate(b, 1e-6).is_empty());
         let same = match (&b_old, &b_new) {
             (Some(a), Some(b)) => signature(a) == signature(b),
             _ => false,

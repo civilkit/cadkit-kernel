@@ -10,7 +10,7 @@ fn find(name: &str) -> Option<Vec<u8>> {
     for d in [root.join(name), root.join("samples").join(name)] {
         if let Ok(rd) = std::fs::read_dir(&d) {
             for e in rd.flatten() {
-                if e.path().extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+                if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
                     return std::fs::read(e.path()).ok();
                 }
             }

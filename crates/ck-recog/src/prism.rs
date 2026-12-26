@@ -262,7 +262,7 @@ pub fn analyze(m: &Model, claimed: &HashSet<FaceId>, ai: usize) -> Option<Prism>
                 .into_iter()
                 .filter(|&e| {
                     vertical(e)
-                        && m.across(e, w).map_or(false, |g| active.contains(&g))
+                        && m.across(e, w).is_some_and(|g| active.contains(&g))
                         && m.p0(e).dot(nv).min(m.p1(e).dot(nv)) < zhi - 1e-6
                         && m.p0(e).dot(nv).max(m.p1(e).dot(nv)) > zlo + 1e-6
                 })
@@ -288,13 +288,13 @@ pub fn analyze(m: &Model, claimed: &HashSet<FaceId>, ai: usize) -> Option<Prism>
                 continue;
             }
             let ves = vedges(w);
-            let cyc: Cycle;
+            
             let mut key: Vec<FaceId> = vec![];
-            if ves.is_empty() {
+            let cyc: Cycle = if ves.is_empty() {
                 let Kind::Cyl { o, r, .. } = m.kind(w) else { return why("wall without vertical neighbours") };
                 visited.insert(w);
                 key.push(w);
-                cyc = Cycle::Circle { c: spec.xy(*o), r: *r, face: w };
+                Cycle::Circle { c: spec.xy(*o), r: *r, face: w }
             } else {
                 if ves.len() != 2 {
                     return why("wall with other than two vertical neighbours");
@@ -344,8 +344,8 @@ pub fn analyze(m: &Model, claimed: &HashSet<FaceId>, ai: usize) -> Option<Prism>
                         return why("wall cycle does not close");
                     }
                 }
-                cyc = Cycle::Poly(segs);
-            }
+                Cycle::Poly(segs)
+            };
             key.sort();
             let key: Vec<u32> = key.iter().map(|f| f.0).collect();
             // extend the interval of the same cycle in the previous slab

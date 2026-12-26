@@ -94,7 +94,7 @@ fn mesh_to_solid_reports_its_decimation() {
         b64(&tb)
     ));
     let j = result(&r);
-    assert!(j.get_arr("errors").map_or(true, |e| e.is_empty()), "{r:?}");
+    assert!(j.get_arr("errors").is_none_or(|e| e.is_empty()), "{r:?}");
     let d = j.get("import").unwrap().get("decimation").expect("import.decimation");
     assert!(d.get_f64("triangles").unwrap() <= 1200.0);
     assert!(d.get("deviation").unwrap().get_f64("max").unwrap() <= 0.1);

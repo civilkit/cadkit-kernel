@@ -265,7 +265,7 @@ fn section(b: &Body) -> Result<Section, String> {
                     let (q0, q1) = (ed.curve.eval(ed.t0), ed.curve.eval(ed.t1));
                     let radial = matches!(ed.curve, Curve::Line { .. }) && (q1 - q0).dot(a).abs() <= tol * 10.0 && {
                         let w = (q0 - o).cross(a) + (q1 - o).cross(a);
-                        w.try_normalize().map_or(true, |w| (q1 - q0).dot(w).abs() <= tol * 10.0)
+                        w.try_normalize().is_none_or(|w| (q1 - q0).dot(w).abs() <= tol * 10.0)
                     };
                     if radial {
                         continue;
@@ -298,7 +298,7 @@ fn section(b: &Body) -> Result<Section, String> {
             // in a plane through the axis: the three points and the axis are coplanar
             let n = (pm - o).cross(a);
             let meridian = match n.try_normalize() {
-                Some(n) => (p0 - o).dot(n).abs() <= tol * 10.0 && (p1 - o).dot(n).abs() <= tol * 10.0 && ed.curve.circle_info().map_or(true, |(_, cn, _)| cn.cross(n).len() < 1e-9),
+                Some(n) => (p0 - o).dot(n).abs() <= tol * 10.0 && (p1 - o).dot(n).abs() <= tol * 10.0 && ed.curve.circle_info().is_none_or(|(_, cn, _)| cn.cross(n).len() < 1e-9),
                 None => false,
             };
             if !meridian {

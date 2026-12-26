@@ -152,7 +152,7 @@ fn check_range(t0: f64, t1: f64) -> Result<(), String> {
 fn clamped_knots(t0: f64, t1: f64, p: usize, interior: &[f64]) -> Vec<f64> {
     let mut k = vec![t0; p + 1];
     k.extend_from_slice(interior);
-    k.extend(std::iter::repeat(t1).take(p + 1));
+    k.extend(std::iter::repeat_n(t1, p + 1));
     k
 }
 
@@ -221,7 +221,7 @@ fn fit_curve<P: Pt>(src: Source<P>, range: (f64, f64), p: usize, tol: f64, break
         return Err("degree must be at least 1".into());
     }
     // a break is a knot of multiplicity p (C0): the source may have a kink there
-    let mut interior: Vec<f64> = interior_of(breaks, t0, t1).into_iter().flat_map(|b| std::iter::repeat(b).take(p)).collect();
+    let mut interior: Vec<f64> = interior_of(breaks, t0, t1).into_iter().flat_map(|b| std::iter::repeat_n(b, p)).collect();
     let mut last_err = f64::INFINITY;
     for _round in 0..40 {
         let nctrl = interior.len() + p + 1;
@@ -319,8 +319,8 @@ fn fit_surface(
     if pu == 0 || pv == 0 {
         return Err("degree must be at least 1".into());
     }
-    let mut iu: Vec<f64> = interior_of(bu, ur.0, ur.1).into_iter().flat_map(|b| std::iter::repeat(b).take(pu)).collect();
-    let mut iv: Vec<f64> = interior_of(bv, vr.0, vr.1).into_iter().flat_map(|b| std::iter::repeat(b).take(pv)).collect();
+    let mut iu: Vec<f64> = interior_of(bu, ur.0, ur.1).into_iter().flat_map(|b| std::iter::repeat_n(b, pu)).collect();
+    let mut iv: Vec<f64> = interior_of(bv, vr.0, vr.1).into_iter().flat_map(|b| std::iter::repeat_n(b, pv)).collect();
     let mut last_err = f64::INFINITY;
     for _round in 0..40 {
         let (ncu, ncv) = (iu.len() + pu + 1, iv.len() + pv + 1);

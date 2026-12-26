@@ -22,6 +22,7 @@ use ck_topo::body::{Body, LumpId};
 
 /// Options of an import.
 #[derive(Clone, Copy, Debug)]
+#[derive(Default)]
 pub struct ImportOptions {
     /// The conversion's options (centimetres to millimetres by default).
     pub convert: ConvertOptions,
@@ -44,16 +45,6 @@ pub struct ImportOptions {
     pub state: Option<i64>,
 }
 
-impl Default for ImportOptions {
-    fn default() -> Self {
-        ImportOptions {
-            convert: ConvertOptions::default(),
-            history: false,
-            all_bodies: false,
-            state: None,
-        }
-    }
-}
 
 /// A file or blob that could not be read at all: a stable code and what went wrong.
 #[derive(Clone, Debug, PartialEq)]

@@ -234,7 +234,7 @@ fn box_tool(id: &str, lo: Vec3, hi: Vec3, combine: Combine) -> Result<Tool, Feat
     let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{}", i + 1), p[i], p[(i + 1) % 4])).collect());
     let profile = one_region(frame, outer, vec![]);
     let opts = ExtrudeOpts { s0: 0.0, s1: hi.z - lo.z, dir: None, draft: 0.0 };
-    let body = extrude(id, &profile, opts.clone()).map_err(topo_err)?;
+    let body = extrude(id, &profile, opts).map_err(topo_err)?;
     Ok(Tool { body, combine, recipe: Some(Recipe::Extrude { profile, opts }) })
 }
 

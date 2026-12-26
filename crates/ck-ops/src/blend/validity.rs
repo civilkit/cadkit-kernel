@@ -57,7 +57,7 @@ pub(super) fn free_form_bypassed() -> bool {
 
 /// `CK_BLEND_GATE=0` switches the gate off (to compare an engine's raw results; native runs only).
 fn enabled() -> bool {
-    std::env::var_os("CK_BLEND_GATE").map_or(true, |v| v != "0")
+    std::env::var_os("CK_BLEND_GATE").is_none_or(|v| v != "0")
 }
 
 /// Total signed volume of all solids of `b`.
@@ -629,7 +629,7 @@ pub fn through_wall(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
         };
         e.params.push(("hint".into(), hint));
         if let Some(t) = wall {
-            e.params.push(("wall".into(), format!("{}", fmt_mm(t))));
+            e.params.push(("wall".into(), fmt_mm(t).to_string()));
         }
         if let Some(b) = bound {
             e.params.push((EXACT_BOUND.into(), format!("{b}")));

@@ -51,6 +51,8 @@ fn up(x: f64) -> f64 {
     x.next_up()
 }
 
+static WIDEN_EXACT_ZERO_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     static WIDEN_EXACT_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -58,7 +60,15 @@ thread_local! {
 /// Widen an exact zero bound too, by one ulp to the smallest subnormal (the rule before; per thread, for tests that
 /// compare the two). Off (the default), a bound that is an exact zero stays zero.
 pub fn set_widen_exact_zero(on: bool) {
+    if on {
+        WIDEN_EXACT_ZERO_USED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     WIDEN_EXACT_ZERO.with(|c| c.set(on));
+}
+
+#[inline]
+fn widen_exact_zero() -> bool {
+    WIDEN_EXACT_ZERO_USED.load(std::sync::atomic::Ordering::Relaxed) && WIDEN_EXACT_ZERO.with(std::cell::Cell::get)
 }
 
 /// Lower / upper bound of a rounded result `x`, where `exact` says the operation was exact if `x` is zero. An exact
@@ -72,7 +82,7 @@ pub fn set_widen_exact_zero(on: bool) {
 /// `[0, 0]` now). No such case has been seen in surface evaluations.
 #[inline]
 fn dn_z(x: f64, exact: bool) -> f64 {
-    if x == 0.0 && exact && !WIDEN_EXACT_ZERO.with(std::cell::Cell::get) {
+    if x == 0.0 && exact && !widen_exact_zero() {
         0.0
     } else {
         dn(x)
@@ -80,7 +90,7 @@ fn dn_z(x: f64, exact: bool) -> f64 {
 }
 #[inline]
 fn up_z(x: f64, exact: bool) -> f64 {
-    if x == 0.0 && exact && !WIDEN_EXACT_ZERO.with(std::cell::Cell::get) {
+    if x == 0.0 && exact && !widen_exact_zero() {
         0.0
     } else {
         up(x)
@@ -128,6 +138,20 @@ impl Iv {
     }
     #[inline]
     pub fn scale(self, k: f64) -> Iv {
+        if self.lo <= self.hi && k.is_finite() {
+            if k > 0.0 {
+                let lo = self.lo * k;
+                let hi = self.hi * k;
+                let exact = (self.lo == 0.0 || self.hi == 0.0) && (lo != 0.0 || self.lo == 0.0) && (hi != 0.0 || self.hi == 0.0);
+                return Iv { lo: dn_z(lo, exact), hi: up_z(hi, exact) };
+            }
+            if k < 0.0 {
+                let lo = self.hi * k;
+                let hi = self.lo * k;
+                let exact = (self.lo == 0.0 || self.hi == 0.0) && (lo != 0.0 || self.hi == 0.0) && (hi != 0.0 || self.lo == 0.0);
+                return Iv { lo: dn_z(lo, exact), hi: up_z(hi, exact) };
+            }
+        }
         self.mul(Iv::pt(k))
     }
     pub fn neg(self) -> Iv {
@@ -1061,22 +1085,24 @@ fn krawczyk(s1: &Surface, s2: &Surface, mid: [f64; 4], m: Vec3, t: Vec3, lam: Iv
             return Certificate::Unresolved(Unresolved::NoContraction);
         }
         let Some(jb) = j_box(s1, s2, &y, t) else { return Certificate::Unresolved(Unresolved::Unsupported) };
-        // I - C J(Y)
+        // I - C J(Y) (jb[3][2] and jb[3][3] are exact zero by construction of j_of)
         let mut cm = [[Iv::ZERO; 4]; 4];
         for i in 0..4 {
             for j in 0..4 {
                 let mut e = Iv::pt(if i == j { 1.0 } else { 0.0 });
-                for k in 0..4 {
+                let k_end = if j < 2 { 4 } else { 3 };
+                for k in 0..k_end {
                     e = e.sub(jb[k][j].scale(c[i][k]));
                 }
                 cm[i][j] = e;
             }
         }
+        let dy: [Iv; 4] = std::array::from_fn(|j| y[j].sub(Iv::pt(mid[j])));
         let mut k_img = [Iv::ZERO; 4];
         for i in 0..4 {
             let mut e = Iv::pt(mid[i]).sub(cf[i]);
             for j in 0..4 {
-                e = e.add(cm[i][j].mul(y[j].sub(Iv::pt(mid[j]))));
+                e = e.add(cm[i][j].mul(dy[j]));
             }
             k_img[i] = e;
         }
@@ -1908,5 +1934,38 @@ mod enclosure_tests {
             let n = check_inside(&rv, &mut rng, (0.0, 6.3), (-1.5, 1.5), 20);
             assert!(n >= 12, "revolution of {prof:?}: {n}");
         }
+    }
+
+    #[test]
+    fn iv_scale_matches_mul_pt_bit_for_bit() {
+        let ivs = [
+            Iv::ZERO,
+            Iv::new(-0.0, 0.0),
+            Iv::new(-2.5, -1.0),
+            Iv::new(-1.0, 0.0),
+            Iv::new(0.0, 3.25),
+            Iv::new(-1.5, 2.75),
+            Iv::new(1e-300, 1e-299),
+            Iv::new(f64::NEG_INFINITY, 1.0),
+        ];
+        let ks = [-3.5, -1.0, -1e-300, -0.0, 0.0, 1e-300, 1.0, 2.75, f64::INFINITY, f64::NAN];
+        for widen in [false, true] {
+            set_widen_exact_zero(widen);
+            for &iv in &ivs {
+                for &k in &ks {
+                    let a = iv.scale(k);
+                    let b = iv.mul(Iv::pt(k));
+                    assert_eq!(a.lo.is_nan(), b.lo.is_nan(), "widen={widen} iv={iv:?} k={k}");
+                    assert_eq!(a.hi.is_nan(), b.hi.is_nan(), "widen={widen} iv={iv:?} k={k}");
+                    if !a.lo.is_nan() {
+                        assert_eq!(a.lo.to_bits(), b.lo.to_bits(), "lo mismatch widen={widen} iv={iv:?} k={k}");
+                    }
+                    if !a.hi.is_nan() {
+                        assert_eq!(a.hi.to_bits(), b.hi.to_bits(), "hi mismatch widen={widen} iv={iv:?} k={k}");
+                    }
+                }
+            }
+        }
+        set_widen_exact_zero(false);
     }
 }

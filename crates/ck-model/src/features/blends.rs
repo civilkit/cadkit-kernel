@@ -523,7 +523,7 @@ fn fillet_profile(state: &RegenState, f: &Feature) -> Result<ck_ops::blend::buil
         }
         Some("curvature") => {
             let shape = state.num(f, "shape", 0.5)?;
-            if !(shape >= ck_ops::blend::g2::SHAPE_MIN - 1e-12 && shape <= ck_ops::blend::g2::SHAPE_MAX) {
+            if !(ck_ops::blend::g2::SHAPE_MIN - 1e-12..=ck_ops::blend::g2::SHAPE_MAX).contains(&shape) {
                 return Err(FeatureError::new("filletShape"));
             }
             Ok(P::Curvature(shape))
@@ -645,7 +645,7 @@ fn scale_len_json(val: &Json, k: f64, vars: &crate::expr::Vars) -> Option<Json> 
         return Some(val.clone());
     }
     let v = crate::expr::eval_field(Some(val), vars, f64::NAN).ok()?;
-    v.is_finite().then(|| Json::Num(v * k))
+    v.is_finite().then_some(Json::Num(v * k))
 }
 
 fn map_point_json(val: &Json, shift: Vec3, k: f64) -> Option<Json> {
@@ -869,11 +869,10 @@ fn unscale_blend_warnings(warnings: &mut [crate::regen::RegenError], k: f64) -> 
                                 return false;
                             }
                         }
-                        "radii" | "meetRadii" => {
-                            if !unscale_arr(pv) {
+                        "radii" | "meetRadii"
+                            if !unscale_arr(pv) => {
                                 return false;
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -1233,7 +1232,7 @@ fn exec_chamfer_legs(br: &mut Brep, state: &mut RegenState, f: &Feature, edges: 
                 Some(ff) => Some(ff.as_str()),
                 None => edges.get(i).and_then(|e| e.faces.first()).map(|a| a.as_str()),
             };
-            first.map_or(false, |a| super::lip::base_id(a) != super::lip::base_id(&s.0)) ^ flip
+            first.is_some_and(|a| super::lip::base_id(a) != super::lip::base_id(&s.0)) ^ flip
         })
         .collect();
     // the builder's first distance and other leg for the user's `distance` at `d`
@@ -1385,7 +1384,7 @@ pub(crate) fn select_edges_in(body: &ck_topo::body::Body, edges: &[crate::EdgeRe
                 let best = |only: bool| {
                     c.iter()
                         .zip(&roots)
-                        .filter(|(_, r)| !only || chosen_comp.map_or(true, |k| **r == k))
+                        .filter(|(_, r)| !only || chosen_comp.is_none_or(|k| **r == k))
                         .min_by(|x, y| x.0 .1.total_cmp(&y.0 .1))
                         .map(|x| x.0 .0)
                 };
@@ -1593,6 +1592,33 @@ fn corner_style_ignored_warning(state: &mut RegenState, id: &str, body: Option<&
         Json::Str("cornerStyle smooth applies only at the sharp corners of the rim of an extruded profile with curved and straight sides; here the rounds meet in a rolling-ball corner or a crease as with mitre, and the result is the same".into()),
     );
     state.result.warnings.push(crate::regen::RegenError { feature: id.to_string(), error: e });
+}
+
+/// The edges a constant-radius circular fillet with no offsets, setback or smooth corners rounds on `body`, each with its
+/// radius, resolved as [`exec_fillet_inner`] resolves them; `None` for any other fillet, or one whose picks or radii do not
+/// resolve (fillet_union.rs).
+pub(crate) fn plain_round_picks(body: &ck_topo::body::Body, state: &RegenState, f: &Feature) -> Option<Vec<((String, String, Vec3), f64)>> {
+    let FeatureKind::Fillet { edges, .. } = &f.kind else { return None };
+    if f.raw.get("filletType").is_some() || fillet_profile(state, f).ok()? != ck_ops::blend::build::FilletProfile::Circular || corner_style_smooth(f).ok()? {
+        return None;
+    }
+    let opts = parse_blend_opts(state, f, true).ok()?;
+    if opts.start_offset.is_some_and(|v| v > 0.0) || opts.end_offset.is_some_and(|v| v > 0.0) || opts.setback.is_some_and(|v| v > 0.0) {
+        return None;
+    }
+    let r = state.size(f, "radius", 0.0).ok().filter(|r| *r > 0.0 && r.is_finite())?;
+    let sel = with_collinear_run(body, select_edges_in(body, edges).ok()?);
+    let sel = if propagates(f) { propagate_tangent(body, sel) } else { sel };
+    let mut out = Vec::with_capacity(sel.len());
+    for (i, pick) in sel.into_iter().enumerate() {
+        let own = f.raw.get("edges").and_then(|a| a.as_arr()).and_then(|a| a.get(i)).and_then(|p| p.get("radius")).map(|x| crate::expr::eval_field(Some(x), &state.vars, f64::NAN).unwrap_or(f64::NAN));
+        let radius = own.unwrap_or(r);
+        if !(radius > 0.0 && radius.is_finite()) {
+            return None;
+        }
+        out.push((pick, radius));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
@@ -2087,14 +2113,14 @@ pub fn whole_split_edges(body: &ck_topo::body::Body, sel: &[(String, String, Vec
 
 /// `propagate: true` on a fillet or chamfer: the selection grows along edges that continue the picked
 /// ones tangentially (OCCT does this for every selected edge).
-fn propagates(f: &Feature) -> bool {
+pub(crate) fn propagates(f: &Feature) -> bool {
     f.raw.get("propagate").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 /// Close `sel` under tangent continuation: at a vertex of a selected edge, an unselected edge that
 /// shares a face with it (both, for the other half of a seam-split ring) and leaves in the same direction (parallel tangents) joins the
 /// selection. New picks are `(face a, face b, midpoint)` in the order the edge lists its faces.
-fn propagate_tangent(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)>) -> Vec<(String, String, Vec3)> {
+pub(crate) fn propagate_tangent(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)>) -> Vec<(String, String, Vec3)> {
     use ck_topo::body::EdgeId;
     let mut out = sel.clone();
     let mut chain: Vec<EdgeId> = sel.iter().filter_map(|(a, b, at)| ck_ops::blend::build::find_edge(body, a, b, *at)).collect();

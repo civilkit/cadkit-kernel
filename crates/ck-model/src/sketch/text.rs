@@ -34,7 +34,7 @@ fn pair(j: Option<&Json>) -> Option<[f64; 2]> {
 
 fn words(j: Option<&Json>) -> Vec<String> {
     match j {
-        Some(Json::Str(s)) => s.split(|c: char| c == ' ' || c == ',' || c == 'x').map(|w| w.to_ascii_lowercase()).filter(|w| !w.is_empty()).collect(),
+        Some(Json::Str(s)) => s.split([' ', ',', 'x']).map(|w| w.to_ascii_lowercase()).filter(|w| !w.is_empty()).collect(),
         Some(Json::Arr(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase())).collect(),
         _ => vec![],
     }

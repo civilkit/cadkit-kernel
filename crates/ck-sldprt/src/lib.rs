@@ -325,7 +325,7 @@ fn import_from(c: &container::Container, limits: &Limits, ts: &[container::Trans
     let imported = |p: &&(ir::Ir, usize, String, String)| p.2.contains("FeatureBodies") && p.0.solid_faces() > 0;
     // (no configuration named by the file: the lowest-numbered one that has imported bodies)
     let config = config.or_else(|| parts.iter().filter(imported).filter_map(|p| meta::config_of(&p.2)).min());
-    let taken: Vec<&(ir::Ir, usize, String, String)> = parts.iter().filter(imported).filter(|p| meta::config_of(&p.2).map_or(true, |n| Some(n) == config)).collect();
+    let taken: Vec<&(ir::Ir, usize, String, String)> = parts.iter().filter(imported).filter(|p| meta::config_of(&p.2).is_none_or(|n| Some(n) == config)).collect();
     let irs: Vec<&ir::Ir> = taken.iter().map(|p| &p.0).collect();
     let mut body_err: Option<SldprtError> = None;
     if !irs.is_empty() {
@@ -348,7 +348,7 @@ fn import_from(c: &container::Container, limits: &Limits, ts: &[container::Trans
             Err(e) => body_err = Some(e),
         }
     }
-    if nonsolid > 0 && body_err.is_none() && first_err.as_ref().map_or(true, |e| e.code == "xt.empty" || e.code == "unsupported.body") {
+    if nonsolid > 0 && body_err.is_none() && first_err.as_ref().is_none_or(|e| e.code == "xt.empty" || e.code == "unsupported.body") {
         return Err(SldprtError::new("unsupported.body", format!("no solid body in the file: it holds {nonsolid} sheet / wire body(ies), which are not imported")));
     }
     Err(final_error(first_err, body_err, irs.len()).unwrap_or_else(|| SldprtError::new("container.no_parasolid", "no usable Parasolid transmit")))
@@ -386,7 +386,7 @@ fn build_bodies(irs: &[&ir::Ir], limits: &Limits) -> Result<(build::Built, Vec<u
                     // (a refused face has a number too: the next body starts past it)
                     top = p.refused.iter().map(|r| r.0.saturating_add(shift)).fold(top, i64::max);
                 }
-                part_ir.extend(std::iter::repeat(kept.len()).take(b.parts.len()));
+                part_ir.extend(std::iter::repeat_n(kept.len(), b.parts.len()));
                 kept.push(k);
                 match &mut out {
                     None => out = Some(b),
@@ -467,7 +467,7 @@ impl Candidates {
         lives.sort_by(|a, b| b.data.len().cmp(&a.data.len()));
         rest.sort_by(|a, b| b.data.len().cmp(&a.data.len()));
         // (a partition whose stream names no configuration belongs to the file as a whole)
-        let (own, other): (Vec<_>, Vec<_>) = lives.into_iter().partition(|t| config.is_none() || meta::config_of(&t.stream).map_or(true, |n| Some(n) == config));
+        let (own, other): (Vec<_>, Vec<_>) = lives.into_iter().partition(|t| config.is_none() || meta::config_of(&t.stream).is_none_or(|n| Some(n) == config));
         Candidates { own, other, rest, config }
     }
 }

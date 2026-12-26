@@ -185,12 +185,12 @@ fn swept_flange_of_one_arc_is_a_bend_with_no_leg() {
     let mut tags = tag(&body, 3, &[4], &[5], zone);
     let mut wall = 0;
     for &f in &m.faces {
-        let by_arc = m.edges(f).iter().any(|&e| !matches!(body.edge(e).curve, ck_geom::curve::Curve::Line { .. }) && m.across(e, f).is_some_and(|g| big(g)));
-        let by_line = m.edges(f).iter().any(|&e| matches!(body.edge(e).curve, ck_geom::curve::Curve::Line { .. }) && m.across(e, f).is_some_and(|g| big(g)));
+        let by_arc = m.edges(f).iter().any(|&e| !matches!(body.edge(e).curve, ck_geom::curve::Curve::Line { .. }) && m.across(e, f).is_some_and(&big));
+        let by_line = m.edges(f).iter().any(|&e| matches!(body.edge(e).curve, ck_geom::curve::Curve::Line { .. }) && m.across(e, f).is_some_and(&big));
         match m.kind(f) {
             Kind::Cyl { .. } if big(f) => tags[f.idx()] = vec![(7, 44), (8, 48)],
             // the two side faces of the wall: square to its axis, between the two rolled faces
-            Kind::Plane { n, .. } if by_arc && n.dot(ax).abs() > 1.0 - 1e-9 && m.edges(f).iter().all(|&e| m.across(e, f).is_some_and(|g| big(g)) || matches!(body.edge(e).curve, ck_geom::curve::Curve::Line { .. })) && m.area(f) < 200.0 => tags[f.idx()] = vec![(8, 39)],
+            Kind::Plane { n, .. } if by_arc && n.dot(ax).abs() > 1.0 - 1e-9 && m.edges(f).iter().all(|&e| m.across(e, f).is_some_and(&big) || matches!(body.edge(e).curve, ck_geom::curve::Curve::Line { .. })) && m.area(f) < 200.0 => tags[f.idx()] = vec![(8, 39)],
             // (level with the tip of the leg, the side face is one face with it: the leg's)
             Kind::Plane { n, .. } if by_arc && n.dot(ax).abs() > 1.0 - 1e-9 => {
                 tags[f.idx()] = vec![(4, 44)];

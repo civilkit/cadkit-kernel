@@ -14,7 +14,7 @@ fn as_offset(s: &Surface, nest: bool) -> Option<Surface> {
     let off = |base: Surface, d: f64| Surface::Offset { base: Box::new(base), dist: d };
     Some(match s {
         Surface::Plane { frame } => {
-            let mut f = frame.clone();
+            let mut f = *frame;
             f.o = f.o - f.z * D;
             if nest {
                 off(off(Surface::Plane { frame: f }, 0.4 * D), 0.6 * D)
@@ -22,8 +22,8 @@ fn as_offset(s: &Surface, nest: bool) -> Option<Surface> {
                 off(Surface::Plane { frame: f }, D)
             }
         }
-        Surface::Cylinder { frame, r } => off(Surface::Cylinder { frame: frame.clone(), r: r - D }, D),
-        Surface::Sphere { frame, r } => off(Surface::Sphere { frame: frame.clone(), r: r - D }, D),
+        Surface::Cylinder { frame, r } => off(Surface::Cylinder { frame: *frame, r: r - D }, D),
+        Surface::Sphere { frame, r } => off(Surface::Sphere { frame: *frame, r: r - D }, D),
         _ => return None,
     })
 }

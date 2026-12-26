@@ -101,7 +101,7 @@ fn continuity(a: &Body, b: &Body, face: &str) -> [f64; 3] {
         assert!(samples.iter().any(|s| s.get_f64("angle").is_some()), "the continuity request measured nothing: {}", ck_json::to_string(shared[0]));
         let mx = |k: &str| samples.iter().filter_map(|s| s.get_f64(k)).fold(0.0f64, f64::max);
         let got = [mx("gap"), mx("angle"), mx("g2")];
-        if best.map_or(true, |b| got[1] < b[1]) {
+        if best.is_none_or(|b| got[1] < b[1]) {
             best = Some(got);
         }
     }

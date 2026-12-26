@@ -10,7 +10,7 @@ fn fixtures() -> Vec<(String, Vec<u8>)> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
-        if p.extension().map_or(false, |x| x == "sldprt") {
+        if p.extension().is_some_and(|x| x == "sldprt") {
             out.push((p.file_stem().unwrap().to_string_lossy().to_string(), std::fs::read(&p).unwrap()));
         }
     }
@@ -182,7 +182,7 @@ fn block(name: &str, payload: &[u8]) -> Vec<u8> {
     deflate.extend((payload.len() as u16).to_le_bytes());
     deflate.extend((!(payload.len() as u16)).to_le_bytes());
     deflate.extend(payload);
-    let swapped: Vec<u8> = name.bytes().map(|b| (b << 4) | (b >> 4)).collect();
+    let swapped: Vec<u8> = name.bytes().map(|b| b.rotate_right(4)).collect();
     let mut v = container::MARKER.to_vec();
     v.extend(7u32.to_le_bytes());
     v.extend(ck_sldprt::inflate::crc32(payload).to_le_bytes());
@@ -265,14 +265,14 @@ fn the_body_is_the_saved_configurations() {
     // an old file: whether or not it names a configuration, its one partition is the part
     let old = import_sldprt(&fixture("sw2011_cube_10mm_ole2")).unwrap();
     assert_eq!(ck_sldprt::meta::config_of(&old.stream), Some(0));
-    assert!(old.meta.active_config.map_or(true, |a| a == 0));
+    assert!(old.meta.active_config.is_none_or(|a| a == 0));
 
     fn walk(d: &std::path::Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
         for p in rd.flatten().map(|e| e.path()) {
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
                 out.push(p);
             }
         }
@@ -354,7 +354,7 @@ fn face_colour_and_feature_tags() {
         let want: Vec<(String, usize)> = want.into_iter().map(|(n, k)| (n.to_string(), k)).collect();
         assert_eq!(got, want, "{name}");
         assert_eq!(imp.body_tags.len(), 1, "{name}");
-        assert!(imp.body_tags[0].density.map_or(false, |d| d > 0.0), "{name}: {:?}", imp.body_tags);
+        assert!(imp.body_tags[0].density.is_some_and(|d| d > 0.0), "{name}: {:?}", imp.body_tags);
         // the last feature that changed the body is in the list
         assert!(imp.body_tags[0].last_feature.and_then(|f| imp.meta.feature(f)).is_some(), "{name}: {:?}", imp.body_tags);
     }

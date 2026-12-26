@@ -450,7 +450,7 @@ pub fn locate(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<(usize, P)>
         let ring = super::sheet_tree::pts_of(&pn.poly);
         if super::sheet_tree::inside(&ring, p, 1e-6) {
             let score = (h - 0.5 * t).abs();
-            if best.map_or(true, |b| score < b.0) {
+            if best.is_none_or(|b| score < b.0) {
                 best = Some((score, i, p));
             }
         }
@@ -486,7 +486,7 @@ pub fn nearest_hole_edge(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<
                 let a = xfs[i].apply_point(tree.flat.point(h[j], t * 0.5));
                 let b = xfs[i].apply_point(tree.flat.point(h[(j + 1) % n], t * 0.5));
                 let d = seg_dist3(w, a, b);
-                if best.map_or(true, |x| d < x.1) {
+                if best.is_none_or(|x| d < x.1) {
                     best = Some((i, d));
                 }
             }
@@ -516,7 +516,7 @@ pub fn nearest_wall(tree: &Tree, xfs: &[Xform], t: f64, w: Vec3) -> Option<(usiz
             let s = if l2 < 1e-24 { 0.0 } else { ((w - a).dot(ab) / l2).clamp(0.0, 1.0) };
             let c = a + ab * s;
             let dist = w.dist(c);
-            if best.map_or(true, |b| dist < b.0 - 1e-9) {
+            if best.is_none_or(|b| dist < b.0 - 1e-9) {
                 best = Some((dist, i, j, (w - c).dot(nrm) >= -1e-9));
             }
         }

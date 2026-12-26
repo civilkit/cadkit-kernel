@@ -76,7 +76,7 @@ fn outline(b: &Body, k: usize, i: usize, j: usize, n: usize) -> Vec<[(f64, f64);
 fn chord(segs: &[[(f64, f64); 2]], u: f64, lo: f64, hi: f64) -> f64 {
     let mut xs: Vec<f64> = segs
         .iter()
-        .filter_map(|[a, b]| ((a.0 < u) != (b.0 < u)).then(|| a.1 + (b.1 - a.1) * (u - a.0) / (b.0 - a.0)))
+        .filter(|&[a, b]| ((a.0 < u) != (b.0 < u))).map(|[a, b]| a.1 + (b.1 - a.1) * (u - a.0) / (b.0 - a.0))
         .collect();
     xs.sort_by(f64::total_cmp);
     xs.chunks(2).filter(|w| w.len() == 2).map(|w| (w[1].min(hi) - w[0].max(lo)).max(0.0)).sum()

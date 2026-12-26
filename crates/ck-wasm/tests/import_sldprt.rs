@@ -118,7 +118,7 @@ fn reply_carries_features_face_attributes_and_thumbnail() {
         let (n, linked) = assert_faces_linked(name, &r);
         assert_eq!(n, imp.get_f64("faces").unwrap() as usize, "{name}");
         assert_eq!(linked, n, "{name}: every face is tagged with its feature");
-        assert!(arr(imp, "faceAttributes").iter().all(|a| a.get("colour").and_then(Json::as_arr).map_or(false, |c| c.len() == 3)), "{name}");
+        assert!(arr(imp, "faceAttributes").iter().all(|a| a.get("colour").and_then(Json::as_arr).is_some_and(|c| c.len() == 3)), "{name}");
         let v = imp.get("versions").unwrap();
         assert!(v.get_f64("solidworks").is_some() && v.get_str("parasolid").is_some(), "{name}: {v:?}");
         let t = imp.get("thumbnail").unwrap();
@@ -144,7 +144,7 @@ fn reply_carries_features_face_attributes_and_thumbnail() {
 #[test]
 fn metadata_without_a_body() {
     let mut data = fixture("sw2022_cube_10mm");
-    let swapped: Vec<u8> = "Contents/Config-0-Partition".bytes().map(|b| (b << 4) | (b >> 4)).collect();
+    let swapped: Vec<u8> = "Contents/Config-0-Partition".bytes().map(|b| b.rotate_right(4)).collect();
     // every copy of the block (a file can keep stale ones)
     let hits: Vec<usize> = data.windows(swapped.len()).enumerate().filter(|(_, w)| *w == &swapped[..]).map(|(i, _)| i + swapped.len()).collect();
     assert!(!hits.is_empty());
@@ -173,7 +173,7 @@ fn corpus_metadata() {
             let p = e.unwrap().path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
                 files.push(p);
             }
         }

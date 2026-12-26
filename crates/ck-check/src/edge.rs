@@ -41,7 +41,7 @@ pub fn face_width(b: &Body, f: ck_topo::body::FaceId) -> f64 {
         return f64::INFINITY;
     }
     let rim: f64 = b.face_edges(f).into_iter().map(|e| b.edge_length(e)).sum();
-    let area = ck_topo::mass::face_integral_vpoly::<1>(b, f, 1, &|_, n| [n.len()])[0].abs();
+    let area = ck_topo::mass::face_area(b, f);
     let w = 2.0 * area / rim;
     if w.is_finite() && w > 0.0 {
         w

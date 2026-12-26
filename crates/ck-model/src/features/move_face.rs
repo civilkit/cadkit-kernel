@@ -61,7 +61,7 @@ pub(super) fn volume(b: &Body) -> f64 {
 
 /// Resolve the face names (dedup, split families by base id).
 pub(super) fn resolve(br: &Brep, names: &[String]) -> Result<Vec<FaceId>, FeatureError> {
-    let body = br.body.as_ref().ok_or_else(|| crate::messages::no_body())?;
+    let body = br.body.as_ref().ok_or_else(crate::messages::no_body)?;
     let mut ids: Vec<FaceId> = vec![];
     for n in names {
         if let Some(g) = body.find_face(n) {

@@ -30,8 +30,8 @@ pub fn shell(cx: &mut Cx, f: &SwFeature, faces: &[FaceId]) -> Result<String, Str
             let cs = &m.b.lp(l).coedges;
             let across = |c: &ck_topo::body::CoedgeId| m.across(m.b.coedge(*c).edge, g);
             !cs.is_empty()
-                && cs.iter().any(|c| across(c).map_or(false, |h| own.contains(&h)))
-                && cs.iter().all(|c| across(c).map_or(false, |h| own.contains(&h) || later(h)))
+                && cs.iter().any(|c| across(c).is_some_and(|h| own.contains(&h)))
+                && cs.iter().all(|c| across(c).is_some_and(|h| own.contains(&h) || later(h)))
         });
         if rim {
             removed.push(g);
@@ -54,7 +54,7 @@ pub fn shell(cx: &mut Cx, f: &SwFeature, faces: &[FaceId]) -> Result<String, Str
                     let Kind::Plane { n: no, d: do_ } = m.kind(h) else { continue };
                     if ni.dot(*no) < -(1.0 - 1e-6) {
                         let t = (di + do_).abs();
-                        if t > 1e-6 && best.map_or(true, |b| t < b) {
+                        if t > 1e-6 && best.is_none_or(|b| t < b) {
                             best = Some(t);
                         }
                     }

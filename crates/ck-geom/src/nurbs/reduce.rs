@@ -149,10 +149,10 @@ impl<P: Pt> BSplineCurve<P> {
             err = err.max(e);
             hall.extend_from_slice(&r[if si == 0 { 0 } else { 1 }..]);
             if si + 1 < segs.len() {
-                knots.extend(std::iter::repeat(s.domain().1).take(q));
+                knots.extend(std::iter::repeat_n(s.domain().1, q));
             }
         }
-        knots.extend(std::iter::repeat(b).take(q + 1));
+        knots.extend(std::iter::repeat_n(b, q + 1));
         Ok((Self::from_hom_parts(q, knots, &hall, self.weights.is_some()), err))
     }
 

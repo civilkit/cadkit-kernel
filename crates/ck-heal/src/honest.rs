@@ -4,8 +4,10 @@
 //! half-built solid.
 
 use ck_check::Issue;
+use ck_geom::surface::Surface;
 use ck_topo::body::{Body, EdgeId, FaceId, LumpId, VertexId};
 use std::collections::HashMap;
+use std::f64::consts::PI;
 
 /// What became of a part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +119,55 @@ pub fn reasons_of(issues: &[Issue]) -> Vec<Reason> {
         .collect()
 }
 
+/// How far (of the total area) a face's own signed area may run against its sense before its volume is not to be trusted.
+/// The quadrature of a sound body is far inside this.
+const AGAINST_TOL: f64 = 2e-3;
+/// How far (of the total area) the outward area vectors may be from adding up to nothing. Wider than [`AGAINST_TOL`]: a
+/// fitted boundary next to a degenerate side of a surface misses by some thousandths while the volume is good to the same.
+const GAP_TOL: f64 = 5e-3;
+
+/// A whole sphere or torus on its own: nothing is trimmed, so there is no region to have taken wrongly. A file that gives
+/// its sense the other way round (inward normals) still gives the right volume.
+fn whole_surface(s: &Surface, area: f64) -> bool {
+    let full = match s {
+        Surface::Sphere { r, .. } => 4.0 * PI * r * r,
+        Surface::Torus { major, minor, .. } if major > minor => 4.0 * PI * PI * major * minor,
+        _ => return false,
+    };
+    (area.abs() - full).abs() <= 1e-6 * full
+}
+
+/// A check of a closed set of faces that does not go through the validator: what the volume integral reads of the faces
+/// must itself be closed. Every face's region, taken from its bounds in the parameter plane, has to lie on the side its
+/// sense gives (a face that took the complement of its region, the rest of a ball, has a signed area of the wrong sign),
+/// and the area vectors of all faces have to add up to nothing (or the volume depends on where it is measured from).
+/// `Some` is the reason, naming the faces whose region runs against their sense.
+///
+/// The tolerances are fractions of the part's area, so an error smaller than that is not seen: a few per cent of the
+/// volume of a part of 0.1 mm3 can pass.
+pub fn volume_unverified(b: &Body) -> Option<Reason> {
+    let mut sum = [0.0; 3];
+    let mut total = 0.0;
+    let mut areas = vec![];
+    for f in b.face_ids() {
+        let v = ck_topo::mass::face_area_vector(b, f);
+        for k in 0..3 {
+            sum[k] += v[k];
+        }
+        total += v[3].abs();
+        areas.push((f, if b.face(f).sense { v[3] } else { -v[3] }));
+    }
+    if matches!(areas[..], [(f, a)] if whole_surface(&b.face(f).surface, a)) {
+        return None;
+    }
+    let against: Vec<String> = areas.iter().filter(|a| a.1 < -AGAINST_TOL * total).map(|a| b.face(a.0).name.id()).take(MAX_NAMED).collect();
+    let gap = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+    if against.is_empty() && gap <= GAP_TOL * total && total.is_finite() {
+        return None;
+    }
+    Some(Reason { code: "volumeUnverified".into(), faces: against, message: "the volume of this part cannot be trusted (its faces do not enclose it consistently), so it came in as surfaces".into() })
+}
+
 /// A new body made of `faces` of `body` (only the entities they use are copied; lumps rebuilt from connectivity).
 pub fn extract_faces(body: &Body, faces: &[FaceId]) -> Body {
     let mut b = Body::new();
@@ -191,12 +242,15 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
         }
         let sub = extract_faces(body, &alive);
         let issues = ck_check::validate_cap(&sub, 1e-6, caps[k]);
+        // (only a part that would otherwise count as a solid: a volume that does not add up is not one)
+        let unverified = if issues.is_empty() && reasons.iter().all(|r| r.code == SURFACE_MODEL) { volume_unverified(&sub) } else { None };
         // `surfaceModel` (the file gives the part as surfaces) only explains: a closed, valid surface model is a solid
         let blocking = reasons.iter().any(|r| r.code != SURFACE_MODEL);
-        let outcome = if issues.is_empty() && !blocking { Outcome::Solid } else { Outcome::Surface };
+        let outcome = if issues.is_empty() && !blocking && unverified.is_none() { Outcome::Solid } else { Outcome::Surface };
         if outcome == Outcome::Solid {
             reasons.clear();
         }
+        reasons.extend(unverified);
         reasons.extend(reasons_of(&issues));
         out.parts.push(Part { label: p.label.clone(), outcome, faces: alive.len(), faces_total: p.faces_total, reasons });
         match outcome {
@@ -235,7 +289,7 @@ mod tests {
         extrude("F1", &Profile::new(Frame::identity(), vec![ProfileRegion { outer, holes: vec![] }]), ExtrudeOpts::blind(10.0)).unwrap()
     }
 
-    fn part(b: &Body, faces: Vec<FaceId>, label: &str) -> PartIn {
+    fn part(_b: &Body, faces: Vec<FaceId>, label: &str) -> PartIn {
         PartIn { label: label.into(), faces_total: faces.len(), faces, reasons: vec![] }
     }
 

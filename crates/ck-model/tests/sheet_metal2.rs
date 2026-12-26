@@ -740,7 +740,7 @@ fn simple(t: &str) -> String {
 #[test]
 fn unfold_is_the_flat_sheet_and_refold_restores() {
     let e1 = flange(r#""height":20"#, (50.0, 0.0, 2.0));
-    let folded = part(2.0, 0.44, 2.0, "", &[e1.clone()]);
+    let folded = part(2.0, 0.44, 2.0, "", std::slice::from_ref(&e1));
     ok(&folded);
     let v0 = valid_one_lump(&folded);
     let faces0 = folded.body.as_ref().unwrap().num_faces();
@@ -752,7 +752,7 @@ fn unfold_is_the_flat_sheet_and_refold_restores() {
         close(a, b, "unfolded bbox");
     }
     assert_eq!(u.body.as_ref().unwrap().num_faces(), 6);
-    vol_close(valid_one_lump(&u), 100.0 * 76.52389342116931 * 2.0, "flat volume");
+    vol_close(valid_one_lump(&u), 100.0 * 76.523_893_421_169_3 * 2.0, "flat volume");
     assert_eq!(u.last.as_ref().unwrap().get("flatPattern").unwrap().get("unfolded").and_then(|v| v.as_bool()), Some(true));
     // refold restores the folded solid exactly
     let r = part(2.0, 0.44, 2.0, "", &[e1.clone(), simple("unfold"), r#"{"type":"refold","id":"U2"}"#.to_string()]);
@@ -766,7 +766,7 @@ fn unfold_is_the_flat_sheet_and_refold_restores() {
     }
     assert_eq!(r.last.as_ref().unwrap().get("flatPattern").unwrap().get("unfolded").and_then(|v| v.as_bool()), Some(false));
     // flat pattern numbers are those of the folded sheet
-    close(size(&r).1, 76.52389342116931, "refold flat length");
+    close(size(&r).1, 76.523_893_421_169_3, "refold flat length");
 }
 
 #[test]
@@ -887,7 +887,7 @@ fn role_names_of_a_flanged_plate() {
         _ => panic!("bend face is not a cylinder"),
     }
     // edges: seams of named faces
-    let edges = o.last.as_ref().unwrap().get("roles").unwrap().get_arr("edges").unwrap().clone();
+    let edges = o.last.as_ref().unwrap().get("roles").unwrap().get_arr("edges").unwrap();
     let has = |a: &str, b: &str| edges.iter().any(|e| e.get_str("role") == Some(&format!("{a}|{b}")));
     assert!(has("P0.front", "B1.front") && has("B1.front", "P1.front") && has("P0.back", "B1.back"), "{:?}", edges.iter().map(|e| e.get_str("role").unwrap()).collect::<Vec<_>>());
 }

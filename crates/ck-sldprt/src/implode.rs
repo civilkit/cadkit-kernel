@@ -184,7 +184,7 @@ pub fn body_stream(stream: &[u8], max_out: usize) -> R<Vec<u8>> {
 /// Whether `name` is a body stream (`.../Config-<id>-Body`, not `...-Bodies`).
 pub fn is_body_stream(name: &str) -> bool {
     let last = name.rsplit('/').next().unwrap_or(name);
-    last.strip_prefix("Config-").and_then(|r| r.strip_suffix("-Body")).map_or(false, |n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    last.strip_prefix("Config-").and_then(|r| r.strip_suffix("-Body")).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A small imploder, for tests only: greedy matching, coded or plain literals.
@@ -319,7 +319,7 @@ mod tests {
             text.extend_from_slice(&k.to_be_bytes());
             text.extend_from_slice(&[0, 0x1f, (k % 7) as u8, 0x3f, 0xf0]);
         }
-        text.extend(std::iter::repeat(b'x').take(2000)); // long runs: lengths up to 518
+        text.extend(std::iter::repeat_n(b'x', 2000)); // long runs: lengths up to 518
         text.extend((0..=255u8).cycle().take(1500)); // every literal
         for coded in [false, true] {
             for dict in 4..=6 {

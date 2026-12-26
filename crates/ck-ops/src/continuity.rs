@@ -204,7 +204,7 @@ impl<'a> Ctx<'a> {
         let mut d = (hi - lo) * PHI;
         let mut x1 = hi - d;
         let p1 = self.side_pt(s, x1);
-        d = lo + d; // wasm reuses the temporary
+        d += lo; // wasm reuses the temporary
         let mut x2 = d;
         let p2 = self.side_pt(s, x2);
         let (dx, dy, dz) = (p1[0] - q[0], p1[1] - q[1], p1[2] - q[2]);
@@ -652,7 +652,7 @@ pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
             continue;
         }
         let d = (n as i64 - 2 * i as i64).abs();
-        if wd.map_or(true, |bd| d < bd) {
+        if wd.is_none_or(|bd| d < bd) {
             wd = Some(d);
             wi = i;
         }
@@ -672,7 +672,7 @@ pub fn judge_edge(body: &Body, e: EdgeId, set: &Settings) -> EdgeReport {
         let mut best: Option<(usize, f64)> = None;
         for (i, r) in samples.iter().enumerate() {
             if let Some(v) = level_value(r, k, tol) {
-                if best.map_or(true, |(_, bv)| bv.total_cmp(&v) != std::cmp::Ordering::Greater) {
+                if best.is_none_or(|(_, bv)| bv.total_cmp(&v) != std::cmp::Ordering::Greater) {
                     best = Some((i, v));
                 }
             }

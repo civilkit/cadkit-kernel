@@ -195,7 +195,7 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
         (None, Some(_)) => (circ / num("pitch", 0.0)?).round(),
         _ => return Err(bad("count", "give count or pitch")),
     };
-    if !(count >= 6.0 && count <= 2000.0) {
+    if !(6.0..=2000.0).contains(&count) {
         return Err(bad("count", "between 6 and 2000 grooves round the circumference"));
     }
     let count = count as usize;

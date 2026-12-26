@@ -151,15 +151,23 @@ impl Arrangement {
             self.verts.push(p);
             return self.verts.len() - 1;
         }
-        let cell = |p: Vec3| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64, (p.z / tol).floor() as i64);
-        let (cx, cy, cz) = cell(p);
+        // Cell width 2*tol: the [p - tol, p + tol] query box spans at most 2 cells per axis
+        // (8 probes instead of 27) while covering every point within `tol` of `p`.
+        let cell_w = 2.0 * tol;
+        let inv = 1.0 / cell_w;
+        let ix0 = ((p.x - tol) * inv).floor() as i64;
+        let ix1 = ((p.x + tol) * inv).floor() as i64;
+        let iy0 = ((p.y - tol) * inv).floor() as i64;
+        let iy1 = ((p.y + tol) * inv).floor() as i64;
+        let iz0 = ((p.z - tol) * inv).floor() as i64;
+        let iz1 = ((p.z + tol) * inv).floor() as i64;
         let mut best: Option<usize> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(v) = self.vgrid.get(&(cx + dx, cy + dy, cz + dz)) {
+        for cx in ix0..=ix1 {
+            for cy in iy0..=iy1 {
+                for cz in iz0..=iz1 {
+                    if let Some(v) = self.vgrid.get(&(cx, cy, cz)) {
                         for &i in v {
-                            if best.map_or(true, |b| i < b) && self.verts[i].dist(p) <= tol {
+                            if best.is_none_or(|b| i < b) && self.verts[i].dist(p) <= tol {
                                 best = Some(i);
                             }
                         }
@@ -170,6 +178,9 @@ impl Arrangement {
         if let Some(i) = best {
             return i;
         }
+        let cx = (p.x * inv).floor() as i64;
+        let cy = (p.y * inv).floor() as i64;
+        let cz = (p.z * inv).floor() as i64;
         self.verts.push(p);
         let i = self.verts.len() - 1;
         self.vgrid.entry((cx, cy, cz)).or_default().push(i);
@@ -181,37 +192,38 @@ impl Arrangement {
     fn edge(&mut self, curve: &Curve, t0: f64, t1: f64, v0: usize, v1: usize, src: Option<(usize, EdgeId)>) -> (usize, bool) {
         let tol = self.tol;
         let key = (v0.min(v1), v0.max(v1));
-        let cands: Vec<usize> = self.eidx.get(&key).cloned().unwrap_or_default();
-        for i in cands {
-            let e = &self.edges[i];
-            // samples of the new piece on the existing one, and of the existing one on the new piece: a sliver
-            // between two vertices a hair apart lies on the long piece through them (a closed loop whose two ends
-            // were cut at slightly different points) without being that piece
+        if let Some(cands) = self.eidx.get(&key) {
             let reach = tol * if super::robust() { SLIVER } else { 10.0 };
-            let on = [0.31, 0.5, 0.73].iter().all(|&f| {
-                let p = curve.eval(t0 + (t1 - t0) * f);
-                near_in_range(&e.curve, (e.t0, e.t1), p, reach)
-            }) && [0.31, 0.5, 0.73].iter().all(|&f| {
-                let p = e.curve.eval(e.t0 + (e.t1 - e.t0) * f);
-                near_in_range(curve, (t0, t1), p, reach)
-            });
-            if !on {
-                super::bool_dbg!(
-                    "edge pieces share vertices {key:?} but differ: deviations {:?}",
-                    [0.31, 0.5, 0.73].iter().map(|&f| dist_in_range(&e.curve, (e.t0, e.t1), curve.eval(t0 + (t1 - t0) * f)).1).collect::<Vec<_>>()
-                );
-                continue;
+            for &i in cands {
+                let e = &self.edges[i];
+                // samples of the new piece on the existing one, and of the existing one on the new piece: a sliver
+                // between two vertices a hair apart lies on the long piece through them (a closed loop whose two ends
+                // were cut at slightly different points) without being that piece
+                let on = [0.31, 0.5, 0.73].iter().all(|&f| {
+                    let p = curve.eval(t0 + (t1 - t0) * f);
+                    near_in_range(&e.curve, (e.t0, e.t1), p, reach)
+                }) && [0.31, 0.5, 0.73].iter().all(|&f| {
+                    let p = e.curve.eval(e.t0 + (e.t1 - e.t0) * f);
+                    near_in_range(curve, (t0, t1), p, reach)
+                });
+                if !on {
+                    super::bool_dbg!(
+                        "edge pieces share vertices {key:?} but differ: deviations {:?}",
+                        [0.31, 0.5, 0.73].iter().map(|&f| dist_in_range(&e.curve, (e.t0, e.t1), curve.eval(t0 + (t1 - t0) * f)).1).collect::<Vec<_>>()
+                    );
+                    continue;
+                }
+                let same = if v0 != v1 {
+                    e.v0 == v0
+                } else {
+                    // closed: compare tangents
+                    let a = curve.deriv(t0 + (t1 - t0) * 0.25);
+                    let p = curve.eval(t0 + (t1 - t0) * 0.25);
+                    let (t, _) = dist_in_range(&e.curve, (e.t0, e.t1), p);
+                    a.dot(e.curve.deriv(t)) > 0.0
+                };
+                return (i, same);
             }
-            let same = if v0 != v1 {
-                e.v0 == v0
-            } else {
-                // closed: compare tangents
-                let a = curve.deriv(t0 + (t1 - t0) * 0.25);
-                let p = curve.eval(t0 + (t1 - t0) * 0.25);
-                let (t, _) = dist_in_range(&e.curve, (e.t0, e.t1), p);
-                a.dot(e.curve.deriv(t)) > 0.0
-            };
-            return (i, same);
         }
         self.edges.push(ArrEdge { curve: curve.clone(), t0, t1, v0, v1, src });
         self.eidx.entry(key).or_default().push(self.edges.len() - 1);
@@ -640,7 +652,7 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                     let mut kept = kept;
                     let contiguous = !kept.is_empty() && kept.windows(2).all(|w| (w[0].1 - w[1].0).abs() <= 1e-12);
                     let whole = contiguous
-                        && curve.period().map_or(false, |p| (kept[kept.len() - 1].1 - kept[0].0 - p).abs() <= 1e-9);
+                        && curve.period().is_some_and(|p| (kept[kept.len() - 1].1 - kept[0].0 - p).abs() <= 1e-9);
                     if whole && kept.len() > 1 && matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. }) {
                         // an interior break on a boundary edge (a seam that
                         // was not relocated) stays a split point
@@ -951,7 +963,7 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
             let mut best: Option<(f64, Vec3)> = None;
             for &q in &exact {
                 let d = q.dist(p);
-                if d > tol && d < c.win && best.map_or(true, |(bd, _)| d < bd) && on_boundary(q) {
+                if d > tol && d < c.win && best.is_none_or(|(bd, _)| d < bd) && on_boundary(q) {
                     best = Some((d, q));
                 }
             }
@@ -985,7 +997,7 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
 /// A pure function of its inputs; a search cut short by the budget (it then finds nothing) is not recorded.
 fn edge_surface_hits(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> cs::CsResult {
     thread_local! {
-        static MEMO: std::cell::RefCell<std::collections::HashMap<Vec<u64>, cs::CsResult>> = std::cell::RefCell::new(Default::default());
+        static MEMO: std::cell::RefCell<ck_core::fxhash::FxHashMap<Vec<u64>, cs::CsResult>> = std::cell::RefCell::new(Default::default());
     }
     let mut key = Vec::with_capacity(40);
     c.push_key(&mut key);
@@ -1067,10 +1079,10 @@ fn extend_to_face_boundary(c: &mut ss::SsCurve, faces: &[(&Body, FaceId)], tol: 
                     super::bool_dbg!("extend: hit d0={:.4} d1={:.4} max_gap={:.4}", d0, d1, max_gap);
                     p0_on |= d0 <= tol;
                     p1_on |= d1 <= tol;
-                    if d0 <= max_gap && d0 > tol && start.map_or(true, |(bd, _)| d0 < bd) {
+                    if d0 <= max_gap && d0 > tol && start.is_none_or(|(bd, _)| d0 < bd) {
                         start = Some((d0, h.p));
                     }
-                    if d1 <= max_gap && d1 > tol && end.map_or(true, |(bd, _)| d1 < bd) {
+                    if d1 <= max_gap && d1 > tol && end.is_none_or(|(bd, _)| d1 < bd) {
                         end = Some((d1, h.p));
                     }
                 }
@@ -1484,6 +1496,31 @@ mod tests {
             }
             assert_eq!(any_kept, crosses, "{name}");
         }
+    }
+
+    #[test]
+    fn vertex_welding_across_grid_cell_boundaries() {
+        let tol = 1e-6;
+        let mut arr = Arrangement { tol, ..Default::default() };
+        let cell = 2.0 * tol;
+        // Points straddling exact multiples of 2*tol (positive, negative, and zero)
+        let anchors = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(cell - 0.3 * tol, -cell + 0.3 * tol, 3.0 * cell - 0.4 * tol),
+            Vec3::new(-5.0 * cell - 1e-16, 2.0 * cell + 1e-16, -1e-16),
+        ];
+        for (idx, &a) in anchors.iter().enumerate() {
+            assert_eq!(arr.vertex(a), idx);
+        }
+        // Points within tol across cell boundaries must weld to their anchor
+        for (idx, &a) in anchors.iter().enumerate() {
+            let p_in = a + Vec3::new(0.55 * tol, -0.55 * tol, 0.55 * tol);
+            assert!(p_in.dist(a) < tol);
+            assert_eq!(arr.vertex(p_in), idx, "anchor {idx} failed to weld across cell boundary");
+        }
+        // Point just outside tol must get a new vertex
+        let far = anchors[0] + Vec3::new(1.01 * tol, 0.0, 0.0);
+        assert_eq!(arr.vertex(far), anchors.len());
     }
 }
 

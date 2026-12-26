@@ -100,7 +100,7 @@ fn nearest(k: &str, known: &[&'static str]) -> Option<&'static str> {
     let mut best: Option<(usize, &'static str)> = None;
     for c in known {
         let d = distance(&k, &c.to_ascii_lowercase());
-        if d <= 2 && d * 3 <= c.len() && best.map_or(true, |(b, _)| d < b) {
+        if d <= 2 && d * 3 <= c.len() && best.is_none_or(|(b, _)| d < b) {
             best = Some((d, c));
         }
     }

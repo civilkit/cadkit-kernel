@@ -147,7 +147,7 @@ pub fn inv(x: &Xf) -> Xf {
     Xf { r: rt, t: [-t.x, -t.y, -t.z] }
 }
 
-fn axis_rot(o: Vec3, d: Vec3, ang: f64) -> Xf {
+pub(super) fn axis_rot(o: Vec3, d: Vec3, ang: f64) -> Xf {
     let mut x = Xf::rotation(d, ang);
     let ro = x.vec(o);
     x.t = [o.x - ro.x, o.y - ro.y, o.z - ro.z];
@@ -260,6 +260,13 @@ fn target_conn_frame(asm: &super::mate::Assembly, m: &MateRec, e: &Ext) -> Optio
         fr.y = rot.mul_vec(fr.y).normalize();
     }
     Some(fr)
+}
+
+/// The world frames a connector joint is measured between: the mover's connector, and the target's with the mate's offset, flip
+/// and turn applied.
+pub(super) fn joint_frames(asm: &super::mate::Assembly, m: &MateRec) -> Option<(Frame, Frame)> {
+    let e = m.ext.as_deref()?;
+    Some((conn_world_frame(asm, e.conn_m.as_ref()?), target_conn_frame(asm, m, e)?))
 }
 
 /// Constraint records for connector-based joint mates (`fastened`, `revolute`,
@@ -612,8 +619,8 @@ fn exec_connector_mate(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Re
     if ep_a.comp.is_some() && ep_a.comp == ep_b.comp {
         return Err(FeatureError::new(MATE_SAME_BODY));
     }
-    let fa = ep_a.comp.map_or(true, |c| br.asm.components[c].fixed);
-    let fb = ep_b.comp.map_or(true, |c| br.asm.components[c].fixed);
+    let fa = ep_a.comp.is_none_or(|c| br.asm.components[c].fixed);
+    let fb = ep_b.comp.is_none_or(|c| br.asm.components[c].fixed);
     if fa && fb {
         return Err(FeatureError::new(MATE_FIXED));
     }

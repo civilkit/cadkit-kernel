@@ -172,7 +172,7 @@ pub(super) fn normal_near(body: &Body, cands: &[ck_topo::body::FaceId], p: Vec3)
         if d > 1e-2 {
             continue;
         }
-        if best.as_ref().map_or(true, |b| d < b.0) {
+        if best.as_ref().is_none_or(|b| d < b.0) {
             best = Some((d, body.outward_normal(c, u, v)));
         }
     }
@@ -266,7 +266,7 @@ pub fn sites(state: &mut RegenState, f: &Feature, body: &Body, head_r: f64) -> R
                 continue;
             }
             let d = q.dist(*w);
-            if best.as_ref().map_or(true, |b| d < b.0) {
+            if best.as_ref().is_none_or(|b| d < b.0) {
                 best = Some((d, c, u, v, q));
             }
         }

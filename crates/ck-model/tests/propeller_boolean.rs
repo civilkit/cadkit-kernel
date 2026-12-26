@@ -108,7 +108,7 @@ fn failed_union_reports_faces_and_point() {
     let a = ex.0.body.clone().unwrap();
     let inst = |ang: f64, k| apply::instance(&a, &Xform::rotation(Vec3::ZERO, Vec3::X, ang.to_radians()), "X", k);
     let t = boolean(&a, &inst(90.0, 1), Op::Union, 3e-3).unwrap().body;
-    let e = boolean(&t, &inst(180.0, 2), Op::Union, 3e-3).err().expect("the coarse welding tolerance cannot close this union");
+    let e = boolean(&t, &inst(180.0, 2), Op::Union, 3e-3).expect_err("the coarse welding tolerance cannot close this union");
     assert!(e.starts_with("booleanFailed;edgeFaces="), "{e}");
     let fe = regen::FeatureError::new(&e);
     assert_eq!(fe.code, "booleanFailed");

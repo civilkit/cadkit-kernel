@@ -7,7 +7,6 @@
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts, Tracer};
 use ck_model::Part;
-use std::f64::consts::PI;
 
 #[derive(Default)]
 struct Noop;

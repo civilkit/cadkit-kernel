@@ -127,7 +127,7 @@ pub fn find_holes_in(m: &Model, claimed: &mut HashSet<FaceId>, only: Option<&Has
         if seen.contains(&c) || claimed.contains(&c) {
             continue;
         }
-        if only.map_or(false, |s| !s.contains(&c)) {
+        if only.is_some_and(|s| !s.contains(&c)) {
             continue;
         }
         let Kind::Cyl { o, a, convex: false, .. } = m.kind(c).clone() else { continue };
@@ -138,7 +138,7 @@ pub fn find_holes_in(m: &Model, claimed: &mut HashSet<FaceId>, only: Option<&Has
         while let Some(f) = queue.pop() {
             for e in m.edges(f) {
                 let Some(g) = m.across(e, f) else { continue };
-                if inset.contains(&g) || claimed.contains(&g) || only.map_or(false, |s| !s.contains(&g)) {
+                if inset.contains(&g) || claimed.contains(&g) || only.is_some_and(|s| !s.contains(&g)) {
                     continue;
                 }
                 let ok = match axis_of(m.kind(g)) {

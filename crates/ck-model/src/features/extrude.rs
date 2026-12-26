@@ -757,7 +757,7 @@ pub fn exec_extrude_ex(state: &RegenState, f: &Feature, body: Option<&Body>, ext
     if draft != 0.0 && !scaled {
         o.draft = draft.abs().to_radians() * if *draft_out { -1.0 } else { 1.0 };
         if *end == End::Mid || *end == End::ThroughBoth {
-            // oracle: two drafted halves united (boolean Unite) — needs ck-ops
+            // oracle: two drafted halves united (boolean Unite) - needs ck-ops
             return Err(FeatureError::new(&todo("mid-plane drafted extrude (boolean unite)")));
         }
     }
@@ -1240,7 +1240,7 @@ pub fn exec_box(state: &RegenState, f: &Feature, has_body: bool) -> Result<Tool,
     let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{}", i + 1), p[i], p[(i + 1) % 4])).collect());
     let profile = Profile::new(frame, vec![ProfileRegion { outer, holes: vec![] }]);
     let opts = ExtrudeOpts { s0: 0.0, s1: size.z, dir: None, draft: 0.0 };
-    let body = extrude(&f.id, &profile, opts.clone()).map_err(topo_err)?;
+    let body = extrude(&f.id, &profile, opts).map_err(topo_err)?;
     Ok(Tool { body, combine, recipe: Some(Recipe::Extrude { profile, opts }) })
 }
 

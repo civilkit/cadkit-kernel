@@ -100,7 +100,7 @@ fn build(cx: &mut Ctx, comps: &[AsmComponent], parent: &[f64; 16], world: &[f64;
                     let ids: Vec<String> = cx.members[before..].iter().map(|m| m.body.clone()).collect();
                     for f in out.iter_mut() {
                         if let Json::Obj(kv) = f {
-                            if kv.iter().any(|(k, v)| k == "id" && v.as_str().map_or(false, |s| ids.iter().any(|i| i == s))) {
+                            if kv.iter().any(|(k, v)| k == "id" && v.as_str().is_some_and(|s| ids.iter().any(|i| i == s))) {
                                 for (k, v) in kv.iter_mut() {
                                     if k == "fixed" {
                                         *v = Json::Bool(true);

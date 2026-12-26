@@ -99,9 +99,9 @@ fn pyramid_apex_that_no_ball_fits_splits_along_a_ridge() {
     let out = round_all_edges(&b, &edges, 1.5, "F2", 1e-6).expect("handled").expect("built");
     assert!(ck_topo::check::check(&out, 1e-6).is_empty());
     // the display mesh agrees with the exact integral (a sphere patch with a pole inside it would not)
-    assert!((mesh_vol(&out) - 848.69097216022387).abs() < 1e-3 * 848.69, "mesh volume {}", mesh_vol(&out));
-    let want_v = 848.69097216022387;
-    let want_a = 527.66072666645737;
+    assert!((mesh_vol(&out) - 848.690_972_160_223_9).abs() < 1e-3 * 848.69, "mesh volume {}", mesh_vol(&out));
+    let want_v = 848.690_972_160_223_9;
+    let want_a = 527.660_726_666_457_3;
     assert!((vol(&out) - want_v).abs() < 1e-6 * want_v, "volume {} want {want_v}", vol(&out));
     assert!((area(&out) - want_a).abs() < 1e-6 * want_a, "area {} want {want_a}", area(&out));
     // 5 planes + 8 edge rounds + the ridge round + 6 spheres (4 base corners + 2 ridge ends)

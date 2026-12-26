@@ -2,13 +2,13 @@
 //!
 //! Semantics pinned by oracle probes (square-tube `surfaceExtrude` + thicken
 //! t=2 front/back/both, single planar sheet front/back/both, cylinder tube
-//! front — all with massProps):
+//! front - all with massProps):
 //! - Material is added on the natural-normal side (`front`), the opposite
 //!   side (`back`), or both (`both`); for `both` the surface itself is not
 //!   part of the result.
 //! - Face order: the layer whose natural normal points INTO the material
-//!   (the smaller-d layer) first — its faces end up sense-flipped relative
-//!   to natural — then the other layer, then the rim walls `F3.W0…` in
+//!   (the smaller-d layer) first - its faces end up sense-flipped relative
+//!   to natural - then the other layer, then the rim walls `F3.W0…` in
 //!   (sheet-face order × open-rim order).
 //! - Layer suffixes `~k`: layers sorted by `d·s` ascending (d = signed
 //!   offset along the natural normal, s = +1 when the normal points along a
@@ -100,7 +100,8 @@ impl std::fmt::Display for ThickenError {
 /// radial direction at the domain middle, oriented positively (the layer
 /// suffix and wall-side rules treat a radial normal as +1, probe-pinned).
 pub(crate) fn natural_normal(s: &Surface) -> Vec3 {
-    let n = match s {
+    
+    match s {
         Surface::Plane { frame } => frame.z,
         Surface::Cylinder { frame, .. } => {
             let ((u0, u1), _) = s.domain();
@@ -120,8 +121,7 @@ pub(crate) fn natural_normal(s: &Surface) -> Vec3 {
             let v = if v0.is_finite() && v1.is_finite() { (v0 + v1) * 0.5 } else { 0.0 };
             s.normal((u0 + u1) * 0.5, v).normalize()
         }
-    };
-    n
+    }
 }
 
 /// Unit radial direction of `p` about the axis of `frame`.
@@ -150,7 +150,7 @@ fn cone_sign(sheet: &Body, f: FaceId) -> f64 {
 /// per-point normal of [`normal_at`] is needed.
 fn cone_like(sheet: &Body, f: FaceId) -> Option<(Frame, f64)> {
     match &sheet.face(f).surface {
-        Surface::Cone { frame, semi_angle, .. } => Some((frame.clone(), *semi_angle)),
+        Surface::Cone { frame, semi_angle, .. } => Some((*frame, *semi_angle)),
         Surface::Cylinder { frame, r } => {
             let mine = &sheet.face(f).surface;
             let split = sheet.face(f).loops.iter().filter(|&&l| sheet.lp(l).alive).any(|&l| {
@@ -160,7 +160,7 @@ fn cone_like(sheet: &Body, f: FaceId) -> Option<(Frame, f64)> {
                 })
             });
             let _ = r;
-            split.then(|| (frame.clone(), 0.0))
+            split.then_some((*frame, 0.0))
         }
         _ => None,
     }
@@ -253,23 +253,23 @@ fn closest_axis_point(frame: &Frame, p: Vec3) -> Vec3 {
 fn offset_surface(s: &Surface, d: f64) -> Option<Surface> {
     match s {
         Surface::Plane { frame } => Some(Surface::Plane {
-            frame: Frame { o: frame.o + frame.z.scale(d), ..frame.clone() },
+            frame: Frame { o: frame.o + frame.z.scale(d), ..*frame },
         }),
         Surface::Cylinder { frame, r } => {
             let r2 = r + d;
-            (r2 > 1e-9).then(|| Surface::Cylinder { frame: frame.clone(), r: r2 })
+            (r2 > 1e-9).then_some(Surface::Cylinder { frame: *frame, r: r2 })
         }
         Surface::Cone { frame, r, semi_angle } => {
             let r2 = r + d / semi_angle.cos();
-            (r2 > 1e-9).then(|| Surface::Cone { frame: frame.clone(), r: r2, semi_angle: *semi_angle })
+            (r2 > 1e-9).then_some(Surface::Cone { frame: *frame, r: r2, semi_angle: *semi_angle })
         }
         Surface::Sphere { frame, r } => {
             let r2 = r + d;
-            (r2 > 1e-9).then(|| Surface::Sphere { frame: frame.clone(), r: r2 })
+            (r2 > 1e-9).then_some(Surface::Sphere { frame: *frame, r: r2 })
         }
         Surface::Torus { frame, major, minor } => {
             let m2 = major + d;
-            (m2 > *minor + 1e-9).then(|| Surface::Torus { frame: frame.clone(), major: m2, minor: *minor })
+            (m2 > *minor + 1e-9).then_some(Surface::Torus { frame: *frame, major: m2, minor: *minor })
         }
         _ => None,
     }
@@ -314,7 +314,7 @@ fn translate_curve(c: &Curve, t0: f64, t1: f64, disp: Vec3) -> (Curve, f64, f64)
     match c {
         Curve::Line { o, d } => (Curve::Line { o: *o + disp, d: *d }, t0, t1),
         Curve::Circle { frame, r } => {
-            let frame = Frame { o: frame.o + disp, ..frame.clone() };
+            let frame = Frame { o: frame.o + disp, ..*frame };
             (Curve::Circle { frame, r: *r }, t0, t1)
         }
         _ => {
@@ -331,7 +331,7 @@ fn offset_cylinder_rim(c: &Curve, t0: f64, t1: f64, cf: &Frame, _r: f64, d: f64,
     match c {
         Curve::Circle { frame, r } => {
             let coaxial = frame.z.cross(cf.z).len() < 1e-9 && closest_axis_point(cf, frame.o).dist(frame.o) < tol.max(1e-9) * 10.0;
-            coaxial.then(|| (Curve::Circle { frame: frame.clone(), r: r + d }, t0, t1))
+            coaxial.then(|| (Curve::Circle { frame: *frame, r: r + d }, t0, t1))
         }
         Curve::Line { o, d: dir } => {
             if dir.cross(cf.z).len() > 1e-9 {
@@ -709,7 +709,7 @@ fn thicken_built(sheet: &Body, feature: &str, thickness: f64, side: Side, tol: f
 ///
 /// The wire form is `thicknessAt {along: [x, y, z], stops: [[s, t], ...]}`: the
 /// thickness at a sheet point `p` is the stop list interpolated at `s = p·â`
-/// (`â` the unit `along`), clamped to the first and last stop — a margin sample
+/// (`â` the unit `along`), clamped to the first and last stop - a margin sample
 /// past the sheet keeps the end thickness. A blade lofted along `z` tapers root
 /// to tip with `along: [0, 0, 1]` and stops `[[z0, t0], [z1, t1]]`. A stop list
 /// whose stops all share one thickness is [`ThicknessRamp::const_value`], and
@@ -976,7 +976,7 @@ fn build_layer(
             let closed_edge = se.curve.eval(se.t0).dist(se.curve.eval(se.t1)) < 1e-9;
             match (&se.curve, &sheet.face(f).surface) {
                 (Curve::Circle { frame, r }, Surface::Cylinder { .. }) if closed_edge => {
-                    images.insert(e, (Curve::Circle { frame: frame.clone(), r: r + d }, se.t0, se.t1));
+                    images.insert(e, (Curve::Circle { frame: *frame, r: r + d }, se.t0, se.t1));
                     continue;
                 }
                 // an arc of the bend's section (the end of a bent flange): the same arc at radius r + d, its ends on the
@@ -984,7 +984,7 @@ fn build_layer(
                 (Curve::Circle { frame, r }, Surface::Cylinder { frame: cf, r: cr })
                     if frame.z.cross(cf.z).len() < 1e-9 && (frame.o - cf.o).cross(cf.z).len() < 1e-9 * (1.0 + cr) && (r - cr).abs() < 1e-9 * (1.0 + cr) =>
                 {
-                    images.insert(e, (Curve::Circle { frame: frame.clone(), r: r + d }, se.t0, se.t1));
+                    images.insert(e, (Curve::Circle { frame: *frame, r: r + d }, se.t0, se.t1));
                     continue;
                 }
                 _ => {}
@@ -1228,7 +1228,7 @@ fn edge_end(b: &Body, (e, rev): (EdgeId, bool)) -> VertexId {
     }
 }
 
-/// Image of one open rim edge: translated by `d·nf`, its ends carried onto the layer's corners —
+/// Image of one open rim edge: translated by `d·nf`, its ends carried onto the layer's corners -
 /// the miter image of a crease the end sits on (shared with the crease's own image, so the three
 /// edges meet in one vertex), the plain normal offset where there is no crease.
 #[allow(clippy::too_many_arguments)]
@@ -1287,7 +1287,7 @@ fn extend_open_edge(
             if !(r2 > 1e-9) {
                 return Err(ThickenError::detail("offsetTooLarge", "the offset passes the surface's centre of curvature"));
             }
-            let nf_ = Frame { o: cf.o + frame.z.scale(d * n.dot(frame.z)), ..cf.clone() };
+            let nf_ = Frame { o: cf.o + frame.z.scale(d * n.dot(frame.z)), ..*cf };
             images.insert(e, (Curve::Circle { frame: nf_, r: r2 }, se.t0, se.t1));
             return Ok(());
         }
@@ -1461,7 +1461,7 @@ fn weld_vertices(b: &mut Body, tol: f64) {
 /// One wall: strip/annulus between the two layers' images of the rim edge.
 /// The loop walks the first layer's edge (CCW about the outward normal
 /// `u × nf`), then the connector, the second layer's edge reversed, the
-/// connector back — this pins the connector creation order to the oracle.
+/// connector back - this pins the connector creation order to the oracle.
 #[allow(clippy::too_many_arguments)]
 fn build_wall(
     out: &mut Body,

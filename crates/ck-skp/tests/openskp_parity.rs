@@ -80,7 +80,7 @@ fn committed_fixtures_match_openskp() {
         check_against_openskp(e.file, &load(e.file), e);
     }
     // every committed fixture is in the table
-    let n = std::fs::read_dir(fixture_dir()).unwrap().filter(|x| x.as_ref().unwrap().path().extension().map_or(false, |e| e == "skp")).count();
+    let n = std::fs::read_dir(fixture_dir()).unwrap().filter(|x| x.as_ref().unwrap().path().extension().is_some_and(|e| e == "skp")).count();
     assert_eq!(n, EXPECTED.len());
 }
 
@@ -247,7 +247,7 @@ fn collect(p: &Path, out: &mut Vec<PathBuf>) {
         for c in v {
             collect(&c, out);
         }
-    } else if p.extension().map_or(false, |e| e == "skp") {
+    } else if p.extension().is_some_and(|e| e == "skp") {
         out.push(p.to_path_buf());
     }
 }
@@ -277,7 +277,7 @@ fn openskp_tree() {
                 let s = bake(&m, &Limits::default(), &BakeOptions { include_hidden: true, openskp_compat: true, ..Default::default() }).unwrap();
                 println!("{rel:<60} {:>7} {:>7} {:>8} {:>8} {:>6} {:>7}", format!("{:?}", m.container), m.definitions.len(), v, fc, i, s.triangle_count());
                 // a committed fixture with the same name must agree with the table
-                if let Some(e) = EXPECTED.iter().find(|e| Path::new(&rel).file_name().map_or(false, |n| n == e.file)) {
+                if let Some(e) = EXPECTED.iter().find(|e| Path::new(&rel).file_name().is_some_and(|n| n == e.file)) {
                     check_against_openskp(&rel, &data, e);
                 }
                 ok += 1;

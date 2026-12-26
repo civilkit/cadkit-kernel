@@ -23,28 +23,103 @@ const STRIDE: u32 = 16;
 
 type Clock = fn() -> f64;
 
-thread_local! {
-    static CLOCK: Cell<Option<Clock>> = const { Cell::new(None) };
+struct BudgetState {
+    clock: Cell<Option<Clock>>,
     /// (deadline ms, start ms, limit ms) of the regen and of the feature scope.
-    static REGEN: Cell<Option<(f64, f64, f64)>> = const { Cell::new(None) };
-    static FEATURE: Cell<Option<(f64, f64, f64)>> = const { Cell::new(None) };
+    regen: Cell<Option<(f64, f64, f64)>>,
+    feature: Cell<Option<(f64, f64, f64)>>,
     /// Latched expiry of the regen and of the feature scope.
-    static EXP_REGEN: Cell<bool> = const { Cell::new(false) };
-    static EXP_FEATURE: Cell<bool> = const { Cell::new(false) };
-    static TICK: Cell<u32> = const { Cell::new(0) };
+    exp_regen: Cell<bool>,
+    exp_feature: Cell<bool>,
+    tick: Cell<u32>,
     /// Deterministic work done on this thread: one unit per [`poll`], [`STRIDE`] per [`expired`] (the loops that call
     /// them), whether or not a clock is installed.
-    static WORK: Cell<u64> = const { Cell::new(0) };
+    work: Cell<u64>,
     /// Geometry evaluations on this thread (see [`evals`]).
-    static EVALS: Cell<u64> = const { Cell::new(0) };
+    evals: Cell<u64>,
     /// The work count past which the running work limit ([`WorkScope`]) has run out, and its latched expiry.
-    static WORK_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
-    static EXP_WORK: Cell<bool> = const { Cell::new(false) };
+    work_limit: Cell<Option<u64>>,
+    exp_work: Cell<bool>,
     /// The last clock reading of this thread ([`last_reading`]).
-    static LAST: Cell<Option<f64>> = const { Cell::new(None) };
-    static UNBILLED: Cell<f64> = const { Cell::new(0.0) };
+    last: Cell<Option<f64>>,
+    unbilled: Cell<f64>,
     /// How many [`RegenScope`]s are live on this thread (only the outermost sets the regen limit).
-    static REGEN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    regen_depth: Cell<u32>,
+}
+
+impl BudgetState {
+    const fn new() -> Self {
+        Self {
+            clock: Cell::new(None),
+            regen: Cell::new(None),
+            feature: Cell::new(None),
+            exp_regen: Cell::new(false),
+            exp_feature: Cell::new(false),
+            tick: Cell::new(0),
+            work: Cell::new(0),
+            evals: Cell::new(0),
+            work_limit: Cell::new(None),
+            exp_work: Cell::new(false),
+            last: Cell::new(None),
+            unbilled: Cell::new(0.0),
+            regen_depth: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn latched(&self) -> bool {
+        self.exp_regen.get() || self.exp_feature.get() || self.exp_work.get()
+    }
+
+    #[inline]
+    fn count_work(&self, n: u64) -> bool {
+        let v = self.work.get().wrapping_add(n);
+        self.work.set(v);
+        match self.work_limit.get() {
+            Some(limit) if v > limit => {
+                self.exp_work.set(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn now(&self) -> Option<f64> {
+        let t = self.clock.get().map(|f| f() - self.unbilled.get());
+        if t.is_some() {
+            self.last.set(t);
+        }
+        t
+    }
+
+    #[inline]
+    fn check_now(&self) -> bool {
+        let Some(t) = self.now() else { return false };
+        if let Some((deadline, _, _)) = self.regen.get() {
+            if t > deadline {
+                self.exp_regen.set(true);
+            }
+        }
+        if let Some((deadline, _, _)) = self.feature.get() {
+            if t > deadline {
+                self.exp_feature.set(true);
+            }
+        }
+        self.latched()
+    }
+
+    #[inline]
+    fn limit_cells(&self, which: Which) -> (&Cell<Option<(f64, f64, f64)>>, &Cell<bool>) {
+        match which {
+            Which::Regen => (&self.regen, &self.exp_regen),
+            Which::Feature => (&self.feature, &self.exp_feature),
+        }
+    }
+}
+
+thread_local! {
+    static STATE: BudgetState = const { BudgetState::new() };
 }
 
 /// Which limit ran out.
@@ -56,7 +131,7 @@ pub enum Which {
 
 /// Install the monotonic clock (ms).
 pub fn set_clock(f: Clock) {
-    CLOCK.with(|c| c.set(Some(f)));
+    STATE.with(|s| s.clock.set(Some(f)));
 }
 
 /// The most host-clock time one [`unbilled`] call takes off the clock: what it runs beyond this counts, so wall time stays
@@ -66,49 +141,48 @@ const MAX_UNBILLED_MS: f64 = 1_000.0;
 /// Run `f` outside the budgets: its time (up to [`MAX_UNBILLED_MS`]) and work are not counted, and no limit expires or cuts its searches short while it
 /// runs. For a check on a finished result, which must not turn a build that was in time into a refusal.
 pub fn unbilled<T>(f: impl FnOnce() -> T) -> T {
-    let (w, limit, exp_work, ev) = (work(), WORK_LIMIT.with(|l| l.replace(None)), EXP_WORK.with(|e| e.get()), evals());
-    let (regen, feature) = (REGEN.with(|c| c.replace(None)), FEATURE.with(|c| c.replace(None)));
-    let (exp_regen, exp_feature) = (EXP_REGEN.with(|e| e.get()), EXP_FEATURE.with(|e| e.get()));
-    let started = now();
+    let (w, limit, exp_work, ev, regen, feature, exp_regen, exp_feature, started) = STATE.with(|s| {
+        let w = s.work.get();
+        let limit = s.work_limit.replace(None);
+        let exp_work = s.exp_work.get();
+        let ev = s.evals.get();
+        let regen = s.regen.replace(None);
+        let feature = s.feature.replace(None);
+        let exp_regen = s.exp_regen.get();
+        let exp_feature = s.exp_feature.get();
+        let started = s.now();
+        (w, limit, exp_work, ev, regen, feature, exp_regen, exp_feature, started)
+    });
     let out = f();
-    if let (Some(a), Some(b)) = (started, now()) {
-        UNBILLED.with(|u| u.set(u.get() + (b - a).clamp(0.0, MAX_UNBILLED_MS)));
-    }
-    REGEN.with(|c| c.set(regen));
-    FEATURE.with(|c| c.set(feature));
-    EXP_REGEN.with(|e| e.set(exp_regen));
-    EXP_FEATURE.with(|e| e.set(exp_feature));
-    EXP_WORK.with(|e| e.set(exp_work));
-    WORK_LIMIT.with(|l| l.set(limit));
-    WORK.with(|c| c.set(w));
-    EVALS.with(|c| c.set(ev));
+    STATE.with(|s| {
+        if let (Some(a), Some(b)) = (started, s.now()) {
+            s.unbilled.set(s.unbilled.get() + (b - a).clamp(0.0, MAX_UNBILLED_MS));
+        }
+        s.regen.set(regen);
+        s.feature.set(feature);
+        s.exp_regen.set(exp_regen);
+        s.exp_feature.set(exp_feature);
+        s.exp_work.set(exp_work);
+        s.work_limit.set(limit);
+        s.work.set(w);
+        s.evals.set(ev);
+    });
     out
 }
 
 /// The host clock less the time spent in [`unbilled`] calls.
 fn now() -> Option<f64> {
-    let t = CLOCK.with(|c| c.get()).map(|f| f() - UNBILLED.with(|u| u.get()));
-    if t.is_some() {
-        LAST.with(|l| l.set(t));
-    }
-    t
+    STATE.with(BudgetState::now)
 }
 
 /// The most recent clock reading on this thread (by any limit, poll or [`mark`]), without reading the clock again: a
 /// host clock may be a test's stepping clock, where every reading moves time on (and so moves the time-based progress
 /// throttle), so a measurement that can reuse a reading just taken should. `None` without a clock.
 pub fn last_reading() -> Option<f64> {
-    if CLOCK.with(|c| c.get()).is_none() {
-        return None;
-    }
-    LAST.with(|l| l.get())
-}
-
-fn cell(which: Which) -> (&'static std::thread::LocalKey<Cell<Option<(f64, f64, f64)>>>, &'static std::thread::LocalKey<Cell<bool>>) {
-    match which {
-        Which::Regen => (&REGEN, &EXP_REGEN),
-        Which::Feature => (&FEATURE, &EXP_FEATURE),
-    }
+    STATE.with(|s| {
+        s.clock.get()?;
+        s.last.get()
+    })
 }
 
 /// A scope restores the previous limit when dropped.
@@ -127,24 +201,28 @@ impl Scope {
     /// [`Scope::start`] with `spent` ms of the limit already used (work done earlier that counts against it): the limit
     /// passes `ms - spent` from now, and [`report`] counts the spent time as elapsed.
     pub fn start_spent(which: Which, ms: Option<f64>, spent: f64) -> Scope {
-        let (limit, exp) = cell(which);
-        let prev = limit.with(|c| c.get());
-        let prev_exp = exp.with(|e| e.replace(false));
-        let spent = if spent.is_finite() { spent.max(0.0) } else { 0.0 };
-        let new = match (now(), ms) {
-            (Some(t), Some(ms)) if ms.is_finite() && ms > 0.0 => Some((t + ms - spent, t - spent, ms)),
-            _ => None,
-        };
-        limit.with(|c| c.set(new));
-        Scope { which, prev, prev_exp }
+        STATE.with(|s| {
+            let (limit, exp) = s.limit_cells(which);
+            let prev = limit.get();
+            let prev_exp = exp.replace(false);
+            let spent = if spent.is_finite() { spent.max(0.0) } else { 0.0 };
+            let new = match (s.now(), ms) {
+                (Some(t), Some(ms)) if ms.is_finite() && ms > 0.0 => Some((t + ms - spent, t - spent, ms)),
+                _ => None,
+            };
+            limit.set(new);
+            Scope { which, prev, prev_exp }
+        })
     }
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        let (limit, exp) = cell(self.which);
-        limit.with(|c| c.set(self.prev));
-        exp.with(|e| e.set(self.prev_exp));
+        STATE.with(|s| {
+            let (limit, exp) = s.limit_cells(self.which);
+            limit.set(self.prev);
+            exp.set(self.prev_exp);
+        });
     }
 }
 
@@ -158,60 +236,42 @@ pub struct RegenScope {
 
 impl RegenScope {
     pub fn start(ms: Option<f64>, spent: f64) -> RegenScope {
-        let depth = REGEN_DEPTH.with(|d| d.replace(d.get() + 1));
+        let depth = STATE.with(|s| s.regen_depth.replace(s.regen_depth.get() + 1));
         RegenScope { _inner: (depth == 0).then(|| Scope::start_spent(Which::Regen, ms, spent)) }
     }
 }
 
 impl Drop for RegenScope {
     fn drop(&mut self) {
-        REGEN_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        STATE.with(|s| s.regen_depth.set(s.regen_depth.get().saturating_sub(1)));
     }
-}
-
-fn latched() -> bool {
-    EXP_REGEN.with(|e| e.get()) || EXP_FEATURE.with(|e| e.get()) || EXP_WORK.with(|e| e.get())
 }
 
 /// Has a limit already run out? Unlike [`expired`] this neither counts work nor reads the clock, so asking changes nothing.
 pub fn ran_out() -> bool {
-    latched()
-}
-
-/// Count `n` units of work and check the work limit (latching its expiry).
-fn count_work(n: u64) -> bool {
-    let w = WORK.with(|w| {
-        let v = w.get().wrapping_add(n);
-        w.set(v);
-        v
-    });
-    match WORK_LIMIT.with(|l| l.get()) {
-        Some(limit) if w > limit => {
-            EXP_WORK.with(|e| e.set(true));
-            true
-        }
-        _ => false,
-    }
+    STATE.with(BudgetState::latched)
 }
 
 /// Count `n` units of work done outside a polling loop (a closest-point search: the blend builders spend most of their
 /// time in those without polling). A work limit that this passes is noticed by the next [`poll`] / [`expired`].
 #[inline]
 pub fn tick(n: u64) {
-    count_work(n);
+    STATE.with(|s| {
+        s.count_work(n);
+    });
 }
 
 /// The work count of this thread so far: a deterministic measure of how much the polling loops have done, the same on
 /// every machine and with or without a host clock (for comparing the cost of two builds, see [`WorkScope`]).
 pub fn work() -> u64 {
-    WORK.with(|w| w.get())
+    STATE.with(|s| s.work.get())
 }
 
 /// Count one evaluation of a curve or surface (its point or derivatives). Called by the geometry evaluators; nothing
 /// polls or limits on it here.
 #[inline]
 pub fn count_eval() {
-    EVALS.with(|e| e.set(e.get().wrapping_add(1)));
+    STATE.with(|s| s.evals.set(s.evals.get().wrapping_add(1)));
 }
 
 /// The number of curve and surface evaluations on this thread so far. Unlike [`work`], which counts the polled loops and
@@ -219,7 +279,7 @@ pub fn count_eval() {
 /// as deterministic (the same input does the same evaluations on every machine) and is read only by callers that want
 /// a measure of effort independent of the host clock, so it changes no [`WorkScope`] or clock limit.
 pub fn evals() -> u64 {
-    EVALS.with(|e| e.get())
+    STATE.with(|s| s.evals.get())
 }
 
 /// A deterministic limit: once `units` more of work ([`work`]) have been done inside it, [`poll`] and [`expired`] report it
@@ -232,65 +292,57 @@ pub struct WorkScope {
 
 impl WorkScope {
     pub fn start(units: u64) -> WorkScope {
-        let prev = WORK_LIMIT.with(|l| l.get());
-        let prev_exp = EXP_WORK.with(|e| e.replace(false));
-        let mine = work().saturating_add(units);
-        WORK_LIMIT.with(|l| l.set(Some(prev.map_or(mine, |p| p.min(mine)))));
-        WorkScope { prev, prev_exp }
+        STATE.with(|s| {
+            let prev = s.work_limit.get();
+            let prev_exp = s.exp_work.replace(false);
+            let mine = s.work.get().saturating_add(units);
+            s.work_limit.set(Some(prev.map_or(mine, |p| p.min(mine))));
+            WorkScope { prev, prev_exp }
+        })
     }
 }
 
 impl Drop for WorkScope {
     fn drop(&mut self) {
-        WORK_LIMIT.with(|l| l.set(self.prev));
-        EXP_WORK.with(|e| e.set(self.prev_exp));
+        STATE.with(|s| {
+            s.work_limit.set(self.prev);
+            s.exp_work.set(self.prev_exp);
+        });
     }
 }
 
 /// Has a limit run out? Reads the clock every [`STRIDE`]-th call (and always when a limit already ran out).
 pub fn poll() -> bool {
-    if latched() {
-        return true;
-    }
-    if count_work(1) {
-        return true;
-    }
-    if REGEN.with(|c| c.get()).is_none() && FEATURE.with(|c| c.get()).is_none() {
-        return false;
-    }
-    let t = TICK.with(|t| {
-        let v = t.get().wrapping_add(1);
-        t.set(v);
-        v
-    });
-    if t % STRIDE != 0 {
-        return false;
-    }
-    check_now()
+    STATE.with(|s| {
+        if s.latched() {
+            return true;
+        }
+        if s.count_work(1) {
+            return true;
+        }
+        if s.regen.get().is_none() && s.feature.get().is_none() {
+            return false;
+        }
+        let v = s.tick.get().wrapping_add(1);
+        s.tick.set(v);
+        if !v.is_multiple_of(STRIDE) {
+            return false;
+        }
+        s.check_now()
+    })
 }
 
 /// Like [`poll`] but always reads the clock (for loops whose iterations are already expensive).
 pub fn expired() -> bool {
-    if latched() {
-        return true;
-    }
-    if count_work(STRIDE as u64) {
-        return true;
-    }
-    check_now()
-}
-
-fn check_now() -> bool {
-    let Some(t) = now() else { return false };
-    for which in [Which::Regen, Which::Feature] {
-        let (limit, exp) = cell(which);
-        if let Some((deadline, _, _)) = limit.with(|c| c.get()) {
-            if t > deadline {
-                exp.with(|e| e.set(true));
-            }
+    STATE.with(|s| {
+        if s.latched() {
+            return true;
         }
-    }
-    latched()
+        if s.count_work(STRIDE as u64) {
+            return true;
+        }
+        s.check_now()
+    })
 }
 
 /// The host clock reading in ms, if a clock is installed (for measuring a stretch of work with [`since`]).
@@ -309,22 +361,26 @@ pub fn since(mark: Option<f64>) -> f64 {
 /// Ms left before the nearest running limit (regen or feature) passes; `None` when no limit is running (no clock, or
 /// no limit set). Never negative.
 pub fn remaining_ms() -> Option<f64> {
-    let t = now()?;
-    [REGEN.with(|c| c.get()), FEATURE.with(|c| c.get())].into_iter().flatten().map(|(deadline, _, _)| (deadline - t).max(0.0)).reduce(f64::min)
+    STATE.with(|s| {
+        let t = s.now()?;
+        [s.regen.get(), s.feature.get()].into_iter().flatten().map(|(deadline, _, _)| (deadline - t).max(0.0)).reduce(f64::min)
+    })
 }
 
 /// Which limit ran out (the regen's wins), with its limit and the time spent since its start, in ms:
 /// `(which, limit, elapsed)`.
 pub fn report() -> Option<(Which, f64, f64)> {
-    let which = if EXP_REGEN.with(|e| e.get()) {
-        Which::Regen
-    } else if EXP_FEATURE.with(|e| e.get()) {
-        Which::Feature
-    } else {
-        return None;
-    };
-    let (_, start, limit) = cell(which).0.with(|c| c.get())?;
-    Some((which, limit, (now().unwrap_or(start) - start).max(0.0)))
+    STATE.with(|s| {
+        let which = if s.exp_regen.get() {
+            Which::Regen
+        } else if s.exp_feature.get() {
+            Which::Feature
+        } else {
+            return None;
+        };
+        let (_, start, limit) = s.limit_cells(which).0.get()?;
+        Some((which, limit, (s.now().unwrap_or(start) - start).max(0.0)))
+    })
 }
 
 /// One progress post of a long regen (docs/regen-progress.md): `index` of `total` features are done (features
@@ -444,7 +500,7 @@ mod tests {
         }
         assert!(!expired());
         assert!(!poll());
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
     }
 
     #[test]
@@ -459,7 +515,7 @@ mod tests {
             assert_eq!(report().unwrap().0, Which::Regen);
         }
         assert!(expired());
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
     }
 
     /// The outermost regen sets the limit, counting time already spent (a resumed cached prefix) as elapsed; a nested
@@ -490,7 +546,7 @@ mod tests {
             let _r = RegenScope::start(Some(500.0), 0.0);
             assert_eq!(remaining_ms(), Some(500.0));
         }
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
     }
 
     #[test]
@@ -505,7 +561,7 @@ mod tests {
         assert_eq!(remaining_ms(), Some(200.0));
         T.with(|t| t.set(5000.0));
         assert_eq!(remaining_ms(), Some(0.0));
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
     }
 
     thread_local! { static POSTS: std::cell::RefCell<Vec<(usize, usize, usize, String, f64)>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -536,7 +592,7 @@ mod tests {
         // posts at t=0 (first), 300 (>=250 since 0), 600, 700 (last feature), 800 (final)
         assert_eq!(got, vec![(2, 0.0), (5, 300.0), (8, 600.0), (9, 700.0), (10, 800.0)]);
         set_progress(None);
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
     }
 
     #[test]
@@ -569,12 +625,12 @@ mod tests {
         }
         assert_eq!(posts(), vec![(1, 1, 1, String::new(), 0.0)]);
         set_progress(None);
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
     }
 
     #[test]
     fn progress_without_a_clock_posts_first_and_last_only() {
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
         set_progress(Some(record));
         {
             let mut run = ProgressRun::start(4, 0);
@@ -590,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_work_limit_runs_out_without_a_clock_and_clears() {
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
         {
             let _w = WorkScope::start(40);
             for _ in 0..40 {
@@ -614,7 +670,7 @@ mod tests {
 
     #[test]
     fn no_clock_no_limit() {
-        CLOCK.with(|c| c.set(None));
+        STATE.with(|s| s.clock.set(None));
         let _s = Scope::start(Which::Feature, Some(1.0));
         assert!(!expired());
         assert!(!poll());

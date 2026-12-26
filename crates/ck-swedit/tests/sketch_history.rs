@@ -89,11 +89,11 @@ fn corpus_the_preference_never_does_worse() {
         eprintln!("no corpus");
         return;
     };
-    let mut names: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("dump_SW2022")) || p.ends_with("nist_ctc_01")).collect();
+    let mut names: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("dump_SW2022")) || p.ends_with("nist_ctc_01")).collect();
     names.sort();
     let mut with_dims = 0;
     for dirp in names {
-        let Some(file) = std::fs::read_dir(&dirp).ok().and_then(|r| r.flatten().map(|e| e.path()).find(|p| p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")))) else { continue };
+        let Some(file) = std::fs::read_dir(&dirp).ok().and_then(|r| r.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")))) else { continue };
         let bytes = std::fs::read(&file).unwrap();
         let rank = |o: &Outcome| if o.exact() { 3 } else if o.close() { 2 } else { 1 };
         let a = history(&bytes);

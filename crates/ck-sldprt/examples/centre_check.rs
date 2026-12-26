@@ -71,7 +71,7 @@ fn main() {
                                 let hit = |r: f64| s.params.iter().any(|p| (p.value - r).abs() < 1e-9 || (p.value - 2.0 * r).abs() < 1e-9);
                                 let rs = d(*k, *rim);
                                 let rc = centre.map(|c| d(c, *rim));
-                                println!("  {} circle {rim} stored {k} (role {:?} on {} r={:.4} dim {}) chosen {centre:?} (r={:?} dim {}) certain {centre_certain}", s.name, s.points[*k].role, s.points[*k].on.len(), rs * 1e3, hit(rs), rc.map(|r| r * 1e3), rc.map_or(false, hit));
+                                println!("  {} circle {rim} stored {k} (role {:?} on {} r={:.4} dim {}) chosen {centre:?} (r={:?} dim {}) certain {centre_certain}", s.name, s.points[*k].role, s.points[*k].on.len(), rs * 1e3, hit(rs), rc.map(|r| r * 1e3), rc.is_some_and(hit));
                             }
                         }
                         Some(_) => row[7] += 1,

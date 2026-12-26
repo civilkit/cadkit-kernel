@@ -274,7 +274,7 @@ fn blend_regression_table() {
         .filter(|c| {
             let id = c.get_str("id").unwrap();
             let w = want_of(id);
-            filter.as_deref().map_or(true, |f| selected(id, f))
+            filter.as_deref().is_none_or(|f| selected(id, f))
                 && match mode.as_deref() {
                     Some("fail") => matches!(w.as_deref(), Some("expected_fail" | "hard")),
                     Some("pass") => w.as_deref() == Some("pass"),

@@ -236,7 +236,7 @@ fn gap_weld(pts: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, tol: f64, max_listed:
                     let Some(rs) = cells.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) else { continue };
                     for &r in rs {
                         let d2 = pts[r as usize].dist2(q);
-                        if d2 <= t2 && best.map_or(true, |b| d2 < b.0) && !members[&r].iter().any(|&m| adj.contains(&key(m, v))) {
+                        if d2 <= t2 && best.is_none_or(|b| d2 < b.0) && !members[&r].iter().any(|&m| adj.contains(&key(m, v))) {
                             best = Some((d2, r));
                         }
                     }
@@ -908,8 +908,8 @@ fn improper(pts: &[Vec3], a: &[u32; 3], b: &[u32; 3], eps: f64) -> bool {
                 || inside(db2, da1, da2)
                 || inside(da1, db1, db2)
                 || inside(da2, db1, db2)
-                || bis(db1, db2).map_or(false, |d| inside(d, da1, da2))
-                || bis(da1, da2).map_or(false, |d| inside(d, db1, db2))
+                || bis(db1, db2).is_some_and(|d| inside(d, da1, da2))
+                || bis(da1, da2).is_some_and(|d| inside(d, db1, db2))
         }
         _ => {
             for k in 0..3 {

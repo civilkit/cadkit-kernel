@@ -233,7 +233,7 @@ fn prepare<'a>(spec: &'a Spec, vars: &Vars) -> Result<Prep<'a>, EqError> {
         Some(Json::Str(s)) => expr::eval(s, Some(vars)).map_err(|_| tol_bad(format!("{s:?}")))?,
         Some(j) => return Err(tol_bad(ck_json::to_string(j))),
     };
-    if !(tol >= MIN_TOL && tol <= MAX_TOL) {
+    if !(MIN_TOL..=MAX_TOL).contains(&tol) {
         return Err(tol_bad(num(tol)));
     }
     let mut curve = Curve::new(x, y, vars);
@@ -270,7 +270,7 @@ fn build(p: &mut Prep, ts: &[f64]) -> Result<Option<Trial>, EqError> {
     let (mut kt, mut kp): (Vec<f64>, Vec<[f64; 2]>) = (vec![], vec![]);
     for &t in &ts[..n] {
         let q = p.curve.at(t)?;
-        if kp.last().map_or(true, |l: &[f64; 2]| (q[0] - l[0]).hypot(q[1] - l[1]) > 1e-9) {
+        if kp.last().is_none_or(|l: &[f64; 2]| (q[0] - l[0]).hypot(q[1] - l[1]) > 1e-9) {
             kt.push(t);
             kp.push(q);
         }
@@ -430,7 +430,7 @@ fn fit_split(p: &mut Prep) -> Result<Option<(Trial, f64)>, EqError> {
         }
         let mut next = vec![ts[0]];
         for i in 0..ts.len() - 1 {
-            if devs.get(i).map_or(true, |d| *d > p.tol) {
+            if devs.get(i).is_none_or(|d| *d > p.tol) {
                 next.push(0.5 * (ts[i] + ts[i + 1]));
             }
             next.push(ts[i + 1]);
@@ -510,7 +510,7 @@ pub fn point_ids(eid: &str, n: usize, closed: bool) -> Vec<String> {
 
 fn is_generated(eid: &str, id: &str) -> bool {
     let Some(rest) = id.strip_prefix(eid).and_then(|r| r.strip_prefix('_')) else { return false };
-    rest == "start" || rest == "end" || rest.strip_prefix('p').map_or(false, |d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    rest == "start" || rest == "end" || rest.strip_prefix('p').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `apply` did: whether any generated point moved (the sketch then needs a solve) and the warnings per entity.

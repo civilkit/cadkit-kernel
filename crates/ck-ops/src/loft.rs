@@ -445,7 +445,7 @@ pub fn loft(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts) -> Result<Lo
     // the section boxes is reported in `overshoot` either way; with `Auto` the local rails are tried above
     // [`OVERSHOOT_REL`] and the better of the two kept.
     // a space (non-planar) centre line carries the sections out of their own box by design: no overshoot measure
-    let space = opts.centre.as_ref().map_or(false, |c| c.is_space() && !c.straight);
+    let space = opts.centre.as_ref().is_some_and(|c| c.is_space() && !c.straight);
     if let Some((lo, hi, size)) = section_box(profiles, opts).filter(|_| !space) {
         out.overshoot = overshoot_of(&out.body, lo, hi);
         if opts.rails == RailSmoothing::Auto && out.overshoot > OVERSHOOT_REL * size && local_applies(profiles, opts) {
@@ -718,16 +718,15 @@ fn loft_once(feature: &str, profiles: &[ProfileIn], opts: &LoftOpts, strat: Stra
     if k < 2 || profiles.len() < 2 {
         return Err(LoftError::failed("a loft needs at least two sections", "select two or more sections"));
     }
-    let leaning = |a: Option<f64>| a.map_or(false, |a| (a - 90.0).abs() > 1e-9);
-    if (opts.start_normal.is_some() && leaning(opts.start_angle)) || (opts.end_normal.is_some() && leaning(opts.end_angle)) {
-        if !opts.guides.is_empty() || opts.centre.is_some() || !st.closed || st.chains.iter().any(|c| c.is_point()) {
+    let leaning = |a: Option<f64>| a.is_some_and(|a| (a - 90.0).abs() > 1e-9);
+    if ((opts.start_normal.is_some() && leaning(opts.start_angle)) || (opts.end_normal.is_some() && leaning(opts.end_angle)))
+        && (!opts.guides.is_empty() || opts.centre.is_some() || !st.closed || st.chains.iter().any(|c| c.is_point())) {
             return Err(LoftError::with(
                 CONDITION_COMBO,
                 "an end condition with an angle other than 90 degrees needs a plain loft between closed sections",
                 "set the angle to 90, or remove the guides / centre line / point end, or use closed sections",
             ));
         }
-    }
     if let Some(t) = opts.start_normal {
         let mut n = profiles[0].frame.z;
         if n.dot(cen[1] - cen[0]) < 0.0 {
@@ -950,7 +949,7 @@ fn side(st: &Stations, j: usize, ends: Ends) -> Result<Side, LoftError> {
     }
     // flat quad of straight pieces (every station's piece in one plane)
     if !ends.any() && pieces.iter().all(|g| g.is_line()) {
-        let (a0, b0, a1, b1) = (pieces[0].start(), pieces[0].end(), pieces[k - 1].start(), pieces[k - 1].end());
+        let (a0, b0, a1, _b1) = (pieces[0].start(), pieces[0].end(), pieces[k - 1].start(), pieces[k - 1].end());
         let x = (b0 - a0).try_normalize();
         let z = (b0 - a0).cross(a1 - a0).try_normalize();
         if let (Some(x), Some(z)) = (x, z) {
@@ -1490,7 +1489,7 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
             }
         }
     }
-    let guided_rail = |i: usize| grails.get(i).map_or(false, |g| g.is_some());
+    let guided_rail = |i: usize| grails.get(i).is_some_and(|g| g.is_some());
     // position on rail `i` at the loft parameter `v`
     let rail_at = |i: usize, v: f64| -> Vec3 {
         let (c, t0, t1) = &rail_curves[i];
@@ -1632,8 +1631,8 @@ fn build(feature: &str, st: &Stations, profiles: &[ProfileIn], surface: bool, gr
             pc_r1 = rpc(cn.th[j] + cn.u_dir * cn.sw[j], jn, &b);
         } else {
             let (vlo, vhi) = (0.0, total);
-            let du0 = if e0[j].as_ref().map_or(false, |e| matches!(e.1, Curve::Line { .. })) { 1.0 / len0 } else { 1.0 };
-            let du1 = if e1[j].as_ref().map_or(false, |e| matches!(e.1, Curve::Line { .. })) { 1.0 / len1 } else { 1.0 };
+            let du0 = if e0[j].as_ref().is_some_and(|e| matches!(e.1, Curve::Line { .. })) { 1.0 / len0 } else { 1.0 };
+            let du1 = if e1[j].as_ref().is_some_and(|e| matches!(e.1, Curve::Line { .. })) { 1.0 / len1 } else { 1.0 };
             pc_c0 = Some(Curve2::Line { o: Vec2::new(0.0, vlo), d: Vec2::new(du0, 0.0) });
             pc_c1 = Some(Curve2::Line { o: Vec2::new(0.0, vhi), d: Vec2::new(du1, 0.0) });
             let rpc = |u: f64, i: usize, b: &Body| -> Curve2 {

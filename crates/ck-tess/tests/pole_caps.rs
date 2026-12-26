@@ -31,7 +31,7 @@ fn disc_surface(r: f64, pole_at_hi: bool) -> BSplineSurface {
         deg_u: 1,
         deg_v: 2,
         knots_u: vec![-1.0, -1.0, 0.0, 0.0],
-        knots_v: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0].iter().map(|k| k * TAU).collect(),
+        knots_v: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0].iter().map(|k| k * TAU).collect(),
         nu: 2,
         nv: 9,
         ctrl,

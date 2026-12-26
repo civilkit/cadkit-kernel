@@ -39,7 +39,7 @@ fn loft_regular(n: usize, radii: &[f64], spacing: f64, tag: &str) -> (Vec<String
     let part = format!(r#"{{"format":"ck-part","version":1,"features":[{}]}}"#, feats.join(","));
     let r = call(&format!(r#"{{"type":"regen","tag":"{tag}","part":{part},"opts":{{"solveSketches":true}}}}"#));
     let res = r.get("result").unwrap();
-    let errors: Vec<String> = res.get_arr("errors").map(|a| a.iter().map(|e| ck_json::to_string(e)).collect()).unwrap_or_default();
+    let errors: Vec<String> = res.get_arr("errors").map(|a| a.iter().map(ck_json::to_string).collect()).unwrap_or_default();
     let m = call(&format!(r#"{{"type":"massProps","tag":"{tag}"}}"#));
     let v = call(&format!(r#"{{"type":"validate","tag":"{tag}"}}"#));
     let issues = v.get("result").and_then(|r| r.get_arr("issues")).map_or(usize::MAX, |i| i.len());

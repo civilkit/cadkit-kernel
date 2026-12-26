@@ -322,7 +322,7 @@ fn gap_welding_that_would_make_edges_non_manifold_is_refused() {
 fn hole_too_large_is_refused() {
     let full = sphere(10.0, 24, 48);
     // the northern hemisphere's rings 1..11 removed: a 48-edge hole, half the surface
-    let drop: HashSet<usize> = full.1.chunks(3).enumerate().filter(|(_, t)| t.iter().all(|&v| v == 0 || (v as usize) <= 11 * 48 + 0)).map(|(i, _)| i).collect();
+    let drop: HashSet<usize> = full.1.chunks(3).enumerate().filter(|(_, t)| t.iter().all(|&v| v == 0 || (v as usize) <= (11 * 48))).map(|(i, _)| i).collect();
     let m = without(&full, &drop);
     let r = refused(&m, &closing(false, CloseOpts::default()));
     assert_eq!(r.code, "meshHoleTooLarge", "{}", r.message);

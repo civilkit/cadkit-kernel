@@ -59,11 +59,11 @@ fn at(o: [f64; 3], p: [f64; 3]) -> String {
 #[test]
 fn a_lens_of_two_balls_is_built_at_any_thickness_and_distance() {
     for (o, s, g, want, band) in [
-        ([0.0; 3], 1.0, 2e-5, 4.71238649329001489e-9, 9.42478e-9),
-        (FAR, 1.0, 2e-5, 4.71238649329001489e-9, 9.42478e-9),
-        (FAR, 1.0, 1e-2, 1.17778632762435846e-3, 4.7122e-6),
-        ([0.0; 3], 1000.0, 1e-2, 1.17809693420936877, 4.71239e-3),
-        ([0.0; 3], 1000.0, 2e-5, 4.71238897789759567e-6, 9.42478e-6),
+        ([0.0; 3], 1.0, 2e-5, 4.712_386_493_290_014_5e-9, 9.42478e-9),
+        (FAR, 1.0, 2e-5, 4.712_386_493_290_014_5e-9, 9.42478e-9),
+        (FAR, 1.0, 1e-2, 1.177_786_327_624_358_5e-3, 4.7122e-6),
+        ([0.0; 3], 1000.0, 1e-2, 1.178_096_934_209_368_8, 4.71239e-3),
+        ([0.0; 3], 1000.0, 2e-5, 4.712_388_977_897_596e-6, 9.42478e-6),
     ] {
         let doc = format!(
             r#"{{"type":"sphere","id":"F1","op":"newBody","body":"A","center":{},"radius":{}}},
@@ -94,12 +94,12 @@ fn cone_and_block(o: [f64; 3], s: f64, g: f64) -> String {
 #[test]
 fn a_cone_tip_in_a_block_is_built() {
     for (o, s, g, want, band) in [
-        ([0.0; 3], 1.0, 1e-2, 5.89048622548086232e-7, 4.71239e-9),
-        ([0.0; 3], 1.0, 1e-4, 5.89048622548086232e-13, 4.71239e-13),
-        ([0.0; 3], 1.0, 2e-5, 4.71238898038468986e-15, 1.88496e-14),
-        (FAR, 1.0, 2e-5, 4.71238898038468986e-15, 1.88496e-14),
-        ([0.0; 3], 0.01, 2e-5, 4.71238898038468986e-15, 1.88496e-14),
-        ([0.0; 3], 1000.0, 2e-5, 4.71238898038468986e-15, 1.88496e-14),
+        ([0.0; 3], 1.0, 1e-2, 5.890_486_225_480_862e-7, 4.71239e-9),
+        ([0.0; 3], 1.0, 1e-4, 5.890_486_225_480_862e-13, 4.71239e-13),
+        ([0.0; 3], 1.0, 2e-5, 4.712_388_980_384_69e-15, 1.88496e-14),
+        (FAR, 1.0, 2e-5, 4.712_388_980_384_69e-15, 1.88496e-14),
+        ([0.0; 3], 0.01, 2e-5, 4.712_388_980_384_69e-15, 1.88496e-14),
+        ([0.0; 3], 1000.0, 2e-5, 4.712_388_980_384_69e-15, 1.88496e-14),
     ] {
         built(&run(&cone_and_block(o, s, g)), 1, want, band, &format!("apex {o:?} scale {s} g {g}"));
     }
@@ -115,14 +115,14 @@ fn torus(id: &str, op: &str, c: String, big: f64, small: f64) -> String {
 #[test]
 fn coaxial_tori_and_a_ball_in_a_torus_are_built() {
     for (o, s, g, want, band) in [
-        ([0.0; 3], 1.0, 2e-5, 6.35813529795877984e-5, 9.53721e-5),
-        (FAR, 1.0, 1e-2, 0.710794623141883168, 2.1327e-3),
-        (FAR, 1000.0, 2e-5, 2.01061929792047655, 3.01593),
+        ([0.0; 3], 1.0, 2e-5, 6.358_135_297_958_779e-5, 9.53721e-5),
+        (FAR, 1.0, 1e-2, 0.710_794_623_141_883_1, 2.1327e-3),
+        (FAR, 1000.0, 2e-5, 2.010_619_297_920_476_4, 3.01593),
     ] {
         let doc = format!("{},\n{}", torus("F1", "newBody", at(o, [0.0; 3]), 30.0 * s, 8.0 * s), torus("F2", "intersect", at(o, [0.0, 0.0, 16.0 * s - g]), 30.0 * s, 8.0 * s));
         built(&run(&doc), 1, want, band, &format!("torus stack {o:?} scale {s} g {g}"));
     }
-    for (o, s, g, want, band) in [([0.0; 3], 1.0, 1e-2, 0.631451923072322499, 1.89458e-3), (FAR, 1.0, 2e-5, 5.64673179459017873e-5, 8.4701e-5), ([0.0; 3], 0.01, 2e-5, 5.64695920080828846e-8, 8.47064e-8)] {
+    for (o, s, g, want, band) in [([0.0; 3], 1.0, 1e-2, 0.631_451_923_072_322_5, 1.89458e-3), (FAR, 1.0, 2e-5, 5.646_731_794_590_178_4e-5, 8.4701e-5), ([0.0; 3], 0.01, 2e-5, 5.646_959_200_808_288e-8, 8.47064e-8)] {
         let doc = format!(
             r#"{},
 {{"type":"sphere","id":"F2","op":"intersect","target":[{{"body":"A"}}],"center":{},"radius":{}}}"#,
@@ -162,7 +162,7 @@ fn honest_refusal(r: &Run, id: &str, what: &str) {
 #[test]
 fn parallel_cylinders_overlapping_by_2e_5() {
     let cyl = |id: &str, x: f64, op: &str| {
-        let tail = if op == "newBody" { r#","body":"A""#.to_string() } else { format!(r#","target":[{{"body":"A"}}],"flip":true"#) };
+        let tail = if op == "newBody" { r#","body":"A""#.to_string() } else { r#","target":[{"body":"A"}],"flip":true"#.to_string() };
         format!(
             r#"{{"type":"plane","id":"P{id}","mode":"frame","origin":[{x},0,0],"xDir":[1,0,0],"yDir":[0,1,0]}},
 {{"type":"sketch","id":"S{id}","plane":{{"kind":"feature","id":"P{id}"}},"points":[{{"id":"c","x":0,"y":0}}],"entities":[{{"id":"e1","type":"circle","c":"c","r":0.05}}],"constraints":[]}},
@@ -170,10 +170,10 @@ fn parallel_cylinders_overlapping_by_2e_5() {
         )
     };
     let shared = format!("{},\n{}", cyl("A", 0.0, "newBody"), cyl("B", 0.09998, "intersect"));
-    built(&run(&shared), 1, 5.33317333047607936e-9, 8.00067e-9, "cylinders intersect");
+    built(&run(&shared), 1, 5.333_173_330_476_079_5e-9, 8.00067e-9, "cylinders intersect");
     let bitten = format!("{},\n{}", cyl("A", 0.0, "newBody"), cyl("B", 0.09998, "cut"));
     let r = run(&bitten);
-    built(&r, 1, 1.57079099362156614e-3, 7.854e-7, "cylinder cut");
+    built(&r, 1, 1.570_790_993_621_566_2e-3, 7.854e-7, "cylinder cut");
     // the bite is really gone (the volume band alone would pass the untouched cylinder)
     let v = ck_topo::mass::mass_props(&r.body).volume;
     let full = std::f64::consts::PI * 0.05 * 0.05 * 0.2;
@@ -381,7 +381,7 @@ fn a_leaning_torus_under_a_box_is_never_said_to_share_nothing() {
 fn a_lens_along_a_turned_direction_is_built() {
     let d = [1.0f64, 2.0, -3.0];
     let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    for (o, g, want, band) in [([0.0; 3], 2e-5, 4.71238649329001489e-9, 9.42478e-9), (FAR, 2e-5, 4.71238649329001489e-9, 9.42478e-9), (FAR, 1e-2, 1.17778632762435846e-3, 4.7122e-6)] {
+    for (o, g, want, band) in [([0.0; 3], 2e-5, 4.712_386_493_290_014_5e-9, 9.42478e-9), (FAR, 2e-5, 4.712_386_493_290_014_5e-9, 9.42478e-9), (FAR, 1e-2, 1.177_786_327_624_358_5e-3, 4.7122e-6)] {
         let k = (16.0 - g) / n;
         let doc = format!(
             r#"{{"type":"sphere","id":"F1","op":"newBody","body":"A","center":{},"radius":10}},

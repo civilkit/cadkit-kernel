@@ -372,12 +372,12 @@ fn fill_marker(res: &RegenResult, feat: &str) -> Option<Json> {
 /// The reply with the `fill` marker of `feat` taken out: with the emptied `markers` list kept, and without the key.
 fn without_fill_marker(reply: &Json, feat: &str) -> Vec<Json> {
     let Some(o) = reply.as_obj() else { return vec![] };
-    let is_fill = |m: &Json| m.as_arr().map_or(false, |a| a.first().and_then(|x| x.as_str()) == Some(feat) && a.get(1).and_then(|x| x.get("fill")).is_some());
+    let is_fill = |m: &Json| m.as_arr().is_some_and(|a| a.first().and_then(|x| x.as_str()) == Some(feat) && a.get(1).and_then(|x| x.get("fill")).is_some());
     let kept: Vec<(String, Json)> = o
         .iter()
         .map(|(k, v)| (k.clone(), if k == "markers" { Json::Arr(v.as_arr().unwrap_or(&[]).iter().filter(|m| !is_fill(m)).cloned().collect()) } else { v.clone() }))
         .collect();
-    let dropped: Vec<(String, Json)> = kept.iter().filter(|(k, v)| !(k == "markers" && v.as_arr().map_or(false, |a| a.is_empty()))).cloned().collect();
+    let dropped: Vec<(String, Json)> = kept.iter().filter(|(k, v)| !(k == "markers" && v.as_arr().is_some_and(|a| a.is_empty()))).cloned().collect();
     vec![Json::Obj(kept), Json::Obj(dropped)]
 }
 
@@ -458,7 +458,7 @@ fn single_face_above_g0_beside_faces_out_of_its_plane_is_refused() {
             None => assert!(detail.contains("mm off the neighbouring faces"), "{name}: {detail}"),
         }
         assert!(param(&res, "measured").and_then(|m| m.get_f64("angle")).is_some(), "{name}: measured");
-        assert!(param(&res, "at").map_or(false, |a| a.as_arr().map_or(false, |a| a.len() == 3)), "{name}: at");
+        assert!(param(&res, "at").is_some_and(|a| a.as_arr().is_some_and(|a| a.len() == 3)), "{name}: at");
         assert!(fill_body(&ex, feat).is_none(), "{name}: no patch faces after the refusal");
         assert!(ex.0.body.is_none(), "{name}: the open sheet did not become a solid");
     }

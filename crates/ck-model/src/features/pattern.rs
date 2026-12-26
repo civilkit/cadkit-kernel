@@ -17,7 +17,7 @@
 //!   cpattern `equal` step = angle/count at 360°, angle/(count−1) otherwise).
 //!
 //! ck-topo's `Body::transform` is rigid-only, so a mirrored copy is rebuilt
-//! by sweeping the REFLECTED profile (frame o,x,y reflected, z = x'×y' — the
+//! by sweeping the REFLECTED profile (frame o,x,y reflected, z = x'×y' - the
 //! sweep then runs along −z' over the negated height range, which swaps the
 //! low/high caps back).
 
@@ -126,13 +126,13 @@ pub fn reflect_body(b: &Body, pl: &Plane) -> Result<Body, String> {
             Curve::Line { o, d } => Curve::Line { o: p(*o), d: v(*d) },
             Curve::Circle { frame, r } => Curve::Circle { frame: rh(frame), r: *r },
             Curve::Ellipse { frame, a, b } => Curve::Ellipse { frame: rh(frame), a: *a, b: *b },
-            Curve::BSpline(s) => Curve::BSpline(s.map(|q| p(q))),
+            Curve::BSpline(s) => Curve::BSpline(s.map(p)),
             // GUESS: analytic carrier frames transform like ellipse frames
             Curve::Conic { frame, p, e } => Curve::Conic { frame: rh(frame), p: *p, e: *e },
             Curve::Sinusoid { frame, amp, freq, phase } => {
                 Curve::Sinusoid { frame: rh(frame), amp: *amp, freq: *freq, phase: *phase }
             }
-            other => other.transform(|q| p(q), |d| v(d)),
+            other => other.transform(p, v),
 
         }
     };
@@ -340,7 +340,7 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
         // Pinned (probe): the whole current body reflected, renamed
         // `@<feature>.1`, one `boolean Unite (n × n faces)`; seeds ignored.
         // GUESS: no body -> missingReference.
-        let b = br.body.as_ref().ok_or_else(|| FeatureError::new(codes::MISSING_REFERENCE))?;
+        let _b = br.body.as_ref().ok_or_else(|| FeatureError::new(codes::MISSING_REFERENCE))?;
         let replace = f.raw.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
         // a part that is a sheet stays one: the mirrored panel tree (see `mirror_sheet`)
         if super::sheet_features::mirror_sheet(br, &pl, replace)? {
@@ -378,7 +378,7 @@ pub fn exec_mirror(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result
                         br.body = Some(whole);
                         return Err(e);
                     }
-                    d.unwrap_or_else(Body::new)
+                    d.unwrap_or_default()
                 };
                 // the lump that holds the body's own faces keeps its name; an image apart from it is a new, unnamed lump
                 let tag = format!("@{}.1", f.id);
@@ -487,7 +487,7 @@ fn seed_axis(br: &Brep, seeds: &[Ref]) -> Option<(Vec3, Vec3)> {
     let mut best: Option<(f64, Vec3, Vec3)> = None;
     for f in t.body.face_ids() {
         if let ck_geom::surface::Surface::Cylinder { frame, r } = &t.body.face(f).surface {
-            if best.as_ref().map_or(true, |b| *r < b.0) {
+            if best.as_ref().is_none_or(|b| *r < b.0) {
                 best = Some((*r, frame.o, frame.z.normalize()));
             }
         }
@@ -799,7 +799,7 @@ fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body,
                 let apart = lo.x > bhi.x + t || blo.x > hi.x + t || lo.y > bhi.y + t || blo.y > hi.y + t || lo.z > bhi.z + t || blo.z > hi.z + t;
                 !apart
                     && ck_ops::boolean::boolean(b, &inst, ck_ops::boolean::Op::Intersect, super::TOL)
-                        .map_or(false, |o| ck_topo::mass::body_volume(&o.body).abs() > 1e-9)
+                        .is_ok_and(|o| ck_topo::mass::body_volume(&o.body).abs() > 1e-9)
             })
         });
         if !took {
@@ -848,7 +848,7 @@ fn copy_warnings(br: &Brep, state: &mut RegenState, f: &Feature, tools: &[(Body,
     if overlap {
         let mut e = FeatureError::new(COPIES_OVERLAP).with("hint", ck_json::Json::Str("copies overlap each other: the spacing is smaller than what is patterned. Raise the spacing or lower the count".into()));
         // a one-direction linear pattern: the width of what is patterned along the direction is the least spacing that keeps copies apart
-        if let (FeatureKind::LPattern { dir: Some(d), .. }, true) = (&f.kind, ["dir2", "dir3"].iter().all(|k| f.raw.get(*k).map_or(true, |v| matches!(v, ck_json::Json::Null)))) {
+        if let (FeatureKind::LPattern { dir: Some(d), .. }, true) = (&f.kind, ["dir2", "dir3"].iter().all(|k| f.raw.get(k).is_none_or(|v| matches!(v, ck_json::Json::Null)))) {
             if let Some((_, d)) = axis_of(d) {
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
                 let d = Vec3::new(d.x.abs(), d.y.abs(), d.z.abs());

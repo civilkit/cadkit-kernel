@@ -1,7 +1,7 @@
 //! Expression evaluator for dimension values and numeric feature fields.
 //!
 //! Grammar (identical to the client's `al()` in app.pretty.js ~l.389, which
-//! the kernel mirrors — every oracle probe below agrees with it):
+//! the kernel mirrors - every oracle probe below agrees with it):
 //!
 //! ```text
 //! expr   := term (('+'|'-') term)*
@@ -286,13 +286,13 @@ impl<'a> P<'a> {
         self.n = i;
         let mut v: f64 = parse_float_prefix(&lit);
         self.ws();
-        // unit: (mm|cm|m|in|deg|°)(?![a-z])  — alternation order matters.
+        // unit: (mm|cm|m|in|deg|°)(?![a-z])  - alternation order matters.
         for (u, k) in UNITS {
             let uc: Vec<char> = u.chars().collect();
             let end = self.n + uc.len();
             if end <= self.t.len()
                 && self.t[self.n..end].iter().zip(uc.iter()).all(|(a, b)| a.to_ascii_lowercase() == *b)
-                && !self.t.get(end).map_or(false, |c| c.is_ascii_alphabetic())
+                && !self.t.get(end).is_some_and(|c| c.is_ascii_alphabetic())
             {
                 v *= k;
                 self.n = end;
@@ -324,9 +324,9 @@ impl<'a> P<'a> {
             }
             _ => {}
         }
-        if self.peek().map_or(false, is_ident_start) {
+        if self.peek().is_some_and(is_ident_start) {
             let s = self.n;
-            while self.peek().map_or(false, is_ident) {
+            while self.peek().is_some_and(is_ident) {
                 self.n += 1;
             }
             let id: String = self.t[s..self.n].iter().collect();

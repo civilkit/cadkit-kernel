@@ -170,7 +170,7 @@ fn walk_model<'a>(data: &'a [u8], ver: u32, start: usize, mat_count: u32, base: 
     let def_cls = ar.class_slot.get("CComponentDefinition").copied();
     loop {
         let tag = ar.peek_u16()?;
-        let mut is_def = def_cls.map_or(false, |c| tag as u64 == (0x8000 | c));
+        let mut is_def = def_cls.is_some_and(|c| tag as u64 == (0x8000 | c));
         if !is_def && tag == 0xFFFF && ar.peek(26).get(6..26) == Some(&b"CComponentDefinition"[..]) {
             is_def = true;
         }
@@ -342,7 +342,7 @@ pub fn parse(data: &[u8], lim: &Limits) -> R<Model> {
             if let Some(b) = bytes {
                 tex_bytes += b.len();
             }
-            let ext = if bytes.map_or(false, |b| b.starts_with(&[0x89, b'P', b'N', b'G'])) { ".png" } else { ".jpg" };
+            let ext = if bytes.is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G'])) { ".png" } else { ".jpg" };
             let fname = if !t.tex_file.is_empty() { t.tex_file.clone() } else { format!("{name}{ext}") };
             texture = Some(Texture { filename: fname, x_scale: if t.tex_w.is_finite() { t.tex_w } else { 0.0 }, y_scale: if t.tex_h.is_finite() { t.tex_h } else { 0.0 }, data: bytes.map(|b| b.to_vec()) });
         }

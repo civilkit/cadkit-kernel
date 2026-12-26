@@ -584,7 +584,7 @@ impl Body {
             -n
         }
     }
-    /// Edge midpoint (curve at mid parameter) — wire `mid`.
+    /// Edge midpoint (curve at mid parameter) - wire `mid`.
     pub fn edge_mid(&self, e: EdgeId) -> Vec3 {
         let e = &self.edges[e.idx()];
         e.curve.eval(0.5 * (e.t0 + e.t1))
@@ -1130,12 +1130,12 @@ impl Body {
     /// the wire `#n` after an IN-PLACE op (blend/inplace.rs keeps surviving
     /// edges' numbers, dead ones leave gaps). Oracle probe: cylinder (top
     /// plane circle r10, blind 10) + fillet r2 of `F2.C1|F2.S.e7` gives
-    /// `F2.C0|F2.S.e7#0, F2.C1|F3.B0#2, F2.S.e7|F3.B0#3` — the dead C1
+    /// `F2.C0|F2.S.e7#0, F2.C1|F3.B0#2, F2.S.e7|F3.B0#3` - the dead C1
     /// circle is #1 and there is no slot for the rail seam (our arena:
     /// seam 0, C0 1, C1 2).
     /// Wire chains with their oracle edge number `#n`: arena slots in order,
-    /// where every DEAD non-seam edge also takes a slot (an in-place op —
-    /// fillet — keeps its survivors' numbers and leaves gaps for dead
+    /// where every DEAD non-seam edge also takes a slot (an in-place op -
+    /// fillet - keeps its survivors' numbers and leaves gaps for dead
     /// edges; ck-ops blend writes its result in that arena layout) and a
     /// live chain takes the slot of its first arena member. Seams and the
     /// further pieces of a chain take none. Without dead edges this is the
@@ -1318,7 +1318,7 @@ pub fn wire_kind(s: &Surface) -> &'static str {
 
 /// Control net of the piece [u0,u1] of `c`, clamped at both ends (knots
 /// raised to multiplicity p there, also at an unclamped domain end of a
-/// periodic curve) — the oracle represents a closed cv-spline as a clamped
+/// periodic curve) - the oracle represents a closed cv-spline as a clamped
 /// curve and its halves by knot insertion (cvs.step: 8 CPs on (0..5),
 /// halves 6 CPs on (0,1,2,2.5) / (2.5,3,4,5)).
 fn clamped_net(c: &ck_geom::nurbs::bspline::BSplineCurve<Vec3>, u0: f64, u1: f64) -> Vec<Vec3> {
@@ -1455,6 +1455,42 @@ fn scale_pcurve_uniform(c: &Curve2, su: f64, sv: f64, lam: f64) -> Option<Curve2
     })
 }
 
+/// Box of 65 samples of `c` over `[t0, t1]` (the edge part of [`Body::bbox`]), memoised by the exact curve and
+/// range: a boolean measures the boxes of both operands and of its result, mostly the same edges each time.
+fn sampled_box(c: &Curve, t0: f64, t1: f64) -> (Vec3, Vec3) {
+    thread_local! {
+        static MEMO: std::cell::RefCell<ck_core::memo::Memo<(Vec3, Vec3)>> = std::cell::RefCell::new(ck_core::memo::Memo::new(1 << 19));
+    }
+    let mut key = Vec::with_capacity(32);
+    c.push_key(&mut key);
+    key.extend([t0.to_bits(), t1.to_bits()]);
+    ck_core::memo::cached(&MEMO, key, || {
+        let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = -lo;
+        for p in c.sample(t0, t1, 64) {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        (lo, hi)
+    })
+}
+
+/// A sheet metal base names its faces `B1.C1` while it is one panel and `B1.p0.C1` once folds or flanges split it into a
+/// panel tree: the root panel's faces are the same faces under the other spelling. The other spelling of `id`, if it has one
+/// (`B1.p0.rest` -> `B1.rest`; `B1.C<n>` -> `B1.p0.C<n>`), so a reference made in one state survives the other (removing the
+/// only fold must not orphan a sketch drawn on the plate).
+fn root_panel_alias(id: &str) -> Option<String> {
+    let (head, rest) = id.split_once('.')?;
+    if let Some(r) = rest.strip_prefix("p0.") {
+        return Some(format!("{head}.{r}"));
+    }
+    let digits = rest.strip_prefix('C')?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(format!("{head}.p0.{rest}"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1579,40 +1615,4 @@ mod tests {
         n.push_instance("F1.1");
         assert_eq!(n.id(), "F8.S.h1@F9.1@F1.1");
     }
-}
-
-/// Box of 65 samples of `c` over `[t0, t1]` (the edge part of [`Body::bbox`]), memoised by the exact curve and
-/// range: a boolean measures the boxes of both operands and of its result, mostly the same edges each time.
-fn sampled_box(c: &Curve, t0: f64, t1: f64) -> (Vec3, Vec3) {
-    thread_local! {
-        static MEMO: std::cell::RefCell<ck_core::memo::Memo<(Vec3, Vec3)>> = std::cell::RefCell::new(ck_core::memo::Memo::new(1 << 19));
-    }
-    let mut key = Vec::with_capacity(32);
-    c.push_key(&mut key);
-    key.extend([t0.to_bits(), t1.to_bits()]);
-    ck_core::memo::cached(&MEMO, key, || {
-        let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut hi = -lo;
-        for p in c.sample(t0, t1, 64) {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        (lo, hi)
-    })
-}
-
-/// A sheet metal base names its faces `B1.C1` while it is one panel and `B1.p0.C1` once folds or flanges split it into a
-/// panel tree: the root panel's faces are the same faces under the other spelling. The other spelling of `id`, if it has one
-/// (`B1.p0.rest` -> `B1.rest`; `B1.C<n>` -> `B1.p0.C<n>`), so a reference made in one state survives the other (removing the
-/// only fold must not orphan a sketch drawn on the plate).
-fn root_panel_alias(id: &str) -> Option<String> {
-    let (head, rest) = id.split_once('.')?;
-    if let Some(r) = rest.strip_prefix("p0.") {
-        return Some(format!("{head}.{r}"));
-    }
-    let digits = rest.strip_prefix('C')?;
-    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(format!("{head}.p0.{rest}"));
-    }
-    None
 }

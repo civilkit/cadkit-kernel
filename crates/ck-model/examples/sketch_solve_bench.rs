@@ -57,7 +57,7 @@ fn main() {
         let mut prev: Option<Sketch> = None;
         let t0 = Instant::now();
         for s in 0..steps {
-            let d = (1.5 * (s + 1) as f64, -1.0 * (s + 1) as f64);
+            let d = (1.5 * (s + 1) as f64, -((s + 1) as f64));
             let mut sk = grid(n, d);
             // start each step from the previous solved coordinates (except the dragged corner), as a drag does
             if let Some(p) = &prev {

@@ -25,7 +25,7 @@ pub fn drawing(cx: &mut Cx) -> Result<Json, String> {
     if !cx.state()?.has_body {
         // pinned by tests-golden/wire.json: the empty-state answer is `{}` when
         // hidden is truthy and `null` otherwise
-        let hidden = cx.msg.get("hidden").map_or(false, |h| match h {
+        let hidden = cx.msg.get("hidden").is_some_and(|h| match h {
             Json::Bool(b) => *b,
             Json::Num(n) => *n != 0.0,
             _ => false,
@@ -36,7 +36,7 @@ pub fn drawing(cx: &mut Cx) -> Result<Json, String> {
     // or x and y (the whole request fails on the first bad one)
     if let Some(Json::Arr(views)) = cx.msg.get("views") {
         for v in views {
-            let ok = v.get_str("name").map_or(false, |n| VIEW_NAMES.contains(&n))
+            let ok = v.get_str("name").is_some_and(|n| VIEW_NAMES.contains(&n))
                 || (v.get_arr("x").is_some() && v.get_arr("y").is_some());
             if !ok {
                 return Err(VIEW_NEEDS_NAME.to_string());

@@ -2,7 +2,6 @@
 //! builds (each probe would take as long again): the refusal of a slow rim round came back after 37 s, 9 s of it its own and
 //! the rest the search. A quick refusal still names the radius. The slow case is made with a host clock that jumps 4 s
 //! per reading (the clock is per thread; no real time passes).
-use ck_json::Json;
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts, Tracer};
 use ck_model::Part;

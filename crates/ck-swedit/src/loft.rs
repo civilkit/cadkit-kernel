@@ -198,7 +198,7 @@ fn tensions(cx: &Cx, lat: &[FaceId], rails: &[EdgeId], s0: &Loop, s1: &Loop) -> 
     for &e in rails {
         let ed = cx.m.b.edge(e);
         let Curve::BSpline(c) = ed.curve.segment(ed.t0, ed.t1) else { return Err("a curved rail that is no B-spline".into()) };
-        let even = c.weights.as_ref().map_or(true, |w| w.iter().all(|x| (x - w[0]).abs() < 1e-12));
+        let even = c.weights.as_ref().is_none_or(|w| w.iter().all(|x| (x - w[0]).abs() < 1e-12));
         if c.degree != 3 || c.ctrl.len() != 4 || !even {
             return Err("a rail that is no single cubic span (guide curves or more sections)".into());
         }
@@ -207,7 +207,7 @@ fn tensions(cx: &Cx, lat: &[FaceId], rails: &[EdgeId], s0: &Loop, s1: &Loop) -> 
     if rails.is_empty() {
         for &f in lat {
             let Surface::BSpline(b) = &cx.m.b.face(f).surface else { return Err("a curved lateral face that is no B-spline".into()) };
-            if b.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - w[0]).abs() > 1e-12)) {
+            if b.weights.as_ref().is_some_and(|w| w.iter().any(|x| (x - w[0]).abs() > 1e-12)) {
                 return Err("a rational lateral face without rails".into());
             }
             // the rows of the loft direction: index (i, j) -> ctrl[i * nv + j]
@@ -244,7 +244,7 @@ fn tensions(cx: &Cx, lat: &[FaceId], rails: &[EdgeId], s0: &Loop, s1: &Loop) -> 
             continue;
         }
         let Some(t0) = v[0] else { return Err("an end constraint along the normal on part of the section only".into()) };
-        if v.iter().any(|t| t.map_or(true, |t| (t - t0).abs() > 1e-4 * t0)) {
+        if v.iter().any(|t| t.is_none_or(|t| (t - t0).abs() > 1e-4 * t0)) {
             return Err("an end constraint with an uneven tension (tangent to faces, or a weight per piece)".into());
         }
         res[end] = Some(t0);
@@ -326,7 +326,7 @@ fn shape(cx: &Cx, oe: Oe, z: Vec3) -> Result<Shape, String> {
             return Ok(Shape::Arc(c, rad));
         }
     }
-    if c.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - 1.0).abs() > 1e-12)) {
+    if c.weights.as_ref().is_some_and(|w| w.iter().any(|x| (x - 1.0).abs() > 1e-12)) {
         return Err("a rational spline section piece (no line or arc)".into());
     }
     Ok(Shape::Spline(c))
@@ -369,7 +369,7 @@ fn piece(cx: &Cx, fr: &Fr, sk: &mut Sk, pts: &mut Vec<((f64, f64), String)>, oe:
 
 pub fn loft(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Result<String, String> {
     let own: Vec<FaceId> = faces.iter().copied().filter(|&g| cx.tag_of(g) == Some(f.id)).collect();
-    let cap = |cx: &Cx, g: FaceId| matches!(cx.m.kind(g), Kind::Plane { .. }) && cx.tags.get(g.idx()).map_or(false, |v| v.iter().any(|t| t.0 == f.id && t.1 == KIND_LOFT_CAP));
+    let cap = |cx: &Cx, g: FaceId| matches!(cx.m.kind(g), Kind::Plane { .. }) && cx.tags.get(g.idx()).is_some_and(|v| v.iter().any(|t| t.0 == f.id && t.1 == KIND_LOFT_CAP));
     let caps: Vec<FaceId> = own.iter().copied().filter(|&g| cap(cx, g)).collect();
     let lat: Vec<FaceId> = own.iter().copied().filter(|g| !caps.contains(g)).collect();
     if lat.is_empty() {
@@ -520,7 +520,7 @@ pub fn ruled_extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) ->
     let mut rows: Vec<(f64, BSplineCurve)> = vec![];
     for &g in &lat {
         let Surface::BSpline(s) = &m.b.face(g).surface else { return Err(format!("side {} is no B-spline", m.b.face_id_str(g))) };
-        if s.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - w[0]).abs() > 1e-12)) {
+        if s.weights.as_ref().is_some_and(|w| w.iter().any(|x| (x - w[0]).abs() > 1e-12)) {
             return Err("a rational side".into());
         }
         let (r0, r1, deg, knots): (Vec<Vec3>, Vec<Vec3>, usize, Vec<f64>) = if s.deg_u == 1 && s.nu == 2 {

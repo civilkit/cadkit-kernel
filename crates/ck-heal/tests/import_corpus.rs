@@ -25,7 +25,7 @@ fn walk(d: &Path, exts: &[&str], acc: &mut Vec<PathBuf>) {
     for p in v {
         if p.is_dir() {
             walk(&p, exts, acc);
-        } else if p.extension().and_then(|e| e.to_str()).map_or(false, |e| exts.iter().any(|x| x.eq_ignore_ascii_case(e))) {
+        } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e))) {
             acc.push(p);
         }
     }

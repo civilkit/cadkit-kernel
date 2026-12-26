@@ -155,12 +155,83 @@ pub fn export_tol(body: &Body, quality: Option<&str>, chord_mm: Option<f64>) -> 
     Ok((Tol { chord: c.max(floor), angle }, c < floor))
 }
 
+/// Pre-indexed circle edges on a single planar face, for fast exact [`thin_band_tol`].
+///
+/// If all circles on the planar face share the same radius, `(re - r2).abs() == 0` for every pair
+/// so `gap = (re - r2).abs() - dist <= 0` always and the face can be skipped in O(1).
+/// Otherwise, circles are sorted by `c.x - r` so only bounding-box-overlapping candidates are tested
+/// (whenever `(re - r2).abs() > dist`, we have `dist < re + r2`, so their 3D boxes must overlap).
+struct PlaneCircles {
+    /// `(x_min, edge, center, radius)` sorted by `x_min = center.x - radius`.
+    items: Vec<(f64, EdgeId, ck_geom::Vec3, f64)>,
+    uniform_r: bool,
+}
+
+impl PlaneCircles {
+    fn build(body: &Body, f: FaceId) -> Self {
+        let mut items = Vec::new();
+        let mut first_r: Option<f64> = None;
+        let mut uniform_r = true;
+        for &l in &body.face(f).loops {
+            for &c2 in &body.lp(l).coedges {
+                if !body.coedge(c2).alive {
+                    continue;
+                }
+                let e2 = body.coedge(c2).edge;
+                if let ck_geom::curve::Curve::Circle { frame: f2, r: r2 } = &body.edge(e2).curve {
+                    if let Some(r0) = first_r {
+                        if *r2 != r0 {
+                            uniform_r = false;
+                        }
+                    } else {
+                        first_r = Some(*r2);
+                    }
+                    items.push((f2.o.x - *r2, e2, f2.o, *r2));
+                }
+            }
+        }
+        if !uniform_r && items.len() >= 16 {
+            items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        Self { items, uniform_r }
+    }
+
+    fn min_gap(&self, e: EdgeId, center: ck_geom::Vec3, re: f64) -> f64 {
+        if self.uniform_r || self.items.len() < 2 {
+            return f64::INFINITY;
+        }
+        let mut h = f64::INFINITY;
+        let slice = if self.items.len() >= 16 {
+            let x_hi = center.x + re;
+            let end = self.items.partition_point(|it| it.0 < x_hi);
+            &self.items[..end]
+        } else {
+            &self.items[..]
+        };
+        let x_lo = center.x - re;
+        for &(_, e2, o2, r2) in slice {
+            if e2 == e || r2 == re {
+                continue;
+            }
+            let rsum = re + r2;
+            if o2.x + r2 <= x_lo || (o2.y - center.y).abs() >= rsum || (o2.z - center.z).abs() >= rsum {
+                continue;
+            }
+            let gap = (re - r2).abs() - (center - o2).len();
+            if gap > 0.0 {
+                h = h.min(gap);
+            }
+        }
+        h
+    }
+}
+
 /// The chord tolerance to sample the circle edge `e` with: the global one, tightened when a face on it is thinner than a few chord
 /// heights. A cylinder or cone band thinner than the sagitta is covered by facets that lean by the sagitta (the two rims are
 /// sampled apart), so its mesh area is the sagitta's, not the band's; a planar ring that thin has rim polygons that cross each
 /// other. Either made a 0.008 mm step ring on a 35 mm radius cover two to five times its area. Such a rim is sampled so its
 /// sagitta is a quarter of the band (never finer than a sixteenth of the global chord).
-fn thin_band_tol(body: &Body, e: EdgeId, tol: &Tol) -> Tol {
+fn thin_band_tol(body: &Body, e: EdgeId, tol: &Tol, plane_cache: &mut [Option<PlaneCircles>]) -> Tol {
     let mut chord = tol.chord;
     let ck_geom::curve::Curve::Circle { frame: fe, r: re } = &body.edge(e).curve else { return *tol };
     if !(tol.chord > 0.0) {
@@ -191,19 +262,8 @@ fn thin_band_tol(body: &Body, e: EdgeId, tol: &Tol) -> Tol {
             }
             ck_geom::surface::Surface::Plane { .. } => {
                 // the gap to the nearest other circle of the face that this one encloses or is enclosed by
-                for &l in &body.face(f).loops {
-                    for &c2 in &body.lp(l).coedges {
-                        if !body.coedge(c2).alive || body.coedge(c2).edge == e {
-                            continue;
-                        }
-                        if let ck_geom::curve::Curve::Circle { frame: f2, r: r2 } = &body.edge(body.coedge(c2).edge).curve {
-                            let gap = (re - r2).abs() - (fe.o - f2.o).len();
-                            if gap > 0.0 {
-                                h = h.min(gap);
-                            }
-                        }
-                    }
-                }
+                let pc = plane_cache[f.idx()].get_or_insert_with(|| PlaneCircles::build(body, f));
+                h = pc.min_gap(e, fe.o, *re);
             }
             _ => {}
         }
@@ -223,8 +283,9 @@ pub fn sample_edges(body: &Body, tol: &Tol) -> EdgeSampling {
 /// [`sample_edges`] with a tolerance per face (by face index, [`tessellate_check`]): an edge is sampled at the finest chord
 /// of the faces it bounds, so the faces on both sides of it share its samples.
 fn sample_edges_ftol(body: &Body, tol: &Tol, ftol: Option<&[Tol]>) -> EdgeSampling {
-    let etol = |e: EdgeId| -> Tol {
-        let mut t = thin_band_tol(body, e, tol);
+    let mut plane_cache: Vec<Option<PlaneCircles>> = (0..body.faces.len()).map(|_| None).collect();
+    let mut etol = |e: EdgeId| -> Tol {
+        let mut t = thin_band_tol(body, e, tol, &mut plane_cache);
         if let Some(ft) = ftol {
             for c in body.edge_coedges(e) {
                 t.chord = t.chord.min(ft[body.coedge_face(c).idx()].chord);
@@ -282,7 +343,7 @@ fn sample_edges_ftol(body: &Body, tol: &Tol, ftol: Option<&[Tol]>) -> EdgeSampli
         for e in body.edge_ids() {
             let ed = body.edge(e);
             if ed.t0 < 0.0 && matches!(ed.curve, ck_geom::curve::Curve::Circle { .. }) && !body.is_seam(e) {
-                ssi[e.idx()] = if k % 2 == 0 { -std::f64::consts::TAU } else { std::f64::consts::TAU };
+                ssi[e.idx()] = if k.is_multiple_of(2) { -std::f64::consts::TAU } else { std::f64::consts::TAU };
                 k += 1;
             }
         }
@@ -482,7 +543,7 @@ pub fn tessellate_check(body: &Body) -> Tess {
     if cost.is_empty() {
         return tessellate_impl(body, &tol, None, true);
     }
-    cost.sort_by(|a, b| a.0.cmp(&b.0));
+    cost.sort_by_key(|a| a.0);
     let mut total = 0usize;
     let mut skipped: Vec<(FaceId, String)> = vec![];
     for (n, f) in cost {
@@ -554,7 +615,7 @@ pub fn narrow_face_tols(body: &Body, tol: &Tol) -> Vec<Tol> {
         if !(rim > 0.0) {
             continue;
         }
-        let width = 2.0 * ck_topo::mass::face_integral_vpoly::<1>(body, f, 1, &|_, n| [n.len()])[0].abs() / rim;
+        let width = 2.0 * ck_topo::mass::face_area(body, f) / rim;
         if width.is_finite() && width > 0.0 && width < tol.chord {
             out[f.idx()] = Tol { chord: width / 8.0, angle: tol.angle };
         }
@@ -975,5 +1036,50 @@ mod tests {
         assert!(budget::expired());
         let cut = tris(&tessellate_with(&ball, &tol));
         assert!(cut * 4 < free, "{cut} triangles under a spent limit, {free} without");
+    }
+
+    #[test]
+    fn plane_circles_min_gap_matches_naive() {
+        use ck_geom::Vec3;
+        let naive = |items: &[(EdgeId, Vec3, f64)], e: EdgeId, c: Vec3, re: f64| -> f64 {
+            let mut h = f64::INFINITY;
+            for &(e2, o2, r2) in items {
+                if e2 == e {
+                    continue;
+                }
+                let gap = (re - r2).abs() - (c - o2).len();
+                if gap > 0.0 {
+                    h = h.min(gap);
+                }
+            }
+            h
+        };
+        // Uniform radii (20 holes): must always be INF
+        let mut items_u = Vec::new();
+        for i in 0..20usize {
+            items_u.push((EdgeId(i as u32), Vec3::new((i % 5) as f64 * 4.0, (i / 5) as f64 * 4.0, 0.0), 1.0));
+        }
+        let pc_u = PlaneCircles {
+            items: items_u.iter().map(|&(e, o, r)| (o.x - r, e, o, r)).collect(),
+            uniform_r: true,
+        };
+        for &(e, o, r) in &items_u {
+            assert_eq!(pc_u.min_gap(e, o, r), naive(&items_u, e, o, r));
+        }
+        // Mixed radii (>= 16 circles, triggering sorted x-sweep): outer ring, concentric, offset, and tangent-boundary
+        let mut items_m = Vec::new();
+        items_m.push((EdgeId(0), Vec3::new(0.0, 0.0, 0.0), 20.0));
+        items_m.push((EdgeId(1), Vec3::new(0.0, 0.0, 0.0), 19.99));
+        items_m.push((EdgeId(2), Vec3::new(5.0, 0.0, 0.0), 15.0)); // |20-15| == dist(5) -> gap == 0
+        items_m.push((EdgeId(3), Vec3::new(4.999, 0.0, 0.0), 15.0)); // gap == 0.001
+        for i in 4..30usize {
+            items_m.push((EdgeId(i as u32), Vec3::new((i as f64) * 3.0 - 40.0, ((i * 7) % 11) as f64, 0.0), 0.5 + (i % 4) as f64 * 0.25));
+        }
+        let mut sorted: Vec<_> = items_m.iter().map(|&(e, o, r)| (o.x - r, e, o, r)).collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pc_m = PlaneCircles { items: sorted, uniform_r: false };
+        for &(e, o, r) in &items_m {
+            assert_eq!(pc_m.min_gap(e, o, r).to_bits(), naive(&items_m, e, o, r).to_bits());
+        }
     }
 }

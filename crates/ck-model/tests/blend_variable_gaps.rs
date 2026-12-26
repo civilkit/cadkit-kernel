@@ -194,7 +194,7 @@ fn kinked_linear_laws() {
         assert!((v - want).abs() < 1e-3 * (24000.0 - want), "{what}: {v} vs {want}");
     }
     let feature = run(&with(base.clone(), var("F3", &top_front(4.0, 20.0), r#""radii":[2,2],"points":[{"at":0.5,"radius":4}]"#)));
-    let own = format!(r#"{{"faces":["F2.C1","F2.S.e1"],"at":[4,0,20],"points":[{{"at":0.5,"radius":4}}]}}"#);
+    let own = r#"{"faces":["F2.C1","F2.S.e1"],"at":[4,0,20],"points":[{"at":0.5,"radius":4}]}"#.to_string();
     let pick = run(&with(base, var("F3", &own, r#""radii":[2,2]"#)));
     let (a, b) = (feature.ok("feature points"), pick.ok("pick points"));
     assert!((a - b).abs() < 1e-9 * a, "feature points {a} vs pick points {b}");
@@ -220,8 +220,8 @@ fn smooth_law_on_a_cube() {
 fn radii_that_do_not_evaluate_are_refused_by_field() {
     let base = boxed(40.0, 30.0, 20.0);
     let cases = [
-        (format!(r#"{{"faces":["F2.C1","F2.S.e1"],"at":[4,0,20],"radii":["=1/0",3]}}"#), r#""radii":[1,3]"#, "radii"),
-        (format!(r#"{{"faces":["F2.C1","F2.S.e1"],"at":[4,0,20],"radii":["=0/0",3]}}"#), r#""radii":[1,3]"#, "radii"),
+        (r#"{"faces":["F2.C1","F2.S.e1"],"at":[4,0,20],"radii":["=1/0",3]}"#.to_string(), r#""radii":[1,3]"#, "radii"),
+        (r#"{"faces":["F2.C1","F2.S.e1"],"at":[4,0,20],"radii":["=0/0",3]}"#.to_string(), r#""radii":[1,3]"#, "radii"),
         (top_front(4.0, 20.0), r#""radii":[1,3],"points":[{"at":0.5,"radius":"=0/0"}]"#, "points"),
     ];
     for (picks, extra, field) in cases {

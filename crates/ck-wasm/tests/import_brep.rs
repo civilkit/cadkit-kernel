@@ -57,7 +57,7 @@ fn a_box_comes_in_as_a_valid_solid_with_the_files_numbering() {
     let m = mp.get("result").unwrap();
     assert!((num(m, "volume") - 6000.0).abs() < 1e-6, "{m:?}");
     let v = call(r#"{"type":"validate","tag":"b1"}"#);
-    assert!(v.get("result").and_then(|r| r.get_arr("issues").or(r.as_arr())).map_or(true, |i| i.is_empty()), "{v:?}");
+    assert!(v.get("result").and_then(|r| r.get_arr("issues").or(r.as_arr())).is_none_or(|i| i.is_empty()), "{v:?}");
 }
 
 #[test]

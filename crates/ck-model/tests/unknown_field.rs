@@ -112,7 +112,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in ents {
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().map_or(false, |e| e == "json" || e == "ckpart") {
+        } else if p.extension().is_some_and(|e| e == "json" || e == "ckpart") {
             out.push(p);
         }
     }

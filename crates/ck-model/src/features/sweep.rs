@@ -16,7 +16,7 @@
 //! (guide.rs) and `surface` sweeps are not reconstructed yet.
 
 use super::extrude::{sketch_profile, todo, Combine, Tool};
-use super::{Brep, DefinedBy, FeatureKind, Op};
+use super::{Brep, FeatureKind};
 use crate::GeomRef;
 use ck_core::linalg::Vec3;
 use ck_geom::Frame;

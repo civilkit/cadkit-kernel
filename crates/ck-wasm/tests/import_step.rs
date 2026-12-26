@@ -25,7 +25,7 @@ fn golden_requests_round_trip_through_the_server() {
         let Some(stem) = name.strip_suffix(".req.json") else { continue };
         let req = std::fs::read_to_string(&p).unwrap();
         let r = call(&req);
-        if r.get("result").and_then(|r| r.get("body")).map_or(true, |b| matches!(b, Json::Null)) {
+        if r.get("result").and_then(|r| r.get("body")).is_none_or(|b| matches!(b, Json::Null)) {
             continue; // the reference-only goldens (spline bodies we cannot build yet)
         }
         let step = call(&format!(r#"{{"id":2,"msg":{{"type":"step","tag":"main","name":"{stem}"}}}}"#));
@@ -120,7 +120,7 @@ fn a_part_with_a_face_left_out_comes_back_as_a_surface_body_with_its_reasons() {
     let imp = call(&import_msg(3, "imp", &broken));
     let res = imp.get("result").unwrap();
     assert!(res.get_arr("errors").unwrap().is_empty(), "{:?}", res.get("errors"));
-    assert!(res.get("body").and_then(|b| b.get_arr("faces")).map_or(true, |f| f.is_empty()), "a half-built solid was returned as the body");
+    assert!(res.get("body").and_then(|b| b.get_arr("faces")).is_none_or(|f| f.is_empty()), "a half-built solid was returned as the body");
     let surfs = res.get_arr("surfaces").unwrap();
     assert_eq!(surfs.len(), 1);
     let parts = res.get("import").and_then(|i| i.get_arr("parts")).unwrap();

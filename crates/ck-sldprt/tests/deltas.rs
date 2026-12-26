@@ -47,7 +47,7 @@ fn fixtures_frame_and_end_at_the_partition_mark() {
     let mut n = 0;
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
-        if p.extension().map_or(false, |x| x == "sldprt") {
+        if p.extension().is_some_and(|x| x == "sldprt") {
             let name = p.file_stem().unwrap().to_string_lossy().to_string();
             let inv = check(&name, &std::fs::read(&p).unwrap()).expect("fixture without deltas");
             assert!(inv.sections >= 5 && inv.changes >= 3, "{name}");
@@ -64,7 +64,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in es {
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
             out.push(p);
         }
     }

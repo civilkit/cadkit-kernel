@@ -1,4 +1,4 @@
-//! Feature definitions — the regen program of a part.
+//! Feature definitions - the regen program of a part.
 //!
 //! A feature's payload is its `.ckpart` object; the `crate::Feature` envelope
 //! holds `type`/`id`/`num`/`name`/`suppressed` and the raw DOM. Each module
@@ -81,6 +81,7 @@ pub mod combine;
 pub mod curve_ref;
 pub mod delete_body;
 pub mod draft;
+pub mod fillet_union;
 pub mod edit_curve;
 pub mod extrude;
 pub mod extrude_object;
@@ -833,6 +834,9 @@ pub struct Brep {
     /// The part was written before [`crate::BODY_RULES`] (no `bodyRules`): the older body naming rules apply (a disjoint
     /// union keeps the tool's name, a cut names its first piece only); set by [`Brep::exec`].
     pub legacy_bodies: bool,
+    /// The run of plain fillets the body comes from, and the one the fillet being executed leaves (`fillet_union.rs`).
+    pub fillet_chain: Option<std::rc::Rc<fillet_union::Chain>>,
+    fillet_pending: Option<fillet_union::Pending>,
 }
 
 /// Everything a [`Brep`] has accumulated, as cheaply shareable pieces: the
@@ -850,6 +854,7 @@ pub struct BrepSnap {
     pub validated: Option<central_validate::Verdict>,
     pub owed: Option<central_validate::Key>,
     pub absorbed: std::rc::Rc<Vec<(String, String)>>,
+    pub fillet_chain: Option<std::rc::Rc<fillet_union::Chain>>,
 }
 
 /// `a op b` under the feature's fuzzy value `fuzz` (0 = exact). With `auto`, a boolean that fails, comes out
@@ -956,6 +961,7 @@ impl Brep {
             validated: self.validated,
             owed: self.owed,
             absorbed: share(prev.map(|p| &p.absorbed), &self.absorbed),
+            fillet_chain: self.fillet_chain.clone(),
         }
     }
 
@@ -980,6 +986,8 @@ impl Brep {
         self.validated = s.validated;
         self.owed = s.owed;
         self.absorbed = (*s.absorbed).clone();
+        self.fillet_chain = s.fillet_chain.clone();
+        self.fillet_pending = None;
         self.spans.clear();
     }
 
@@ -1252,12 +1260,12 @@ impl Brep {
             };
             let apart = boxes_apart(lo, hi)
                 && if analytic(&sub) && analytic(tool) {
-                    ck_ops::separation::separation(&sub, tool).map_or(false, |s| s.gap > 0.0)
+                    ck_ops::separation::separation(&sub, tool).is_some_and(|s| s.gap > 0.0)
                 } else {
                     let (lo, hi) = body_box(&sub);
                     boxes_apart(lo, hi)
                 };
-            let wanted = only.map_or(true, |o| o.contains(&l));
+            let wanted = only.is_none_or(|o| o.contains(&l));
             let v0 = ck_topo::mass::mass_props(&sub).volume;
             if wanted && !apart && v0 > 0.0 {
                 let (r, used, perturbed) = fuzzy_boolean(&sub, tool, BOp::Intersect, tol, self.fuzz, self.auto_fuzz, self.retry_perturb);
@@ -1659,7 +1667,7 @@ impl Brep {
             if lump_faces(body, l).len() != own.len() {
                 continue;
             }
-            let (a, b) = me.get_or_insert_with(|| { let m = of(mine); (mass_props(&m).volume, body_box(&m)) }).clone();
+            let (a, b) = *me.get_or_insert_with(|| { let m = of(mine); (mass_props(&m).volume, body_box(&m)) });
             let other = of(l);
             let (v, (lo, hi)) = (mass_props(&other).volume, body_box(&other));
             let eps = 1e-6 * (1.0 + (b.1 - b.0).len());
@@ -1679,7 +1687,7 @@ impl Brep {
     pub(crate) fn target_lumps(&self, t: &Json) -> Result<Vec<ck_topo::body::LumpId>, crate::regen::FeatureError> {
         use crate::regen::FeatureError;
         let missing = || FeatureError::new(crate::regen::codes::MISSING_REFERENCE);
-        let body = self.body.as_ref().ok_or_else(|| crate::messages::no_body())?;
+        let body = self.body.as_ref().ok_or_else(crate::messages::no_body)?;
         let list = match t {
             Json::Arr(a) if a.is_empty() => return Err(FeatureError::new(crate::regen::codes::INVALID_VALUE).with("detail", Json::Str("target lists at least one body".into()))),
             Json::Arr(a) => a.as_slice(),
@@ -1879,7 +1887,7 @@ impl Brep {
         // named bodies that touch (the two halves of a `split`) would be welded into one lump by a boolean with the whole
         // body: a cut meets each of them on its own, and the whole-body boolean stays the fallback (bodies that touch are
         // cut one by one by `combine` itself, which keeps their order and names)
-        let each = if scoped.is_none() && tool.combine == extrude::Combine::Cut && self.body.as_ref().map_or(false, |b| bodies::any_named(b) && b.lump_ids().count() > 1 && !lumps_touch(b)) {
+        let each = if scoped.is_none() && tool.combine == extrude::Combine::Cut && self.body.as_ref().is_some_and(|b| bodies::any_named(b) && b.lump_ids().count() > 1 && !lumps_touch(b)) {
             let before = self.body.clone();
             match self.per_body(&tool, face) {
                 Some(Ok(())) => Some(Ok(())),
@@ -2351,7 +2359,7 @@ pub fn body_box(b: &ck_topo::body::Body) -> (ck_core::linalg::Vec3, ck_core::lin
 /// `(0, −0.4999999999999999, 0.8660254037844389)` (dumped) and wire normal
 /// `(0, 0.4999999999999998, −0.8660254037844387)` (sense flipped).
 /// GUESS: applied only to `renorm` faces (assembly components, whose frames
-/// went through the kernel's frame transform) — ck-topo's own frames already
+/// went through the kernel's frame transform) - ck-topo's own frames already
 /// print like the oracle (revolved cone cap) and would change.
 pub fn faces_json(b: &ck_topo::body::Body, renorm: &dyn Fn(ck_topo::body::FaceId) -> bool) -> Json {
     let mut j = b.faces_json();
@@ -2494,7 +2502,7 @@ impl crate::regen::FeatureExec for Brep {
         for v in cands {
             let p = b.vertex(v).p;
             let d = p.dist(at);
-            if best.map_or(true, |(bd, _)| d < bd) {
+            if best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, p));
             }
         }
@@ -2536,6 +2544,7 @@ impl crate::regen::FeatureExec for Brep {
         let lens_before = (f.type_name == "insertPart").then(|| self.body.as_ref().map(|b| b.lens()));
         let verdict_before = (self.validated, self.owed);
         let r = self.exec_feature(state, f);
+        let fillet = matches!(f.kind, FeatureKind::Fillet { .. });
         // an insert whose part failed to build but whose reached body was placed (`Brep::exec_insert`): its result is
         // named and judged as an insert that built, so the body's verdict stays the baseline of the next feature
         let placed_failed = matches!(&r, Err(e) if e.code == mate::INSERT_PART_ERRORS) && self.asm.components.len() > n_components;
@@ -2620,6 +2629,8 @@ impl crate::regen::FeatureExec for Brep {
         self.fuzz = 0.0;
         self.auto_fuzz = false;
         self.retry_perturb = false;
+        // (any other feature ends the run of fillets: the body may no longer be the one they left)
+        fillet_union::finish(self, fillet && r.is_ok());
         // a face reference that no longer resolves says which faces it may have become
         let r = match (r, self.body.as_ref()) {
             (Err(e), Some(body)) if e.code == crate::regen::codes::MISSING_REFERENCE => Err(hole_face::stale_name_hint(body, f, e)),
@@ -2708,7 +2719,7 @@ impl Brep {
             }
             FeatureKind::LPattern { .. } | FeatureKind::CPattern { .. } => return pattern::exec_pattern(self, state, f),
             _ if f.type_name == "curvepattern" => return pattern::exec_pattern(self, state, f),
-            FeatureKind::Fillet { edges, .. } => return blends::on_lump_of_picks(self, edges, |br| blends::exec_fillet(br, state, f)),
+            FeatureKind::Fillet { edges, .. } => return fillet_union::exec(self, state, f, |br, state| blends::on_lump_of_picks(br, edges, |br| blends::exec_fillet(br, state, f))),
             FeatureKind::Chamfer { edges, .. } => return blends::on_lump_of_picks(self, edges, |br| blends::exec_chamfer(br, state, f)),
             FeatureKind::Shell { .. } => return shell::exec_shell(self, state, f),
             FeatureKind::InsertPart { .. } => return self.exec_insert(state, f),
@@ -2907,7 +2918,7 @@ impl Brep {
     /// of the body, nothing is kept; `None` when it removes nothing either (or cannot be built), and the plain error stands.
     fn other_way_hint(&self, state: &crate::regen::RegenState, f: &crate::Feature) -> Option<crate::regen::FeatureError> {
         let FeatureKind::Extrude { op: Op::Cut, end: End::Blind | End::Through, flip, .. } = &f.kind else { return None };
-        if f.raw.get("target").map_or(false, |t| !matches!(t, Json::Null)) || has_start(f) || !self.asm.components.is_empty() {
+        if f.raw.get("target").is_some_and(|t| !matches!(t, Json::Null)) || has_start(f) || !self.asm.components.is_empty() {
             return None;
         }
         let body = self.body.as_ref()?;
@@ -2930,6 +2941,77 @@ impl Brep {
                 .with("hint", Json::Str(format!("set flip to {other}"))),
         )
     }
+}
+
+/// A face split by the union (the shell floor cut by the rib) keeps its old
+/// `~k` on both pieces; pinned: the whole family is re-ranked by control-box
+/// centre (`F2.C0~1` outer, `~2`/`~3` the floor pieces).
+pub(crate) fn renumber_duplicates(b: &mut ck_topo::body::Body) {
+    use std::collections::{BTreeMap, HashMap};
+    use std::hash::{Hash, Hasher};
+    // Faces collide once their region is dropped, and `number_split_faces` only ever touches the
+    // region, so a hash of the name fields finds the faces worth an exact id - which is the whole
+    // walk for a body whose faces are all distinct, and most of a combine result is.
+    let mut cand: HashMap<u64, Vec<ck_topo::body::FaceId>> = HashMap::with_capacity(b.faces.len());
+    for fid in b.face_ids() {
+        let n = &b.face(fid).name;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        n.feature.hash(&mut h);
+        n.role.hash(&mut h);
+        n.suffix.hash(&mut h);
+        cand.entry(h.finish()).or_default().push(fid);
+    }
+    let mut fam: BTreeMap<String, Vec<ck_topo::body::FaceId>> = BTreeMap::new();
+    for fs in cand.into_values().filter(|fs| fs.len() > 1) {
+        for fid in fs {
+            let mut base = b.face(fid).name.clone();
+            base.region = None;
+            fam.entry(base.id()).or_default().push(fid);
+        }
+    }
+    for (_, fs) in fam {
+        // read here and not up front: an earlier family's `number_split_faces` numbers faces across
+        // the whole body, and a family that is no longer a duplicate must not renumber again
+        let mut ids: Vec<String> = fs.iter().map(|&x| b.face_id_str(x)).collect();
+        ids.sort_unstable();
+        if !ids.windows(2).any(|w| w[0] == w[1]) {
+            continue;
+        }
+        for &x in &fs {
+            b.faces[x.idx()].name.region = None;
+        }
+        b.number_split_faces();
+    }
+}
+
+/// Structured numbers of an offset that cannot be made, as error params: `limit`
+/// (`"curvature"` | `"thin"`), `minRadius` (smallest radius of curvature, or the narrowest gap
+/// for `thin`), `maxThickness` (the largest thickness / distance that still works, 0 when
+/// curvature is not the limit) and `face` (the limiting face).
+pub(crate) fn offset_limit_params(mut fe: crate::regen::FeatureError, l: &ck_ops::offset::OffsetLimit) -> crate::regen::FeatureError {
+    use ck_json::Json;
+    fe = fe.with("limit", Json::Str(l.kind.to_string())).with("minRadius", Json::Num((l.min_radius * 1000.0).round() / 1000.0));
+    fe = fe.with("maxThickness", Json::Num(l.max_thickness));
+    if let Some(f) = &l.face {
+        fe = fe.with("face", Json::Str(f.clone()));
+    }
+    fe
+}
+
+/// What to change for the `offsetUnsupported` cause that names an edge curve
+/// type: the edge between the offset faces is an ellipse / conic - a fillet
+/// on a drafted (oblique) edge - and the offset cannot rebuild it.
+pub(crate) fn offset_unsupported_hint(mut fe: crate::regen::FeatureError, detail: &str) -> crate::regen::FeatureError {
+    use ck_json::Json;
+    if detail.contains("edge curve type") {
+        fe = fe.with(
+            "hint",
+            Json::Str(
+                "an edge between the offset faces is an ellipse or conic (a fillet on a drafted edge), which the offset cannot rebuild: shell before the fillet, or remove the draft from the filleted edges".into(),
+            ),
+        );
+    }
+    fe
 }
 
 #[cfg(test)]
@@ -3171,75 +3253,4 @@ mod tests {
         let body = br.body.as_ref().expect("regenerated body");
         assert!(ck_check::validate(body, TOL).is_empty());
     }
-}
-
-/// A face split by the union (the shell floor cut by the rib) keeps its old
-/// `~k` on both pieces; pinned: the whole family is re-ranked by control-box
-/// centre (`F2.C0~1` outer, `~2`/`~3` the floor pieces).
-pub(crate) fn renumber_duplicates(b: &mut ck_topo::body::Body) {
-    use std::collections::{BTreeMap, HashMap};
-    use std::hash::{Hash, Hasher};
-    // Faces collide once their region is dropped, and `number_split_faces` only ever touches the
-    // region, so a hash of the name fields finds the faces worth an exact id — which is the whole
-    // walk for a body whose faces are all distinct, and most of a combine result is.
-    let mut cand: HashMap<u64, Vec<ck_topo::body::FaceId>> = HashMap::with_capacity(b.faces.len());
-    for fid in b.face_ids() {
-        let n = &b.face(fid).name;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        n.feature.hash(&mut h);
-        n.role.hash(&mut h);
-        n.suffix.hash(&mut h);
-        cand.entry(h.finish()).or_default().push(fid);
-    }
-    let mut fam: BTreeMap<String, Vec<ck_topo::body::FaceId>> = BTreeMap::new();
-    for fs in cand.into_values().filter(|fs| fs.len() > 1) {
-        for fid in fs {
-            let mut base = b.face(fid).name.clone();
-            base.region = None;
-            fam.entry(base.id()).or_default().push(fid);
-        }
-    }
-    for (_, fs) in fam {
-        // read here and not up front: an earlier family's `number_split_faces` numbers faces across
-        // the whole body, and a family that is no longer a duplicate must not renumber again
-        let mut ids: Vec<String> = fs.iter().map(|&x| b.face_id_str(x)).collect();
-        ids.sort_unstable();
-        if !ids.windows(2).any(|w| w[0] == w[1]) {
-            continue;
-        }
-        for &x in &fs {
-            b.faces[x.idx()].name.region = None;
-        }
-        b.number_split_faces();
-    }
-}
-
-/// Structured numbers of an offset that cannot be made, as error params: `limit`
-/// (`"curvature"` | `"thin"`), `minRadius` (smallest radius of curvature, or the narrowest gap
-/// for `thin`), `maxThickness` (the largest thickness / distance that still works, 0 when
-/// curvature is not the limit) and `face` (the limiting face).
-pub(crate) fn offset_limit_params(mut fe: crate::regen::FeatureError, l: &ck_ops::offset::OffsetLimit) -> crate::regen::FeatureError {
-    use ck_json::Json;
-    fe = fe.with("limit", Json::Str(l.kind.to_string())).with("minRadius", Json::Num((l.min_radius * 1000.0).round() / 1000.0));
-    fe = fe.with("maxThickness", Json::Num(l.max_thickness));
-    if let Some(f) = &l.face {
-        fe = fe.with("face", Json::Str(f.clone()));
-    }
-    fe
-}
-
-/// What to change for the `offsetUnsupported` cause that names an edge curve
-/// type: the edge between the offset faces is an ellipse / conic — a fillet
-/// on a drafted (oblique) edge — and the offset cannot rebuild it.
-pub(crate) fn offset_unsupported_hint(mut fe: crate::regen::FeatureError, detail: &str) -> crate::regen::FeatureError {
-    use ck_json::Json;
-    if detail.contains("edge curve type") {
-        fe = fe.with(
-            "hint",
-            Json::Str(
-                "an edge between the offset faces is an ellipse or conic (a fillet on a drafted edge), which the offset cannot rebuild: shell before the fillet, or remove the draft from the filleted edges".into(),
-            ),
-        );
-    }
-    fe
 }

@@ -103,6 +103,10 @@ fn self_intersection(b: &Body, f: ck_topo::body::FaceId, ctl: &crate::Ctl, out: 
     let size = (hi - lo).len().max(1e-9);
     let sag = if curved { (size * 1e-5).max(1e-9) } else { f64::INFINITY };
     let eps = if curved { sag.max(1e-6) } else { 1e-6 };
+    let plane_frame = match &b.face(f).surface {
+        Surface::Plane { frame } => Some(*frame),
+        _ => None,
+    };
     let mut polys: Vec<Vec<Vec2>> = vec![];
     for &l in &b.face(f).loops {
         if !b.lp(l).alive {
@@ -112,12 +116,38 @@ fn self_intersection(b: &Body, f: ck_topo::body::FaceId, ctl: &crate::Ctl, out: 
         let cs: Vec<_> = b.lp(l).coedges.iter().copied().filter(|&c| b.coedge(c).alive).collect();
         for &c in &cs {
             let (t0, t1) = b.coedge_params(c);
-            let p0 = b.coedge_uv(c, t0, pts.last().copied());
-            let p1 = b.coedge_uv(c, t1, Some(p0));
-            if sag.is_infinite() || matches!(b.edge(b.coedge(c).edge).curve, ck_geom::curve::Curve::Line { .. }) {
+            let ed = b.edge(b.coedge(c).edge);
+            if sag.is_infinite() || matches!(ed.curve, ck_geom::curve::Curve::Line { .. }) {
                 // straight edges: the end points are the whole polyline
+                let p0 = b.coedge_uv(c, t0, pts.last().copied());
                 pts.push(p0);
+            } else if let (Some(pf), ck_geom::curve::Curve::Circle { frame: cf, r }) = (plane_frame, &ed.curve) {
+                if cf.z.cross(pf.z).len() < 1e-9 && *r > 1e-12 {
+                    // Exact dyadic subdivision matching `sample` (depth 2..=12): chord sag of a circular arc
+                    // of sweep `dth` is `r * (1 - cos(dth / 2))`.
+                    let cos_half = (1.0 - sag / *r).clamp(-1.0, 1.0);
+                    let max_dth = 2.0 * cos_half.acos();
+                    let span = (t1 - t0).abs();
+                    let n_raw = if max_dth > 1e-9 { (span / max_dth).ceil() as usize } else { 4096 };
+                    let n = n_raw.next_power_of_two().clamp(4, 4096);
+                    let d0 = cf.o - pf.o;
+                    let (cx, cy) = (d0.dot(pf.x), d0.dot(pf.y));
+                    let (ux, uy) = (cf.x.dot(pf.x) * *r, cf.x.dot(pf.y) * *r);
+                    let (vx, vy) = (cf.y.dot(pf.x) * *r, cf.y.dot(pf.y) * *r);
+                    let dt = (t1 - t0) / n as f64;
+                    pts.reserve(n);
+                    for k in 0..n {
+                        let (st, ct) = (t0 + dt * k as f64).sin_cos();
+                        pts.push(Vec2::new(cx + ux * ct + vx * st, cy + uy * ct + vy * st));
+                    }
+                } else {
+                    let p0 = b.coedge_uv(c, t0, pts.last().copied());
+                    let p1 = b.coedge_uv(c, t1, Some(p0));
+                    sample(b, c, t0, p0, t1, p1, 0, sag, &mut pts);
+                }
             } else {
+                let p0 = b.coedge_uv(c, t0, pts.last().copied());
+                let p1 = b.coedge_uv(c, t1, Some(p0));
                 sample(b, c, t0, p0, t1, p1, 0, sag, &mut pts);
             }
         }
@@ -215,7 +245,7 @@ fn first_crossing(polys: &[Vec<Vec2>], eps: f64, ctl: &crate::Ctl) -> Option<(us
             if t.2.x.min(t.3.x) > sh.x || t.2.x.max(t.3.x) < sl.x || t.2.y.min(t.3.y) > sh.y || t.2.y.max(t.3.y) < sl.y {
                 continue;
             }
-            if proper_cross(s.2, s.3, t.2, t.3, eps) && found.map_or(true, |f| (a, c, i, j) < f) {
+            if proper_cross(s.2, s.3, t.2, t.3, eps) && found.is_none_or(|f| (a, c, i, j) < f) {
                 found = Some((a, c, i, j));
             }
         }

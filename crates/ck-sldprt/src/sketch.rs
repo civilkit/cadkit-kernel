@@ -707,7 +707,7 @@ fn entities(d: &[u8], modern: bool, limit: usize) -> R<Vec<RawEnt>> {
             continue;
         }
         // right after them: two zero bytes in a plain record, a class tag or declaration in a reference to another object
-        if d.get(h + 35..h + 37).map_or(false, |s| s != [0, 0]) {
+        if d.get(h + 35..h + 37).is_some_and(|s| s != [0, 0]) {
             let found = d.get(h + 35..end).and_then(|s| {
                 (0..s.len().saturating_sub(2)).filter(|&o| s[o..o + 2] == [0xf0, 0x3f]).find_map(|o| {
                     let mut k = h + 35 + o + 2;
@@ -794,7 +794,7 @@ fn named_records(d: &[u8], modern: bool, limit: usize) -> R<(Vec<(usize, String,
     while i + 4 < d.len() {
         if d[i] == 0xff && d[i + 1] == 0xfe && d[i + 2] == 0xff {
             if let Some((name, j)) = text_at(d, i) {
-                let tagged = u16_at(d, i - 2).map_or(false, |t| t & 0x8000 != 0 && t != 0xffff);
+                let tagged = u16_at(d, i - 2).is_some_and(|t| t & 0x8000 != 0 && t != 0xffff);
                 if tagged {
                     match named_after(d, j, modern) {
                         Some(Named::Feature { id, word, op }) => {
@@ -854,7 +854,7 @@ fn plane_refs(d: &[u8]) -> (Vec<u8>, Vec<(usize, u32, Option<[f64; 12]>)>) {
         let mut v: Vec<([u8; 2], usize)> = count.into_iter().collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.1));
         match v.as_slice() {
-            [(t, c), rest @ ..] if *c >= 2 && rest.first().map_or(true, |r| *c >= 3 * r.1) => Some(vec![t[0], t[1], 2, 0]),
+            [(t, c), rest @ ..] if *c >= 2 && rest.first().is_none_or(|r| *c >= 3 * r.1) => Some(vec![t[0], t[1], 2, 0]),
             _ => None,
         }
     }) else {
@@ -903,7 +903,7 @@ fn plane_refs(d: &[u8]) -> (Vec<u8>, Vec<(usize, u32, Option<[f64; 12]>)>) {
 fn own_frame(d: &[u8], a: usize, b: usize) -> Option<(u32, u32, PlaneFrame)> {
     let one = 1.0f64.to_le_bytes();
     let is_one = |i: usize| d.get(i..i + 8) == Some(&one[..]);
-    let zeros = |i: usize, n: usize| d.get(i..i + n).map_or(false, |s| s.iter().all(|&x| x == 0));
+    let zeros = |i: usize, n: usize| d.get(i..i + n).is_some_and(|s| s.iter().all(|&x| x == 0));
     let b = b.min(d.len());
     let mut e = b.saturating_sub(12);
     while e >= a + 64 && e + 12 <= b {
@@ -952,7 +952,7 @@ fn own_frame(d: &[u8], a: usize, b: usize) -> Option<(u32, u32, PlaneFrame)> {
 /// The head of an own-transform record in front of its flag byte at `head`: the flag is 0 or 1, the selector at most 3 and
 /// the two bytes before the selector zero.
 fn rot_ok(d: &[u8], head: usize) -> bool {
-    head >= 14 && d[head] <= 1 && u32_at(d, head - 4).map_or(false, |s| s <= 3) && d[head - 6..head - 4] == [0, 0]
+    head >= 14 && d[head] <= 1 && u32_at(d, head - 4).is_some_and(|s| s <= 3) && d[head - 6..head - 4] == [0, 0]
 }
 
 /// Maps the tags seen in point handle lists to curve classes. The classes brought in inline by the lists are curve classes in
@@ -1064,12 +1064,12 @@ pub fn parse(d: &[u8], limits: &Limits) -> R<SketchSet> {
         let mut count: HashMap<u16, usize> = HashMap::new();
         for i in 0..d.len().saturating_sub(24) {
             let t = u16::from_le_bytes([d[i], d[i + 1]]);
-            if t & 0x8000 != 0 && t != 0xffff && d[i + 2..i + 6] == [0, 0, 1, 0] && u32_at(d, i + 18).map_or(false, |v| v < 16) {
+            if t & 0x8000 != 0 && t != 0xffff && d[i + 2..i + 6] == [0, 0, 1, 0] && u32_at(d, i + 18).is_some_and(|v| v < 16) {
                 *count.entry(t).or_default() += 1;
             }
         }
         // (a token is a small class number: the high bytes of a negative double look like one, `0xbfxx`, and are left out)
-        let near = |t: u16| est_end.map_or(true, |e| (t as i64 - e as i64).abs() < 0x1000) && t < 0xbc00;
+        let near = |t: u16| est_end.is_none_or(|e| (t as i64 - e as i64).abs() < 0x1000) && t < 0xbc00;
         let best = count.iter().filter(|(t, &c)| near(**t) && c >= ((n_ext - 1) / 2).max(1) && c <= n_ext).map(|(t, c)| (*t, *c)).max_by_key(|(t, c)| (*c, std::cmp::Reverse(est_end.map_or(0, |e| (*t as i64 - e as i64).abs()))));
         best.map(|b| b.0).or(est_end)
     } else {
@@ -1248,7 +1248,7 @@ fn point_tag_by_relations(d: &[u8], features: &[FeatureRec], ents: &[RawEnt], mo
     let mut v: Vec<(u16, usize)> = seen.into_iter().collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.1));
     match v.as_slice() {
-        [(t, c), rest @ ..] if *c >= 2 && rest.first().map_or(true, |r| *c >= 3 * r.1) => Some(*t),
+        [(t, c), rest @ ..] if *c >= 2 && rest.first().is_none_or(|r| *c >= 3 * r.1) => Some(*t),
         _ => None,
     }
 }
@@ -1304,7 +1304,7 @@ fn build_sketch(f: &FeatureRec, pts: &[&RawPoint], segs: &[&RawSeg], tc: &HashMa
         if s.flag > 1 || a >= n || c >= n {
             // (a record whose selector has bit 0 set and which is in no contour is not a curve of the sketch: every record of the
             // local corpora with an index past the point list is one of these, so it is no gap in the reading)
-            if before_own_frame() || !(s.flag == 0 && s.sel.map_or(false, |x| x & 1 != 0)) {
+            if before_own_frame() || !(s.flag == 0 && s.sel.is_some_and(|x| x & 1 != 0)) {
                 skipped += 1;
             }
             continue;
@@ -1337,7 +1337,7 @@ fn build_sketch(f: &FeatureRec, pts: &[&RawPoint], segs: &[&RawSeg], tc: &HashMa
         }
         // an arc or circle whose stored centre is a point with no id (`FFFFFFFF`) is a record the sketch no longer uses (a
         // fillet that was replaced: a line then spans its ends): it keeps its place in the count and is not a curve
-        if a != c && own == Some(HandleClass::Arc) && stored_centre(s).and_then(|k| points.get(k)).map_or(false, |p| p.id == u32::MAX) {
+        if a != c && own == Some(HandleClass::Arc) && stored_centre(s).and_then(|k| points.get(k)).is_some_and(|p| p.id == u32::MAX) {
             continue;
         }
         // the handle: the record's position in its class (a point's own list of handles holds only some of its curves, so it
@@ -1676,7 +1676,7 @@ fn resolve_centres(s: &mut Sketch) {
     let n = s.points.len();
     let d = |a: usize, b: usize| (s.points[a].x - s.points[b].x).hypot(s.points[a].y - s.points[b].y);
     let free: Vec<usize> = (0..n).filter(|&i| s.points[i].located && s.points[i].on.is_empty() && s.points[i].role == PointRole::Free).collect();
-    let origin = (0..n).find(|&k| s.points[k].role == PointRole::External && s.points[k].located && s.points[k].name.as_deref().map_or(false, |m| m.contains("Origin")));
+    let origin = (0..n).find(|&k| s.points[k].role == PointRole::External && s.points[k].located && s.points[k].name.as_deref().is_some_and(|m| m.contains("Origin")));
     let mut items: Vec<Item> = vec![];
     for (ci, c) in s.curves.iter().enumerate() {
         match c {

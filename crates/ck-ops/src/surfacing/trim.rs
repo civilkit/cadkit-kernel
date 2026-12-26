@@ -413,8 +413,8 @@ fn weld_vertices(b: &mut Body, tol: f64) {
 //
 // Surface x surface trim (large sample F14: loft x barrel revolve, mutual).
 // The SSI curves come from `ck_ops::intersect::ss` (read-only) and are
-// clipped HERE — sampled onto the face-pair region, longest-run + bisection
-// — never inside ss.rs. Mutual keeps the region of each side that does NOT
+// clipped HERE - sampled onto the face-pair region, longest-run + bisection
+// - never inside ss.rs. Mutual keeps the region of each side that does NOT
 // project inside the other side's faces; `flip` is ignored for mutual
 // (pinned by the oracle: both non-overlapping regions survive). Non-mutual
 // keeps the target piece on the (flip-adjusted) tool-normal side (GUESS for
@@ -424,7 +424,7 @@ fn weld_vertices(b: &mut Body, tol: f64) {
 // (so a later knit sews along them); faces keep their original names.
 //
 // NOTE: `ck_ops::boolean::imprint` (and its `edit::split_face`) were checked
-// as a candidate for the face-split step — they are NOT used here. imprint()
+// as a candidate for the face-split step - they are NOT used here. imprint()
 // never mutates the input Bodies: it builds a side-car `Arrangement` and
 // `assemble::build` emits a *fresh* Body from fragments, which would lose the
 // "shared cut edge + keep face names" contract trim needs for the later knit.
@@ -526,7 +526,7 @@ fn trim_curved(targets: &[Body], tool: &Body, flip: bool, mutual: bool, tol: f64
         }
         let (Some(v0), Some(v1)) = (v0, v1) else { continue };
         // tool-side boundary splits: only for true feet (the endpoint sits
-        // on BOTH faces' boundaries — e.g. the arch feet on the barrel's
+        // on BOTH faces' boundaries - e.g. the arch feet on the barrel's
         // bottom spline). Seam-region endpoints are interior to the tool
         // face and must NOT split its boundary. The split vertex is merged
         // into the fa-side vertex so the cut edge endpoint lies on both
@@ -593,7 +593,7 @@ fn trim_curved(targets: &[Body], tool: &Body, flip: bool, mutual: bool, tol: f64
     // same underlying edge curve at slightly different points (a 0.63 gap here
     // on e7's top spline): each pair's endpoint_vertex splits that edge, so a
     // cut-endpoint pair ends up 0.6 apart and one cut orphans its loop. Weld
-    // those cut-endpoint pairs (only cut endpoints — a general weld at this
+    // those cut-endpoint pairs (only cut endpoints - a general weld at this
     // radius would swallow the whole loop) back onto one vertex. The partner
     // is the nearest cut endpoint within 1.0 regardless of which boundary edge
     // it snapped to: the arch-top corner is the true vertex of the shared
@@ -627,7 +627,7 @@ fn trim_curved(targets: &[Body], tool: &Body, flip: bool, mutual: bool, tol: f64
                     best = Some((d, w, wq));
                 }
             }
-            if let Some((d, w, wq)) = best {
+            if let Some((d, w, _wq)) = best {
                 // keep the earlier-created (lower-id) vertex so the first cut's
                 // loop topology wins; repoint every edge + Placed endpoint onto it
                 let (keep, drop) = if v < w { (v, w) } else { (w, v) };
@@ -698,7 +698,7 @@ fn trim_curved(targets: &[Body], tool: &Body, flip: bool, mutual: bool, tol: f64
     faces.extend(tool_faces.iter().copied());
     faces.sort_unstable();
     faces.dedup();
-    // The keep test asks "is this coedge covered by the opposing face?" — it
+    // The keep test asks "is this coedge covered by the opposing face?" - it
     // must see the opposing faces as they were BEFORE any loop is rebuilt, or
     // the answer depends on face order (a trimmed loft no longer covers the
     // barrel boundary run under its own arch).
@@ -740,7 +740,7 @@ fn trim_curved(targets: &[Body], tool: &Body, flip: bool, mutual: bool, tol: f64
     settle_vertices(&mut out, tol);
     snap_edge_ends(&mut out, tol);
 
-    // non-mutual: the tool was copied only for cutting — remove it again
+    // non-mutual: the tool was copied only for cutting - remove it again
     if !mutual {
         for f in tool_faces {
             ck_topo::edit::delete_face(&mut out, f);
@@ -873,7 +873,7 @@ pub fn snap_edge_ends(out: &mut Body, tol: f64) {
             let mut pts = vec![p0];
             for i in 1..n {
                 let q = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / n as f64);
-                if q.dist(p0) > 1.5 * d0 && q.dist(p1) > 1.5 * d1 && pts.last().map_or(true, |l| l.dist(q) > 1e-9) {
+                if q.dist(p0) > 1.5 * d0 && q.dist(p1) > 1.5 * d1 && pts.last().is_none_or(|l| l.dist(q) > 1e-9) {
                     pts.push(q);
                 }
             }
@@ -1049,7 +1049,7 @@ fn rebuild_loop(
             // chain reaches the vertex with no matching cut endpoint and
             // would dead-end, orphaning a coedge. Weld the open tail to the
             // nearest existing vertex when one is within a face-diag-scaled
-            // radius — the seam vertices two faces share sit ~0.6 apart here.
+            // radius - the seam vertices two faces share sit ~0.6 apart here.
             let (blo, bhi) = face_pts_box(out, f);
             let diag = (bhi - blo).len().max(1.0);
             let near_r = (0.02 * diag).max(tol * 10.0);
@@ -1292,7 +1292,7 @@ fn unwrap_in_range(x0: f64, near: Option<f64>, period: Option<f64>, lo: f64, hi:
 /// Crossing-number point-in-polygon, boundary-inclusive (points within a
 /// small margin of an edge count as inside). The overlap/distance cap in
 /// `discarded` is what rejects far clamped projections; here the loft's
-/// z=0-side rulings — which lie exactly ON the barrel's θ=180 boundary —
+/// z=0-side rulings - which lie exactly ON the barrel's θ=180 boundary -
 /// must count as covered.
 fn uv_in_poly(p: Uv2, poly: &[Uv2]) -> bool {
     let n = poly.len();
@@ -1539,7 +1539,7 @@ fn nearest_on_boundary(out: &Body, face: FaceId, q: Vec3) -> Option<(f64, EdgeId
 
 /// Vertex at `p`: welds an existing vertex within `tol`, else splits the
 /// face's boundary edge that passes through `p` (snapping to the nearest
-/// boundary point within a scaled tolerance — the fitted SSI curve ends a
+/// boundary point within a scaled tolerance - the fitted SSI curve ends a
 /// short distance off the exact boundary). None = `p` is interior.
 fn endpoint_vertex(out: &mut Body, face: FaceId, p: Vec3, tol: f64) -> Option<VertexId> {
     let (blo, bhi) = face_pts_box(out, face);
@@ -1547,7 +1547,7 @@ fn endpoint_vertex(out: &mut Body, face: FaceId, p: Vec3, tol: f64) -> Option<Ve
     let snap = (0.05 * diag).max(tol * 10.0);
     // weld radius: the SSI endpoints from different pair-fits differ by up
     // to ~1e-2, so welding at tol alone leaves 4e-5-apart twins and breaks
-    // the cut chains — but keep it well under the ~0.6 curve-vs-boundary
+    // the cut chains - but keep it well under the ~0.6 curve-vs-boundary
     // snap offset so an opposing-face call still splits its own boundary
     let weld = (1e-3 * diag).max(tol);
     let dbg = std::env::var("TRIM_DEBUG").is_ok();
@@ -1626,7 +1626,7 @@ mod tests {
     }
 
     /// Planar square sheet like the probe: on the right plane (frame
-    /// x=[0,0,-1], y=[0,1,0]) with sketch coords (u,v) ∈ [−5,5]² — world
+    /// x=[0,0,-1], y=[0,1,0]) with sketch coords (u,v) ∈ [−5,5]² - world
     /// (0, v, −u). Natural normal +x, loops CCW about it.
     fn sheet_right_plane(feat: &str) -> Body {
         let mut b = Body::new();
@@ -1762,7 +1762,7 @@ mod tests {
             }
             b
         };
-        let e = trim(&[tgt.clone()], &far, false, false, 1e-6).unwrap_err();
+        let e = trim(std::slice::from_ref(&tgt), &far, false, false, 1e-6).unwrap_err();
         assert_eq!(e.code, "trimNoIntersection");
         assert_eq!(e.detail, "the tool does not cut the surface");
         let e = trim(&[tgt], &far, false, true, 1e-6).unwrap_err();

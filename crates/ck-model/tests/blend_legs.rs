@@ -119,7 +119,7 @@ fn variable_radius_at_a_corner() {
     let f = format!(r#"{{"type":"fillet","id":"F3","filletType":"variable","radii":[3,1],"edges":[{bad}]}}"#);
     assert_eq!(run(&f).0, vec!["variableRadiusMismatch".to_string()]);
     // a per-pick pair makes the same two picks agree: 3 at the corner for the first, 1 -> 3 for the second
-    let f = format!(r#"{{"type":"fillet","id":"F3","filletType":"variable","radii":[3,1],"edges":[{{"faces":["F2.C1","F2.S.e1"],"at":[38,10,0]}},{{"faces":["F2.C1","F2.S.e2"],"at":[40,10,-18],"radii":[1,3]}}]}}"#);
+    let f = r#"{"type":"fillet","id":"F3","filletType":"variable","radii":[3,1],"edges":[{"faces":["F2.C1","F2.S.e1"],"at":[38,10,0]},{"faces":["F2.C1","F2.S.e2"],"at":[40,10,-18],"radii":[1,3]}]}"#.to_string();
     let (errs, r) = run(&f);
     assert!(errs.is_empty(), "{errs:?}");
     assert_eq!(r.unwrap().1, 0);

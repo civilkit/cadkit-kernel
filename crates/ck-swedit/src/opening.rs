@@ -136,7 +136,7 @@ fn web(t: &Tagged, cx: &mut Cx, all: &[&SwFeature], steps: &[Step], ranges: &[(u
         let d = cc - o;
         (d - ax * d.dot(ax)).len() < 1e-6
     };
-    let tagged = |f: FaceId, id: i64| t.tags.get(f.idx()).map_or(false, |v| v.iter().any(|x| x.0 == id));
+    let tagged = |f: FaceId, id: i64| t.tags.get(f.idx()).is_some_and(|v| v.iter().any(|x| x.0 == id));
     // the steps after the boss: rebuilt non-fillet steps first (emitted as read), then fillets of the two kinds
     let mut rounds: Vec<(usize, Round)> = vec![];
     let mut between = vec![];
@@ -144,7 +144,7 @@ fn web(t: &Tagged, cx: &mut Cx, all: &[&SwFeature], steps: &[Step], ranges: &[(u
         let f = all[j];
         let faces = groups.get(&f.id).cloned().unwrap_or_default();
         if crate::classify(f) != crate::Class::Fillet {
-            if !rounds.is_empty() || steps.get(j).map_or(true, |s| s.status != Status::Rebuilt) {
+            if !rounds.is_empty() || steps.get(j).is_none_or(|s| s.status != Status::Rebuilt) {
                 return None;
             }
             between.push(j);
@@ -154,7 +154,7 @@ fn web(t: &Tagged, cx: &mut Cx, all: &[&SwFeature], steps: &[Step], ranges: &[(u
             return None;
         }
         let corner = faces.iter().all(|&g| match m.kind(g) {
-            Kind::Cyl { a, convex: false, .. } => a.cross(ax).len() < 1e-7 && m.edges(g).iter().any(|&e| m.across(e, g).map_or(false, |h| tagged(h, boss))),
+            Kind::Cyl { a, convex: false, .. } => a.cross(ax).len() < 1e-7 && m.edges(g).iter().any(|&e| m.across(e, g).is_some_and(|h| tagged(h, boss))),
             _ => false,
         });
         if corner {
@@ -223,7 +223,7 @@ fn web(t: &Tagged, cx: &mut Cx, all: &[&SwFeature], steps: &[Step], ranges: &[(u
                     let span = m.p0(e).dist(m.p1(e));
                     let d = m.mid(e) - o;
                     let d = d - ax * d.dot(ax);
-                    if seam.map_or(true, |s| span < s.0) && d.len() > 1e-9 {
+                    if seam.is_none_or(|s| span < s.0) && d.len() > 1e-9 {
                         seam = Some((span, d.normalize()));
                     }
                 }

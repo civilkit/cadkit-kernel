@@ -24,7 +24,7 @@ impl regen::FeatureExec for Exec {
 fn part(o: f64) -> String {
     let (x0, y0, x1, y1) = (o, o, o + 30.0, o + 20.0);
     let (hx, hy, bx, by) = (o + 15.0, o + 10.0, o + 5.0, o + 5.0);
-    let (zt, zb) = (o + 10.0, o + 16.0);
+    let (zt, _zb) = (o + 10.0, o + 16.0);
     format!(
         r#"{{"format":"ck-part","version":1,"name":"offset",
  "features":[

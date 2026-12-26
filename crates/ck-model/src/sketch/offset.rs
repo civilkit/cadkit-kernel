@@ -1,4 +1,4 @@
-//! Sketch offset — the `sketchOffset` message (client `Pc()`/`Tc()`).
+//! Sketch offset - the `sketchOffset` message (client `Pc()`/`Tc()`).
 //!
 //! Request: `{type:"sketchOffset", sketch, ids, distance}`; reply
 //! `{"chains":[[seg..]..]}` or `{"error":"offsetTooLarge"}` (a missing
@@ -7,7 +7,7 @@
 //! * `{"kind":"line","a":[..],"b":[..]}`
 //! * `{"kind":"arc","c":[..],"r":4,"a":[..],"b":[..],"ccw":true}`
 //! * `{"kind":"circle","c":[..],"r":1,"a":[c.x+r,c.y],"b":[at 2π],"ccw":true}`
-//! * `{"kind":"curve","pts":[[..]..],"closed":false}` — splines, offset as a
+//! * `{"kind":"curve","pts":[[..]..],"closed":false}` - splines, offset as a
 //!   polyline of 16 samples per span.
 //!
 //! Semantics (oracle probes): entities are chained by shared endpoints in
@@ -146,7 +146,7 @@ fn chains<'a>(sk: &'a Sketch, ids: &[String]) -> Vec<(Vec<Item<'a>>, bool)> {
             if head == tail {
                 break;
             }
-            let Some(j) = (0..ents.len()).find(|&j| !used[j] && ends(ents[j]).map_or(false, |(a, b)| a == tail || b == tail)) else { break };
+            let Some(j) = (0..ents.len()).find(|&j| !used[j] && ends(ents[j]).is_some_and(|(a, b)| a == tail || b == tail)) else { break };
             used[j] = true;
             let (a, b) = ends(ents[j]).unwrap();
             let rev = b == tail;
@@ -158,7 +158,7 @@ fn chains<'a>(sk: &'a Sketch, ids: &[String]) -> Vec<(Vec<Item<'a>>, bool)> {
             if head == tail {
                 break;
             }
-            let Some(j) = (0..ents.len()).find(|&j| !used[j] && ends(ents[j]).map_or(false, |(a, b)| a == head || b == head)) else { break };
+            let Some(j) = (0..ents.len()).find(|&j| !used[j] && ends(ents[j]).is_some_and(|(a, b)| a == head || b == head)) else { break };
             used[j] = true;
             let (a, b) = ends(ents[j]).unwrap();
             let rev = a == head;

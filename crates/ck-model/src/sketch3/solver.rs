@@ -8,16 +8,16 @@
 //!
 //! The kernel runs the same solve when a constraint's `expr` changes its
 //! `value` (regen, `sketch3d` features). Curve lengths are plain
-//! `sqrt(x²+y²+z²)` — NOT the correctly-rounded `hypot` of the 2D distance
+//! `sqrt(x²+y²+z²)` - NOT the correctly-rounded `hypot` of the 2D distance
 //! constraints (probe-pinned). See `tests/sketch3_golden.rs`.
 
 use std::collections::HashMap;
 
-use super::{Constraint3, Entity3, Point3, Sketch3};
+use super::{Constraint3, Entity3, Sketch3};
 use crate::sketch::spline::{bs_def, gauss_jordan, Bspline};
 use crate::sketch::smooth::ns3;
 use crate::sketch::solver::{
-    as_1250, cross3, ls_kernel, Equation, SolveOpts, SolveResult, System, V,
+    cross3, ls_kernel, Equation, SolveOpts, SolveResult, System,
 };
 
 const DN: f64 = 1e-12;
@@ -62,7 +62,7 @@ impl P3 {
 }
 
 // ---------------------------------------------------------------------------
-// vector helpers (client `O`/`Pe`/`B`/`j`/`ce`/`ke` — plain sqrt)
+// vector helpers (client `O`/`Pe`/`B`/`j`/`ce`/`ke` - plain sqrt)
 
 pub fn ce(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
@@ -329,7 +329,7 @@ impl Ds {
             .iter()
             .map(|q| {
                 let q = q.as_arr()?;
-                Some([q.get(0)?.as_f64()?, q.get(1)?.as_f64()?, q.get(2)?.as_f64()?])
+                Some([q.first()?.as_f64()?, q.get(1)?.as_f64()?, q.get(2)?.as_f64()?])
             })
             .collect::<Option<Vec<_>>>()?;
         let degree = j.get("p").and_then(|d| d.as_f64());
@@ -555,14 +555,14 @@ fn du(j: Option<&ck_json::Json>) -> Option<([f64; 3], [f64; 3])> {
     }
     let oa = j.get("o")?.as_arr()?;
     let na = j.get("n")?.as_arr()?;
-    let o = [oa.get(0)?.as_f64()?, oa.get(1)?.as_f64()?, oa.get(2)?.as_f64()?];
-    let n = [na.get(0)?.as_f64()?, na.get(1)?.as_f64()?, na.get(2)?.as_f64()?];
+    let o = [oa.first()?.as_f64()?, oa.get(1)?.as_f64()?, oa.get(2)?.as_f64()?];
+    let n = [na.first()?.as_f64()?, na.get(1)?.as_f64()?, na.get(2)?.as_f64()?];
     let l = ce(n);
     let n = if l < 1e-300 { [0.0; 3] } else { scale3(n, 1.0 / l) };
     Some((o, n))
 }
 
-fn refn<'b>(refs: &'b [String], i: usize) -> Result<&'b str, String> {
+fn refn(refs: &[String], i: usize) -> Result<&str, String> {
     refs.get(i).map(|s| s.as_str()).ok_or_else(|| "missing ref".to_string())
 }
 
@@ -1189,7 +1189,7 @@ pub fn build(sk: &Sketch3) -> Result<System, String> {
                     if ![p1.as_str(), p2.as_str()].iter().any(|r| ends.contains(&Some(*r))) {
                         return Err("tangent: no contact point".into());
                     }
-                    // no equations — validated only (client `Jo`)
+                    // no equations - validated only (client `Jo`)
                     continue;
                 }
                 if y.type_name() != "line" || s.type_name() != "arc" {
@@ -1203,7 +1203,7 @@ pub fn build(sk: &Sketch3) -> Result<System, String> {
                 };
                 let m = b.point(m)?;
                 let (e1, e2) = (b.point(y1)?, b.point(y2)?);
-                let (c, t1, t2) = (b.pointish(&s.id())?, b.point(s1)?, b.point(s2)?);
+                let (c, t1, t2) = (b.pointish(s.id())?, b.point(s1)?, b.point(s2)?);
                 let vars1 = [e1.vars(), e2.vars(), m.vars(), c.vars()].concat();
                 b.eq(
                     cid,
@@ -1278,7 +1278,7 @@ pub fn build(sk: &Sketch3) -> Result<System, String> {
                     c_all[c_all.len() - level - 1..].to_vec()
                 };
                 let z = b.point(&end)?;
-                let other = ru(&b, e1, &end, &m_raw)?;
+                let other = ru(&b, e1, &end, m_raw)?;
                 let mut vars: Vec<V3> = t_vars.iter().flat_map(|p| p.vars()).collect();
                 vars.extend(z.vars());
                 vars.extend(other.deps());
@@ -1512,7 +1512,7 @@ mod tests {
 "entities":[{"type":"cvspline","id":"s1","pts":["a","b","c","d"],"degree":3}],
 "constraints":[{"type":"tension","id":"k1","refs":["s1"],"at":"a","value":2},{"type":"distance","id":"k2","refs":["O","d"],"value":9.1,"expr":"9.1","offset":null}]}"#,
         );
-        assert_eq!(t[1], [0.48762804794435338, 0.8328343085447143, 1.8794502260471118]);
+        assert_eq!(t[1], [0.487_628_047_944_353_4, 0.8328343085447143, 1.8794502260471118]);
     }
 
     #[test]

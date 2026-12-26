@@ -579,7 +579,7 @@ fn seg_hits(a0: P, a1: P, b0: P, b1: P) -> Vec<P> {
     if d.abs() > 1e-14 {
         let t = ((b0[0] - a0[0]) * (b1[1] - b0[1]) - (b0[1] - a0[1]) * (b1[0] - b0[0])) / d;
         let u = ((b0[0] - a0[0]) * (a1[1] - a0[1]) - (b0[1] - a0[1]) * (a1[0] - a0[0])) / d;
-        if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+        if (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u) {
             out.push([a0[0] + t * (a1[0] - a0[0]), a0[1] + t * (a1[1] - a0[1])]);
         }
         return out;
@@ -753,7 +753,7 @@ fn union_loops(loops: &[Vec<Edge>], tol: f64) -> Option<Vec<Vec<Edge>>> {
                 let out_ang = (pts[other][1] - pts[node][1]).atan2(pts[other][0] - pts[node][0]);
                 let dev = (out_ang - in_ang + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
                 let dev = dev.abs();
-                if best.map_or(true, |(d, _)| dev < d - 1e-12) {
+                if best.is_none_or(|(d, _)| dev < d - 1e-12) {
                     best = Some((dev, c));
                 }
             }
@@ -1013,7 +1013,7 @@ pub fn layout(spec: &Spec) -> Result<Layout, Error> {
         }
     }
     if let Some(pa) = &spec.path {
-        if path_table(&pa.pts).is_none() || !pa.start.map_or(true, fin) {
+        if path_table(&pa.pts).is_none() || !pa.start.is_none_or(fin) {
             return Err(Error::BadPath);
         }
     }
@@ -1062,7 +1062,7 @@ pub fn layout(spec: &Spec) -> Result<Layout, Error> {
 /// contours, typical for variable fonts). The nesting rule cannot tell such a glyph from two letters, and
 /// overlapping loops are not merged.
 pub(crate) fn overlapping_glyphs(font: &Font) -> Vec<char> {
-    ('A'..='Z').chain('a'..='z').chain('0'..='9').filter(|&ch| font.glyph_index(ch).map_or(false, |g| glyph_overlaps(&glyph_loops(font, g, None, RUN_SPANS)))).collect()
+    ('A'..='Z').chain('a'..='z').chain('0'..='9').filter(|&ch| font.glyph_index(ch).is_some_and(|g| glyph_overlaps(&glyph_loops(font, g, None, RUN_SPANS)))).collect()
 }
 
 /// Some loop of the glyph crosses itself or another loop of it.
@@ -1136,7 +1136,7 @@ fn collision(regions: &[Region], gap: f64) -> Option<(usize, usize)> {
             if bad {
                 let pair = (a.0.min(b.0), a.0.max(b.0));
                 // the pair with the smallest later index first (the letters to the left are fixed first)
-                if hit.map_or(true, |h| pair.1 < h.1) {
+                if hit.is_none_or(|h| pair.1 < h.1) {
                     hit = Some(pair);
                 }
             }
@@ -1266,7 +1266,7 @@ fn classify(loops: Vec<Vec<Edge>>, glyph: usize) -> Vec<Region> {
     let mut regions: Vec<Region> = vec![];
     let mut owner: Vec<Option<usize>> = vec![None; n];
     for j in 0..n {
-        if depth[j] % 2 == 0 {
+        if depth[j].is_multiple_of(2) {
             owner[j] = Some(regions.len());
             regions.push(Region { outer: orient(&loops[j], true), holes: vec![], glyph });
         }

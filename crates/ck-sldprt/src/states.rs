@@ -108,7 +108,7 @@ pub fn step_back(x: &mut XtFile, d: &Deltas, change: usize) -> R<StepFaults> {
     let (restored, map) = sections(d, change).ok_or_else(|| serr(format!("the deltas hold no change {change}")))?;
     let mut f = StepFaults::default();
     for (xmt, kind) in &map.map {
-        if x.nodes.get(xmt).map_or(false, |n| n.ty == *kind) {
+        if x.nodes.get(xmt).is_some_and(|n| n.ty == *kind) {
             x.nodes.remove(xmt);
         } else {
             f.created_absent += 1;
@@ -164,7 +164,7 @@ pub fn mark_records(d: &[u8], line: &[i64]) -> Vec<MarkRec> {
         let t = u16::from_le_bytes([d[k], d[k + 1]]);
         let (token, head) = if t & 0x8000 != 0 && t != 0xffff {
             ((t & 0x7fff) as u32, k + 2)
-        } else if t == 0x7fff && u32_at(d, k + 2).map_or(false, |w| w & 0x8000_0000 != 0 && w != u32::MAX) {
+        } else if t == 0x7fff && u32_at(d, k + 2).is_some_and(|w| w & 0x8000_0000 != 0 && w != u32::MAX) {
             (u32_at(d, k + 2).unwrap_or(0) & 0x7fff_ffff, k + 6)
         } else {
             k += 1;
@@ -288,7 +288,7 @@ impl States {
                 let sketches: HashSet<u16> = set.sketches.iter().map(|s| s.feature_id).chain(raw.sketches.iter().filter_map(|&i| u16::try_from(i).ok())).collect();
                 for r in &recs {
                     // the record's holder: the feature record it lies in; a sketch or a cosmetic thread folds into the feature before it
-                    let holder = set.features.iter().filter(|f| f.offset <= r.offset && !sketches.contains(&f.id)).last();
+                    let holder = set.features.iter().rfind(|f| f.offset <= r.offset && !sketches.contains(&f.id));
                     let Some(f) = holder else { continue };
                     marks.push(FeatureMark { feature: f.name.clone(), id: f.id, mark: r.mark as i64, back: ids.iter().position(|&m| m == r.mark as i64) });
                 }

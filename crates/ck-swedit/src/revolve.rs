@@ -240,7 +240,7 @@ fn find_axis(m: &Model, faces: &[FaceId], l: f64, sphere_axis: Option<Vec3>) -> 
                     false
                 }
             }
-            Kind::Other(_) => rev_axis(m, f).map_or(false, |(o, d)| par(d, a) && dist_to_line(o, ao, a) < tol),
+            Kind::Other(_) => rev_axis(m, f).is_some_and(|(o, d)| par(d, a) && dist_to_line(o, ao, a) < tol),
         };
         if !ok {
             return Err(format!("face {} ({}) is not about the axis", m.b.face_id_str(f), m.kind(f).name()));
@@ -340,7 +340,7 @@ fn generatrix(m: &Model, ax: &Ax, fs: &[FaceId], frac: f64, tol: f64) -> Result<
     let mut owner = vec![];
     for &g in fs {
         let b = boundary(m, ax, g);
-        owner.extend(std::iter::repeat(g).take(b.len()));
+        owner.extend(std::iter::repeat_n(g, b.len()));
         pts.extend(b);
     }
     // a boundary point off the axis, for the sense of the normal
@@ -600,14 +600,14 @@ fn spun(ax: &Ax, profile: &Curve, pts: &[(P, Vec3)], tol: f64) -> Result<Gen, St
     let eps = 1e-9 * (d1 - d0);
     let cut = c2.segment(if u0 - d0 < eps { d0 } else { u0 }, if d1 - u1 < eps { d1 } else { u1 });
     let smp: Vec<P> = cut.sample(32).into_iter().map(v2).collect();
-    let (a, b, mid) = (smp[0], smp[32], smp[16]);
+    let (a, b, _mid) = (smp[0], smp[32], smp[16]);
     if d2(a, b) < tol {
         return Err("the profile piece is closed or has no length".into());
     }
     if let Some(g) = line_or_arc(&smp, tol) {
         return Ok(g);
     }
-    if cut.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - 1.0).abs() > 1e-12)) {
+    if cut.weights.as_ref().is_some_and(|w| w.iter().any(|x| (x - 1.0).abs() > 1e-12)) {
         return Err("a rational spline profile that is no line or arc".into());
     }
     Ok(Gen::Spline(cut))
@@ -799,7 +799,8 @@ fn graph(prims: &[Prim], tol: f64) -> Graph {
 
 /// Unit tangent of a generatrix at its start (`at_end` false) or end, pointing away from the generatrix.
 fn tangent_out(g: &Gen, at_end: bool) -> P {
-    let s = match g {
+    
+    match g {
         Gen::Line { a, b } => {
             let t = unit((b.0 - a.0, b.1 - a.1));
             if at_end {
@@ -828,8 +829,7 @@ fn tangent_out(g: &Gen, at_end: bool) -> P {
                 (-t.0, -t.1)
             }
         }
-    };
-    s
+    }
 }
 
 /// A later feature can leave a gap in the profile (a groove cut across a cylinder, a bore through a disc). Where
@@ -887,7 +887,7 @@ fn fill_gaps(prims: &mut Vec<Prim>, tol: f64) {
         }
         taken[i] = true;
         taken[j] = true;
-        let (ei, ej) = (ends[i].clone(), ends[j].clone());
+        let (ei, ej) = (ends[i], ends[j]);
         let g = match &prims[ei.0].g {
             Gen::Line { .. } => Gen::Line { a: ei.2, b: ej.2 },
             Gen::Arc { c, r, .. } => {
@@ -1212,7 +1212,7 @@ pub fn revolve_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool, opt
                 let mut best: Option<(f64, Vec3)> = None;
                 for p in face_points(m, g) {
                     let (_, rho, d) = ax.sr(p);
-                    if best.map_or(true, |b| rho > b.0) {
+                    if best.is_none_or(|b| rho > b.0) {
                         best = Some((rho, d));
                     }
                 }

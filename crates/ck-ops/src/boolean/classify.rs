@@ -187,6 +187,11 @@ pub fn loop_polygon(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -> 
 /// those inputs) and counts the same work ([`ck_core::budget::tick`]: the closest-point searches inside are the only
 /// work it counts, a fixed amount per search, and nothing in it polls a limit), so nothing downstream can tell.
 fn loop_polygon_fine(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -> (Vec<Vec2>, Option<f64>) {
+    // Fast direct path for planar Line/Circle loops: cheaper than building & hashing the MEMO key,
+    // and avoids thrashing the 2M-word MEMO table on 10k-hole plates.
+    if matches!(s, Surface::Plane { .. }) && pieces.iter().all(|(c, _, _)| matches!(c, Curve::Line { .. } | Curve::Circle { .. })) {
+        return loop_polygon_adv(s, pieces, sense, samples_fine);
+    }
     type Entry = std::rc::Rc<(Vec<Vec2>, Option<f64>, u64, u8)>;
     thread_local! {
         static MEMO: std::cell::RefCell<(ck_core::fxhash::FxHashMap<Box<[u64]>, Entry>, usize)> = std::cell::RefCell::new(Default::default());
@@ -431,9 +436,53 @@ pub fn loop_u_advance(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool) -
 }
 
 fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfun: impl Fn(&Curve, f64, f64) -> usize) -> (Vec<Vec2>, Option<f64>) {
+    if let Surface::Plane { frame } = s {
+        let mut total_n = 0usize;
+        for &(c, ta, tb) in pieces {
+            total_n += nfun(c, ta, tb);
+        }
+        let mut out = Vec::with_capacity(total_n);
+        for &(c, ta, tb) in pieces {
+            let n = nfun(c, ta, tb);
+            match c {
+                Curve::Line { o, d } if n == 1 => {
+                    let w = *o + *d * ta - frame.o;
+                    out.push(Vec2::new(w.dot(frame.x), w.dot(frame.y)));
+                }
+                Curve::Circle { frame: cf, r } => {
+                    let d0 = cf.o - frame.o;
+                    let ox = d0.dot(frame.x);
+                    let oy = d0.dot(frame.y);
+                    let xx = cf.x.dot(frame.x) * *r;
+                    let xy = cf.x.dot(frame.y) * *r;
+                    let yx = cf.y.dot(frame.x) * *r;
+                    let yy = cf.y.dot(frame.y) * *r;
+                    let step = (tb - ta) / n as f64;
+                    for k in 0..n {
+                        let (sn, cs) = (ta + step * k as f64).sin_cos();
+                        out.push(Vec2::new(ox + xx * cs + yx * sn, oy + xy * cs + yy * sn));
+                    }
+                }
+                _ => {
+                    let step = (tb - ta) / n as f64;
+                    for k in 0..n {
+                        let w = c.eval(ta + step * k as f64) - frame.o;
+                        out.push(Vec2::new(w.dot(frame.x), w.dot(frame.y)));
+                    }
+                }
+            }
+        }
+        let end_u = match (pieces.last(), out.first()) {
+            (Some(&(c, _, tb)), Some(_)) => Some((c.eval(tb) - frame.o).dot(frame.x)),
+            _ => None,
+        };
+        ck_core::budget::tick(out.len() as u64 + usize::from(end_u.is_some()) as u64);
+        return (out, end_u);
+    }
     let mut out = vec![];
     let mut prev: Option<Vec2> = None;
     let fp = s.foot_key();
+    let has_poles = !matches!(s, Surface::Cylinder { r, .. } if *r > 1e-3 && !s.is_pole(0.0, 0.0));
     // A seam edge walked both ways in this loop (a seam spike) bounds a region
     // that wraps the periodic seam: sampled naively both traversals sit on
     // u = 0, the polygon is a zero-width spike, and its shoelace area is the
@@ -458,17 +507,49 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
             n = n.min(((16.0 * frac).ceil() as usize).max(2));
         }
         let start = out.len();
-        for k in 0..n {
-            let mut uv = uv_near_fp(s, fp, c.eval(ta + (tb - ta) * k as f64 / n as f64), prev);
-            // u is arbitrary at a pole: carry the previous u through it so the
-            // samples after the pole are not unwrapped against junk
-            if let Some(q) = prev {
-                if !own_u && s.is_pole(uv.x, uv.y) {
-                    uv.x = q.x;
+        if let Surface::Cylinder { frame, .. } = s {
+            if !has_poles {
+                let per = std::f64::consts::TAU;
+                let step = (tb - ta) / n as f64;
+                for k in 0..n {
+                    let l = frame.to_local(c.eval(ta + step * k as f64));
+                    // the angle exactly as the cylinder's closest_param gives it: wrap_angle sends a rem_euclid that rounds
+                    // up to 2 pi (a seam sample a hair below the x axis) back to 0. Left at 2 pi, the loop started a period
+                    // off its forced seam pieces and the polygon jumped a period (a flush re-bore lost both bores).
+                    let mut u = if l.x == 0.0 && l.y == 0.0 { 0.0 } else { ck_geom::curve::wrap_angle(l.y.atan2(l.x)) };
+                    if let Some(q) = prev {
+                        u = unwrap_near(u, q.x, per);
+                    }
+                    let uv = Vec2::new(u, l.z);
+                    prev = Some(uv);
+                    out.push(uv);
+                }
+                ck_core::budget::tick(n as u64);
+            } else {
+                for k in 0..n {
+                    let mut uv = uv_near_fp(s, fp, c.eval(ta + (tb - ta) * k as f64 / n as f64), prev);
+                    if let Some(q) = prev {
+                        if !own_u && s.is_pole(uv.x, uv.y) {
+                            uv.x = q.x;
+                        }
+                    }
+                    prev = Some(uv);
+                    out.push(uv);
                 }
             }
-            prev = Some(uv);
-            out.push(uv);
+        } else {
+            for k in 0..n {
+                let mut uv = uv_near_fp(s, fp, c.eval(ta + (tb - ta) * k as f64 / n as f64), prev);
+                // u is arbitrary at a pole: carry the previous u through it so the
+                // samples after the pole are not unwrapped against junk
+                if let Some(q) = prev {
+                    if !own_u && s.is_pole(uv.x, uv.y) {
+                        uv.x = q.x;
+                    }
+                }
+                prev = Some(uv);
+                out.push(uv);
+            }
         }
         if let Some(target) = forced_v[i] {
             // the seam of a surface closed in v: snap the piece to the chosen end (its v is the seam's own)
@@ -544,6 +625,9 @@ fn loop_polygon_adv(s: &Surface, pieces: &[(&Curve, f64, f64)], sense: bool, nfu
         (Some(&(c, _, tb)), Some(_)) => Some(uv_near_fp(s, fp, c.eval(tb), prev).x),
         _ => None,
     };
+    if !has_poles {
+        return (out, end_u);
+    }
     let end_u = reseat_after_pole(s, &mut out, end_u, sense);
     close_pole_spikes(s, &mut out, end_u, sense);
     (out, end_u)
@@ -631,7 +715,7 @@ fn close_pole_spikes(s: &Surface, poly: &mut Vec<Vec2>, end_u: Option<f64>, sens
     // a loop that starts on a pole and returns to it a full period around
     // (seam down, circle, seam up): the samples stop one chord short of the
     // pole, so without the pole line the closing edge cuts a diagonal across
-    // the strip and hides its corner — points near the pole then classify
+    // the strip and hides its corner - points near the pole then classify
     // by the sampling (In / Out flips with the circle's chord count)
     if s.is_pole(poly[0].x, poly[0].y) {
         pole_trace(2);
@@ -725,6 +809,9 @@ fn crossings(p: Vec2, poly: &[Vec2]) -> bool {
 
 /// Point-in-polygon with periodic shifts (true if inside for some shift).
 pub fn in_polygon(s: &Surface, uv: Vec2, poly: &[Vec2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
     let (mut pu, mut pv) = s.periods();
     if pu.is_none() {
         pu = closed_u_span(s).map(|(a, b)| b - a);
@@ -732,37 +819,59 @@ pub fn in_polygon(s: &Surface, uv: Vec2, poly: &[Vec2]) -> bool {
     if pv.is_none() {
         pv = closed_v_span(s).map(|(a, b)| b - a);
     }
-    // shifts that can bring the point into the polygon's extent (a helical
-    // boundary on a cylinder spans many periods)
-    let shifts = |per: Option<f64>, pick: fn(&Vec2) -> f64, x: f64| -> Vec<f64> {
-        match per {
-            Some(p) => {
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                for q in poly {
-                    lo = lo.min(pick(q));
-                    hi = hi.max(pick(q));
-                }
-                if !lo.is_finite() {
-                    return vec![0.0];
-                }
-                let (k0, k1) = (((lo - x) / p).floor().min(0.0).max(-1e6) as i64 - 1, ((hi - x) / p).ceil().max(0.0).min(1e6) as i64 + 1);
-                let mut out = vec![0.0];
-                for k in 1..=k0.abs().max(k1.abs()).max(2) {
-                    if -k >= k0.min(-2) {
-                        out.push(-(k as f64) * p);
-                    }
-                    if k <= k1.max(2) {
-                        out.push(k as f64 * p);
-                    }
-                }
-                out
-            }
-            None => vec![0.0],
-        }
+    if pu.is_none() && pv.is_none() {
+        return crossings(uv, poly);
+    }
+    // Single pass for polygon 2D AABB; only shifts that land inside [lo, hi] can ever cross.
+    let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for q in poly {
+        lo_x = lo_x.min(q.x);
+        hi_x = hi_x.max(q.x);
+        lo_y = lo_y.min(q.y);
+        hi_y = hi_y.max(q.y);
+    }
+    if !lo_x.is_finite() || !lo_y.is_finite() {
+        return false;
+    }
+    let eps = 1e-12;
+    if pu.is_none() && (uv.x < lo_x - eps || uv.x > hi_x + eps) {
+        return false;
+    }
+    if pv.is_none() && (uv.y < lo_y - eps || uv.y > hi_y + eps) {
+        return false;
+    }
+    let (p_u, ku0, ku1) = match pu {
+        Some(p) => (
+            p,
+            ((lo_x - eps - uv.x) / p).floor().max(-1e6) as i64,
+            ((hi_x + eps - uv.x) / p).ceil().min(1e6) as i64,
+        ),
+        None => (0.0, 0, 0),
     };
-    let su = shifts(pu, |q| q.x, uv.x);
-    let sv = shifts(pv, |q| q.y, uv.y);
-    su.iter().any(|&a| sv.iter().any(|&b| crossings(Vec2::new(uv.x + a, uv.y + b), poly)))
+    let (p_v, kv0, kv1) = match pv {
+        Some(p) => (
+            p,
+            ((lo_y - eps - uv.y) / p).floor().max(-1e6) as i64,
+            ((hi_y + eps - uv.y) / p).ceil().min(1e6) as i64,
+        ),
+        None => (0.0, 0, 0),
+    };
+    for ku in ku0..=ku1 {
+        let u_val = uv.x + (ku as f64) * p_u;
+        if u_val < lo_x - eps || u_val > hi_x + eps {
+            continue;
+        }
+        for kv in kv0..=kv1 {
+            let v_val = uv.y + (kv as f64) * p_v;
+            if v_val < lo_y - eps || v_val > hi_y + eps {
+                continue;
+            }
+            if crossings(Vec2::new(u_val, v_val), poly) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Even-odd over loops (each loop tested with periodic shifts).
@@ -889,7 +998,7 @@ fn face_loops_uv_with(b: &Body, f: FaceId, nfun: impl Fn(&Curve, f64, f64) -> us
 /// [`super::imprint::near_in_range`] (iterative for both) can be skipped. Other curves (closed-form closest points)
 /// always answer true.
 fn near_hull(c: &Curve, r: (f64, f64), p: Vec3, tol: f64) -> bool {
-    !matches!(c, Curve::BSpline(_) | Curve::Ellipse { .. }) || crate::bvh::curve_hull_box(c, r.0, r.1).map_or(true, |bb| bb.padded(tol + 1e-9).contains(p))
+    !matches!(c, Curve::BSpline(_) | Curve::Ellipse { .. }) || crate::bvh::curve_hull_box(c, r.0, r.1).is_none_or(|bb| bb.padded(tol + 1e-9).contains(p))
 }
 
 /// Is `p` (assumed near the face's surface) inside / on the boundary of /
@@ -1054,6 +1163,58 @@ pub fn classify_point(other: &Body, q: Vec3, n: Vec3, tol: f64) -> Class {
     Solid::new(other, tol).classify(q, n)
 }
 
+/// Cached uv loop polygons + per-loop 2D AABBs and seam/periodicity flags for a face in [`Solid`].
+struct FaceLoops {
+    polys: Vec<Vec<Vec2>>,
+    boxes: Vec<(f64, f64, f64, f64)>,
+    seam_dropped: bool,
+    all_open: bool,
+    non_periodic: bool,
+}
+
+impl FaceLoops {
+    fn build(b: &Body, f: FaceId) -> Self {
+        let polys = face_loops_uv_fine(b, f);
+        let boxes = polys
+            .iter()
+            .map(|l| {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for q in l {
+                    x0 = x0.min(q.x);
+                    y0 = y0.min(q.y);
+                    x1 = x1.max(q.x);
+                    y1 = y1.max(q.y);
+                }
+                (x0, y0, x1, y1)
+            })
+            .collect();
+        let face = b.face(f);
+        let seam_dropped = face.loops.iter().any(|&l| seam_only(b, l));
+        let all_open = polys.iter().all(|l| l.len() < 3);
+        let (pu, pv) = face.surface.periods();
+        let non_periodic = pu.is_none() && pv.is_none() && closed_u_span(&face.surface).is_none() && closed_v_span(&face.surface).is_none();
+        FaceLoops { polys, boxes, seam_dropped, all_open, non_periodic }
+    }
+
+    fn contains(&self, s: &Surface, uv: Vec2) -> bool {
+        let mut count = 0usize;
+        if self.non_periodic {
+            for (l, &(x0, y0, x1, y1)) in self.polys.iter().zip(&self.boxes) {
+                if uv.x >= x0 && uv.x <= x1 && uv.y >= y0 && uv.y <= y1 && crossings(uv, l) {
+                    count += 1;
+                }
+            }
+        } else {
+            for l in &self.polys {
+                if in_polygon(s, uv, l) {
+                    count += 1;
+                }
+            }
+        }
+        (count % 2 == 1) != self.seam_dropped
+    }
+}
+
 /// A body prepared for repeated point classification: face uv polygons,
 /// face boxes and a BVH, so each query is an "on" test against the few
 /// faces near the point plus ray parity against the faces the ray's box
@@ -1062,8 +1223,8 @@ pub struct Solid<'a> {
     pub body: &'a Body,
     tol: f64,
     faces: Vec<FaceId>,
-    /// uv polygons per face, built on first use (most faces are never near a probe)
-    loops: Vec<std::cell::OnceCell<Vec<Vec<Vec2>>>>,
+    /// uv polygons + AABBs per face, built on first use (most faces are never near a probe)
+    loops: Vec<std::cell::OnceCell<FaceLoops>>,
     edges: Vec<Vec<ck_topo::body::EdgeId>>,
     bvh: crate::bvh::Bvh,
     /// A ray whose crossing with a face lies within this distance of the face's edge, or meets the face at a steeper
@@ -1072,14 +1233,18 @@ pub struct Solid<'a> {
     /// good to a few thousandths: a ray through the corner of its section crosses one face or two there depending on
     /// rounding.
     pub ray_band: f64,
+    /// Optional pair of orthogonal low-occlusion ray directions (minimum expected face-box hits),
+    /// tried before `RAYS` on non-robust parity queries. The two tilts are perpendicular in the
+    /// transverse plane so no wall parallel to the primary axis can graze both.
+    best_rays: Option<[Vec3; 2]>,
 }
 
 /// Ray directions tried in turn (irrational-ish, away from the axes so a
 /// ray seldom grazes an axis-aligned edge or face).
 const RAYS: [[f64; 3]; 6] = [
     [0.5773502691896258, 0.6123724356957945, 0.5400617248673217],
-    [-0.3511234415883917, 0.8164965809277260, 0.4580392070833400],
-    [0.7071067811865475, -0.2236067977499790, 0.6708203932499369],
+    [-0.3511234415883917, 0.816_496_580_927_726, 0.458_039_207_083_34],
+    [0.7071067811865475, -0.223_606_797_749_979, 0.6708203932499369],
     [-0.6, -0.48, 0.64],
     [0.1414213562373095, 0.4242640687119285, -0.8944271909999159],
     [-0.8017837257372732, 0.2672612419124244, -0.5345224838248488],
@@ -1102,40 +1267,94 @@ impl<'a> Solid<'a> {
                 bb.padded(tol * 10.0 + 0.02 * bb.diagonal())
             })
             .collect();
-        Solid { body, tol, faces, loops, edges, bvh: crate::bvh::Bvh::build(&boxes), ray_band: 0.0 }
+        let bvh = crate::bvh::Bvh::build(&boxes);
+        let best_rays = if boxes.len() >= 64 {
+            let bb = bvh.bbox();
+            let be = bb.max - bb.min;
+            let (mut ax, mut ay, mut az) = (0.0f64, 0.0f64, 0.0f64);
+            for bx in &boxes {
+                let e = bx.max - bx.min;
+                ax += e.y * e.z;
+                ay += e.x * e.z;
+                az += e.x * e.y;
+            }
+            // Expected number of face AABBs hit by a random axis-aligned ray through the body's bbox:
+            // E[hits along u] = sum(area_perp_u(face_box)) / area_perp_u(body_bbox).
+            let dx = if be.y * be.z > 1e-18 { ax / (be.y * be.z) } else { f64::INFINITY };
+            let dy = if be.x * be.z > 1e-18 { ay / (be.x * be.z) } else { f64::INFINITY };
+            let dz = if be.x * be.y > 1e-18 { az / (be.x * be.y) } else { f64::INFINITY };
+            let min_d = dx.min(dy).min(dz);
+            let max_d = dx.max(dy).max(dz);
+            if min_d.is_finite() && max_d.is_finite() && min_d * 2.0 < max_d {
+                let (d0, d1) = if dz <= dx && dz <= dy {
+                    (Vec3::new(0.0037, 0.0053, 1.0), Vec3::new(-0.0053, 0.0037, 1.0))
+                } else if dy <= dx {
+                    (Vec3::new(0.0037, 1.0, 0.0053), Vec3::new(-0.0053, 1.0, 0.0037))
+                } else {
+                    (Vec3::new(1.0, 0.0037, 0.0053), Vec3::new(1.0, -0.0053, 0.0037))
+                };
+                Some([d0.normalize(), d1.normalize()])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Solid { body, tol, faces, loops, edges, bvh, ray_band: 0.0, best_rays }
     }
 
-    /// Point `p` (near face `i`'s surface) inside / on / outside face `i`.
-    fn in_face(&self, i: usize, p: Vec3) -> Where {
-        self.in_face_within(i, p, self.tol * 10.0)
-    }
-
-    /// [`Self::in_face`] for a point up to `lim` off the face's surface (its foot point decides).
-    fn in_face_within(&self, i: usize, p: Vec3, lim: f64) -> Where {
+    /// Point `p` (already known to lie within tolerance of face `i`'s surface at `(u, v)`) inside / on / outside face `i`.
+    fn in_face_uv(&self, i: usize, p: Vec3, u: f64, v: f64) -> Where {
         let b = self.body;
         for &e in &self.edges[i] {
             let ed = b.edge(e);
-            if !near_hull(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
+            if !ed.curve.may_be_within(p, self.tol) || !near_hull(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
                 continue;
             }
             if super::imprint::near_in_range(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
                 return Where::On;
             }
         }
-        let s = &b.face(self.faces[i]).surface;
-        if s.distance(p) > lim {
-            return Where::Out;
-        }
-        let loops = self.loops[i].get_or_init(|| face_loops_uv_fine(b, self.faces[i]));
-        if loops.iter().all(|l| l.len() < 3) {
+        let fl = self.loops[i].get_or_init(|| FaceLoops::build(b, self.faces[i]));
+        if fl.all_open {
             return Where::In;
         }
-        let (u, v) = s.closest_param(p);
-        if rim_side(b, self.faces[i], p, u, v).unwrap_or_else(|| in_face_loops(b, self.faces[i], Vec2::new(u, v), loops)) {
+        let s = &b.face(self.faces[i]).surface;
+        if rim_side(b, self.faces[i], p, u, v).unwrap_or_else(|| fl.contains(s, Vec2::new(u, v))) {
             Where::In
         } else {
             Where::Out
         }
+    }
+
+    /// Point `p` (near face `i`'s surface) inside / on / outside face `i`, returning `(where, u, v)`.
+    fn in_face_with_uv(&self, i: usize, p: Vec3) -> (Where, f64, f64) {
+        let b = self.body;
+        for &e in &self.edges[i] {
+            let ed = b.edge(e);
+            if !ed.curve.may_be_within(p, self.tol) || !near_hull(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
+                continue;
+            }
+            if super::imprint::near_in_range(&ed.curve, (ed.t0, ed.t1), p, self.tol) {
+                return (Where::On, 0.0, 0.0);
+            }
+        }
+        let s = &b.face(self.faces[i]).surface;
+        let (u, v, cp) = s.closest_point(p);
+        if cp.dist(p) > self.tol * 10.0 {
+            return (Where::Out, u, v);
+        }
+        let fl = self.loops[i].get_or_init(|| FaceLoops::build(b, self.faces[i]));
+        if fl.all_open {
+            return (Where::In, u, v);
+        }
+        let inside = rim_side(b, self.faces[i], p, u, v).unwrap_or_else(|| fl.contains(s, Vec2::new(u, v)));
+        (if inside { Where::In } else { Where::Out }, u, v)
+    }
+
+    /// Point `p` (near face `i`'s surface) inside / on / outside face `i`.
+    fn in_face(&self, i: usize, p: Vec3) -> Where {
+        self.in_face_with_uv(i, p).0
     }
 
     /// Classify point `q` (with outward normal `n` of the fragment it
@@ -1174,7 +1393,7 @@ impl<'a> Solid<'a> {
             if d > tol * 10.0 {
                 continue;
             }
-            if self.in_face(i, q) == Where::Out {
+            if self.in_face_uv(i, q, u, v) == Where::Out {
                 other_near = true;
                 continue;
             }
@@ -1222,7 +1441,7 @@ impl<'a> Solid<'a> {
         // Not on any face: In/Out by ray parity. In a robust retry take the majority of all rays and the
         // winding number on a tie, rather than trusting the first decisive ray: a single ray can miss a
         // crossing on a spline face (iterative `line_bspline`), which flips the parity of a point far from
-        // the body — the thickened wide cone onto a plate drops the plate caps because the inner cone
+        // the body - the thickened wide cone onto a plate drops the plate caps because the inner cone
         // wall's second crossing is missed and a cap far outside the tool is read as In. Sliver fragments
         // (a thin lens between near-tangent surfaces) hit the same vote because their single rays disagree.
         if robust {
@@ -1238,6 +1457,13 @@ impl<'a> Solid<'a> {
                 return if ins > outs { Class::In } else { Class::Out };
             }
             return if winding_number(b, &self.faces, q) > 0.5 { Class::In } else { Class::Out };
+        }
+        if let Some(ds) = self.best_rays {
+            for d in ds {
+                if let Some(inside) = self.ray_parity(q, d) {
+                    return if inside { Class::In } else { Class::Out };
+                }
+            }
         }
         for d in RAYS {
             if let Some(inside) = self.ray_parity(q, Vec3::new(d[0], d[1], d[2])) {
@@ -1294,14 +1520,13 @@ impl<'a> Solid<'a> {
     fn ray_parity(&self, q: Vec3, d: Vec3) -> Option<bool> {
         let b = self.body;
         let mut count = 0usize;
-        let mut seen = vec![];
-        for (i, _) in self.bvh.query_ray(q, d, 0.0, f64::INFINITY) {
-            if seen.contains(&i) {
-                continue;
-            }
-            seen.push(i);
+        let mut ok = true;
+        self.bvh.visit_ray(q, d, 0.0, f64::INFINITY, |i| {
             let s = &b.face(self.faces[i]).surface;
-            let mut ts = crate::intersect::cs::line_params(q, d, s, self.tol)?;
+            let Some(mut ts) = crate::intersect::cs::line_params(q, d, s, self.tol) else {
+                ok = false;
+                return false;
+            };
             ts.sort_by(|a, b| a.total_cmp(b));
             let mut prev: Option<f64> = None;
             for t in ts {
@@ -1312,34 +1537,41 @@ impl<'a> Solid<'a> {
                     if self.in_face(i, q) == Where::Out {
                         continue;
                     }
-                    return None;
+                    ok = false;
+                    return false;
                 }
                 if t < 0.0 {
                     continue;
                 }
-                if prev.map_or(false, |p| (t - p).abs() <= self.tol * 10.0) {
-                    return None; // double root: tangent
+                if prev.is_some_and(|p| (t - p).abs() <= self.tol * 10.0) {
+                    ok = false;
+                    return false; // double root: tangent
                 }
                 prev = Some(t);
                 let p = q + d * t;
-                match self.in_face(i, p) {
-                    Where::On => return None,
-                    Where::Out => {}
-                    Where::In => {
-                        let (u, v) = s.closest_param(p);
+                match self.in_face_with_uv(i, p) {
+                    (Where::On, _, _) => {
+                        ok = false;
+                        return false;
+                    }
+                    (Where::Out, _, _) => {}
+                    (Where::In, u, v) => {
                         let nn = s.normal(u, v).normalize();
                         if nn.dot(d).abs() < 1e-3 {
-                            return None; // grazing
+                            ok = false;
+                            return false; // grazing
                         }
                         if self.ray_band > 0.0 && (nn.dot(d).abs() < 0.05 || self.near_edge(i, p, self.ray_band)) {
-                            return None; // too close to an edge or to grazing for a fitted face
+                            ok = false;
+                            return false; // too close to an edge or to grazing for a fitted face
                         }
                         count += 1;
                     }
                 }
             }
-        }
-        Some(count % 2 == 1)
+            true
+        });
+        ok.then_some(count % 2 == 1)
     }
 }
 

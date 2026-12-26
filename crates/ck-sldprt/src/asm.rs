@@ -228,7 +228,7 @@ fn to_mm(f: &[f64; 16]) -> [f64; 16] {
 const IDENTITY: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 fn yes(v: Option<&String>) -> bool {
-    v.map_or(false, |s| s.eq_ignore_ascii_case("YES") || s == "1" || s.eq_ignore_ascii_case("true"))
+    v.is_some_and(|s| s.eq_ignore_ascii_case("YES") || s == "1" || s.eq_ignore_ascii_case("true"))
 }
 
 pub fn parse_tree(t: &str, wanted: Option<&str>, limits: &Limits) -> R<AsmTree> {

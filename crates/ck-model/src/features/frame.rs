@@ -330,7 +330,7 @@ fn vec3(j: &Json) -> Option<Vec3> {
 /// The segments of the payload: the lines of `sketch` (planar or 3D, `segments` picks some), then `lines`.
 fn segments(state: &RegenState, f: &Feature) -> Result<Vec<Seg>, FeatureError> {
     let pick: Option<Vec<&str>> = f.raw.get_arr("segments").map(|a| a.iter().filter_map(|s| s.as_str()).collect());
-    let wanted = |id: &str| pick.as_ref().map_or(true, |p| p.contains(&id));
+    let wanted = |id: &str| pick.as_ref().is_none_or(|p| p.contains(&id));
     let mut out = vec![];
     if let Some(id) = f.raw.get_str("sketch") {
         if let Some(sk) = state.sketch(id) {
@@ -877,7 +877,7 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
                 .put("ends", Json::Arr(m.kinds.iter().map(|k| Json::Str(k.to_string())).collect()))
                 .put("volume", r(vol))
                 .put_opt("holes", (holes > 0.0).then_some(holes))
-                .put_opt("copes", coped.then(|| Json::Arr(copes)))
+                .put_opt("copes", coped.then_some(Json::Arr(copes)))
                 .build(),
         );
         tools.push(body);

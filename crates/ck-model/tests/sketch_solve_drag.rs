@@ -13,7 +13,7 @@ fn drag(n: usize, steps: usize) -> (usize, usize, f64, f64) {
     let (mut worst, mut total) = (0.0f64, 0.0f64);
     let (mut eqs, mut unknowns) = (0, 0);
     for s in 0..steps {
-        let mut sk = bench::grid(n, (1.5 * (s + 1) as f64, -1.0 * (s + 1) as f64));
+        let mut sk = bench::grid(n, (1.5 * (s + 1) as f64, -((s + 1) as f64)));
         if let Some(p) = &prev {
             for (q, o) in sk.points.iter_mut().zip(&p.points) {
                 if q.id != format!("p{n}_{n}") {

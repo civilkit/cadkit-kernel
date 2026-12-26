@@ -13,19 +13,19 @@
 //! Verified against the oracle's f4182/f4184 (exported from an
 //! instrumented kernel.wat) on 4000 arguments in tests/trig_oracle.rs.
 
-const C1: f64 = 4.16666666666666019037e-02;
-const C2: f64 = -1.38888888888741095749e-03;
-const C3: f64 = 2.48015872894767294178e-05;
-const C4: f64 = -2.75573143513906633035e-07;
-const C5: f64 = 2.08757232129817482790e-09;
-const C6: f64 = -1.13596475577881948265e-11;
+const C1: f64 = 4.166_666_666_666_66e-2;
+const C2: f64 = -1.388_888_888_887_411e-3;
+const C3: f64 = 2.480_158_728_947_673e-5;
+const C4: f64 = -2.755_731_435_139_066_3e-7;
+const C5: f64 = 2.087_572_321_298_175e-9;
+const C6: f64 = -1.135_964_755_778_819_5e-11;
 
-const S1: f64 = -1.66666666666666324348e-01;
-const S2: f64 = 8.33333333332248946124e-03;
-const S3: f64 = -1.98412698298579493134e-04;
-const S4: f64 = 2.75573137070700676789e-06;
-const S5: f64 = -2.50507602534068634195e-08;
-const S6: f64 = 1.58969099521155010221e-10;
+const S1: f64 = -1.666_666_666_666_663_2e-1;
+const S2: f64 = 8.333_333_333_322_49e-3;
+const S3: f64 = -1.984_126_982_985_795e-4;
+const S4: f64 = 2.755_731_370_707_006_8e-6;
+const S5: f64 = -2.505_076_025_340_686_3e-8;
+const S6: f64 = 1.589_690_995_211_55e-10;
 
 fn k_cos(x: f64, y: f64) -> f64 {
     let z = x * x;
@@ -49,13 +49,13 @@ fn k_sin(x: f64, y: f64, iy: i32) -> f64 {
 }
 
 const TO_INT: f64 = 1.5 / f64::EPSILON;
-const INV_PIO2: f64 = 6.36619772367581382433e-01;
-const PIO2_1: f64 = 1.57079632673412561417e+00;
-const PIO2_1T: f64 = 6.07710050650619224932e-11;
-const PIO2_2: f64 = 6.07710050630396597660e-11;
-const PIO2_2T: f64 = 2.02226624879595063154e-21;
-const PIO2_3: f64 = 2.02226624871116645580e-21;
-const PIO2_3T: f64 = 8.47842766036889956997e-32;
+const INV_PIO2: f64 = 6.366_197_723_675_814e-1;
+const PIO2_1: f64 = 1.570_796_326_734_125_6;
+const PIO2_1T: f64 = 6.077_100_506_506_192e-11;
+const PIO2_2: f64 = 6.077_100_506_303_966e-11;
+const PIO2_2T: f64 = 2.022_266_248_795_950_6e-21;
+const PIO2_3: f64 = 2.022_266_248_711_166_5e-21;
+const PIO2_3T: f64 = 8.478_427_660_368_9e-32;
 
 fn medium(x: f64, ix: u32) -> (i32, f64, f64) {
     let f_n = x * INV_PIO2 + TO_INT - TO_INT;
@@ -85,7 +85,7 @@ fn medium(x: f64, ix: u32) -> (i32, f64, f64) {
 }
 
 /// msun `__rem_pio2` for |x| < 2^20·π/2; None beyond (callers fall back to
-/// std — the large-argument path is never reached by modelling angles).
+/// std - the large-argument path is never reached by modelling angles).
 fn rem_pio2(x: f64) -> Option<(i32, f64, f64)> {
     let sign = (x.to_bits() >> 63) != 0;
     let ix = ((x.to_bits() >> 32) as u32) & 0x7fffffff;

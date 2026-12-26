@@ -188,7 +188,7 @@ pub(crate) fn tube_near_wall(body: &Body, open: &[FaceId], wall: &dyn Fn(FaceId)
             if !checked && (!crossing || !strip_in_face(body, g, frame, n, d, wall(g), rr, span, tol)) {
                 continue;
             }
-            if best.as_ref().map_or(true, |b| crossing && !b.crossing) {
+            if best.as_ref().is_none_or(|b| crossing && !b.crossing) {
                 best = Some(TubeNear { crossing, checked, hole: h, wall: g });
             }
         }
@@ -201,7 +201,7 @@ pub(crate) fn tube_near_wall(body: &Body, open: &[FaceId], wall: &dyn Fn(FaceId)
 /// axis, cut from `body`. `None` when a step fails.
 fn tube_construction(body: &Body, open: &[FaceId], holes: &[FaceId], wall: &dyn Fn(FaceId) -> f64, tol: f64) -> Option<(Body, Vec<(Tube, Body)>)> {
     let (lo, hi) = body.bbox();
-    let tmax = body.face_ids().filter(|f| !open.contains(f)).map(|f| wall(f)).fold(0.0f64, f64::max);
+    let tmax = body.face_ids().filter(|f| !open.contains(f)).map(wall).fold(0.0f64, f64::max);
     if !(tmax > 0.0) || !tmax.is_finite() {
         return None;
     }

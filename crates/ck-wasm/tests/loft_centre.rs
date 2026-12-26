@@ -212,7 +212,7 @@ fn step_round_trip() {
         ("data".into(), Json::Str(text)),
     ]));
     let imp = call(&msg);
-    assert!(imp.get("result").and_then(|r| r.get("body")).map_or(false, |b| !matches!(b, Json::Null)), "import failed {:?}", imp.get("result"));
+    assert!(imp.get("result").and_then(|r| r.get("body")).is_some_and(|b| !matches!(b, Json::Null)), "import failed {:?}", imp.get("result"));
     let m = call(r#"{"type":"massProps","tag":"rtimp"}"#);
     assert!(close(num(m.get("result").unwrap(), "volume"), b.volume, 1e-3), "{} vs {}", num(m.get("result").unwrap(), "volume"), b.volume);
     let v = call(r#"{"type":"validate","tag":"rtimp"}"#);

@@ -68,7 +68,7 @@ fn winding_number_upto(b: &Body, faces: &[FaceId], q: Vec3, max_res: usize) -> (
 
 /// Distance from `q` to the nearest face surface point that is (roughly)
 /// on the face: sampled projection check via the winding of neighbours is
-/// avoided — this uses surface closest points and accepts them when the
+/// avoided - this uses surface closest points and accepts them when the
 /// projected point is close to the face's own vertices/edges bbox.
 fn near_boundary(b: &Body, q: Vec3, tol: f64) -> bool {
     let (lo, hi) = b.bbox();
@@ -724,7 +724,7 @@ struct Nearest {
 fn nearest_in(b: &Body, faces: &[FaceId], q: Vec3) -> Option<Nearest> {
     let mut best: Option<(f64, Vec3, Feat)> = None;
     let mut take = |d: f64, p: Vec3, f: Feat| {
-        if best.map_or(true, |(bd, _, _)| d < bd) {
+        if best.is_none_or(|(bd, _, _)| d < bd) {
             best = Some((d, p, f));
         }
     };

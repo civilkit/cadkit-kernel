@@ -134,15 +134,15 @@ pub fn walk(arr: &Arrangement, s: &Surface, sense: bool, hes: &[He]) -> Vec<Vec<
                 let ccw = nrm.dot(e1.cross(dp)).atan2(e1.dot(dp));
                 let mut cw = (-ccw).rem_euclid(TAU);
                 if g.0 == h.0 && g.1 != h.1 || cw < 1e-9 {
-                    cw = TAU + cw; // twin / same direction: last resort
+                    cw += TAU; // twin / same direction: last resort
                 }
-                if best.map_or(true, |b| cw < b.0) {
+                if best.is_none_or(|b| cw < b.0) {
                     best = Some((cw, k));
                 }
                 // Near-backtrack candidates (cw within 0.05 rad of a full turn) are the "last
                 // resort" in disguise; the twin/same-direction bump above only catches exact
                 // ones. Substituting one turns a straight continuation into a degenerate loop.
-                if !used[k] && cw < TAU - 0.05 && best_unused.map_or(true, |b| cw < b.0) {
+                if !used[k] && cw < TAU - 0.05 && best_unused.is_none_or(|b| cw < b.0) {
                     best_unused = Some((cw, k));
                 }
             }
@@ -200,18 +200,21 @@ pub fn group(arr: &Arrangement, s: &Surface, sense: bool, cycles: Vec<Vec<He>>) 
     for (i, c) in cycles.iter().enumerate() {
         super::bool_dbg!("group:   cycle {i} area {:.6}: {:?}", areas[i], c);
         #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("CK_BOOL_DBG").is_ok() {
-            let pl = &polys[i];
-            let step = (pl.len() / 14).max(1);
-            let pts: Vec<(f64, f64)> = pl.iter().step_by(step).map(|q| ((q.x * 1e3).round() / 1e3, (q.y * 1e3).round() / 1e3)).collect();
-            super::bool_dbg!("group:   cycle {i} polygon ({} pts): {:?}", pl.len(), pts);
-            let pcs = pieces(arr, c);
-            let adv = super::classify::loop_u_advance(s, &pcs, sense);
-            super::bool_dbg!("group:   cycle {i} advance {:.4} first {:?} last {:?}", adv, pl.first(), pl.last());
-            for (k, h) in c.iter().enumerate() {
-                let (cv, ta, tb) = pcs[k];
-                let (ua, ub) = (s.closest_param(cv.eval(ta)), s.closest_param(cv.eval(tb)));
-                super::bool_dbg!("group:     he {:?} t[{:.3},{:.3}] uv {:?} -> {:?}", h, ta, tb, ua, ub);
+        {
+            static BOOL_DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BOOL_DBG.get_or_init(|| std::env::var("CK_BOOL_DBG").is_ok()) {
+                let pl = &polys[i];
+                let step = (pl.len() / 14).max(1);
+                let pts: Vec<(f64, f64)> = pl.iter().step_by(step).map(|q| ((q.x * 1e3).round() / 1e3, (q.y * 1e3).round() / 1e3)).collect();
+                super::bool_dbg!("group:   cycle {i} polygon ({} pts): {:?}", pl.len(), pts);
+                let pcs = pieces(arr, c);
+                let adv = super::classify::loop_u_advance(s, &pcs, sense);
+                super::bool_dbg!("group:   cycle {i} advance {:.4} first {:?} last {:?}", adv, pl.first(), pl.last());
+                for (k, h) in c.iter().enumerate() {
+                    let (cv, ta, tb) = pcs[k];
+                    let (ua, ub) = (s.closest_param(cv.eval(ta)), s.closest_param(cv.eval(tb)));
+                    super::bool_dbg!("group:     he {:?} t[{:.3},{:.3}] uv {:?} -> {:?}", h, ta, tb, ua, ub);
+                }
             }
         }
     }
@@ -236,6 +239,18 @@ pub fn group(arr: &Arrangement, s: &Surface, sense: bool, cycles: Vec<Vec<He>>) 
         // (a NaN box or point keeps the polygon test)
         !flat || !(q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y)
     };
+    let outer_bvh = if flat && outer_of.len() >= 32 {
+        let obs: Vec<crate::bvh::Aabb> = outer_of
+            .iter()
+            .map(|&o| {
+                let (lo, hi) = boxes[o];
+                crate::bvh::Aabb::new(Vec3::new(lo.x, lo.y, -1.0), Vec3::new(hi.x, hi.y, 1.0))
+            })
+            .collect();
+        Some(crate::bvh::Bvh::build(&obs))
+    } else {
+        None
+    };
     for (i, c) in cycles.iter().enumerate() {
         if areas[i] > 0.0 {
             continue;
@@ -247,12 +262,32 @@ pub fn group(arr: &Arrangement, s: &Surface, sense: bool, cycles: Vec<Vec<He>>) 
         let d = (p1 - p0).normalize();
         let size = polys[i].iter().fold(0.0f64, |m, q| m.max(q.dist(p0))).max(1e-9);
         let probe = (p0 + p1) * 0.5 + d.perp() * (sg * 1e-6 * size);
-        let host = outer_of
-            .iter()
-            .enumerate()
-            .filter(|(_, &o)| in_box(o, probe) && in_polygon(s, probe, &polys[o]))
-            .min_by(|a, b| areas[*a.1].total_cmp(&areas[*b.1]))
-            .map(|(k, _)| k);
+        let host = if let Some(ref bvh) = outer_bvh {
+            if probe.x.is_finite() && probe.y.is_finite() {
+                let qbox = crate::bvh::Aabb::new(Vec3::new(probe.x, probe.y, 0.0), Vec3::new(probe.x, probe.y, 0.0));
+                bvh.query_box(&qbox)
+                    .into_iter()
+                    .filter(|&k| {
+                        let o = outer_of[k];
+                        in_box(o, probe) && in_polygon(s, probe, &polys[o])
+                    })
+                    .min_by(|&a, &b| areas[outer_of[a]].total_cmp(&areas[outer_of[b]]))
+            } else {
+                outer_of
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &o)| in_box(o, probe) && in_polygon(s, probe, &polys[o]))
+                    .min_by(|a, b| areas[*a.1].total_cmp(&areas[*b.1]))
+                    .map(|(k, _)| k)
+            }
+        } else {
+            outer_of
+                .iter()
+                .enumerate()
+                .filter(|(_, &o)| in_box(o, probe) && in_polygon(s, probe, &polys[o]))
+                .min_by(|a, b| areas[*a.1].total_cmp(&areas[*b.1]))
+                .map(|(k, _)| k)
+        };
         match host {
             Some(k) => frags[k].push(c.clone()),
             None if !frags.is_empty() => frags[0].push(c.clone()), // GUESS fallback
@@ -581,6 +616,8 @@ fn coincident(a: &Surface, b: &Surface, tol: f64) -> bool {
         (Surface::Torus { frame: f, major: ra, minor: rb }, Surface::Torus { frame: g, major: sa, minor: sb }) if MERGE_TORI.with(|c| c.get()) => {
             f.z.cross(g.z).len() < 1e-9 && f.o.dist(g.o) <= tol && (ra - sa).abs() <= tol && (rb - sb).abs() <= tol
         }
+        // Screw patches have finite `urange`s: keep each patch on its own `urange` rather than merging them.
+        (Surface::Screw { .. }, Surface::Screw { .. }) => false,
         _ => ss::intersect(a, b, None, tol) == SsResult::Coincident,
     }
 }
@@ -845,7 +882,7 @@ pub fn select_with(
         }
     }
     let mut region: Vec<Option<u32>> = vec![None; n];
-    for (_, idx) in per_face.iter() {
+    for idx in per_face.values() {
         if idx.len() < 2 {
             continue;
         }
@@ -1073,29 +1110,28 @@ pub(crate) fn shift2(c: &Curve2, d: Vec2) -> Curve2 {
 /// its mirror across x = 0 gives C0|S.e3 [40,0,-20]->[-40,0,-20] as ONE
 /// edge #6, while C0|S.e1 [0,0,0]->[40,0,0] and its mirror
 /// [0,0,0]->[-40,0,0], which only START there, stay two).
-fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<OutFace>) {
-    let mut arr = arr.clone();
-    let mut faces = faces.to_vec();
-    let n = arr.edges.len();
+fn join_collinear(arr_in: &Arrangement, faces_in: &[OutFace]) -> Option<(Arrangement, Vec<OutFace>)> {
+    let n = arr_in.edges.len();
     let mut users: Vec<Vec<usize>> = vec![vec![]; n];
-    for (k, of) in faces.iter().enumerate() {
+    for (k, of) in faces_in.iter().enumerate() {
         for &(e, _) in of.loops.iter().flatten() {
-            if !users[e].contains(&k) {
+            // `k` increases monotonically, so checking `last()` keeps `users[e]` deduplicated and sorted.
+            if users[e].last() != Some(&k) {
                 users[e].push(k);
             }
         }
     }
-    let mut inc: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    let mut inc: Vec<Vec<usize>> = vec![vec![]; arr_in.verts.len()];
     for e in 0..n {
         if users[e].is_empty() {
             continue;
         }
-        inc.entry(arr.edges[e].v0).or_default().push(e);
-        inc.entry(arr.edges[e].v1).or_default().push(e);
+        inc[arr_in.edges[e].v0].push(e);
+        inc[arr_in.edges[e].v1].push(e);
     }
-    let mut items: Vec<&((usize, usize, usize), Vec<Vec<He>>)> = faces.iter().flat_map(|f| f.walk.iter()).collect();
+    let mut items: Vec<&((usize, usize, usize), Vec<Vec<He>>)> = faces_in.iter().flat_map(|f| f.walk.iter()).collect();
     items.sort_by_key(|x| x.0);
-    let mut order: Vec<usize> = vec![];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
     // (a flag per edge: a search of `order` per half-edge is quadratic, seconds per cut on a body of thousands of faces)
     let mut queued = vec![false; n];
     for (_, loops) in items {
@@ -1109,38 +1145,37 @@ fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<Out
         Curve::Line { o, d } => Some((*o, *d)),
         _ => None,
     };
+    let merge_same = MERGE_SAME.with(|c| c.get());
     let mut dead = vec![false; n];
-    let mut joined: Vec<(usize, usize)> = vec![];
+    let mut joined = false;
+    let mut out_arr: Option<Arrangement> = None;
     for &e in &order {
         if dead[e] {
             continue;
         }
         loop {
-            let v = arr.edges[e].v1;
-            let at = &inc[&v];
-            if at.len() != 2 || arr.edges[e].v0 == v {
+            let cur = out_arr.as_ref().unwrap_or(arr_in);
+            let v = cur.edges[e].v1;
+            let at = &inc[v];
+            if at.len() != 2 || cur.edges[e].v0 == v {
                 break;
             }
             let f = if at[0] == e { at[1] } else { at[0] };
             if f == e || dead[f] {
                 break;
             }
-            let mut ue = users[e].clone();
-            let mut uf = users[f].clone();
-            ue.sort();
-            uf.sort();
             // (while `MERGE_SAME` is set: two pieces of one edge of an operand, on one curve, that a merge of the faces on
             // both sides left meeting at a 2-valent vertex: one edge again)
-            if MERGE_SAME.with(|c| c.get()) && !matches!(arr.edges[e].curve, Curve::Line { .. }) && ue == uf && arr.edges[e].src.is_some() && arr.edges[e].src == arr.edges[f].src && arr.edges[e].curve == arr.edges[f].curve {
-                let (ef, ff) = (&arr.edges[e], &arr.edges[f]);
+            if merge_same && !matches!(cur.edges[e].curve, Curve::Line { .. }) && users[e] == users[f] && cur.edges[e].src.is_some() && cur.edges[e].src == cur.edges[f].src && cur.edges[e].curve == cur.edges[f].curve {
+                let (ef, ff) = (&cur.edges[e], &cur.edges[f]);
                 let (at_v, far, far_t) = if ff.v0 == v { (ff.t0, ff.v1, ff.t1) } else { (ff.t1, ff.v0, ff.t0) };
                 if (at_v - ef.t1).abs() <= 1e-9 * (1.0 + ef.t1.abs()) && far_t > ef.t1 && far != ef.v0 {
+                    let arr = out_arr.get_or_insert_with(|| arr_in.clone());
                     arr.edges[e].t1 = far_t;
                     arr.edges[e].v1 = far;
                     dead[f] = true;
-                    joined.push((e, f));
-                    let list = inc.get_mut(&far).unwrap();
-                    for x in list.iter_mut() {
+                    joined = true;
+                    for x in inc[far].iter_mut() {
                         if *x == f {
                             *x = e;
                         }
@@ -1149,31 +1184,33 @@ fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<Out
                 }
                 break;
             }
-            let (Some((o, d)), Some((_, d2))) = (line(&arr.edges[e].curve), line(&arr.edges[f].curve)) else { break };
-            if ue != uf || d.cross(d2).len() > 1e-12 || (arr.verts[arr.edges[f].v0] - o).cross(d).len() > arr.tol {
+            let (Some((o, d)), Some((_, d2))) = (line(&cur.edges[e].curve), line(&cur.edges[f].curve)) else { break };
+            if users[e] != users[f] || d.cross(d2).len() > 1e-12 || (cur.verts[cur.edges[f].v0] - o).cross(d).len() > cur.tol {
                 break;
             }
-            let far = if arr.edges[f].v0 == v { arr.edges[f].v1 } else { arr.edges[f].v0 };
-            let t = (arr.verts[far] - o).dot(d);
-            if t <= arr.edges[e].t1 {
+            let far = if cur.edges[f].v0 == v { cur.edges[f].v1 } else { cur.edges[f].v0 };
+            let t = (cur.verts[far] - o).dot(d);
+            if t <= cur.edges[e].t1 {
                 break;
             }
+            let arr = out_arr.get_or_insert_with(|| arr_in.clone());
             arr.edges[e].t1 = t;
             arr.edges[e].v1 = far;
             dead[f] = true;
-            joined.push((e, f));
+            joined = true;
             // the far vertex now meets e instead of f
-            let list = inc.get_mut(&far).unwrap();
-            for x in list.iter_mut() {
+            for x in inc[far].iter_mut() {
                 if *x == f {
                     *x = e;
                 }
             }
         }
     }
-    if joined.is_empty() {
-        return (arr, faces);
+    if !joined {
+        return None;
     }
+    let arr = out_arr.unwrap();
+    let mut faces = faces_in.to_vec();
     for of in &mut faces {
         for l in of.loops.iter_mut() {
             l.retain(|h| !dead[h.0]);
@@ -1184,7 +1221,7 @@ fn join_collinear(arr: &Arrangement, faces: &[OutFace]) -> (Arrangement, Vec<Out
             }
         }
     }
-    (arr, faces)
+    Some((arr, faces))
 }
 
 pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
@@ -1197,8 +1234,11 @@ pub fn build(arr: &Arrangement, faces: &[OutFace]) -> Body {
 /// lump rebuild (a signed volume per component, a full quadrature for an open one) on an assembly that cannot pass
 /// its topology check anyway.
 pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
-    let (arr2, faces2) = join_collinear(arr, faces);
-    let (arr, faces) = (&arr2, &faces2[..]);
+    let owned = join_collinear(arr, faces);
+    let (arr, faces) = match &owned {
+        Some((a, f)) => (a, &f[..]),
+        None => (arr, faces),
+    };
     let tol = arr.tol;
     let mut b = Body::new();
     let lump = b.add_lump();
@@ -1426,6 +1466,10 @@ fn dense_rel(c: &Curve, t0: f64, tol: f64) -> f64 {
 /// inputs: a boolean chain rebuilds every coedge of every result, and the pcurve fits of the edges it did not
 /// touch were the bulk of `build` (a pure function of these inputs, so a repeat returns the same curve).
 fn edge_pcurve(s: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<Curve2> {
+    // Closed-form analytic pcurves are cheaper than building a memo key and hashing it.
+    if let Some(p) = exact_pcurve_over(s, c, t0, t1, tol * 10.0, tol) {
+        return Some(p);
+    }
     thread_local! {
         static MEMO: std::cell::RefCell<ck_core::memo::Memo<Option<Curve2>>> = std::cell::RefCell::new(ck_core::memo::Memo::new(1 << 20));
     }
@@ -1434,26 +1478,23 @@ fn edge_pcurve(s: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<Cur
     c.push_key(&mut key);
     key.extend([t0.to_bits(), t1.to_bits(), tol.to_bits()]);
     let fit = || {
-        // (an analytic line on a cylinder or cone only where it follows the edge over its range: `exact_pcurve_over`)
-        exact_pcurve_over(s, c, t0, t1, tol * 10.0, tol).or_else(|| {
-            let conic = matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. });
-            if matches!(s, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Plane { .. }) && matches!(c, Curve::BSpline(_)) {
-                // (a long cut curve turning round inside a sweep face is ~1 mm off its
-                // 32-sample cubic fit at the tip: refine until it reproduces the curve)
-                pcurve_of_dense(s, c, t0, t1, tol, 1e-5).ok()
-            } else if matches!(s, Surface::Cone { .. } | Surface::Cylinder { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) && matches!(c, Curve::BSpline(_)) {
-                // (a fitted offset edge between two drafted cones is ~1.5e-4 off its 32-sample pcurve.) To the welding
-                // tolerance in space where the samples allow (`dense_rel`).
-                pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
-            } else if conic && !matches!(s, Surface::Plane { .. }) {
-                // a great circle on a sphere that does not pass through its poles (a
-                // rotated sphere cut by an axis plane) has no exact uv line: the
-                // 32-sample fit deviates ~1e-4, more than the validator's tolerance
-                pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
-            } else {
-                pcurve_of(s, c, t0, t1, tol).ok()
-            }
-        })
+        let conic = matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. });
+        if matches!(s, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Plane { .. }) && matches!(c, Curve::BSpline(_)) {
+            // (a long cut curve turning round inside a sweep face is ~1 mm off its
+            // 32-sample cubic fit at the tip: refine until it reproduces the curve)
+            pcurve_of_dense(s, c, t0, t1, tol, 1e-5).ok()
+        } else if matches!(s, Surface::Cone { .. } | Surface::Cylinder { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) && matches!(c, Curve::BSpline(_)) {
+            // (a fitted offset edge between two drafted cones is ~1.5e-4 off its 32-sample pcurve.) To the welding
+            // tolerance in space where the samples allow (`dense_rel`).
+            pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
+        } else if conic && !matches!(s, Surface::Plane { .. }) {
+            // a great circle on a sphere that does not pass through its poles (a
+            // rotated sphere cut by an axis plane) has no exact uv line: the
+            // 32-sample fit deviates ~1e-4, more than the validator's tolerance
+            pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
+        } else {
+            pcurve_of(s, c, t0, t1, tol).ok()
+        }
     };
     let words = |pc: &Option<Curve2>| match pc {
         Some(Curve2::BSpline(b)) => 2 * b.ctrl.len() + b.knots.len() + b.weights.as_ref().map_or(0, |w| w.len()),
@@ -1694,7 +1735,7 @@ fn sphere_meridian_loop(b: &mut Body, lp: ck_topo::body::LoopId, s: &Surface, se
         if (area > 0.0) != sense {
             continue;
         }
-        if best.as_ref().map_or(true, |(a, _)| area.abs() < *a) {
+        if best.as_ref().is_none_or(|(a, _)| area.abs() < *a) {
             best = Some((area.abs(), shift));
         }
     }

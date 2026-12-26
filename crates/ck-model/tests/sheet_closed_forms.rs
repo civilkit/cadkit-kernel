@@ -155,7 +155,7 @@ fn cone_wall(ps: &Pose, r0: f64, r1: f64, h: f64) -> Vec<String> {
         [1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0],
         &[("a", r0, 0.0), ("b", r1, h), ("o", 0.0, -2.0 * h), ("q", 0.0, 2.0 * h)],
-        &[line("e1", "a", "b"), format!(r#"{{"id":"ax","type":"line","p1":"o","p2":"q","construction":true}}"#)],
+        &[line("e1", "a", "b"), r#"{"id":"ax","type":"line","p1":"o","p2":"q","construction":true}"#.to_string()],
     );
     f.push(r#"{"type":"surfaceRevolve","id":"W","sketch":"S1","axis":"ax","end":"blind","angle":360}"#.into());
     f

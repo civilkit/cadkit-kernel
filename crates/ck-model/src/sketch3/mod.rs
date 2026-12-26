@@ -9,7 +9,7 @@
 //! * a point keeps its key order; `x`/`y`/`z` are coerced in place and
 //!   appended (0) when missing; `fixed` is coerced to bool only if present;
 //!   a non-object point becomes `{"id":"","x":0,"y":0,"z":0}`;
-//! * entities of an unknown type are DROPPED — and so are `circle`/`ellipse`
+//! * entities of an unknown type are DROPPED - and so are `circle`/`ellipse`
 //!   (not part of the 3D vocabulary); `line`/`arc` ensure their string
 //!   fields, `spline`/`cvspline` ensure `pts` (`cvspline` also `degree`,
 //!   default 1), `point` ensures `p`, `ref` ensures `pts` (any `curve`
@@ -199,11 +199,11 @@ impl Point3 {
 
 impl Constraint3 {
     pub fn from_json(j: &Json) -> Constraint3 {
-        let refs_ok = j.get("refs").and_then(|r| r.as_arr()).map_or(false, |a| a.iter().all(|x| x.as_str().is_some()));
+        let refs_ok = j.get("refs").and_then(|r| r.as_arr()).is_some_and(|a| a.iter().all(|x| x.as_str().is_some()));
         let kind = jstr(j, "type");
         let (value, point) = match j.get("value") {
             Some(Json::Arr(a)) if a.len() >= 3 => {
-                (None, Some([jnum(a.get(0)), jnum(a.get(1)), jnum(a.get(2))]))
+                (None, Some([jnum(a.first()), jnum(a.get(1)), jnum(a.get(2))]))
             }
             v => (jnum_opt(v), None),
         };
@@ -238,7 +238,7 @@ impl Sketch3 {
             entities: arr("entities").iter().filter_map(Entity3::from_json).collect(),
             constraints: arr("constraints").iter().map(Constraint3::from_json).collect(),
             seq: jnum_opt(j.get("seq")).unwrap_or(0.0).max(0.0) as u32,
-            visible: j.get("visible").map_or(true, |v| jtruthy(Some(v))),
+            visible: j.get("visible").is_none_or(|v| jtruthy(Some(v))),
             raw: j.clone(),
         }
     }
@@ -253,7 +253,7 @@ impl Sketch3 {
     }
 
     /// Point position by id, also accepting point entities and arc ids (the
-    /// centre) — client `Tl()`/`ir()`.
+    /// centre) - client `Tl()`/`ir()`.
     pub fn point_xyz(&self, id: &str) -> Option<[f64; 3]> {
         if let Some(p) = self.point(id) {
             return Some([p.x, p.y, p.z]);
@@ -314,7 +314,7 @@ impl Sketch3 {
                         }
                         Some(_) | None => {
                             if let Some(v) = c.value {
-                                if q.get("value").map_or(true, |v| !matches!(v, Json::Arr(_))) {
+                                if q.get("value").is_none_or(|v| !matches!(v, Json::Arr(_))) {
                                     obj_set(&mut q, "value", Json::Num(v));
                                 }
                             }

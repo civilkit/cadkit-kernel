@@ -99,19 +99,38 @@ fn boundary_loop_gap(pts: &[BPt], segs: &[(usize, usize)], limit: f64) -> f64 {
             comp[ra] = rb;
         }
     }
-    let cell = limit.max(1e-12);
-    let key = |p: Vec3| -> (i64, i64, i64) { ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64) };
-    let mut cells: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::default();
+    // Single-component boundary (e.g. a face with no holes) can never have two points from different loops.
+    let r0 = root(&mut comp, 0);
+    let mut multi = false;
+    for i in 1..n {
+        if root(&mut comp, i) != r0 {
+            multi = true;
+            break;
+        }
+    }
+    if !multi {
+        return f64::INFINITY;
+    }
+    // Cell width 2*limit: [p - limit, p + limit] spans at most 2 cells per axis (8 probes instead of 27).
+    let cell = 2.0 * limit.max(1e-12);
+    let inv = 1.0 / cell;
+    let mut cells: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::with_capacity_and_hasher(n.min(4096), Default::default());
     let mut gap = f64::INFINITY;
     for i in 0..n {
-        let k = key(pts[i].p);
+        let p = pts[i].p;
         let ri = root(&mut comp, i);
-        for dx in -1i64..=1 {
-            for dy in -1i64..=1 {
-                for dz in -1i64..=1 {
-                    if let Some(here) = cells.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+        let ix0 = ((p.x - limit) * inv).floor() as i64;
+        let ix1 = ((p.x + limit) * inv).floor() as i64;
+        let iy0 = ((p.y - limit) * inv).floor() as i64;
+        let iy1 = ((p.y + limit) * inv).floor() as i64;
+        let iz0 = ((p.z - limit) * inv).floor() as i64;
+        let iz1 = ((p.z + limit) * inv).floor() as i64;
+        for cx in ix0..=ix1 {
+            for cy in iy0..=iy1 {
+                for cz in iz0..=iz1 {
+                    if let Some(here) = cells.get(&(cx, cy, cz)) {
                         for &j in here {
-                            let d = pts[i].p.dist(pts[j].p);
+                            let d = p.dist(pts[j].p);
                             if d > 1e-12 && d < gap && d < limit && root(&mut comp, j) != ri {
                                 gap = d;
                             }
@@ -120,6 +139,7 @@ fn boundary_loop_gap(pts: &[BPt], segs: &[(usize, usize)], limit: f64) -> f64 {
                 }
             }
         }
+        let k = ((p.x * inv).floor() as i64, (p.y * inv).floor() as i64, (p.z * inv).floor() as i64);
         cells.entry(k).or_default().push(i);
     }
     gap
@@ -342,7 +362,7 @@ fn mesh_area(m: &FaceMesh) -> f64 {
 /// the one that covers it best: a face is never dropped while any attempt produced triangles.
 #[allow(clippy::too_many_arguments)]
 fn escalate(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bool)], ssi: &[f64], cut: FaceCut, tol: &Tol, first: Result<FaceMesh, String>, first_clean: bool) -> Result<FaceMesh, String> {
-    let exact = ck_topo::mass::face_integral::<1>(body, f, 1, &|_, n| [n.len()])[0].abs();
+    let exact = ck_topo::mass::face_area(body, f);
     let periodic = body.face(f).surface.periods() != (None, None) || ck_geom::pcurve::closed_periods(&body.face(f).surface) != (None, None);
     let score = |m: &FaceMesh| -> f64 {
         if m.tris.is_empty() || !(exact > 0.0) {
@@ -354,10 +374,10 @@ fn escalate(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bool)], 
     let good = |m: &FaceMesh| -> bool { score(m) < 0.05 };
     let mut best: Option<FaceMesh> = None;
     let mut err = String::new();
-    let mut offer = |r: Result<FaceMesh, String>, best: &mut Option<FaceMesh>, err: &mut String| {
+    let offer = |r: Result<FaceMesh, String>, best: &mut Option<FaceMesh>, err: &mut String| {
         match r {
             Ok(m) => {
-                if best.as_ref().map_or(true, |b| score(&m) < score(b)) {
+                if best.as_ref().is_none_or(|b| score(&m) < score(b)) {
                     *best = Some(m);
                 }
             }
@@ -370,7 +390,7 @@ fn escalate(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bool)], 
         }
     };
     offer(first, &mut best, &mut err);
-    if !best.as_ref().map_or(false, |m| good(m)) {
+    if !best.as_ref().is_some_and(&good) {
         // (the last two: loops that wind a whole period close by the periodicity, not by a walk back over themselves)
         let tries: [(bool, f64, bool); 5] = [(false, 1e-6, false), (true, 1e-9, false), (true, 1e-6, false), (false, 1e-9, true), (false, 1e-6, true)];
         for (cover, rel, no_retrace) in tries {
@@ -381,7 +401,7 @@ fn escalate(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bool)], 
             let r = with_same_uv(rel, || mesh_face_impl(body, f, params, virt, ssi, cut, tol, cover));
             NO_RETRACE.with(|c| c.set(false));
             offer(r, &mut best, &mut err);
-            if best.as_ref().map_or(false, |m| good(m)) {
+            if best.as_ref().is_some_and(&good) {
                 break;
             }
         }
@@ -452,7 +472,7 @@ fn mesh_face_strict(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, 
             let area = |m: &FaceMesh| -> f64 {
                 m.tris.iter().map(|t| 0.5 * (m.pts[t[1] as usize] - m.pts[t[0] as usize]).cross(m.pts[t[2] as usize] - m.pts[t[0] as usize]).len()).sum()
             };
-            let exact = ck_topo::mass::face_integral::<1>(body, f, 1, &|_, n| [n.len()])[0].abs();
+            let exact = ck_topo::mass::face_area(body, f);
             match mesh_face_impl(body, f, params, virt, ssi, cut, tol, true) {
                 Ok(m2) if (area(&m2) - exact).abs() < 0.05 * exact && (area(&m2) - exact).abs() < (area(&m) - exact).abs() => Ok(m2),
                 _ => Ok(m),
@@ -526,7 +546,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     }
     // The original opens a periodic direction at the window [cut - p, cut] (its uv bounds are exactly that window).
     // A cylinder wall bounded by the original's first SSI circle opens the other way: window [cut, cut + p].
-    let ssi_hole = face.loops.iter().any(|&l| body.lp(l).coedges.iter().any(|&c| body.coedge(c).alive && ssi.get(body.coedge(c).edge.idx()).map_or(false, |&o| o != 0.0)));
+    let ssi_hole = face.loops.iter().any(|&l| body.lp(l).coedges.iter().any(|&c| body.coedge(c).alive && ssi.get(body.coedge(c).edge.idx()).is_some_and(|&o| o != 0.0)));
     // (a closed B-spline strip is opened at its own domain, which is the only window the spline can be evaluated in: an edge that
     // looks like the first circle of an SSI pair - a circle arc whose parameter starts below zero - must not move it a period up)
     let wsh = if ssi_hole && strip == (None, None) { 0.0 } else { 1.0 };
@@ -968,7 +988,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         let eps = 1e-9 * (1.0 + p);
         (ya - c).abs() <= eps && (yb - c).abs() <= eps && (hi - c).abs() <= eps && lo < c - eps
     };
-    if std::env::var("CK_DBG").map_or(false, |v| v == body.face_id_str(f)) {
+    if std::env::var("CK_DBG").is_ok_and(|v| v == body.face_id_str(f)) {
         for (ch, closed) in &chains {
             let xs: Vec<f64> = ch.iter().map(|q| (q.uv.x * 1e4).round() / 1e4).collect();
             let n = xs.len();
@@ -1186,8 +1206,8 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     }
     // A cut-open periodic strip whose boundary is a single simple cycle: the original walks it counter-clockwise from the
     // corner with the smallest (u, v) (the reversed-sense rule: first vertex kept, the rest reversed).
-    let full_u = pu.map_or(false, |p| u_hi - u_lo >= p * (1.0 - 1e-6));
-    let full_v = pv.map_or(false, |p| v_hi - v_lo >= p * (1.0 - 1e-6));
+    let full_u = pu.is_some_and(|p| u_hi - u_lo >= p * (1.0 - 1e-6));
+    let full_v = pv.is_some_and(|p| v_hi - v_lo >= p * (1.0 - 1e-6));
     if (full_u || full_v) && !cover {
         b.canonical_ring(face.sense);
     }
@@ -1224,7 +1244,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
                 *deg.entry(c).or_insert(0) += 1;
             }
         }
-        if std::env::var("CK_DBG").map_or(false, |v| v == body.face_id_str(f)) {
+        if std::env::var("CK_DBG").is_ok_and(|v| v == body.face_id_str(f)) {
             for (k, d) in &deg {
                 if d % 2 == 1 {
                     eprintln!("DBGODD pt {} {:?} p={:?} deg {}", k, b.pts[*k].uv, b.pts[*k].p, d);
@@ -1234,7 +1254,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         deg.values().any(|d| d % 2 == 1)
     };
     let mut tri = cdt::triangulate(&cpts, &b.segs)?;
-    if std::env::var("CK_DBG").map_or(false, |v| v == "1" || v == body.face_id_str(f)) {
+    if std::env::var("CK_DBG").is_ok_and(|v| v == "1" || v == body.face_id_str(f)) {
         eprintln!("DBG face {:?} {} cu={:?} cv={:?} npts={} nsegs={} inside={} failed={}", f, body.face_id_str(f), cu, cv, b.pts.len(), b.segs.len(), tri.cdt.inside_tris().len(), tri.cdt.failed);
         for (i, q) in b.pts.iter().enumerate().take(400) { eprintln!("DBGPT {} {:?} P {:.5} {:.5} {:.5}", i, q.uv, q.p.x, q.p.y, q.p.z); }
         eprintln!("DBGSEGS {:?}", b.segs);
@@ -1389,7 +1409,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             let e = wrap_eval(cuv3);
             let sp = surf.eval(e.x, e.y);
             // Pinned (sphere A/B): the oracle's interior acceptance test is the
-            // surface depth at the triangle centroid alone — it saturates at
+            // surface depth at the triangle centroid alone - it saturates at
             // exactly the chord tolerance (0.01384 vs tol 0.01386 on R=10
             // sphere) and does NOT bound the centroid normal angle (36.9deg
             // observed > 17.2deg angle tol) or the edge-midpoint chords.
@@ -1469,12 +1489,13 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
 
     // ---- 6. output
     let mut out = FaceMesh { face: Some(f), win: [cu.zip(pu), cv.zip(pv)], open, unrecovered: tri.cdt.failed, ..Default::default() };
-    let mut local: HashMap<u32, u32> = HashMap::default();
+    let mut local: Vec<u32> = vec![u32::MAX; tri.cdt.pts.len()];
     // The parity flood can leak across a boundary segment: triangles bridge a hole or spill outside the trims (a sliver
     // across a bolt hole of a flange face). On a plane the trim polygon is exact in uv, so drop every triangle whose
     // centroid the segments say is outside.
     let strict_plane = matches!(surf, Surface::Plane { .. }) && !seg_list.is_empty() && tri.cdt.tris.len() * seg_list.len() <= 50_000_000;
-    if std::env::var("CK_DBG_TRI").map_or(false, |v| v == body.face_id_str(f)) {
+    static DBG_TRI: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if DBG_TRI.get_or_init(|| std::env::var("CK_DBG_TRI").ok()).as_deref() == Some(body.face_id_str(f).as_str()) {
         let at: Vec<f64> = std::env::var("CK_DBG_AT").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
         let near = |uv: Vec2| at.len() == 3 && (uv.x - at[0]).abs() < at[2] && (uv.y - at[1]).abs() < at[2];
         for (ti, v) in tri.cdt.all_tris_dbg() {
@@ -1507,14 +1528,18 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     // ...and below a quarter of the gap between two boundary loops (a ring a few 1e-5 wide: the inner and the outer rim are
     // not near-duplicates of one point, and joining them left both end caps of a 1e-5 thick tube with no triangles)
     let loop_gap = boundary_loop_gap(&b.pts, &b.segs, 1e-4);
-    let snap_tol: f64 = std::env::var("CK_SNAP_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| 1e-4_f64.min(size3 * 1e-3).min(0.25 * loop_gap));
+    static SNAP_TOL_ENV: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let snap_tol: f64 = SNAP_TOL_ENV
+        .get_or_init(|| std::env::var("CK_SNAP_TOL").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or_else(|| 1e-4_f64.min(size3 * 1e-3).min(0.25 * loop_gap));
     // ...and only when the parameters agree: two copies of one point either side of a periodic
     // cut (u and u + period) are coincident in 3D but joining them leaves edges whose uv midpoint
     // lands a half period away, which the shading correction then measures as a huge normal step.
     let (snap_u, snap_v) = (1e-3 * thin(hi2.x - lo2.x, 1.0), 1e-3 * thin(hi2.y - lo2.y, 1.0));
-    let cell = snap_tol.max(1e-12);
+    let cell = 2.0 * snap_tol.max(1e-12);
+    let inv_cell = 1.0 / cell;
     let mut cells: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::default();
-    let key = |p: Vec3| -> (i64, i64, i64) { ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64) };
+    let key = |p: Vec3| -> (i64, i64, i64) { ((p.x * inv_cell).floor() as i64, (p.y * inv_cell).floor() as i64, (p.z * inv_cell).floor() as i64) };
     let is_cone = matches!(surf, Surface::Cone { .. });
     let mut dropped_slivers: Vec<(u32, u32, u32)> = vec![];
     for (_, v) in tri.cdt.inside_tris() {
@@ -1527,52 +1552,57 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         let mut ids = [0u32; 3];
         for k in 0..3 {
             let cv = v[k];
-            ids[k] = match local.get(&cv) {
-                Some(&id) => id,
-                None => {
-                    let (uv, p) = match vdata.get(&cv) {
-                        Some(&d) => d,
-                        None => {
-                            let uv = from_c(tri.cdt.pts[cv as usize]);
-                            let e = wrap_eval(uv);
-                            (uv, surf.eval(e.x, e.y))
-                        }
-                    };
-                    let k0 = key(p);
-                    let mut joined = None;
-                    'near: for dx in -1i64..=1 {
-                        for dy in -1i64..=1 {
-                            for dz in -1i64..=1 {
-                                if let Some(here) = cells.get(&(k0.0 + dx, k0.1 + dy, k0.2 + dz)) {
-                                    for &id in here {
-                                        let u = out.uv[id as usize];
-                                        if (out.pts[id as usize] - p).len() < snap_tol
-                                            && (u.x - uv.x).abs() <= snap_u
-                                            && (u.y - uv.y).abs() <= snap_v
-                                        {
-                                            joined = Some(id);
-                                            break 'near;
-                                        }
+            let cached = local[cv as usize];
+            ids[k] = if cached != u32::MAX {
+                cached
+            } else {
+                let (uv, p) = match vdata.get(&cv) {
+                    Some(&d) => d,
+                    None => {
+                        let uv = from_c(tri.cdt.pts[cv as usize]);
+                        let e = wrap_eval(uv);
+                        (uv, surf.eval(e.x, e.y))
+                    }
+                };
+                let ix0 = ((p.x - snap_tol) * inv_cell).floor() as i64;
+                let ix1 = ((p.x + snap_tol) * inv_cell).floor() as i64;
+                let iy0 = ((p.y - snap_tol) * inv_cell).floor() as i64;
+                let iy1 = ((p.y + snap_tol) * inv_cell).floor() as i64;
+                let iz0 = ((p.z - snap_tol) * inv_cell).floor() as i64;
+                let iz1 = ((p.z + snap_tol) * inv_cell).floor() as i64;
+                let mut joined = None;
+                'near: for cx in ix0..=ix1 {
+                    for cy in iy0..=iy1 {
+                        for cz in iz0..=iz1 {
+                            if let Some(here) = cells.get(&(cx, cy, cz)) {
+                                for &id in here {
+                                    let u = out.uv[id as usize];
+                                    if (out.pts[id as usize] - p).len() < snap_tol
+                                        && (u.x - uv.x).abs() <= snap_u
+                                        && (u.y - uv.y).abs() <= snap_v
+                                    {
+                                        joined = Some(id);
+                                        break 'near;
                                     }
                                 }
                             }
                         }
                     }
-                    let id = match joined {
-                        Some(id) => id,
-                        None => {
-                            let e = wrap_eval(uv);
-                            out.uv.push(uv);
-                            out.pts.push(p);
-                            out.nrm.push(FaceMesh::outward(surf, sense, e));
-                            let id = (out.pts.len() - 1) as u32;
-                            cells.entry(key(p)).or_default().push(id);
-                            id
-                        }
-                    };
-                    local.insert(cv, id);
-                    id
                 }
+                let id = match joined {
+                    Some(id) => id,
+                    None => {
+                        let e = wrap_eval(uv);
+                        out.uv.push(uv);
+                        out.pts.push(p);
+                        out.nrm.push(FaceMesh::outward(surf, sense, e));
+                        let id = (out.pts.len() - 1) as u32;
+                        cells.entry(key(p)).or_default().push(id);
+                        id
+                    }
+                };
+                local[cv as usize] = id;
+                id
             };
         }
         if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
@@ -1645,7 +1675,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
                 // the ring of a sliver whose polylines cross is not a simple polygon: its ears can fill the wrong region
                 // (a whole disc for a crescent). Keep the clip only when it covers the exact face area.
                 let area: f64 = clip.iter().map(|t| 0.5 * (b.pts[ring[t[1]]].p - b.pts[ring[t[0]]].p).cross(b.pts[ring[t[2]]].p - b.pts[ring[t[0]]].p).len()).sum();
-                let exact = ck_topo::mass::face_integral::<1>(body, f, 1, &|_, n| [n.len()])[0].abs();
+                let exact = ck_topo::mass::face_area(body, f);
                 if exact > 0.0 && area >= 0.8 * exact && area <= 1.25 * exact {
                     for t in clip {
                         let mut ids = [0u32; 3];
@@ -1900,21 +1930,66 @@ fn weld_close_points(segs: &mut [(BPt, BPt)]) {
         pts.push((a.uv.x, a.uv.y));
         pts.push((q.uv.x, q.uv.y));
     }
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pts.dedup_by(|a, b| a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits());
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    // Precompute the end of each identical-x run so columns of points sharing the exact same x
+    // (e.g. a grid of holes) search by y in O(log K) instead of O(K^2).
+    let mut x_end: Vec<usize> = vec![0; n];
+    {
+        let mut s = 0;
+        while s < n {
+            let xb = pts[s].0.to_bits();
+            let mut e = s + 1;
+            while e < n && pts[e].0.to_bits() == xb {
+                e += 1;
+            }
+            for k in s..e {
+                x_end[k] = e;
+            }
+            s = e;
+        }
+    }
     let tol = |p: (f64, f64)| 4e-15 * (1.0 + p.0.abs() + p.1.abs());
     let mut snap: HashMap<(u64, u64), Vec2> = HashMap::default();
-    for i in 0..pts.len() {
-        let key_i = (pts[i].0.to_bits(), pts[i].1.to_bits());
+    for i in 0..n {
+        let pi = pts[i];
+        let key_i = (pi.0.to_bits(), pi.1.to_bits());
         if snap.contains_key(&key_i) {
             continue;
         }
+        let ti = tol(pi);
+        let y_hi = pi.1 + ti;
+        // 1. Remainder of the same-x block (sorted ascending by y).
         let mut j = i + 1;
-        while j < pts.len() && pts[j].0 - pts[i].0 <= tol(pts[i]) {
+        let same_end = x_end[i];
+        while j < same_end && pts[j].1 <= y_hi {
             let key_j = (pts[j].0.to_bits(), pts[j].1.to_bits());
-            if key_j != key_i && (pts[j].1 - pts[i].1).abs() <= tol(pts[i]) && !snap.contains_key(&key_j) {
-                snap.insert(key_j, Vec2::new(pts[i].0, pts[i].1));
+            if !snap.contains_key(&key_j) {
+                snap.insert(key_j, Vec2::new(pi.0, pi.1));
             }
             j += 1;
+        }
+        // 2. Subsequent x blocks within `ti` of `pi.0`.
+        let mut blk = same_end;
+        let y_lo = pi.1 - ti;
+        while blk < n && pts[blk].0 - pi.0 <= ti {
+            let bend = x_end[blk];
+            let sub = &pts[blk..bend];
+            let off = sub.partition_point(|p| p.1 < y_lo);
+            for p in &sub[off..] {
+                if p.1 > y_hi {
+                    break;
+                }
+                let key_j = (p.0.to_bits(), p.1.to_bits());
+                if !snap.contains_key(&key_j) {
+                    snap.insert(key_j, Vec2::new(pi.0, pi.1));
+                }
+            }
+            blk = bend;
         }
     }
     if snap.is_empty() {
@@ -2016,7 +2091,7 @@ fn pole_loop_fix(poly: &[BPt], jumps: &[(usize, usize)], pu: Option<f64>, sense:
         }
         let p = build(&shifts);
         if let Some(a) = score(&p) {
-            if best.as_ref().map_or(true, |(b, _)| a < *b) {
+            if best.as_ref().is_none_or(|(b, _)| a < *b) {
                 best = Some((a, p));
             }
         }
@@ -2120,7 +2195,7 @@ fn lattice_fractions(surf: &Surface, rng: (f64, f64), other: (f64, f64), along_u
     }
     let total: f64 = need.iter().sum();
     let nlines = total.ceil() as usize;
-    if nlines < 2 || nlines > 100_000 {
+    if !(2..=100_000).contains(&nlines) {
         return vec![];
     }
     let mut out = Vec::with_capacity(nlines);
@@ -2186,5 +2261,29 @@ fn seed_lattice(
             let v = tri.cdt.insert_in_tri(t, p);
             vdata.insert(v, (uv, surf.eval(uv.x, uv.y)));
         }
+    }
+}
+
+#[cfg(test)]
+mod weld_tests {
+    use super::*;
+
+    #[test]
+    fn weld_close_points_collinear_x_and_cross_block() {
+        let mk = |x: f64, y: f64| BPt { uv: Vec2::new(x, y), p: Vec3::ZERO, virt: false };
+        let mut segs = vec![
+            // Same x column, well-separated y values + one near-duplicate pair within 4e-15
+            (mk(10.0, 0.0), mk(10.0, 1.0)),
+            (mk(10.0, 1.0 + 1e-15), mk(10.0, 5.0)),
+            (mk(10.0, 5.0), mk(10.0, 10.0)),
+            // Cross-x block within 4e-15 in both x and y
+            (mk(10.0 + 1e-15, 5.0 - 1e-15), mk(10.0 + 1e-15, 20.0)),
+            // Distinct point just outside tol
+            (mk(10.0, 5.0 + 1e-12), mk(20.0, 0.0)),
+        ];
+        weld_close_points(&mut segs);
+        assert_eq!(segs[1].0.uv, Vec2::new(10.0, 1.0));
+        assert_eq!(segs[3].0.uv, Vec2::new(10.0, 5.0));
+        assert_ne!(segs[4].0.uv, Vec2::new(10.0, 5.0));
     }
 }

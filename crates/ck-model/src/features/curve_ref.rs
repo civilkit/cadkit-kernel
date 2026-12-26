@@ -33,7 +33,7 @@ pub fn curve_path(state: &RegenState, id: &str) -> Option<ck_ops::sweep::PathSeg
     let step = pts.len().div_ceil(120).max(1);
     let mut p: Vec<Vec3> = pts.iter().step_by(step).copied().collect();
     let last = *pts.last()?;
-    if p.last().map_or(true, |q| q.dist(last) > 1e-9) {
+    if p.last().is_none_or(|q| q.dist(last) > 1e-9) {
         p.push(last);
     }
     let sp = ck_ops::spline_path::SplinePath::new(&p, None, None)?;
@@ -115,7 +115,7 @@ pub fn sketch_entity_samples(sk: &SketchResult, id: &str) -> Option<Vec<Vec3>> {
                     for i in 1..spans {
                         k.push(i as f64 / spans as f64);
                     }
-                    k.extend(std::iter::repeat(1.0).take(p + 1));
+                    k.extend(std::iter::repeat_n(1.0, p + 1));
                     k
                 }
             };

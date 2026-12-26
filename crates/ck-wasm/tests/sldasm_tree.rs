@@ -20,7 +20,7 @@ fn container_with(name: &str, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&((5 + data.len()) as u32).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend(name.bytes().map(|b| (b << 4) | (b >> 4)));
+    out.extend(name.bytes().map(|b| b.rotate_right(4)));
     out.push(1);
     out.extend_from_slice(&(data.len() as u16).to_le_bytes());
     out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
@@ -136,7 +136,7 @@ fn corpus_assemblies_answer_and_regenerate() {
     let mut n = 0;
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         let p = e.path();
-        if !p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldasm")) {
+        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldasm")) {
             continue;
         }
         let bytes = std::fs::read(&p).unwrap();

@@ -143,7 +143,7 @@ impl Ctl {
         }
         let t = self.tick.get().wrapping_add(1);
         self.tick.set(t);
-        self.hit.get() || (t % 32 == 0 && self.expired())
+        self.hit.get() || (t.is_multiple_of(32) && self.expired())
     }
     /// Run check `name` unless the limit has already run out (then it is listed as not run). Its time is recorded; when
     /// the limit ran out while it ran (it stopped early) it is listed as partial.

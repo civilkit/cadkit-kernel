@@ -206,7 +206,7 @@ fn var_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, dims: &[f64]) -> Result<P
                 continue;
             }
             let t = (dh - nh.dot(o)) / nh.dot(dir);
-            if best.map_or(true, |x| off < x.0) {
+            if best.is_none_or(|x| off < x.0) {
                 best = Some((off, t));
             }
         }
@@ -568,7 +568,7 @@ fn chamfer_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, want: Option<f64>) ->
             let (da, db) = dist_of(*a, *ea, *b, *eb);
             (da - want).abs() < 1e-4 * (1.0 + want) || (db - want).abs() < 1e-4 * (1.0 + want)
         };
-        if !pick.as_ref().map_or(false, |p| hit(p)) {
+        if !pick.as_ref().is_some_and(&hit) {
             if let Some(p) = rails.iter().find(|p| hit(p)) {
                 pick = Some(*p);
             }

@@ -31,7 +31,7 @@
 //! moving end of an `extrude` / `revolve` / `sweep`.
 
 use super::move_face::{apply_prism, face_profile, failed, resolve, run_heights, unsupported};
-use super::{Brep, TOL};
+use super::Brep;
 use crate::regen::{codes, FeatureError, RegenState};
 use crate::Feature;
 use ck_geom::curve2::Curve2;

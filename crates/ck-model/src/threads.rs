@@ -664,7 +664,7 @@ pub fn suggestions(standard: Option<&str>, size: &str, n: usize) -> Vec<String> 
     let want = norm_size(size);
     let mut rows: Vec<(usize, &ThreadSpec)> = all()
         .iter()
-        .filter(|t| st.map_or(true, |s| t.standard == s))
+        .filter(|t| st.is_none_or(|s| t.standard == s))
         .map(|t| {
             let k = norm_size(&t.designation);
             let mut d = lev(&want, &k);
@@ -674,7 +674,7 @@ pub fn suggestions(standard: Option<&str>, size: &str, n: usize) -> Vec<String> 
             (d, t)
         })
         .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by_key(|a| a.0);
     rows.into_iter().take(n).map(|(_, t)| t.designation.clone()).collect()
 }
 

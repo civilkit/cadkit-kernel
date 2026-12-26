@@ -6,9 +6,14 @@
 //! ADR 0002. Comparison rules are those of tools/naming_stability.mjs
 //! (kind, direction, neighbour kinds, size ratio, position), so ordinary
 //! dimension edits that keep the topology do not warn.
+//!
+//! A sketch redrawn with new curve ids (see [`relink`]) is followed first: the references to its old curves that have a
+//! certain successor are re-pointed before `part` is compared, and reported like any other lost reference with its
+//! `suggest`. A reference to a curve that is gone and has none is never suggested from the faces that remain.
 
 use crate::engine::{Exec, TraceSink};
 use crate::regen_cache;
+use crate::relink;
 use ck_core::linalg::Vec3;
 use ck_json::{Json, Obj};
 use ck_model::regen::{self, FeatureError, FeatureExec, RegenOpts, RegenState};
@@ -26,7 +31,68 @@ enum RefKey {
     Edge(Vec<String>, usize),
 }
 
+/// The same face ids, in any order.
+fn same_names(a: &[String], b: &[String]) -> bool {
+    let sorted = |v: &[String]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    sorted(a) == sorted(b)
+}
+
+/// The faces (for a face reference) or edges (for an edge pick) of `facts` on the curves a tied reference may mean.
+fn tied_in(key: &RefKey, maps: &[relink::SketchMap], facts: &agent::Facts) -> Vec<Json> {
+    match key {
+        RefKey::Face(id) => relink::tied_names(id, maps).iter().filter_map(|n| agent::face_sig(facts, n).map(|s| Obj::new().put("id", n.as_str()).put("text", s.text.as_str()).build())).collect(),
+        RefKey::Edge(pair, _) => {
+            let choices: Vec<Vec<String>> = pair
+                .iter()
+                .map(|n| match relink::rename(n, maps) {
+                    Ok(new) => vec![new.unwrap_or_else(|| n.clone())],
+                    Err(()) => relink::tied_names(n, maps),
+                })
+                .collect();
+            let mut out = vec![];
+            let [a, b] = choices.as_slice() else { return out };
+            for x in a {
+                for y in b {
+                    let faces = [x.clone(), y.clone()];
+                    if let Some(s) = agent::edge_sig(facts, &faces, None) {
+                        out.push(Obj::new().put("faces", Json::Arr(faces.iter().map(|f| Json::from(f.as_str())).collect())).put("text", s.text.as_str()).build());
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 impl RefKey {
+    fn names(&self) -> Vec<String> {
+        match self {
+            RefKey::Face(id) => vec![id.clone()],
+            RefKey::Edge(fs, _) => fs.clone(),
+        }
+    }
+
+    /// The key this one had before the rewrite `x` made it, if `x` did.
+    fn before_rename(&self, x: &relink::Rewrite) -> Option<RefKey> {
+        let back = |n: &String| x.to.iter().position(|t| t == n).map(|i| x.from[i].clone());
+        match self {
+            RefKey::Face(id) => (x.from.len() == 1).then(|| back(id))?.map(RefKey::Face),
+            RefKey::Edge(fs, ord) => {
+                if !same_names(fs, &x.to) {
+                    return None;
+                }
+                let mut old: Vec<String> = fs.iter().map(|n| back(n).unwrap_or_else(|| n.clone())).collect();
+                old.sort();
+                Some(RefKey::Edge(old, *ord))
+            }
+        }
+    }
+
     fn to_json(&self, at: Option<[f64; 3]>) -> Json {
         match self {
             RefKey::Face(id) => Json::from(id.as_str()),
@@ -285,31 +351,48 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
     let (base_json, part_json) = (cx.msg.get("base").unwrap_or(&Json::Null), cx.msg.get("part").unwrap_or(&Json::Null));
     let base = Part::from_json(base_json)?;
     let part = Part::from_json(part_json)?;
+    let maps = relink::redrawn(base_json, part_json);
+    let renamed = (!maps.is_empty()).then(|| relink::rewrite(part_json, &maps, &|_, _| true));
+    let relinked = match &renamed {
+        Some(r) if !r.faces.is_empty() || !r.entities.is_empty() => Some((Part::from_json(&r.doc)?, &r.doc)),
+        _ => None,
+    };
+    let (new_part, new_json) = relinked.as_ref().map_or((&part, part_json), |(p, j)| (p, *j));
     // Everything before the first changed feature is identical in both documents, so a reference there cannot have been
     // re-pointed: both runs continue from the cached state of that prefix and only the rest is rebuilt. `noCache: true`
     // regenerates both from the start (the reference behaviour).
     let shared_allowed = cx.msg.get_bool("noCache") != Some(true);
-    let shared = if shared_allowed { shared_prefix(&base, base_json, &part, part_json) } else { None };
+    let shared = if shared_allowed { shared_prefix(&base, base_json, new_part, new_json) } else { None };
     let (resumed_at, (ha, hb)) = match shared {
         Some((_, ha, hb)) => (ha.next, (Some(ha), Some(hb))),
         None => (0, (None, None)),
     };
     let light = shared_allowed;
-    let (a, b) = (run(&base, ha, light), run(&part, hb, light));
+    let (a, b) = (run(&base, ha, light), run(new_part, hb, light));
+    // `errors` are those of `part` as given
+    let part_errors = if relinked.is_some() { run(&part, None, light).errors } else { b.errors.clone() };
     let mut warnings = vec![];
     let mut repairs: Vec<Repair> = vec![];
+    // face renames that do not give the same kind of thing, to take back out of the repaired document
+    let mut refused: Vec<(String, Vec<String>)> = vec![];
     let subd = subd_changes(base_json, part_json);
     let mut checked = 0usize;
     let mut new_runs: Vec<&(String, Vec<Recorded>)> = b.refs.iter().collect();
-    new_runs.sort_by_key(|(id, _)| b.ids.iter().position(|x| x == id));
+    let position = |id: &str| b.ids.iter().position(|x| x == id);
+    new_runs.sort_by_key(|(id, _)| position(id));
+    let names_json = |v: &[String]| Json::Arr(v.iter().map(|f| Json::from(f.as_str())).collect());
     for (fid, new_refs) in new_runs {
         let Some((_, old_refs)) = a.refs.iter().find(|(id, _)| id == fid) else { continue };
         for (key, at, after, pool) in new_refs {
-            let Some((_, _, before, _)) = old_refs.iter().find(|(k, _, _, _)| k == key) else { continue };
+            // what the reference was called in `part`, when it was re-pointed to a redrawn curve
+            let was = renamed.as_ref().and_then(|r| r.faces.iter().filter(|x| x.feature == *fid).find_map(|x| key.before_rename(x)));
+            let shown = was.as_ref().unwrap_or(key);
+            let Some((_, _, before, _)) = old_refs.iter().find(|(k, _, _, _)| k == shown) else { continue };
             let Some(before) = before else { continue };
             checked += 1;
-            let tag = subd_tag(key, &subd);
+            let tag = subd_tag(shown, &subd);
             let (code, reason, after_text) = match after {
+                _ if was.is_some() => ("referenceLost", "its sketch curve was redrawn".to_string(), Json::Null),
                 None => ("referenceLost", "the reference no longer resolves to anything".to_string(), Json::Null),
                 Some(af) => match (agent::sig_diff(before, af), tag) {
                     (Some(why), _) => ("referenceChanged", why, Json::from(af.text.as_str())),
@@ -321,30 +404,55 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
             let mut w = Obj::new()
                 .put("code", code)
                 .put("feature", fid.as_str())
-                .put("ref", key.to_json(*at))
+                .put("ref", shown.to_json(*at))
                 .put("reason", reason)
                 .put("before", before.text.as_str())
                 .put("after", after_text);
             if let Some(c) = tag {
                 w = w.put("subd", c.to_json());
             }
-            // a lost reference: the faces (or edges) of the body at that feature that the old one could be, closest first. `suggest`
-            // only when exactly one fits, so a repair is never a guess between two.
-            if let Some(pool) = pool.as_ref().filter(|_| after.is_none()) {
-                let ms = agent::matches_for(before, pool);
-                let show = |m: &agent::Match| -> Json {
-                    if m.faces.is_empty() {
-                        Obj::new().put("id", m.id.as_str()).put("text", m.text.as_str()).build()
-                    } else {
-                        Obj::new().put("faces", Json::Arr(m.faces.iter().map(|f| Json::from(f.as_str())).collect())).put("text", m.text.as_str()).build()
+            let show = |m: &agent::Match| -> Json {
+                if m.faces.is_empty() {
+                    Obj::new().put("id", m.id.as_str()).put("text", m.text.as_str()).build()
+                } else {
+                    Obj::new().put("faces", names_json(&m.faces)).put("text", m.text.as_str()).build()
+                }
+            };
+            if was.is_some() {
+                let pair = (fid.clone(), shown.names());
+                // taken back only when the new name finds something else. Finding nothing under the exact name (a face
+                // since cut in pieces, which the feature resolves itself) is no evidence against the drawing
+                if after.as_ref().is_some_and(|af| af.kind != before.kind || af.dup > 1) {
+                    refused.push(pair);
+                } else {
+                    let to = key.names();
+                    let mut o = if to.len() == 1 { Obj::new().put("id", to[0].as_str()) } else { Obj::new().put("faces", names_json(&to)) };
+                    if let Some(af) = after {
+                        o = o.put("text", af.text.as_str());
                     }
-                };
+                    let o = o.build();
+                    w = w.put("candidates", Json::Arr(vec![o.clone()])).put("suggest", o);
+                }
+            } else if let Some(pool) = pool.as_ref().filter(|_| after.is_none()) {
+                // a lost reference: the faces (or edges) of the body at that feature that the old one could be, closest
+                // first. `suggest` only when exactly one fits, so a repair is never a guess between two.
+                let ms = agent::matches_for(before, pool);
                 w = w.put("candidates", Json::Arr(ms.iter().take(5).map(show).collect()));
+                // what the redrawn curve may be, when that is not certain enough to follow
+                let tied = tied_in(shown, &maps, pool);
+                if !tied.is_empty() {
+                    w = w.put("tied", Json::Arr(tied));
+                }
                 // one candidate, or exactly one at the same place and size as before (a face renamed, not moved: the
                 // first id-carrying edit of a SubD cage renames its untouched faces)
                 let same: Vec<&agent::Match> = ms.iter().filter(|m| m.score < 1e-9).collect();
                 let one = if let [only] = ms.as_slice() { Some(only) } else if let [only] = same.as_slice() { Some(*only) } else { None };
-                if let Some(only) = one {
+                // a face of a sketch curve that is gone is followed by the drawing (above) or not at all: the one face
+                // left that looks alike may be another curve's
+                let gone = shown.names().iter().any(|n| relink::gone(n, &maps));
+                // and after a redraw, where an earlier feature failed the body is not the one the reference was made on
+                let partial = !maps.is_empty() && b.errors.iter().any(|(f, _)| position(f) < position(fid));
+                if let Some(only) = one.filter(|_| !gone && !partial) {
                     w = w.put("suggest", show(only));
                     repairs.push(Repair { feature: fid.clone(), from: key.clone(), to: if only.faces.is_empty() { vec![only.id.clone()] } else { only.faces.clone() } });
                 }
@@ -352,11 +460,20 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
             warnings.push(w.build());
         }
     }
+    // bare curve ids (a revolve axis, a profile subset, `{sketch, entity}`): re-pointed by the drawing, or tied
+    for (list, tied) in renamed.iter().flat_map(|r| [(&r.entities, false), (&r.tied, true)]) {
+        for x in list {
+            let mut w = Obj::new().put("code", "referenceLost").put("feature", x.feature.as_str()).put("ref", x.from[0].as_str()).put("reason", "its sketch curve was redrawn").put("before", x.from[0].as_str()).put("after", Json::Null);
+            let one = |id: &String| Obj::new().put("id", id.as_str()).build();
+            w = if tied { w.put("tied", Json::Arr(x.to.iter().map(one).collect())) } else { w.put("suggest", one(&x.to[0])) };
+            warnings.push(w.build());
+        }
+    }
     let removed: Vec<Json> = a.ids.iter().filter(|i| !b.ids.contains(i)).map(|s| Json::from(s.as_str())).collect();
     let added: Vec<Json> = b.ids.iter().filter(|i| !a.ids.contains(i)).map(|s| Json::from(s.as_str())).collect();
     let common_a: Vec<&String> = a.ids.iter().filter(|i| b.ids.contains(i)).collect();
     let common_b: Vec<&String> = b.ids.iter().filter(|i| a.ids.contains(i)).collect();
-    let errs = b.errors.iter().map(|(f, c)| Json::Arr(vec![Json::from(f.as_str()), Json::from(c.as_str())])).collect();
+    let errs = part_errors.iter().map(|(f, c)| Json::Arr(vec![Json::from(f.as_str()), Json::from(c.as_str())])).collect();
     let mut out = Obj::new()
         .put("ok", warnings.is_empty())
         .put("checked", checked as f64)
@@ -368,16 +485,22 @@ pub fn reply(cx: &mut Cx) -> Result<Json, String> {
     }
     // `repair: true`: the document with every unambiguous suggestion applied (the rest untouched), and the list of what was changed
     if cx.msg.get_bool("repair") == Some(true) {
-        let mut fixed = part_json.clone();
         let mut done = vec![];
+        let report = |feature: &str, from: &[String], to: &[String]| {
+            let j = |v: &[String]| if v.len() == 1 { Json::from(v[0].as_str()) } else { names_json(v) };
+            Obj::new().put("feature", feature).put("from", j(from)).put("to", j(to)).build()
+        };
+        let mut fixed = part_json.clone();
+        if relinked.is_some() {
+            // (a rename in a feature the run never reached stands on the drawing alone)
+            let keep = |feature: &str, from: &[String]| !refused.iter().any(|(f, n)| f == feature && same_names(n, from));
+            let r = relink::rewrite(part_json, &maps, &keep);
+            done.extend(r.faces.iter().chain(&r.entities).map(|x| report(&x.feature, &x.from, &x.to)));
+            fixed = r.doc;
+        }
         for r in &repairs {
             if apply_repair(&mut fixed, r) {
-                let from = match &r.from {
-                    RefKey::Face(id) => Json::from(id.as_str()),
-                    RefKey::Edge(fs, _) => Json::Arr(fs.iter().map(|f| Json::from(f.as_str())).collect()),
-                };
-                let to = if r.to.len() == 1 { Json::from(r.to[0].as_str()) } else { Json::Arr(r.to.iter().map(|f| Json::from(f.as_str())).collect()) };
-                done.push(Obj::new().put("feature", r.feature.as_str()).put("from", from).put("to", to).build());
+                done.push(report(&r.feature, &r.from.names(), &r.to));
             }
         }
         out = out.put("repaired", fixed).put("repairs", Json::Arr(done));

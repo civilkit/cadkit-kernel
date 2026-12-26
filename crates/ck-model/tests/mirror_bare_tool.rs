@@ -1,7 +1,7 @@
 //! Mirror of a seed whose tool has no recipe (a hole): the tool body itself is reflected.
 
 use ck_model::features::Brep;
-use ck_model::regen::{self, FeatureExec, RegenOpts, RegenResult, Tracer};
+use ck_model::regen::{self, FeatureExec, RegenOpts, Tracer};
 use ck_model::Part;
 
 #[derive(Default)]

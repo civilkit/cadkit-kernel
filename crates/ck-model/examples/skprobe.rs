@@ -1,6 +1,5 @@
 //! Probe harness: solve sketch cases from a JSON file ({name, sketch}), print
 //! solved points to full precision for oracle comparison.
-use ck_json::Json;
 use ck_model::sketch::solver::{solve_sketch, SolveOpts};
 use ck_model::Sketch;
 

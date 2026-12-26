@@ -64,7 +64,7 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
         // for the first face that may be the draft's: each is a full build of the part at that state, and a draft none of
         // whose faces is of an earlier feature needs neither)
         let mut known: Option<bool> = None;
-        let later_only = |g: FaceId| tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| pos.get(&t.0).map_or(true, |&p| p > pd)));
+        let later_only = |g: FaceId| tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| pos.get(&t.0).is_none_or(|&p| p > pd)));
         for &g in &m.faces {
             // (a face a later draft tilted is that draft's: an earlier draft of the same angle does not tilt it again)
             if undone.contains_key(&g) {
@@ -73,7 +73,7 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
             let Kind::Plane { n, d: dn } = m.kind(g).clone() else { continue };
             let Some(ts) = tags.get(g.idx()).filter(|v| !v.is_empty()) else { continue };
             // a face of the draft's own would have been tilted by it; this is for faces of earlier features alone
-            if !ts.iter().all(|t| pos.get(&t.0).map_or(false, |&p| p < pd)) {
+            if !ts.iter().all(|t| pos.get(&t.0).is_some_and(|&p| p < pd)) {
                 continue;
             }
             for i in 0..3 {

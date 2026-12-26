@@ -655,34 +655,34 @@ fn speed_breaks(c: &Curve, a: f64, b: f64, out: &mut Vec<f64>) {
 }
 
 const GK_X: [f64; 8] = [
-    0.991455371120812639206854697526329,
-    0.949107912342758524526189684047851,
-    0.864864423359769072789712788640926,
-    0.741531185599394439863864773280788,
-    0.586087235467691130294144838258730,
-    0.405845151377397166906606412076961,
-    0.207784955007898467600689403773245,
+    0.991_455_371_120_812_6,
+    0.949_107_912_342_758_5,
+    0.864_864_423_359_769_1,
+    0.741_531_185_599_394_5,
+    0.586_087_235_467_691_1,
+    0.405_845_151_377_397_2,
+    0.207_784_955_007_898_48,
     0.0,
 ];
 const GK_WK: [f64; 8] = [
-    0.022935322010529224963732008058970,
-    0.063092092629978553290700663189204,
-    0.104790010322250183839876322541518,
-    0.140653259715525918745189590510238,
-    0.169004726639267902826583426598550,
-    0.190350578064785409913256402421014,
-    0.204432940075298892414161999234649,
-    0.209482141084727828012999174891714,
+    0.022_935_322_010_529_224,
+    0.063_092_092_629_978_56,
+    0.104_790_010_322_250_19,
+    0.140_653_259_715_525_92,
+    0.169_004_726_639_267_9,
+    0.190_350_578_064_785_42,
+    0.204_432_940_075_298_89,
+    0.209_482_141_084_727_82,
 ];
 /// 7-point Gauss weights at `GK_X[1], [3], [5], [7]`.
 const GK_WG: [f64; 4] = [
-    0.129484966168869693270611432679082,
-    0.279705391489276667901467771423780,
-    0.381830050505118944950369775488975,
-    0.417959183673469387755102040816327,
+    0.129_484_966_168_869_7,
+    0.279_705_391_489_276_64,
+    0.381_830_050_505_118_9,
+    0.417_959_183_673_469_4,
 ];
 
-/// Gauss–Kronrod (7, 15) estimate of ∫|C'| over [a, b]: (Kronrod value, |Kronrod − Gauss|).
+/// Gauss-Kronrod (7, 15) estimate of ∫|C'| over [a, b]: (Kronrod value, |Kronrod − Gauss|).
 fn gk15(c: &Curve, a: f64, b: f64) -> (f64, f64) {
     let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
     let f0 = c.deriv(m).len();
@@ -725,7 +725,7 @@ fn gk_adaptive(c: &Curve, a: f64, b: f64, tol: f64, depth: u32, total: f64, left
 /// Arc length of a procedural curve over [t0, t1] (either order; the length is
 /// not negative). A composite is measured piece by piece; any other kind is split
 /// at the joints of the composite it is built on (the speed jumps there) and each
-/// smooth span integrated by adaptive Gauss–Kronrod (7, 15) with the error
+/// smooth span integrated by adaptive Gauss-Kronrod (7, 15) with the error
 /// estimate held to 1e-12 of the length, so the result is exact to about that
 /// relative error wherever the speed is smooth between the breaks.
 pub(crate) fn proc_length(c: &Curve, t0: f64, t1: f64) -> Option<f64> {
@@ -850,7 +850,7 @@ pub(crate) fn proc_transform(c: &Curve, f: &dyn Fn(Vec3) -> Vec3, g: &dyn Fn(Vec
         Curve::Projected { base, surf, dir } => Curve::Projected {
             base: Box::new(transform_keep_param(base, f, g, base.range())),
             surf: Box::new(surf.transform_dyn(f, g)),
-            dir: dir.map(|d| g(d)),
+            dir: dir.map(g),
         },
         Curve::OnSurface { surf, uv } => Curve::OnSurface { surf: Box::new(surf.transform_dyn(f, g)), uv: uv.clone() },
         Curve::Iso { surf, fixed_u, at, rev } => Curve::Iso { surf: Box::new(surf.transform_dyn(f, g)), fixed_u: *fixed_u, at: *at, rev: *rev },
@@ -963,7 +963,7 @@ pub fn offset_exact(base: &Curve, dist: f64, dir: &OffsetRef) -> Option<Curve> {
             }
             // C' × z is the outward radial direction: radius r + d (r − d for N = −z)
             let r2 = r + dist * c.signum();
-            (r2 > 0.0).then(|| Curve::Circle { frame: *frame, r: r2 })
+            (r2 > 0.0).then_some(Curve::Circle { frame: *frame, r: r2 })
         }
         // a tangent-continuous chain of exact pieces offsets piece by piece, at the same parameters
         Curve::Composite(cc) if cc.joints.iter().all(|j| j.is_smooth()) => {

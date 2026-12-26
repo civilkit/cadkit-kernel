@@ -28,7 +28,7 @@ fn hole_with(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], holes: &[Hole], toler
     let own: HashSet<FaceId> = faces.iter().copied().collect();
     // (pieces a later split line cut out of the hole's faces carry the split line's tag only: a counterbore's shoulder
     // split in two is still the hole's)
-    let split_only = |g: FaceId| cx.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.1 == crate::KIND_SPLIT));
+    let split_only = |g: FaceId| cx.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.1 == crate::KIND_SPLIT));
     let mut ext = own.clone();
     for &g in faces {
         for e in cx.m.edges(g) {

@@ -231,7 +231,7 @@ fn foot_set(b: &Body, fs: &[FaceId], q: Vec3) -> Option<(Vec3, Vec3)> {
     for &f in fs {
         if let Some((pt, n)) = foot_hint(b, f, q) {
             let d = pt.dist(q);
-            if best.as_ref().map_or(true, |x| d < x.0) {
+            if best.as_ref().is_none_or(|x| d < x.0) {
                 best = Some((d, pt, n));
             }
             if mixed {
@@ -242,7 +242,7 @@ fn foot_set(b: &Body, fs: &[FaceId], q: Vec3) -> Option<(Vec3, Vec3)> {
         }
     }
     if feet.iter().any(|x| !x.3 && x.4) {
-        let pick = feet.iter().filter(|x| x.4).fold(None::<&(f64, Vec3, Vec3, bool, bool)>, |m, x| if m.map_or(true, |y| x.0 < y.0) { Some(x) } else { m });
+        let pick = feet.iter().filter(|x| x.4).fold(None::<&(f64, Vec3, Vec3, bool, bool)>, |m, x| if m.is_none_or(|y| x.0 < y.0) { Some(x) } else { m });
         if let Some(x) = pick {
             return Some((x.1, x.2));
         }
@@ -315,7 +315,7 @@ fn signed_dist_set(b: &Body, fs: &[FaceId], q: Vec3) -> Option<(f64, FaceId, Vec
     for &f in fs {
         if let Some((pt, n)) = foot(b, f, q) {
             let d = pt.dist(q);
-            if best.as_ref().map_or(true, |x| d < x.0) {
+            if best.as_ref().is_none_or(|x| d < x.0) {
                 best = Some((d, f, pt, n));
             }
         }
@@ -1782,7 +1782,7 @@ fn blend_chain_inner_support(b: &Body, links: Vec<Link>, r: f64, feature: &str, 
     // rim all pass through the rim circle's axis, which an oblique tube's ball centre passes close to or never reaches.
     let spine_ok = closed && ctx.links.len() == 1;
     let mut spine = false;
-    let rim_nodes = (|| -> Result<Vec<Node>, BlendError> {
+    let rim_nodes = || -> Result<Vec<Node>, BlendError> {
         let mut nodes: Vec<Node> = vec![];
         let mut prev: Option<Station> = None;
         for li in 0..ctx.links.len() {
@@ -1795,19 +1795,18 @@ fn blend_chain_inner_support(b: &Body, links: Vec<Link>, r: f64, feature: &str, 
                 let s = i as f64 / n as f64;
                 let (p, _, _) = ctx.edge_at(li, s);
                 let guess = prev.as_ref().map(|q| q.c + (p - q.p));
-                let st = ctx.solve(li, s, guess).map_err(|e| {
+                let st = ctx.solve(li, s, guess).inspect_err(|e| {
                     dbg(&format!(
                         "station solve failed li={li} s={s:.4} p=({:.4},{:.4},{:.4}): {}",
                         p.x, p.y, p.z, e.detail.as_deref().unwrap_or(&e.code)
                     ));
-                    e
                 })?;
                 prev = Some(st.clone());
                 nodes.push(Node { li, s, st });
             }
         }
         Ok(nodes)
-    });
+    };
     let mut nodes: Vec<Node> = if force_spine {
         spine = true;
         ctx.spine_march().map_err(|se| ctx.spine_refusal(&se))?
@@ -2487,7 +2486,7 @@ fn blend_chain_inner_support(b: &Body, links: Vec<Link>, r: f64, feature: &str, 
                         None => {
                             worst = Some((f64::INFINITY, p));
                         }
-                        Some((away, side)) if away > out_tol && side >= 0.0 && worst.map_or(true, |w| away > w.0) => worst = Some((away, p)),
+                        Some((away, side)) if away > out_tol && side >= 0.0 && worst.is_none_or(|w| away > w.0) => worst = Some((away, p)),
                         _ => {}
                     }
                 }
@@ -3252,72 +3251,6 @@ fn build_tool(
     Ok(tool)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::boolean::tests::box_body;
-    use ck_topo::mass::mass_props;
-
-    /// Replace the plane carrying face `id` by an equal bilinear B-spline
-    /// patch (same orientation), so the analytic fillet path steps aside.
-    fn splinify(b: &mut Body, id: &str) {
-        let f = b.find_face(id).unwrap();
-        let Surface::Plane { frame } = b.face(f).surface.clone() else { panic!("not a plane") };
-        let c = |u: f64, v: f64| frame.o + frame.x * u + frame.y * v;
-        let s = 200.0;
-        b.faces[f.idx()].surface = Surface::BSpline(Box::new(BSplineSurface::bilinear(c(-s, -s), c(s, -s), c(-s, s), c(s, s))));
-        for l in b.faces[f.idx()].loops.clone() {
-            for co in b.loops[l.idx()].coedges.clone() {
-                b.coedges[co.idx()].pcurve = None;
-            }
-        }
-    }
-
-    #[test]
-    fn convex_edge_of_spline_faces_matches_the_analytic_fillet() {
-        let b = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
-        let want = mass_props(&super::super::build::fillet(&b, &[("F2.C1".into(), "F2.S.e1".into(), Vec3::new(20., 10., 0.))], 2.0, "F3", 1e-6).unwrap()).volume;
-        let mut s = b.clone();
-        splinify(&mut s, "F2.C1");
-        splinify(&mut s, "F2.S.e1");
-        let r = fillet_freeform(&s, &[("F2.C1".into(), "F2.S.e1".into(), Vec3::new(20., 10., 0.))], 2.0, "F3", 1e-6).unwrap();
-        let (v, area) = (mass_props(&r).volume, mass_props(&r).area);
-        eprintln!("convex: volume {v} (analytic {want}), area {area} (analytic 2763.946891450771)");
-        assert!(ck_topo::check::check(&r, 1e-4).is_empty(), "{:?}", ck_topo::check::check(&r, 1e-4));
-        let bf = r.find_face("F3.B0").unwrap();
-        let Surface::BSpline(bs) = &r.face(bf).surface else { panic!("blend is not a spline") };
-        // the rolling ball (r = 2) runs on the axis y = 8, z = -2 (x along the edge)
-        let ((u0, u1), (v0, v1)) = bs.domain();
-        for i in 0..=10 {
-            for j in 0..=10 {
-                let p = bs.eval(u0 + (u1 - u0) * i as f64 / 10.0, v0 + (v1 - v0) * j as f64 / 10.0);
-                let d = ((p.y - 8.0).powi(2) + (p.z + 2.0).powi(2)).sqrt();
-                assert!((d - 2.0).abs() < 1e-5, "blend point {p:?} is {d} from the ball axis");
-            }
-        }
-        // (the spline blend patch is integrated numerically: ~1e-5 relative)
-        assert!((v - want).abs() < 2e-5 * want, "{v} vs analytic {want}");
-    }
-
-    #[test]
-    fn concave_edge_of_spline_faces_matches_the_analytic_fillet() {
-        let a = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
-        let tool = box_body("F4", 0.0, 0.0, 20.0, 20.0, 5.0, 11.0);
-        let l = crate::boolean::boolean(&a, &tool, crate::boolean::Op::Cut, 1e-6).unwrap().body;
-        let floor = l.face_ids().find(|&f| l.face_id_str(f).starts_with("F4.C0")).unwrap();
-        let (fa, fb) = (l.face_id_str(floor), "F4.S.e2".to_string());
-        let at = Vec3::new(20., 5., -10.);
-        let want = mass_props(&super::super::build::fillet(&l, &[(fa.clone(), fb.clone(), at)], 1.0, "F5", 1e-6).unwrap()).volume;
-        let mut s = l.clone();
-        splinify(&mut s, &fa);
-        splinify(&mut s, &fb);
-        let r = fillet_freeform(&s, &[(fa, fb, at)], 1.0, "F5", 1e-6).unwrap();
-        let v = mass_props(&r).volume;
-        assert!((v - want).abs() < 2e-4 * want.abs().sqrt(), "{v} vs analytic {want}");
-        assert!(ck_topo::check::check(&r, 1e-4).is_empty(), "{:?}", ck_topo::check::check(&r, 1e-4));
-    }
-}
-
 /// Re-fit spline edges that drifted off the two faces they join (trimmed
 /// intersection curves are only as accurate as their fit): every sample is
 /// pulled onto both surfaces by alternating projection and the curve is
@@ -3350,7 +3283,7 @@ pub fn refit_edges_on_faces(out: &mut Body) {
         let len = out.edge_length(e);
         let n = ((len / 0.5).ceil() as usize).clamp(24, 600);
         let (mut h1, mut h2): (Option<(f64, f64)>, Option<(f64, f64)>) = (None, None);
-        let mut proj = |s: &Surface, p: Vec3, h: &mut Option<(f64, f64)>| -> Vec3 {
+        let proj = |s: &Surface, p: Vec3, h: &mut Option<(f64, f64)>| -> Vec3 {
             let (u, v, q) = match *h {
                 Some(hh) => s.closest_point_near(p, hh),
                 None => s.closest_point(p),
@@ -3531,5 +3464,71 @@ fn split_blend_at_links(out: &mut Body, name: &FaceName, surfs: &[BSplineSurface
         if let Err(e) = ck_topo::edit::split_face(out, f, va, vb, Curve::BSpline(arc), t0, t1, None, name.clone()) {
             dbg(&format!("junction split failed: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::tests::box_body;
+    use ck_topo::mass::mass_props;
+
+    /// Replace the plane carrying face `id` by an equal bilinear B-spline
+    /// patch (same orientation), so the analytic fillet path steps aside.
+    fn splinify(b: &mut Body, id: &str) {
+        let f = b.find_face(id).unwrap();
+        let Surface::Plane { frame } = b.face(f).surface.clone() else { panic!("not a plane") };
+        let c = |u: f64, v: f64| frame.o + frame.x * u + frame.y * v;
+        let s = 200.0;
+        b.faces[f.idx()].surface = Surface::BSpline(Box::new(BSplineSurface::bilinear(c(-s, -s), c(s, -s), c(-s, s), c(s, s))));
+        for l in b.faces[f.idx()].loops.clone() {
+            for co in b.loops[l.idx()].coedges.clone() {
+                b.coedges[co.idx()].pcurve = None;
+            }
+        }
+    }
+
+    #[test]
+    fn convex_edge_of_spline_faces_matches_the_analytic_fillet() {
+        let b = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let want = mass_props(&super::super::build::fillet(&b, &[("F2.C1".into(), "F2.S.e1".into(), Vec3::new(20., 10., 0.))], 2.0, "F3", 1e-6).unwrap()).volume;
+        let mut s = b.clone();
+        splinify(&mut s, "F2.C1");
+        splinify(&mut s, "F2.S.e1");
+        let r = fillet_freeform(&s, &[("F2.C1".into(), "F2.S.e1".into(), Vec3::new(20., 10., 0.))], 2.0, "F3", 1e-6).unwrap();
+        let (v, area) = (mass_props(&r).volume, mass_props(&r).area);
+        eprintln!("convex: volume {v} (analytic {want}), area {area} (analytic 2763.946891450771)");
+        assert!(ck_topo::check::check(&r, 1e-4).is_empty(), "{:?}", ck_topo::check::check(&r, 1e-4));
+        let bf = r.find_face("F3.B0").unwrap();
+        let Surface::BSpline(bs) = &r.face(bf).surface else { panic!("blend is not a spline") };
+        // the rolling ball (r = 2) runs on the axis y = 8, z = -2 (x along the edge)
+        let ((u0, u1), (v0, v1)) = bs.domain();
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let p = bs.eval(u0 + (u1 - u0) * i as f64 / 10.0, v0 + (v1 - v0) * j as f64 / 10.0);
+                let d = ((p.y - 8.0).powi(2) + (p.z + 2.0).powi(2)).sqrt();
+                assert!((d - 2.0).abs() < 1e-5, "blend point {p:?} is {d} from the ball axis");
+            }
+        }
+        // (the spline blend patch is integrated numerically: ~1e-5 relative)
+        assert!((v - want).abs() < 2e-5 * want, "{v} vs analytic {want}");
+    }
+
+    #[test]
+    fn concave_edge_of_spline_faces_matches_the_analytic_fillet() {
+        let a = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let tool = box_body("F4", 0.0, 0.0, 20.0, 20.0, 5.0, 11.0);
+        let l = crate::boolean::boolean(&a, &tool, crate::boolean::Op::Cut, 1e-6).unwrap().body;
+        let floor = l.face_ids().find(|&f| l.face_id_str(f).starts_with("F4.C0")).unwrap();
+        let (fa, fb) = (l.face_id_str(floor), "F4.S.e2".to_string());
+        let at = Vec3::new(20., 5., -10.);
+        let want = mass_props(&super::super::build::fillet(&l, &[(fa.clone(), fb.clone(), at)], 1.0, "F5", 1e-6).unwrap()).volume;
+        let mut s = l.clone();
+        splinify(&mut s, &fa);
+        splinify(&mut s, &fb);
+        let r = fillet_freeform(&s, &[(fa, fb, at)], 1.0, "F5", 1e-6).unwrap();
+        let v = mass_props(&r).volume;
+        assert!((v - want).abs() < 2e-4 * want.abs().sqrt(), "{v} vs analytic {want}");
+        assert!(ck_topo::check::check(&r, 1e-4).is_empty(), "{:?}", ck_topo::check::check(&r, 1e-4));
     }
 }

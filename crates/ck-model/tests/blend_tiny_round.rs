@@ -54,7 +54,8 @@ fn a_round_too_small_to_change_the_part_names_a_size_that_builds() {
     let dv = 978.125 - v;
     assert!(dv > 3.0e-7 && dv < 4.0e-7, "{dv}");
     // radii that fail: named as too small, with a bigger size that builds (building it is the proof)
-    for r in [0.001] {
+    {
+        let r = 0.001;
         let (errs, _) = round(r);
         assert_eq!(errs.len(), 1, "r {r}: {errs:?}");
         let (code, params) = &errs[0];

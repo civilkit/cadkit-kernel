@@ -72,7 +72,7 @@ fn hole(id: &str, sketch: &str, d: f64, end: &str, depth: f64) -> String {
 /// n holes: one hole feature + a linear pattern of `cols` per row (spacing 26 / 25) on a 600 x 500 x 10 plate.
 fn holes_grid(n: usize) -> String {
     let cols = if n > 50 { 20 } else { 10.min(n) };
-    let rows = (n + cols - 1) / cols;
+    let rows = n.div_ceil(cols);
     let dir2 = if rows > 1 { format!(r#","dir2":{{"kind":"axis","axis":"y"}},"spacing2":25,"count2":{rows}"#) } else { String::new() };
     format!(
         r#"{},{},{},{{"type":"lpattern","id":"F4","seeds":["F3"],"dir":{{"kind":"axis","axis":"x"}},"spacing":26,"count":{cols}{dir2}}}"#,

@@ -5,7 +5,7 @@
 //! `nurbs` together; the frontend `Ds` class (app.pretty.js ~L1200) stores
 //! cvs pre-multiplied by weight with the weight as last coordinate
 //! (`[...P*w, w]`) and recovers derivatives with the binomial rows
-//! `[[1],[1,1],[1,2,1],[1,3,3,1]]` — exactly A4.2. Same scheme here.
+//! `[[1],[1,1],[1,2,1],[1,3,3,1]]` - exactly A4.2. Same scheme here.
 
 use super::basis::binomial;
 use crate::Pt;
@@ -73,7 +73,7 @@ pub fn from_hom<P: Pt>(h: &[Hom<P>]) -> (Vec<P>, Option<Vec<f64>>) {
 
 /// True if any weight differs from 1.
 pub fn is_rational(weights: Option<&[f64]>) -> bool {
-    weights.map_or(false, |w| w.iter().any(|&x| (x - 1.0).abs() > 1e-14))
+    weights.is_some_and(|w| w.iter().any(|&x| (x - 1.0).abs() > 1e-14))
 }
 
 /// Validate weights: same count as control points, all strictly positive.

@@ -222,7 +222,7 @@ fn process_of(raw: &Json) -> Result<bool, FeatureError> {
 /// The `printedHinge` fields of a `sheetRules` of thickness `t`.
 fn hinge_spec_of(raw: &Json, vars: &Vars, t: f64) -> Result<HingeSpec, FeatureError> {
     for k in METAL_KEYS {
-        if raw.get(k).map_or(false, |v| !matches!(v, Json::Null)) {
+        if raw.get(k).is_some_and(|v| !matches!(v, Json::Null)) {
             return Err(invalid(k, format!("`{k}` is a metal bend setting; a printedHinge rule has no bend allowance (the web keeps its length along its middle)"), "leave it out, or use kind \"metal\""));
         }
     }
@@ -264,12 +264,12 @@ pub fn exec_sheet_rules(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
         return store_rule(br, state, f, rule);
     }
     for k in HINGE_KEYS {
-        if f.raw.get(k).map_or(false, |v| !matches!(v, Json::Null)) {
+        if f.raw.get(k).is_some_and(|v| !matches!(v, Json::Null)) {
             return Err(invalid(k, format!("`{k}` is a printed-hinge setting, this rule is a metal rule"), "add \"kind\": \"printedHinge\", or leave it out"));
         }
     }
     let mut rule = Rule::new(&name, t);
-    let mut get = |key: &str, slot: &mut f64, min: f64, max: f64| -> Result<(), FeatureError> {
+    let get = |key: &str, slot: &mut f64, min: f64, max: f64| -> Result<(), FeatureError> {
         if let Some(v) = num(&f.raw, key, &vars)? {
             if !(min..=max).contains(&v) {
                 return Err(invalid(key, format!("`{key}` {v} is outside {min}..{max}"), "check the sheet rule"));
@@ -305,7 +305,7 @@ fn store_rule(br: &mut Brep, state: &mut RegenState, f: &Feature, rule: Rule) ->
             st.rules.len() - 1
         }
     };
-    if f.raw.get("active").map_or(true, |a| crate::sketch::jtruthy(Some(a))) {
+    if f.raw.get("active").is_none_or(|a| crate::sketch::jtruthy(Some(a))) {
         st.active = Some(at);
     }
     state.result.put_sheet_metal(&f.id, Obj::new().put("id", f.id.as_str()).put("type", "sheetRules").put("rule", rule.to_json()).build());
@@ -584,7 +584,7 @@ fn partial_keys(raw: &Json, hem: bool) -> bool {
     // (a hem's `length` is its own: the length of the hem)
     const KEYS: [&str; 7] = ["start", "length", "from", "to", "profile", "holes", "relief"];
     let has = |j: &Json| KEYS.iter().any(|k| !(hem && *k == "length") && j.get(k).is_some());
-    has(raw) || raw.get_arr("edges").map_or(false, |a| a.iter().any(|e| matches!(e, Json::Obj(_)) && has(e)))
+    has(raw) || raw.get_arr("edges").is_some_and(|a| a.iter().any(|e| matches!(e, Json::Obj(_)) && has(e)))
 }
 
 /// A `[v, h]` pair of a profile.
@@ -646,7 +646,7 @@ fn parse_loop(j: &Json, hint: &str, arcs: &mut Vec<FlatArc>) -> Result<Vec<(P, S
             (a, b, None)
         } else if let Some(ar) = sg.get("arc") {
             let (c, a, b) = (ar.get("center").and_then(pair), ar.get("from").and_then(pair), ar.get("to").and_then(pair));
-            (a, b, c.map(|c| (c, ar.get("ccw").map_or(true, |v| crate::sketch::jtruthy(Some(v))))))
+            (a, b, c.map(|c| (c, ar.get("ccw").is_none_or(|v| crate::sketch::jtruthy(Some(v))))))
         } else {
             return Err(invalid("profile", format!("segment {k} is neither a line nor an arc"), hint));
         };
@@ -724,7 +724,7 @@ fn exec_flange(br: &mut Brep, state: &mut RegenState, f: &Feature, hem: bool) ->
     // snap it to the edge underneath and refuse it ("already has a flange"); the panel tree finds the wall the point is on
     let t0 = model.sheet.rule.thickness;
     let nrm0 = model.frame.z * model.dir;
-    let above_plate = picks(&f.raw)?.iter().any(|pk| pk.role.is_none() && pk.index.is_none() && pk.at.map_or(false, |p| (Vec3::new(p[0], p[1], p[2]) - model.frame.o).dot(nrm0) > t0 + 0.25 * t0.max(0.5) + 1e-6));
+    let above_plate = picks(&f.raw)?.iter().any(|pk| pk.role.is_none() && pk.index.is_none() && pk.at.is_some_and(|p| (Vec3::new(p[0], p[1], p[2]) - model.frame.o).dot(nrm0) > t0 + 0.25 * t0.max(0.5) + 1e-6));
     if model.tree.is_some()
         || model.contour.is_some()
         || above_plate
@@ -784,7 +784,7 @@ fn exec_flange(br: &mut Brep, state: &mut RegenState, f: &Feature, hem: bool) ->
         let n = sh.n_edges();
         for nb in [(edge + n - 1) % n, (edge + 1) % n] {
             let other = model.sheet.flange_on(nb).or_else(|| added.iter().find(|a| a.edge == nb));
-            if other.map_or(false, |o| o.hem || hem) {
+            if other.is_some_and(|o| o.hem || hem) {
                 return Err(unsupported(format!("a hem on edge {edge} next to the flange on edge {nb}"), "hems go on edges that have no flange beside them"));
             }
         }
@@ -1406,7 +1406,7 @@ fn fold_parts(m: &Model, roles: &mut Vec<RoleGeo>) -> Result<Vec<Body>, FeatureE
         }
         for j in 0..nn {
             let tag = &cell.poly[j].1;
-            if tag.starts_with('z') && tag[1..].chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            if tag.starts_with('z') && tag[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 continue;
             }
             let (a, b2) = (cell.poly[j].0, cell.poly[(j + 1) % nn].0);
@@ -2236,7 +2236,7 @@ pub fn exec_sheet_corner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> 
             for (i, pn) in tree.panels.iter().enumerate().filter(|(_, p)| p.area() > 1e-9) {
                 for (k, v) in pn.poly.iter().enumerate() {
                     let d = xfs[i].apply_point(tree.flat.point(v.0, t * 0.5)).dist(w);
-                    if best.map_or(true, |b| d < b.0 - 1e-9) {
+                    if best.is_none_or(|b| d < b.0 - 1e-9) {
                         best = Some((d, i, k));
                     }
                 }

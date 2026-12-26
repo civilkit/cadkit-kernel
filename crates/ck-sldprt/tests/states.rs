@@ -61,7 +61,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
             out.push(p);
         }
     }

@@ -573,7 +573,7 @@ pub(super) fn oblique_end_surface(b: &Body, v: ck_topo::body::VertexId, faces: &
     let (a0, a1) = (Vec2::new(0.0, z0), Vec2::new(0.0, z1));
     let mut segs = vec![];
     let pts: Vec<Vec2> = [a0, q0, q1, a1].into_iter().fold(vec![], |mut acc: Vec<Vec2>, p| {
-        if acc.last().map_or(true, |l: &Vec2| (*l - p).len() > 1e-9) {
+        if acc.last().is_none_or(|l: &Vec2| (*l - p).len() > 1e-9) {
             acc.push(p);
         }
         acc
@@ -1195,7 +1195,7 @@ pub(super) fn tangent_chain_end(b: &Body, v: ck_topo::body::VertexId, faces: &[F
     let od = od.normalize();
     let pv = b.vertex(v).p;
     // (P, C, the joint's offset from v square to the axis: zero when the joint runs through v)
-    let (p, c, wj_vec) = match through_v_joint(b, &at, &ends, od, pv) {
+    let (_p, c, wj_vec) = match through_v_joint(b, &at, &ends, od, pv) {
         Some((p, c)) => (p, c, Vec3::ZERO),
         None => set_back_joint(b, &ends, od, pv, section, tol)?,
     };

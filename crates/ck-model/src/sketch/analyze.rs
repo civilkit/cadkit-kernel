@@ -5,7 +5,7 @@
 //!
 //! Additive: the oracle kernel carries no sketch-analysis query or finding
 //! names (searched: `strings` of `kernel.wasm` and the wasm2c dump
-//! `c2/decomp/all.c`, which holds no C string literals — `openEnd`,
+//! `c2/decomp/all.c`, which holds no C string literals - `openEnd`,
 //! `nearCoincident`, `zeroLength`, `tinySegment`, `isolatedPoint`,
 //! `selfIntersection` do not occur near sketch code; the original client
 //! derives "fully defined" itself by pin-and-solve probes). The finding
@@ -135,7 +135,7 @@ pub struct Analysis {
     pub tiny: f64,
     pub findings: Vec<Finding>,
     pub chains: Vec<Chain>,
-    /// Closed, non-construction chains — what a profile can be built from.
+    /// Closed, non-construction chains - what a profile can be built from.
     pub closed_chains: usize,
     /// Why there is no profile when `closed_chains` is 0: the biggest
     /// `openEnd` gap, `empty` (no curves), or `constructionOnly`.
@@ -192,7 +192,7 @@ pub struct PointFreedom {
 }
 
 /// One circle/ellipse/arc radius: free when some null-space motion still
-/// changes it (arcs have no radius unknown — derived from their endpoints).
+/// changes it (arcs have no radius unknown - derived from their endpoints).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadiusFreedom {
     pub id: String,
@@ -295,7 +295,7 @@ fn entity_freedoms(sk: &Sketch, points: &[PointFreedom], radii: &[RadiusFreedom]
 /// 1) and onto each radius (circles/ellipses via their `r` unknown, arcs
 /// via `dr = u·(motion of p1 - motion of c)` at the solved coordinates).
 /// If the system cannot be built every non-fixed point counts 2 and no
-/// radius is free — `sketch_status`'s fallback.
+/// radius is free - `sketch_status`'s fallback.
 pub fn freedoms(sk: &Sketch) -> Freedoms {
     let Ok(sys) = build(sk) else {
         let points = sk
@@ -319,7 +319,7 @@ pub fn freedoms(sk: &Sketch) -> Freedoms {
     let (basis, _) = row_basis(&jac, n);
     let dof = n - basis.q.len();
     // Null space: each unit vector projected off the row space, then
-    // Gram-Schmidt — the projected units span exactly the null space.
+    // Gram-Schmidt - the projected units span exactly the null space.
     let mut nulls: Vec<Vec<f64>> = Vec::new();
     for i in 0..n {
         let mut z = vec![0.0; n];
@@ -666,7 +666,7 @@ pub fn analyze(sk: &Sketch, tolerance: f64, tiny: f64) -> Analysis {
             }
             let Some(oat) = oat else { continue };
             let d = dist(*at, *oat);
-            if best.map_or(true, |(b, _, _)| d < b) {
+            if best.is_none_or(|(b, _, _)| d < b) {
                 best = Some((d, oid, opid));
             }
         }
@@ -704,7 +704,7 @@ pub fn analyze(sk: &Sketch, tolerance: f64, tiny: f64) -> Analysis {
         if *d > 2 {
             let ents: Vec<String> = curves
                 .iter()
-                .filter(|e| endpoints(e).map_or(false, |(a, b)| a == p.as_str() || b == p.as_str()))
+                .filter(|e| endpoints(e).is_some_and(|(a, b)| a == p.as_str() || b == p.as_str()))
                 .map(|e| e.id().to_string())
                 .collect();
             let mut f = Finding::new("branch").pts(&[p.as_str()]).degree(*d);
@@ -729,9 +729,9 @@ pub fn analyze(sk: &Sketch, tolerance: f64, tiny: f64) -> Analysis {
     let mut chains: Vec<Chain> = Vec::new();
     for g in chain_components(&chained) {
         let closed = g.iter().all(|id| {
-            sk.entity(id).and_then(endpoints).map_or(true, |(a, b)| deg(a) >= 2 && deg(b) >= 2)
+            sk.entity(id).and_then(endpoints).is_none_or(|(a, b)| deg(a) >= 2 && deg(b) >= 2)
         });
-        let construction = g.iter().all(|id| sk.entity(id).map_or(false, |e| e.construction()));
+        let construction = g.iter().all(|id| sk.entity(id).is_some_and(|e| e.construction()));
         chains.push(Chain { entities: g, closed, construction });
     }
     let closed_chains = chains.iter().filter(|c| c.closed && !c.construction).count();

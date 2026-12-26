@@ -5,7 +5,7 @@ use ck_topo::body::Body;
 
 /// `msg`: `{tag, opts?: {apply?}, apply?}`. Returns the reply `result` and, for `apply`, the rebuilt body.
 pub fn run(body: &Body, msg: &Json) -> (Json, Option<Body>) {
-    let apply = msg.get_bool("apply") == Some(true) || msg.get("opts").map_or(false, |o| o.get_bool("apply") == Some(true));
+    let apply = msg.get_bool("apply") == Some(true) || msg.get("opts").is_some_and(|o| o.get_bool("apply") == Some(true));
     // try the candidates in preference order, keep the first exact one, else the best
     let mut best: Option<(f64, crate::Recognition, Option<Body>, Option<crate::rebuild::Verify>, Vec<Json>)> = None;
     for (i, rec) in crate::candidates(body).into_iter().enumerate() {
@@ -30,8 +30,8 @@ pub fn run(body: &Body, msg: &Json) -> (Json, Option<Body>) {
                 Err(e) => errors.push(Json::Str(e)),
             }
         }
-        let done = verify.as_ref().map_or(false, |v| v.exact) && rec.unexplained.is_empty();
-        if best.as_ref().map_or(true, |b| score < b.0) {
+        let done = verify.as_ref().is_some_and(|v| v.exact) && rec.unexplained.is_empty();
+        if best.as_ref().is_none_or(|b| score < b.0) {
             best = Some((score, rec, rebuilt, verify, errors));
         }
         if done {

@@ -745,7 +745,7 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     let centre = check_centre_line(br, state, f)?;
     // tangency to the adjacent faces needs profiles made of body edges
     for k in ["startTangent", "endTangent", "startContinuity", "endContinuity"] {
-        if f.raw.get(k).map_or(false, |v| !matches!(v, Json::Null | Json::Bool(false))) {
+        if f.raw.get(k).is_some_and(|v| !matches!(v, Json::Null | Json::Bool(false))) {
             return Err(FeatureError::new("loftTangentEdges"));
         }
     }

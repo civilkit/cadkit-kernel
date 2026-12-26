@@ -125,7 +125,7 @@ pub fn box_step(dx: f64, dy: f64, dz: f64, splines: bool) -> String {
 /// A cylinder of radius `r` and height `h` on the xy plane, axis z.
 pub fn cylinder_step(r: f64, h: f64, splines: bool) -> String {
     let mut w = W::new();
-    let mut circ = |w: &mut W, z: f64| {
+    let circ = |w: &mut W, z: f64| {
         let p = w.pt([r, 0.0, z]);
         let v = w.e(&format!("VERTEX_POINT('',#{p})"));
         let c = w.circle(r, z, splines);
@@ -133,7 +133,7 @@ pub fn cylinder_step(r: f64, h: f64, splines: bool) -> String {
     };
     let (eb, et) = (circ(&mut w, 0.0), circ(&mut w, h));
     let a = r * 1.5;
-    let mut face = |w: &mut W, e: u32, fwd: bool, s: u32| {
+    let face = |w: &mut W, e: u32, fwd: bool, s: u32| {
         let oe = w.e(&format!("ORIENTED_EDGE('',*,*,#{e},{})", if fwd { ".T." } else { ".F." }));
         let lp = w.e(&format!("EDGE_LOOP('',(#{oe}))"));
         let fb = w.e(&format!("FACE_OUTER_BOUND('',#{lp},.T.)"));

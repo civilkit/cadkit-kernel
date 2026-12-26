@@ -246,7 +246,7 @@ fn cap_wall_legs(b: &Body, ring: &Ring, e: EdgeId, fa: &str, fb: &str, spec: Spe
         return nm("pick faces are not the ring cap and its wall");
     };
     let swap_first = super::rounds::CHAMFER_FIRST.with(|c| {
-        c.borrow().as_ref().map_or(false, |(name, flip)| {
+        c.borrow().as_ref().is_some_and(|(name, flip)| {
             let mut n = b.face(fb_id).name.clone();
             n.region = None;
             (n == *name) ^ *flip
@@ -528,7 +528,7 @@ fn find_ring_cap(b: &Body, e0: EdgeId, cap: FaceId) -> R<Ring> {
             if seam.contains_key(&v) {
                 continue;
             }
-            let inc: Vec<EdgeId> = b.edge_ids().filter(|&x| b.edge_coedges(x).len() > 0 && (b.edge(x).v0 == v || b.edge(x).v1 == v)).collect();
+            let inc: Vec<EdgeId> = b.edge_ids().filter(|&x| !b.edge_coedges(x).is_empty() && (b.edge(x).v0 == v || b.edge(x).v1 == v)).collect();
             let others: Vec<EdgeId> = inc.iter().copied().filter(|x| !ring_edges.contains(x)).collect();
             // a vertex inside one wall face (the boolean split the ring there): two ring edges, no seam
             if others.is_empty() && inc.len() == 2 && links.iter().filter(|l| b.edge(l.e).v0 == v || b.edge(l.e).v1 == v).map(|l| b.coedge_face(l.c_wall)).collect::<HashSet<_>>().len() == 1 {
@@ -759,7 +759,7 @@ fn find_fans(cm: &Comp) -> R<Vec<(f64, f64, Vec3)>> {
                     }
                     if seg_cross(a0, a1, b0, b1) {
                         let span = sb[j] - sa[i];
-                        if best.map_or(true, |(s, _, _)| span < s) {
+                        if best.is_none_or(|(s, _, _)| span < s) {
                             best = Some((span, i, j));
                         }
                     }

@@ -7,7 +7,7 @@
 //! - oracle-flange.json body.edges[] carries `"circle":{"c":[..],"n":[..],"r":25}`
 //!   or `"line":true`; sampled edge pts satisfy p = c + r(cos t·x + sin t·y)
 //!   with y = n × x (e.g. c=[3,0,0] n=[-1,0,0] starts at [3,0,25] and moves
-//!   towards +y) — the STEP CIRCLE / AXIS2_PLACEMENT_3D parameterisation.
+//!   towards +y) - the STEP CIRCLE / AXIS2_PLACEMENT_3D parameterisation.
 //! - STEP writer: LINE, CIRCLE, ELLIPSE, B_SPLINE_CURVE_WITH_KNOTS.
 //!
 //! Analytic curves are untrimmed carriers (lines unbounded, conics
@@ -20,7 +20,7 @@
 //! 0.5). Their parameterisations below are therefore GUESSes chosen to slot
 //! into the same frame-based style:
 //! - conic: focus form r(t) = p/(1 + e·cos t) about `frame.o`, t the polar
-//!   angle from `frame.x` — one carrier for circle (e=0) through ellipse,
+//!   angle from `frame.x` - one carrier for circle (e=0) through ellipse,
 //!   parabola (e=1) and hyperbola (e>1), the two conic families the
 //!   line/circle/ellipse kinds leave out (STEP's CONIC subtypes).
 //! - sinusoid: graph of a sine in the frame plane,
@@ -480,6 +480,22 @@ impl Curve {
     pub fn may_be_within(&self, q: Vec3, tol: f64) -> bool {
         match self {
             Curve::BSpline(b) => b.may_be_within(q, tol),
+            Curve::Circle { frame, r } => {
+                let d2 = (q - frame.o).len2();
+                let pad = tol + 1e-9 * (1.0 + *r);
+                let hi = *r + pad;
+                let lo = (*r - pad).max(0.0);
+                d2 <= hi * hi && d2 >= lo * lo
+            }
+            Curve::Ellipse { frame, a, b } => {
+                let d2 = (q - frame.o).len2();
+                let rmax = a.max(*b);
+                let rmin = a.min(*b);
+                let pad = tol + 1e-9 * (1.0 + rmax);
+                let hi = rmax + pad;
+                let lo = (rmin - pad).max(0.0);
+                d2 <= hi * hi && d2 >= lo * lo
+            }
             _ => true,
         }
     }
@@ -736,8 +752,8 @@ fn polar_derivs(frame: &Frame, p: f64, e: f64, t: f64, n: usize) -> Vec<Vec3> {
     }
     let (ux, uy) = (frame.x * c + frame.y * s, frame.x * (-s) + frame.y * c);
     let uder = |k: usize| {
-        let sgn = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
-        if k % 2 == 0 {
+        let sgn = if (k / 2).is_multiple_of(2) { 1.0 } else { -1.0 };
+        if k.is_multiple_of(2) {
             ux * sgn
         } else {
             uy * sgn
@@ -997,5 +1013,26 @@ mod tests {
         assert!(vclose(r.eval(TAU - 0.7), c.eval(0.7), 1e-14));
         let l = Curve::line(Vec3::ZERO, Vec3::X);
         assert!(vclose(l.reversed().eval(-2.0), l.eval(2.0), 1e-15));
+    }
+
+    #[test]
+    fn may_be_within_circle_and_ellipse_is_lossless() {
+        let c = Curve::circle(Vec3::new(1., -2., 3.), Vec3::new(1., 2., 3.), 2.5);
+        let e = Curve::ellipse(Vec3::new(-1., 2., 0.5), Vec3::new(0., 1., 2.), Vec3::X, 4.0, 1.5);
+        let tol = 1e-3;
+        for (name, cv) in [("circle", &c), ("ellipse", &e)] {
+            let mut rejected = 0usize;
+            for i in 0..300 {
+                let t = i as f64 * 0.23;
+                let on_pt = cv.eval(t);
+                assert!(cv.may_be_within(on_pt + Vec3::new(5e-4, 0.0, 0.0), tol), "{name} near point {i}");
+                let far = Vec3::new(10.0 * t.sin(), 10.0 * (1.3 * t).cos(), 10.0 * (0.7 * t).sin());
+                if !cv.may_be_within(far, tol) {
+                    rejected += 1;
+                    assert!(cv.eval(cv.closest_param(far)).dist(far) > tol, "{name} false negative at {far:?}");
+                }
+            }
+            assert!(rejected > 150, "{name} expected rejections, got {rejected}");
+        }
     }
 }

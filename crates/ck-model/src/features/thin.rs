@@ -349,7 +349,7 @@ fn intersect_pair(a: &ProfileSeg, b: &ProfileSeg) -> Option<(f64, f64)> {
                 let ta = pa[i].0 + (pa[i + 1].0 - pa[i].0) * t;
                 let tb = pb[j].0 + (pb[j + 1].0 - pb[j].0) * u;
                 let frac = (i as f64 + t) / (pa.len() - 1) as f64;
-                if best.map_or(true, |b| frac > b.0) {
+                if best.is_none_or(|b| frac > b.0) {
                     best = Some((frac, ta, tb));
                 }
             }
@@ -671,7 +671,7 @@ fn drop_on_axis(chain: Chain, sk: &SketchResult, o: Vec3, d: Vec3) -> Vec<Chain>
             while len < n && keep[(s0 + len) % n] {
                 len += 1;
             }
-            if best.map_or(true, |(_, l)| len > l) {
+            if best.is_none_or(|(_, l)| len > l) {
                 best = Some((s0, len));
             }
         }

@@ -237,9 +237,9 @@ pub fn find_in(d: &[u8], sub: &[u8], start: usize, end: usize) -> Option<usize> 
     let mut i = start;
     let last = end - sub.len();
     while i <= last {
-        match d[i..=last].iter().position(|&b| b == first) {
-            None => return None,
-            Some(p) => i += p,
+        {
+            let p = d[i..=last].iter().position(|&b| b == first)?;
+            i += p
         }
         if &d[i..i + sub.len()] == sub {
             return Some(i);
@@ -321,7 +321,7 @@ impl<'a> Ar<'a> {
     pub fn f64n<const N: usize>(&mut self) -> LR<[f64; N]> {
         let mut o = [0.0; N];
         let need = 8 * N;
-        if self.pos.checked_add(need).map_or(true, |e| e > self.data.len()) {
+        if self.pos.checked_add(need).is_none_or(|e| e > self.data.len()) {
             return Err(self.eof());
         }
         for v in o.iter_mut() {
@@ -694,20 +694,20 @@ impl<'a> Ar<'a> {
         let b = if self.ver < FIRST_V4 { self.raw(5) } else { self.raw(8) };
         let lay_cls = self.class_slot.get("CLayer").copied();
         let tag = self.peek_u16()? as u64;
-        let layer: u16;
-        if lay_cls.map_or(false, |c| tag == (0x8000 | c)) {
+        
+        let layer: u16 = if lay_cls.is_some_and(|c| tag == (0x8000 | c)) {
             self.read_object(Some(Cls::Layer))?;
-            layer = 0;
+            0
         } else if tag == 0x7FFF {
             self.u16()?;
             let big = self.u32()?;
             if big & 0x8000_0000 != 0 {
                 return Err(self.err("drawbase layer: unexpected class"));
             }
-            layer = 0;
+            0
         } else {
-            layer = self.u16()?;
-        }
+            self.u16()?
+        };
         if self.ver < FIRST_V4 {
             return Ok(Db { mat: 0, hidden: 0, soft: 0, smooth: 0, layer });
         }
@@ -803,18 +803,18 @@ impl<'a> Ar<'a> {
         let sense = self.u8()?;
         let p0 = self.pos;
         let tag = self.u16()?;
-        let ps: Option<u64>;
-        if tag == 0x7FFF {
+        
+        let ps: Option<u64> = if tag == 0x7FFF {
             let v = self.u32()?;
             if v & 0x8000_0000 != 0 {
                 return Err(self.err("edge-use parent is a new object"));
             }
-            ps = Some(v as u64);
+            Some(v as u64)
         } else if tag == 0xFFFF || tag & 0x8000 != 0 {
             return Err(self.err("edge-use parent is a new object"));
         } else {
-            ps = if tag != 0 { Some(tag as u64) } else { None };
-        }
+            if tag != 0 { Some(tag as u64) } else { None }
+        };
         let expected = self.current_loop.map(|l| l + self.cum_delta);
         if ps != expected {
             let delta = match (ps, expected) {
@@ -1075,7 +1075,7 @@ impl<'a> Ar<'a> {
         for _ in 0..2 {
             let n = self.u32()? as usize;
             let need = n.checked_mul(32).ok_or_else(|| self.eof())?;
-            if self.pos.checked_add(need).map_or(true, |e| e > self.data.len()) {
+            if self.pos.checked_add(need).is_none_or(|e| e > self.data.len()) {
                 return Err(self.eof());
             }
             self.pos += need;
@@ -1306,7 +1306,7 @@ impl<'a> Ar<'a> {
             let p = self.pos;
             if owner == Owner::Def && self.burn_stack.last().copied().unwrap_or(0) != 0 {
                 let d = self.data;
-                let z = d.get(p..p + 4).map_or(false, |s| s == [0, 0, 0, 0]);
+                let z = d.get(p..p + 4).is_some_and(|s| s == [0, 0, 0, 0]);
                 if z && d.get(p + 22..p + 25) == Some(&STR_MARKER[..]) {
                     break;
                 }

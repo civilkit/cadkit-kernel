@@ -19,7 +19,7 @@ use ck_json::{Json, Obj};
 use ck_sldprt::meta::SwFeature;
 use ck_topo::body::FaceId;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 thread_local! {
     /// The faces of each region of the file being read (`SldprtImport::parts`, in the file's order: region `k + 1` of an
@@ -53,7 +53,7 @@ pub fn split(features: &[SwFeature], tags: &[Vec<(i64, i64)>], parts: &[Vec<Face
     let foreign = |g: &FaceId| tags.get(g.idx()).map(|v| (!v.is_empty() && v.iter().all(|t| late.contains(&t.0)), v.iter().any(|t| late.contains(&t.0))));
     let mut late = vec![];
     for (k, faces) in parts.iter().enumerate() {
-        let fl: Vec<(bool, bool)> = faces.iter().map(|g| foreign(g)).collect::<Option<_>>()?;
+        let fl: Vec<(bool, bool)> = faces.iter().map(&foreign).collect::<Option<_>>()?;
         if fl.is_empty() {
             continue;
         }

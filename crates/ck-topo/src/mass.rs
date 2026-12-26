@@ -771,7 +771,7 @@ fn split_at_knots<'a>(ku: &[f64], kv: &[f64], pieces: Vec<Piece<'a>>) -> Vec<Pie
                     }
                     for &k in ks.iter() {
                         let t = (k - oo) / dd;
-                        if t > ta.min(*&tb) && t < ta.max(tb) {
+                        if t > ta.min(tb) && t < ta.max(tb) {
                             ts.push(t);
                         }
                     }
@@ -915,6 +915,8 @@ pub fn face_integral_poly_keyed<const K: usize>(b: &Body, f: FaceId, ord: usize,
 enum AnalyticInner {
     Volume(Vec3),
     Area,
+    /// `[n.x, n.y, n.z, |n|]`: the area vector and the area (needs `K >= 4`).
+    AreaVector,
 }
 
 fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K], poly_ord: Option<usize>, vpoly: bool, tab_key: Option<u64>, analytic: Option<AnalyticInner>) -> [f64; K] {
@@ -996,7 +998,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     // coarse tier: across a polynomial span the Gauss rule with just the points the degree needs
     // (exact to rounding, like the 8 points, which are more than a cubic needs)
     let coarse_rule: Option<Vec<(f64, f64)>> = if coarse { poly_deg.filter(|&(du, _)| du <= 15).map(|(du, _)| gauss_legendre(((du + 2) / 2).clamp(2, 8))) } else { None };
-    let v_rule: Option<Vec<(f64, f64)>> = poly_deg.map(|(_, dv)| gauss_legendre(((dv + 1) / 2).clamp(2, 8)));
+    let v_rule: Option<Vec<(f64, f64)>> = poly_deg.map(|(_, dv)| gauss_legendre(dv.div_ceil(2).clamp(2, 8)));
     // a cylinder / cone cut by helical flutes: thousands of boundary samples, each needing an inner integral
     // over up to a turn. The integrands are polynomial in v, so tabulate the cumulative integral at the
     // pi/8 cuts for a few v nodes (as for the screw patches) and interpolate
@@ -1099,6 +1101,34 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
                     let (s0, c0) = a0.sin_cos();
                     let (s1, c1) = u.sin_cos();
                     g[0] = (det * rho * minor / 3.0) * (dx * cv * (s1 - s0) - dy * cv * (c1 - c0) + (dz * sv + rho * cv + minor * sv * sv) * (u - a0));
+                    return g;
+                }
+                (AnalyticInner::AreaVector, Surface::Plane { frame }) => {
+                    let n = frame.x.cross(frame.y);
+                    let du = u - a0;
+                    (g[0], g[1], g[2], g[3]) = (n.x * du, n.y * du, n.z * du, n.len() * du);
+                    return g;
+                }
+                (AnalyticInner::AreaVector, Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) => {
+                    // the normal du x dv is k (c cos u x + c sin u y + s z), whose integral over u is closed
+                    let (frame, k, c, s, len) = match surf {
+                        Surface::Cylinder { frame, r } => (frame, *r, 1.0, 0.0, r.abs()),
+                        Surface::Cone { frame, r, semi_angle } => {
+                            let rho = r + v * cone_t;
+                            (frame, rho, 1.0, -cone_t, rho.abs() / semi_angle.cos().abs())
+                        }
+                        Surface::Sphere { frame, r } => (frame, r * r * v.cos(), v.cos(), v.sin(), r * r * v.cos().abs()),
+                        Surface::Torus { frame, major, minor } => {
+                            let w = minor * (major + minor * v.cos());
+                            (frame, w, v.cos(), v.sin(), w.abs())
+                        }
+                        _ => unreachable!(),
+                    };
+                    let det = frame.x.cross(frame.y).dot(frame.z);
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = u.sin_cos();
+                    let n = (frame.x * (c * (s1 - s0)) - frame.y * (c * (c1 - c0)) + frame.z * (s * (u - a0))) * (det * k);
+                    (g[0], g[1], g[2], g[3]) = (n.x, n.y, n.z, len * (u - a0));
                     return g;
                 }
                 (AnalyticInner::Area, Surface::Plane { frame }) => {
@@ -1369,7 +1399,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
             }
         }
         if vspans.len() == 1 || vtab.get().is_some() {
-            return vtab.get().map_or(false, |t| t.is_some());
+            return vtab.get().is_some_and(|t| t.is_some());
         }
         // (building costs one inner integral per table node: worth it once that many boundary samples
         // sit at distinct v)
@@ -1718,39 +1748,14 @@ thread_local! {
     /// The integrals of [`faces_moments`] of a face by [`moments_key`]: the mass properties of a body are asked again
     /// for the same faces (the check after a boolean, the verification of a rebuild against the import, a later
     /// snapshot of the same history), and an integral over a free-form face is the cost of a measurement.
-    static MOMENTS_MEMO: std::cell::RefCell<std::collections::HashMap<u64, [f64; 11]>> = std::cell::RefCell::new(Default::default());
+    static MOMENTS_MEMO: std::cell::RefCell<std::collections::HashMap<[u64; 5], [f64; 11]>> = std::cell::RefCell::new(Default::default());
 }
 
 /// Hash of everything a face's moments about `r` depend on: its surface, sense, trimming (edge curves at five
 /// points each, with the coedge directions) and the reference point.
-fn moments_key(b: &Body, f: FaceId, r: Vec3) -> u64 {
-    let face = b.face(f);
-    let mut h = 0xcbf29ce484222325u64;
-    let mut mix = |x: u64| {
-        h = (h ^ x).wrapping_mul(0x100000001b3);
-        h ^= h >> 29;
-    };
-    mix(face.surface.fingerprint());
-    mix(face.sense as u64);
-    mix(r.x.to_bits());
-    mix(r.y.to_bits());
-    mix(r.z.to_bits());
-    for &lp in &face.loops {
-        mix(0xa5a5);
-        for &c in &b.lp(lp).coedges {
-            let ed = b.edge(b.coedge(c).edge);
-            mix(b.coedge(c).rev as u64);
-            // five points, not three: a full circle (or any closed edge) read forwards or backwards has the same
-            // start, middle and end, and only a point between them tells its direction
-            for t in [ed.t0, 0.75 * ed.t0 + 0.25 * ed.t1, 0.5 * (ed.t0 + ed.t1), 0.25 * ed.t0 + 0.75 * ed.t1, ed.t1] {
-                let p = ed.curve.eval(t);
-                mix(p.x.to_bits());
-                mix(p.y.to_bits());
-                mix(p.z.to_bits());
-            }
-        }
-    }
-    h
+fn moments_key(b: &Body, f: FaceId, r: Vec3) -> [u64; 5] {
+    let c = face_content_key(b, f);
+    [c[0], c[1], r.x.to_bits(), r.y.to_bits(), r.z.to_bits()]
 }
 
 /// Moments of the given faces (normally one lump / the whole body).
@@ -1893,7 +1898,7 @@ pub fn undefined_wrapping_region(b: &Body, f: FaceId) -> bool {
         let (a, _) = b.coedge_params(first);
         let (_, z) = b.coedge_params(last);
         let (p, q) = (b.coedge_uv(first, a, None), b.coedge_uv(last, z, None));
-        let winds = |d: f64, per: Option<f64>| per.map_or(false, |per| (d.abs() - per).abs() <= 1e-3 * per);
+        let winds = |d: f64, per: Option<f64>| per.is_some_and(|per| (d.abs() - per).abs() <= 1e-3 * per);
         if winds(p.x - q.x, cu) {
             wu += 1;
         }
@@ -1973,6 +1978,45 @@ fn face_volume_about(b: &Body, f: FaceId, r: Vec3) -> f64 {
     x
 }
 
+fn push_v2(w: &mut Vec<u64>, p: Vec2) {
+    w.extend([p.x.to_bits(), p.y.to_bits()]);
+}
+fn push_pcurve(w: &mut Vec<u64>, pc: &Option<Curve2>) {
+    match pc {
+        None => w.push(0),
+        Some(Curve2::Line { o, d }) => {
+            w.push(1);
+            push_v2(w, *o);
+            push_v2(w, *d);
+        }
+        Some(Curve2::Circle { c, x, r, ccw }) => {
+            w.push(2);
+            push_v2(w, *c);
+            push_v2(w, *x);
+            w.extend([r.to_bits(), *ccw as u64]);
+        }
+        Some(Curve2::Ellipse { c, x, a, b, ccw }) => {
+            w.push(3);
+            push_v2(w, *c);
+            push_v2(w, *x);
+            w.extend([a.to_bits(), b.to_bits(), *ccw as u64]);
+        }
+        Some(Curve2::BSpline(bs)) => {
+            w.extend([4, bs.degree as u64, bs.knots.len() as u64, bs.ctrl.len() as u64]);
+            w.extend(bs.knots.iter().map(|k| k.to_bits()));
+            for &p in &bs.ctrl {
+                push_v2(w, p);
+            }
+            match &bs.weights {
+                None => w.push(0),
+                Some(ws) => {
+                    w.push(ws.len() as u64 + 1);
+                    w.extend(ws.iter().map(|x| x.to_bits()));
+                }
+            }
+        }
+    }
+}
 /// A 128-bit hash of everything a face's boundary integral reads: its surface and sense, and per loop and coedge (in
 /// order) the coedge's direction and pcurve, its edge's curve, trim range and end vertices, and which earlier coedge of
 /// the face uses the same edge (a seam). Curves and analytic surfaces enter by the bits of every field
@@ -1980,45 +2024,6 @@ fn face_volume_about(b: &Body, f: FaceId, r: Vec3) -> f64 {
 /// other per-surface memos key on), so equal keys mean equal content up to a hash collision.
 fn face_content_key(b: &Body, f: FaceId) -> [u64; 2] {
     use ck_geom::curve::push_vec3;
-    fn push_v2(w: &mut Vec<u64>, p: Vec2) {
-        w.extend([p.x.to_bits(), p.y.to_bits()]);
-    }
-    fn push_pcurve(w: &mut Vec<u64>, pc: &Option<Curve2>) {
-        match pc {
-            None => w.push(0),
-            Some(Curve2::Line { o, d }) => {
-                w.push(1);
-                push_v2(w, *o);
-                push_v2(w, *d);
-            }
-            Some(Curve2::Circle { c, x, r, ccw }) => {
-                w.push(2);
-                push_v2(w, *c);
-                push_v2(w, *x);
-                w.extend([r.to_bits(), *ccw as u64]);
-            }
-            Some(Curve2::Ellipse { c, x, a, b, ccw }) => {
-                w.push(3);
-                push_v2(w, *c);
-                push_v2(w, *x);
-                w.extend([a.to_bits(), b.to_bits(), *ccw as u64]);
-            }
-            Some(Curve2::BSpline(bs)) => {
-                w.extend([4, bs.degree as u64, bs.knots.len() as u64, bs.ctrl.len() as u64]);
-                w.extend(bs.knots.iter().map(|k| k.to_bits()));
-                for &p in &bs.ctrl {
-                    push_v2(w, p);
-                }
-                match &bs.weights {
-                    None => w.push(0),
-                    Some(ws) => {
-                        w.push(ws.len() as u64 + 1);
-                        w.extend(ws.iter().map(|x| x.to_bits()));
-                    }
-                }
-            }
-        }
-    }
     let face = b.face(f);
     let mut w: Vec<u64> = vec![];
     face.surface.push_key(&mut w);
@@ -2183,8 +2188,8 @@ pub fn volume_difference_unshared(a: &Body, b: &Body) -> f64 {
 /// `+1` for the one whose forward hash is the smaller.
 fn face_key(b: &Body, f: FaceId) -> (u64, f64) {
     let face = b.face(f);
-    // (rev flag, [start, quarter, middle, three-quarter, end] of the edge curve) of every coedge, loop by loop
-    let loops: Vec<Vec<(bool, [Vec3; 5])>> = face
+    // (rev flag, [start, quarter, middle, three-quarter, end] of the edge curve, pcurve) of every coedge, loop by loop
+    let loops: Vec<Vec<(bool, [Vec3; 5], Vec<u64>)>> = face
         .loops
         .iter()
         .map(|&l| {
@@ -2193,7 +2198,9 @@ fn face_key(b: &Body, f: FaceId) -> (u64, f64) {
                 .iter()
                 .map(|&c| {
                     let ed = b.edge(b.coedge(c).edge);
-                    (b.coedge(c).rev, [ed.t0, 0.75 * ed.t0 + 0.25 * ed.t1, 0.5 * (ed.t0 + ed.t1), 0.25 * ed.t0 + 0.75 * ed.t1, ed.t1].map(|t| ed.curve.eval(t)))
+                    let mut pc = vec![];
+                    push_pcurve(&mut pc, &b.coedge(c).pcurve);
+                    (b.coedge(c).rev, [ed.t0, 0.75 * ed.t0 + 0.25 * ed.t1, 0.5 * (ed.t0 + ed.t1), 0.25 * ed.t0 + 0.75 * ed.t1, ed.t1].map(|t| ed.curve.eval(t)), pc)
                 })
                 .collect()
         })
@@ -2209,8 +2216,9 @@ fn face_key(b: &Body, f: FaceId) -> (u64, f64) {
         for cs in &loops {
             mix(0xa5a5);
             for i in 0..cs.len() {
-                let (rev, pts) = &cs[if reversed { cs.len() - 1 - i } else { i }];
+                let (rev, pts, pc) = &cs[if reversed { cs.len() - 1 - i } else { i }];
                 mix((*rev != reversed) as u64);
+                pc.iter().for_each(|&x| mix(x));
                 for k in 0..5 {
                     let p = pts[if reversed { 4 - k } else { k }];
                     mix(p.x.to_bits());
@@ -2276,14 +2284,44 @@ pub fn mass_props(b: &Body) -> MassProps {
     MassProps::from_moments(&total)
 }
 
+thread_local! {
+    /// Per-face surface area memo keyed by `face_content_key(b, f)`.
+    static FACE_AREA_MEMO: std::cell::RefCell<std::collections::HashMap<[u64; 2], f64>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Surface area of face `f`, using closed-form analytic inner antiderivatives for quadrics/planes
+/// and memoised by full face content (matching `face_integral::<1>(b, f, 1, &|_, n| [n.len()])[0].abs()`).
+pub fn face_area(b: &Body, f: FaceId) -> f64 {
+    let key = face_content_key(b, f);
+    if let Some(a) = FACE_AREA_MEMO.with(|m| m.borrow().get(&key).copied()) {
+        return a;
+    }
+    let a = face_integral_with::<1>(b, f, 1, &|_, n| [n.len()], None, true, None, Some(AnalyticInner::Area))[0].abs();
+    if a.is_finite() {
+        FACE_AREA_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() >= FACE_VOL_ABOUT_CAP {
+                m.clear();
+            }
+            m.insert(key, a);
+        });
+    }
+    a
+}
+
+/// The area vector (the integral of the normal) and the signed area of face `f`, `[x, y, z, area]`, with the inner
+/// integrals of planes and quadrics in closed form: the cost goes with the boundary, not with the region.
+pub fn face_area_vector(b: &Body, f: FaceId) -> [f64; 4] {
+    face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, None, Some(AnalyticInner::AreaVector))
+}
+
 /// Total surface area of all faces of `b`, matching `mass_props(b).area` without computing
 /// volume, centroid, or inertia integrals.
 pub fn surface_area(b: &Body) -> f64 {
     let mut area = 0.0;
     for l in b.lump_ids() {
         for f in lump_faces(b, l) {
-            let v = face_integral_with::<1>(b, f, 1, &|_, n| [n.len()], None, true, None, Some(AnalyticInner::Area));
-            area += v[0].abs();
+            area += face_area(b, f);
         }
     }
     area

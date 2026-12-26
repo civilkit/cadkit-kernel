@@ -18,17 +18,15 @@ fn num(j: &Json, k: &str) -> f64 {
 
 /// The #1184 part: two coaxial ring sections (outer r20, inner r12) 20 apart.
 fn ring_part(tag: &str) -> (Vec<Json>, f64, usize) {
-    let part = format!(
-        r#"{{"format":"ck-part","version":1,"features":[
-        {{"type":"sketch","id":"S1","plane":{{"kind":"std","id":"front"}},
-         "points":[{{"id":"p1","x":0,"y":0}}],
-         "entities":[{{"id":"e1","type":"circle","c":"p1","r":20}},{{"id":"e2","type":"circle","c":"p1","r":12}}],"constraints":[]}},
-        {{"type":"plane","id":"F2","mode":"offset","base":{{"kind":"std","id":"front"}},"offset":20,"visible":false}},
-        {{"type":"sketch","id":"S3","plane":{{"kind":"feature","id":"F2"}},
-         "points":[{{"id":"p1","x":0,"y":0}}],
-         "entities":[{{"id":"e1","type":"circle","c":"p1","r":20}},{{"id":"e2","type":"circle","c":"p1","r":12}}],"constraints":[]}},
-        {{"type":"loft","id":"L","op":"add","sketches":["S1","S3"]}}]}}"#
-    );
+    let part = r#"{"format":"ck-part","version":1,"features":[
+        {"type":"sketch","id":"S1","plane":{"kind":"std","id":"front"},
+         "points":[{"id":"p1","x":0,"y":0}],
+         "entities":[{"id":"e1","type":"circle","c":"p1","r":20},{"id":"e2","type":"circle","c":"p1","r":12}],"constraints":[]},
+        {"type":"plane","id":"F2","mode":"offset","base":{"kind":"std","id":"front"},"offset":20,"visible":false},
+        {"type":"sketch","id":"S3","plane":{"kind":"feature","id":"F2"},
+         "points":[{"id":"p1","x":0,"y":0}],
+         "entities":[{"id":"e1","type":"circle","c":"p1","r":20},{"id":"e2","type":"circle","c":"p1","r":12}],"constraints":[]},
+        {"type":"loft","id":"L","op":"add","sketches":["S1","S3"]}]}"#.to_string();
     run(&part, tag)
 }
 

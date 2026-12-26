@@ -288,7 +288,7 @@ impl BendTable {
     }
 
     pub fn has_angles(&self) -> bool {
-        self.rows.first().map_or(false, |r| r.angle.is_some())
+        self.rows.first().is_some_and(|r| r.angle.is_some())
     }
 
     fn range_text(&self) -> String {
@@ -838,7 +838,7 @@ pub fn chain_end(ch: &[Bend]) -> f64 {
 pub fn clean(p: Vec<P>) -> Vec<P> {
     let mut v: Vec<P> = vec![];
     for q in p {
-        if v.last().map_or(true, |l| len(sub(q, *l)) > 1e-9) {
+        if v.last().is_none_or(|l| len(sub(q, *l)) > 1e-9) {
             v.push(q);
         }
     }

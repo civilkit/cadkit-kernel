@@ -431,6 +431,9 @@
     "fillNotClosed": {"severity": "error", "rows": [
       {"cause":"The edges around the hole don't form a closed loop.","action":"Pick all the edges around the hole."}
     ]},
+    "filletCornerStep": {"severity": "warning", "rows": [
+      {"cause":"This fillet meets an earlier one at a corner that could not be rounded as one, so a small step may remain.","action":"Check the corner, or add these edges to the earlier fillet."}
+    ]},
     "filletProfileIgnored": {"severity": "warning", "rows": [
       {"cause":"This fillet type has one fixed shape, so the chosen profile was not used.","action":"Set the profile to Circular, or use a constant radius fillet to get that profile."}
     ]},

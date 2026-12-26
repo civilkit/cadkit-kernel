@@ -122,7 +122,7 @@ fn clip(poly: &Poly, keep: &dyn Fn(P) -> f64, tag: &str) -> Poly {
     // drop repeated vertices
     let mut v: Poly = vec![];
     for q in out {
-        if v.last().map_or(true, |l| (l.0[0] - q.0[0]).hypot(l.0[1] - q.0[1]) > 1e-9) {
+        if v.last().is_none_or(|l| (l.0[0] - q.0[0]).hypot(l.0[1] - q.0[1]) > 1e-9) {
             v.push(q);
         }
     }

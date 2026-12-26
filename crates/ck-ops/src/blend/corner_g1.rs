@@ -17,7 +17,6 @@
 //!
 //! Chamfers have no tangent contact with the walls, so a smooth corner is refused for them by name.
 use super::spline_rim::{miss, R};
-use ck_geom::curve::Curve;
 use ck_geom::curve2::Curve2;
 use ck_geom::nurbs::bspline::BSplineCurve;
 use ck_geom::nurbs::bsurf::BSplineSurface;

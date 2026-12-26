@@ -83,17 +83,15 @@ fn rect_part(x0: f64, x1: f64, z0: f64, z1: f64, depth: f64, holes: &[(f64, f64)
 
 /// Base plate with a pivot pin at the origin and a slot along x (x 8..95, 6 wide); crank (r = 20), rod (50 between holes), slider pin.
 fn slider_crank(rod: f64, cr: f64) -> Vec<String> {
-    let base = format!(
-        r#"{{"format":"ck-part","version":1,"features":[
-{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"p1","x":-30,"y":-20}},{{"id":"p2","x":110,"y":-20}},{{"id":"p3","x":110,"y":20}},{{"id":"p4","x":-30,"y":20}}],
-"entities":[{{"type":"line","id":"e1","p1":"p1","p2":"p2"}},{{"type":"line","id":"e2","p1":"p2","p2":"p3"}},{{"type":"line","id":"e3","p1":"p3","p2":"p4"}},{{"type":"line","id":"e4","p1":"p4","p2":"p1"}}],"constraints":[]}},
-{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":5}},
-{{"type":"sketch","id":"F3","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"c","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"c","r":3}}],"constraints":[]}},
-{{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":10}},
-{{"type":"sketch","id":"F5","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"q1","x":8,"y":-3}},{{"id":"q2","x":95,"y":-3}},{{"id":"q3","x":95,"y":3}},{{"id":"q4","x":8,"y":3}}],
-"entities":[{{"type":"line","id":"e1","p1":"q1","p2":"q2"}},{{"type":"line","id":"e2","p1":"q2","p2":"q3"}},{{"type":"line","id":"e3","p1":"q3","p2":"q4"}},{{"type":"line","id":"e4","p1":"q4","p2":"q1"}}],"constraints":[]}},
-{{"type":"extrude","id":"F6","op":"cut","sketch":"F5","end":"throughBoth","depth":5}}]}}"#
-    );
+    let base = r#"{"format":"ck-part","version":1,"features":[
+{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"p1","x":-30,"y":-20},{"id":"p2","x":110,"y":-20},{"id":"p3","x":110,"y":20},{"id":"p4","x":-30,"y":20}],
+"entities":[{"type":"line","id":"e1","p1":"p1","p2":"p2"},{"type":"line","id":"e2","p1":"p2","p2":"p3"},{"type":"line","id":"e3","p1":"p3","p2":"p4"},{"type":"line","id":"e4","p1":"p4","p2":"p1"}],"constraints":[]},
+{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":5},
+{"type":"sketch","id":"F3","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":0,"y":0}],"entities":[{"type":"circle","id":"e1","c":"c","r":3}],"constraints":[]},
+{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":10},
+{"type":"sketch","id":"F5","plane":{"kind":"std","id":"top"},"points":[{"id":"q1","x":8,"y":-3},{"id":"q2","x":95,"y":-3},{"id":"q3","x":95,"y":3},{"id":"q4","x":8,"y":3}],
+"entities":[{"type":"line","id":"e1","p1":"q1","p2":"q2"},{"type":"line","id":"e2","p1":"q2","p2":"q3"},{"type":"line","id":"e3","p1":"q3","p2":"q4"},{"type":"line","id":"e4","p1":"q4","p2":"q1"}],"constraints":[]},
+{"type":"extrude","id":"F6","op":"cut","sketch":"F5","end":"throughBoth","depth":5}]}"#.to_string();
     let crank = rect_part(-5.0, cr + 5.0, -5.0, 5.0, 5.0, &[(0.0, 0.0), (cr, 0.0)], 3.2);
     let rodp = rect_part(-5.0, rod + 5.0, -5.0, 5.0, 5.0, &[(0.0, 0.0), (rod, 0.0)], 2.2);
     let slider = cylp(2.0, 15.0);

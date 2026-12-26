@@ -112,18 +112,18 @@ pub fn offset_body(body: &Body, d: f64, round: bool, id: &str) -> Result<Body, F
     let is_turned = round && ck_ops::offset_turned::is_turned(body);
     let mut turned_err = None;
     if is_turned {
-        match build(body, d, round, id, true).and_then(|out| verify_with(body, &out, d, id, true).map(|_| out)) {
+        match build(body, d, round, id, true, None).and_then(|(out, _)| verify_with(body, &out, d, id, true, None).map(|_| out)) {
             Ok(out) => return Ok(out),
             Err(e) => turned_err = Some(e),
         }
     }
     let first: Result<Body, FeatureError> = (|| {
-        let out = build(body, d, round, id, false)?;
+        let (out, cache) = build(body, d, round, id, false, None)?;
         if round {
-            verify_with(body, &out, d, id, false)?;
+            verify_with(body, &out, d, id, false, cache.as_ref())?;
         } else if !closing_faces(body, d, round).is_empty() {
             // a sharp offset whose topology changed (a hole filled): its area must be the rate its volume grows with the distance
-            area_check(body, &out, d, false, id, false)?;
+            area_check(body, &out, d, false, id, false, cache.as_ref())?;
         }
         Ok(out)
     })();
@@ -388,17 +388,28 @@ fn closing_faces(b: &Body, d: f64, round: bool) -> Vec<(FaceId, Result<Closing, 
     out
 }
 
+/// Cached healed body from `without_closing` for a specific set of deleted face IDs so
+/// `area_check`'s perturbation builds don't re-run `delete_face_heal` on the exact same faces.
+struct HealedCache {
+    del: Vec<FaceId>,
+    healed: Body,
+}
+
 /// `body` with the faces an offset by `d` closes up deleted (see [`Closing`]), or `None` when there are none. `Err` names the
 /// first that cannot be handled.
-fn without_closing(body: &Body, d: f64, round: bool) -> Result<Option<Body>, FeatureError> {
-    let closing = closing_faces(body, d, round);
+fn without_closing_from(
+    body: &Body,
+    closing: &[(FaceId, Result<Closing, String>)],
+    round: bool,
+    cache: Option<&HealedCache>,
+) -> Result<Option<(Body, Vec<FaceId>)>, FeatureError> {
     if closing.is_empty() {
         return Ok(None);
     }
     let fail = |m: String| if round { round_failed(m) } else { super::move_face::failed(m) };
     let mut del = vec![];
     let mut holes = 0.0;
-    for (f, c) in &closing {
+    for (f, c) in closing {
         match c {
             Ok(Closing::Round) => {}
             Ok(Closing::Hole { len, r, floors, .. }) => {
@@ -408,6 +419,11 @@ fn without_closing(body: &Body, d: f64, round: bool) -> Result<Option<Body>, Fea
             Err(why) => return Err(fail(why.clone())),
         }
         del.push(*f);
+    }
+    if let Some(c) = cache {
+        if c.del == del {
+            return Ok(Some((c.healed.clone(), del)));
+        }
     }
     let healed = super::delete_face_heal::heal_faces(body, &del).map_err(|e| {
         fail(format!("the faces this offset closes up ({}) could not be removed: {}", del.iter().map(|&f| body.face_id_str(f)).collect::<Vec<_>>().join(", "), e.detail))
@@ -419,29 +435,33 @@ fn without_closing(body: &Body, d: f64, round: bool) -> Result<Option<Body>, Fea
             return Err(fail(format!("filling the holes this offset closes added {:.6} instead of their volume {holes:.6}", v1 - v0)));
         }
     }
-    Ok(Some(healed))
+    Ok(Some((healed, del)))
 }
 
-fn build(body: &Body, d: f64, round: bool, id: &str, turned: bool) -> Result<Body, FeatureError> {
+fn build(body: &Body, d: f64, round: bool, id: &str, turned: bool, cache: Option<&HealedCache>) -> Result<(Body, Option<HealedCache>), FeatureError> {
     if turned {
         if TURNED_REFUSED.with(|n| n.get() > 0) {
             return Err(round_failed("the offset of the turned body from its half-section: refused by the test seam"));
         }
-        return ck_ops::offset_turned::turned_offset(body, d, id).map_err(|m| round_failed(format!("the offset of the turned body from its half-section: {m}")));
+        return ck_ops::offset_turned::turned_offset(body, d, id)
+            .map(|b| (b, None))
+            .map_err(|m| round_failed(format!("the offset of the turned body from its half-section: {m}")));
     }
-    let healed = without_closing(body, d, round)?;
-    let mut out = build_on(healed.as_ref().unwrap_or(body), d, round, id)?;
-    if round && healed.is_some() {
+    let closing = closing_faces(body, d, round);
+    let healed_pair = without_closing_from(body, &closing, round, cache)?;
+    let mut out = build_on(healed_pair.as_ref().map_or(body, |(h, _)| h), d, round, id)?;
+    if round && healed_pair.is_some() {
         let mut k = 0;
-        for (_, c) in closing_faces(body, d, round) {
+        for (_, c) in &closing {
             let Ok(Closing::Hole { r, ends, .. }) = c else { continue };
-            for end in &ends {
-                out = cut_dimple(&out, end, r, d, id, k)?;
+            for end in ends {
+                out = cut_dimple(&out, end, *r, d, id, k)?;
                 k += 1;
             }
         }
     }
-    Ok(out)
+    let out_cache = healed_pair.map(|(healed, del)| HealedCache { del, healed });
+    Ok((out, out_cache))
 }
 
 /// Over the open end of a hole that a grow by `d` (at least the hole's radius `r`) fills, a point is within `d` of the body
@@ -541,15 +561,15 @@ fn build_on(body: &Body, d: f64, round: bool, id: &str) -> Result<Body, FeatureE
 /// The checks a rounded offset must pass before it is returned (see [`offset_body`]); public so the tests can show that it
 /// refuses a body that is not the offset.
 pub fn verify_all(body: &Body, out: &Body, d: f64, id: &str) -> Result<(), FeatureError> {
-    verify_with(body, out, d, id, false)
+    verify_with(body, out, d, id, false, None)
 }
 
 /// [`verify_all`], the area checked against offsets built the same way (`turned`: from the half-section).
-fn verify_with(body: &Body, out: &Body, d: f64, id: &str, turned: bool) -> Result<(), FeatureError> {
+fn verify_with(body: &Body, out: &Body, d: f64, id: &str, turned: bool, cache: Option<&HealedCache>) -> Result<(), FeatureError> {
     let out_mesh = ck_tess::mesh::tessellate_memo(out).mesh;
     let out_open = ck_check::tessellation::check_mesh_why(out, &out_mesh.positions, &out_mesh.tri_face, &out_mesh.failed, &out_mesh.failed_why).len();
     let src_open = verify(body, out, d, &out_mesh, out_open == 0)?;
-    area_check(body, out, d, true, id, turned)?;
+    area_check(body, out, d, true, id, turned, cache)?;
     // a result whose display mesh has more open edges than the source's is refused
     if out_open > src_open {
         return Err(FeatureError::new("offsetBodyInexact").with("detail", Json::Str("the rounded result is not a closed solid (its faces do not meet along every edge)".into())));
@@ -596,7 +616,8 @@ impl MeshParity {
         }
         let d = Vec3::new(0.5773502691896258, 0.5773502691896257, 0.577350269189626);
         let mut hits = 0u32;
-        for (ti, _) in self.bvh.query_ray(q, d, 0.0, self.len) {
+        let mut ok = true;
+        self.bvh.visit_ray(q, d, 0.0, self.len, |ti| {
             let t = self.tris[ti];
             let (a, b, c) = (self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]);
             let e1 = b - a;
@@ -604,29 +625,31 @@ impl MeshParity {
             let p = d.cross(e2);
             let det = e1.dot(p);
             if det.abs() < 1e-12 {
-                continue;
+                return true;
             }
             let inv = 1.0 / det;
             let s = q - a;
             let u = s.dot(p) * inv;
             if !(-1e-6..=1.0 + 1e-6).contains(&u) {
-                continue;
+                return true;
             }
             let r = s.cross(e1);
             let v = d.dot(r) * inv;
             if v < -1e-6 || u + v > 1.0 + 1e-6 {
-                continue;
+                return true;
             }
             let th = e2.dot(r) * inv;
             if th < -1e-6 {
-                continue;
+                return true;
             }
             if th <= 1e-6 || u < 1e-5 || v < 1e-5 || u + v > 1.0 - 1e-5 {
-                return None;
+                ok = false;
+                return false;
             }
             hits += 1;
-        }
-        Some(hits % 2 == 1)
+            true
+        });
+        ok.then_some(hits % 2 == 1)
     }
 }
 
@@ -639,7 +662,8 @@ fn verify(src: &Body, out: &Body, d: f64, out_mesh: &ck_tess::mesh::Mesh, out_cl
     // surface check below looks only at the boundary (a void or a lump left inside the result has no boundary point near
     // the source's offset surface that is wrong, but its samples are)
     let tol = super::TOL;
-    surface_check(src, out_mesh, d)?;
+    let cs = Containment::new(src, tol);
+    surface_check(&cs, out_mesh, d)?;
     let (src_lo, src_hi) = src.bbox();
     let (lo, hi) = {
         let (a, b) = out.bbox();
@@ -651,7 +675,7 @@ fn verify(src: &Body, out: &Body, d: f64, out_mesh: &ck_tess::mesh::Mesh, out_cl
     let step = (vol / 3000.0).cbrt().max(d.abs() / 2.0).max(ext.x.max(ext.y).max(ext.z) / 60.0);
     let n = |e: f64| ((e / step).ceil() as usize).max(1);
     let (nx, ny, nz) = (n(ext.x), n(ext.y), n(ext.z));
-    let (cs, co) = (Containment::new(src, tol), Containment::new(out, tol));
+    let co = Containment::new(out, tol);
     let src_tess = ck_tess::mesh::tessellate_memo(src).mesh;
     let src_open = ck_check::tessellation::check_mesh_why(src, &src_tess.positions, &src_tess.tri_face, &src_tess.failed, &src_tess.failed_why).len();
     let src_mesh = if src_open == 0 { MeshParity::from_mesh(&src_tess) } else { None };
@@ -772,12 +796,11 @@ pub fn exec_offset_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
 /// Every point of the boundary of an offset lies at exactly `|d|` from the source's boundary. Mesh vertices of `out` (up to 1500,
 /// evenly strided) are measured against `src`: a face that runs on past where it should (the canal of a rim that was cut short, a
 /// patch on the wrong surface) has points nearer than `|d|`. Refuses with `offsetBodyInexact`.
-fn surface_check(src: &Body, mesh: &ck_tess::mesh::Mesh, d: f64) -> Result<(), FeatureError> {
+fn surface_check(cs: &ck_ops::contain::Containment<'_>, mesh: &ck_tess::mesh::Mesh, d: f64) -> Result<(), FeatureError> {
     let n = mesh.positions.len() / 3;
     if n == 0 {
         return Ok(());
     }
-    let cs = ck_ops::contain::Containment::new(src, super::TOL);
     let stride = (n / 1500).max(1);
     let (mut bad, mut worst, mut at) = (0usize, 0.0f64, Vec3::ZERO);
     for i in (0..n).step_by(stride) {
@@ -810,24 +833,185 @@ fn body_scale(b: &Body) -> f64 {
     (hi - lo).len()
 }
 
+/// Exact Steiner volume and area check for a provably convex solid grown by `d > 0`:
+///   V(K + B_d) = V(K) + A(K) d + M(K) d^2 + (4/3) pi d^3
+///   A(K + B_d) = A(K) + 2 M(K) d + 4 pi d^2
+/// where M(K) = sum_f integral_f H dA + (1/2) sum_e integral_e theta(s) ds.
+/// Returns `true` only when `src` is provably convex (single lump, no holes, convex analytic/elliptic-extrusion faces,
+/// all non-smooth edges strictly convex, all vertices on the inside of every planar face) AND both `out`'s volume and
+/// area match Steiner's exact formulas to 0.1 % (3x tighter than `area_check`). Otherwise returns `false` so the caller
+/// falls back to `area_check`'s finite-difference check.
+fn convex_steiner_ok(src: &Body, out: &Body, d: f64) -> bool {
+    use ck_geom::curve::Curve;
+    use ck_geom::surface::Surface;
+    if !(d > 0.0) || !d.is_finite() || src.num_lumps() != 1 {
+        return false;
+    }
+    let scale = body_scale(src).max(1.0);
+    let mut planes: Vec<(Vec3, Vec3)> = vec![];
+    let mut m_faces = 0.0f64;
+    for f in src.face_ids() {
+        let face = src.face(f);
+        match &face.surface {
+            Surface::Plane { frame } => {
+                if face.loops.len() != 1 {
+                    return false;
+                }
+                let n = if face.sense { frame.z } else { -frame.z };
+                planes.push((frame.o, n.normalize()));
+            }
+            Surface::Cylinder { r, .. } => {
+                if !face.sense || !(*r > 0.0) || face.loops.len() > 2 {
+                    return false;
+                }
+                m_faces += ck_topo::mass::face_area(src, f) / (2.0 * *r);
+            }
+            Surface::Sphere { r, .. } => {
+                if !face.sense || !(*r > 0.0) || face.loops.len() > 2 {
+                    return false;
+                }
+                m_faces += ck_topo::mass::face_area(src, f) / *r;
+            }
+            Surface::Extrusion { profile, dir } => {
+                if face.loops.len() > 2 {
+                    return false;
+                }
+                let Curve::Ellipse { frame: ef, .. } = profile.as_ref() else {
+                    return false;
+                };
+                let Some(z) = dir.try_normalize() else { return false };
+                if ef.z.cross(z).len() > 1e-7 {
+                    return false;
+                }
+                // Verify outward normal points away from ellipse center.
+                let p0 = profile.eval(0.0);
+                let n0 = normal_at(src, f, p0);
+                if (p0 - ef.o).dot(n0) <= 0.0 {
+                    return false;
+                }
+                // Check the extrusion spans a full closed ellipse between two planes square to `z`.
+                let mut zs: Vec<f64> = vec![];
+                for e in src.face_edges(f) {
+                    let fs = src.edge_faces(e);
+                    if fs.len() == 1 || (fs.len() == 2 && fs[0] == fs[1]) {
+                        continue; // seam
+                    }
+                    let Some(&other) = fs.iter().find(|&&g| g != f) else { return false };
+                    let Surface::Plane { frame: pf } = &src.face(other).surface else { return false };
+                    if pf.z.cross(z).len() > 1e-7 {
+                        return false;
+                    }
+                    let zval = (pf.o - ef.o).dot(z);
+                    if !zs.iter().any(|&zv| (zv - zval).abs() < 1e-6 * scale) {
+                        zs.push(zval);
+                    }
+                }
+                if zs.len() != 2 {
+                    return false;
+                }
+                let h = (zs[1] - zs[0]).abs();
+                if !(h > 0.0) {
+                    return false;
+                }
+                m_faces += std::f64::consts::PI * h;
+            }
+            _ => return false,
+        }
+    }
+    // Global plane-halfspace convexity check on every vertex.
+    for &(o, n) in &planes {
+        for v in src.vertex_ids() {
+            if (src.vertex(v).p - o).dot(n) > 1e-5 * scale {
+                return false;
+            }
+        }
+    }
+    // Edge exterior dihedral integral: (1/2) sum_e integral_e theta(s) ds.
+    let mut m_edges = 0.0f64;
+    for e in src.edge_ids() {
+        let coedges = src.edge_coedges(e);
+        if coedges.len() != 2 {
+            return false;
+        }
+        let fs = src.edge_faces(e);
+        if fs.len() != 2 || fs[0] == fs[1] {
+            continue; // seam edge
+        }
+        let ed = src.edge(e);
+        let co0 = match coedges.into_iter().find(|&c| src.coedge_face(c) == fs[0]) {
+            Some(c) => c,
+            None => return false,
+        };
+        let rev0 = src.coedge(co0).rev;
+        let dt = ed.t1 - ed.t0;
+        if !(dt.abs() > 0.0) {
+            continue;
+        }
+        let n_seg = if matches!(ed.curve, Curve::Line { .. }) { 1 } else { 64 };
+        let step = dt / n_seg as f64;
+        for k in 0..n_seg {
+            let t = ed.t0 + (k as f64 + 0.5) * step;
+            let [p, tan] = ed.curve.derivs1_arr(t);
+            let speed = tan.len();
+            if !(speed > 1e-12) {
+                continue;
+            }
+            let tdir = if rev0 { -tan / speed } else { tan / speed };
+            let n0 = normal_at(src, fs[0], p);
+            let n1 = normal_at(src, fs[1], p);
+            let dot = n0.dot(n1).clamp(-1.0, 1.0);
+            if dot < 1.0 - 1e-6 {
+                // Non-smooth edge: must be strictly convex.
+                if n0.cross(tdir).dot(n1) >= 0.0 {
+                    return false;
+                }
+                let theta = dot.acos();
+                m_edges += 0.5 * theta * speed * step.abs();
+            }
+        }
+    }
+    let m_total = m_faces + m_edges;
+    let body_vol = |b: &Body| {
+        let faces: Vec<_> = b.face_ids().collect();
+        ck_topo::mass::signed_volume(b, &faces)
+    };
+    let v0 = body_vol(src);
+    let a0 = ck_topo::mass::surface_area(src);
+    let pi = std::f64::consts::PI;
+    let want_v = v0 + a0 * d + m_total * d * d + (4.0 / 3.0) * pi * d * d * d;
+    let want_a = a0 + 2.0 * m_total * d + 4.0 * pi * d * d;
+    if !(want_v > 0.0 && want_v.is_finite() && want_a > 0.0 && want_a.is_finite()) {
+        return false;
+    }
+    let got_v = body_vol(out);
+    let got_a = ck_topo::mass::surface_area(out);
+    if std::env::var_os("CK_OFFSET_DEBUG").is_some() {
+        eprintln!("convex_steiner: v0={v0:.4} a0={a0:.4} m_faces={m_faces:.4} m_edges={m_edges:.4} want_v={want_v:.4} got_v={got_v:.4} want_a={want_a:.4} got_a={got_a:.4}");
+    }
+    (got_v - want_v).abs() <= 1e-3 * want_v && (got_a - want_a).abs() <= 1e-3 * want_a
+}
+
 /// The area of an offset is the derivative of its volume with the distance (Steiner: V(d) = V0 + A d + M d^2 + ..., so dV/dd = A at
 /// the surface). The result's face area must equal the central difference of the volumes of the same offset built a few percent
 /// either side of `d` (one-sided where the other side cannot be built), to 0.3 %. A face that overlaps its neighbour or is counted twice (volume and every sampled point still
 /// right) breaks that. When a neighbouring distance cannot be built the check cannot be made and the result is refused.
-fn area_check(src: &Body, out: &Body, d: f64, round: bool, id: &str, turned: bool) -> Result<(), FeatureError> {
+fn area_check(src: &Body, out: &Body, d: f64, round: bool, id: &str, turned: bool, cache: Option<&HealedCache>) -> Result<(), FeatureError> {
+    if round && !turned && d > 0.0 && (convex_steiner_ok(src, out, d) || prism_steiner_ok(src, out, d)) {
+        return Ok(());
+    }
     let exact = ck_topo::mass::surface_area(out);
     let body_vol = |b: &Body| {
         let faces: Vec<_> = b.face_ids().collect();
         ck_topo::mass::signed_volume(b, &faces)
     };
-    let vol = |x: f64| build(src, x, round, id, turned).map(|b| body_vol(&b));
+    let vol = |x: f64| build(src, x, round, id, turned, cache).map(|(b, _)| body_vol(&b));
     let cannot = || FeatureError::new("offsetBodyInexact").with("detail", Json::Str("the offset at distances near this one cannot be built, so the area of the result cannot be checked".into()));
     let one_sided = |e: f64| -> Result<f64, FeatureError> {
         let v0 = body_vol(out);
         let (v1, v2) = (vol(d + e).map_err(|_| cannot())?, vol(d + 2.0 * e).map_err(|_| cannot())?);
         Ok((-3.0 * v0 + 4.0 * v1 - v2) / (2.0 * e))
     };
-    let est = if turned || !closing_faces(src, d, round).is_empty() {
+    let est = if turned || cache.is_some() || !closing_faces(src, d, round).is_empty() {
         // faces closed up at this distance (a round vanished, a hole filled): the volume's second derivative jumps where they
         // close, so the difference is taken on the far side only, where the same faces are closed
         // (a turned result is built exactly from its half-section, with no fitting noise, so its step is finer: the
@@ -850,4 +1034,257 @@ fn area_check(src: &Body, out: &Body, d: f64, round: bool, id: &str, turned: boo
             .with("detail", Json::Str(format!("the area of the result ({exact:.4}) is not the rate its volume grows with the distance ({est:.4}): a face overlaps another"))));
     }
     Ok(())
+}
+
+/// Exact Minkowski-sum volume and area check for a straight-edged planar prism `P x [0, H]` (possibly non-convex or
+/// with polygonal holes) grown by `d > 0`, when `P + Disk(r)` is provably simple for all `r in [0, d]`:
+///   A_2D(r) = A + L r + C r^2,   C = (1/2) sum_{convex} phi_v - sum_{concave} tan(psi_v / 2)
+///   V(d)    = H * A_2D(d) + 2 * A * d + (pi / 2) * L * d^2 + (4 / 3) * C * d^3
+///   A_3D(d) = H * (L + 2 C d) + 2 A + pi * L * d + 4 C * d^2.
+/// Returns `true` only when `src` is a single-lump planar prism with two parallel caps, every edge survives at offset
+/// `d`, all non-adjacent 2D boundary segments are farther than `2 d` apart, and `out`'s volume and area match to 0.1 %.
+fn prism_steiner_ok(src: &Body, out: &Body, d: f64) -> bool {
+    use ck_core::linalg::Vec2;
+    use ck_geom::curve::Curve;
+    use ck_geom::surface::Surface;
+    if !(d > 0.0) || !d.is_finite() || src.num_lumps() != 1 {
+        return false;
+    }
+    let fids: Vec<FaceId> = src.face_ids().collect();
+    if fids.len() < 5 {
+        return false;
+    }
+    // Every face must be a plane.
+    let mut planes: Vec<(FaceId, Vec3, Vec3)> = Vec::with_capacity(fids.len());
+    for &f in &fids {
+        let Surface::Plane { frame } = &src.face(f).surface else { return false };
+        let n = if src.face(f).sense { frame.z } else { -frame.z };
+        planes.push((f, frame.o, n));
+    }
+    // Find a cap normal `axis` such that exactly 2 faces are parallel to `axis` (one +axis, one -axis)
+    // and every other face is perpendicular to `axis`.
+    let mut cap_pair: Option<(FaceId, f64, FaceId, f64, Vec3)> = None;
+    for i in 0..planes.len() {
+        let axis = planes[i].2;
+        let (mut pos, mut neg) = (None, None);
+        let mut ok = true;
+        for &(f, o, n) in &planes {
+            let dot = n.dot(axis);
+            if dot > 1.0 - 1e-9 {
+                if pos.is_some() {
+                    ok = false;
+                    break;
+                }
+                pos = Some((f, o.dot(axis)));
+            } else if dot < -1.0 + 1e-9 {
+                if neg.is_some() {
+                    ok = false;
+                    break;
+                }
+                neg = Some((f, o.dot(axis)));
+            } else if dot.abs() > 1e-9 {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if let (Some((f_hi, z_hi)), Some((f_lo, z_lo))) = (pos, neg) {
+                if z_hi > z_lo + 1e-9 {
+                    cap_pair = Some((f_hi, z_hi, f_lo, z_lo, axis));
+                    break;
+                }
+            }
+        }
+    }
+    let Some((top_f, z_hi, _bot_f, z_lo, axis)) = cap_pair else { return false };
+    let h = z_hi - z_lo;
+    // Orthonormal 2D basis (ex, ey) with ex x ey = axis.
+    let ex = ck_geom::any_perp(axis);
+    let ey = axis.cross(ex);
+    let proj = |p: Vec3| Vec2::new(p.dot(ex), p.dot(ey));
+    // Extract 2D polygon loops of the top cap (all straight Line edges).
+    let mut loops: Vec<Vec<Vec2>> = Vec::new();
+    for &l in &src.face(top_f).loops {
+        let lp = src.lp(l);
+        if !lp.alive {
+            continue;
+        }
+        let mut pts: Vec<Vec2> = Vec::new();
+        for &c in &lp.coedges {
+            if !src.coedge(c).alive {
+                continue;
+            }
+            let e = src.coedge(c).edge;
+            if !matches!(src.edge(e).curve, Curve::Line { .. }) {
+                return false;
+            }
+            pts.push(proj(src.vertex(src.coedge_start(c)).p));
+        }
+        if pts.len() < 3 {
+            return false;
+        }
+        loops.push(pts);
+    }
+    if loops.is_empty() {
+        return false;
+    }
+    // Compute A, L, C and verify edge survival under concave corner trimming.
+    let mut area = 0.0f64;
+    let mut perim = 0.0f64;
+    let mut c_coeff = 0.0f64;
+    let mut all_segs: Vec<(usize, usize, Vec2, Vec2)> = Vec::new();
+    for (li, pts) in loops.iter().enumerate() {
+        let m = pts.len();
+        let mut a2 = 0.0;
+        let mut dirs: Vec<(Vec2, f64)> = Vec::with_capacity(m);
+        for i in 0..m {
+            let p0 = pts[i];
+            let p1 = pts[(i + 1) % m];
+            a2 += p0.x * p1.y - p1.x * p0.y;
+            let dv = p1 - p0;
+            let len = dv.len();
+            if !(len > 1e-9) {
+                return false;
+            }
+            perim += len;
+            dirs.push((dv / len, len));
+            all_segs.push((li, i, p0, p1));
+        }
+        area += 0.5 * a2;
+        let mut shave = vec![0.0f64; m];
+        for i in 0..m {
+            let u_in = dirs[(i + m - 1) % m].0;
+            let u_out = dirs[i].0;
+            let cross = u_in.x * u_out.y - u_in.y * u_out.x;
+            let dot = u_in.x * u_out.x + u_in.y * u_out.y;
+            let turn = cross.atan2(dot);
+            if turn.abs() < 1e-12 {
+                continue;
+            }
+            if turn > 0.0 {
+                c_coeff += 0.5 * turn;
+            } else {
+                let psi = -turn;
+                if psi >= std::f64::consts::PI - 1e-3 {
+                    return false;
+                }
+                let t = (0.5 * psi).tan();
+                c_coeff -= t;
+                shave[i] = d * t;
+            }
+        }
+        for i in 0..m {
+            let len = dirs[i].1;
+            let used = shave[i] + shave[(i + 1) % m];
+            if len - used <= 1e-6 * d {
+                return false;
+            }
+        }
+    }
+    if !(area > 0.0 && perim > 0.0) {
+        return false;
+    }
+    // Check that no two non-adjacent 2D segments come within 2*d (guarantees P + Disk(r) has no self-intersections).
+    let seg_seg_dist2 = |a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2| -> f64 {
+        let pt_seg2 = |p: Vec2, s0: Vec2, s1: Vec2| -> f64 {
+            let v = s1 - s0;
+            let l2 = v.dot(v);
+            let t = if l2 > 0.0 { ((p - s0).dot(v) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let q = s0 + v * t;
+            (p - q).dot(p - q)
+        };
+        // Segments of a valid B-rep face do not cross, so minimum distance is attained at an endpoint.
+        pt_seg2(a0, b0, b1).min(pt_seg2(a1, b0, b1)).min(pt_seg2(b0, a0, a1)).min(pt_seg2(b1, a0, a1))
+    };
+    let min_d2 = (2.0 * d + 1e-6 * d).powi(2);
+    for i in 0..all_segs.len() {
+        let (li, ei, a0, a1) = all_segs[i];
+        let mi = loops[li].len();
+        for &(lj, ej, b0, b1) in &all_segs[i + 1..] {
+            if li == lj && ((ei + 1) % mi == ej || (ej + 1) % mi == ei) {
+                continue;
+            }
+            if seg_seg_dist2(a0, a1, b0, b1) <= min_d2 {
+                return false;
+            }
+        }
+    }
+    let pi = std::f64::consts::PI;
+    let d2 = d * d;
+    let d3 = d2 * d;
+    let v_exp = h * (area + perim * d + c_coeff * d2) + 2.0 * area * d + 0.5 * pi * perim * d2 + (4.0 / 3.0) * c_coeff * d3;
+    let a_exp = h * (perim + 2.0 * c_coeff * d) + 2.0 * area + pi * perim * d + 4.0 * c_coeff * d2;
+    if !(v_exp > 0.0 && a_exp > 0.0 && v_exp.is_finite() && a_exp.is_finite()) {
+        return false;
+    }
+    let out_faces: Vec<_> = out.face_ids().collect();
+    let v_out = ck_topo::mass::signed_volume(out, &out_faces);
+    let a_out = ck_topo::mass::surface_area(out);
+    v_out.is_finite()
+        && a_out.is_finite()
+        && (v_out - v_exp).abs() <= 1e-3 * v_exp
+        && (a_out - a_exp).abs() <= 1e-3 * a_exp
+}
+
+#[cfg(test)]
+mod steiner_tests {
+    use super::*;
+
+    #[test]
+    fn convex_steiner_matches_and_catches_corruption() {
+        let doc = r#"{
+            "format": "ck-part", "version": 1, "name": "elliptic-test",
+            "features": [
+                {"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},
+                 "points":[{"id":"c","x":0,"y":0},{"id":"p","x":5,"y":0}],
+                 "entities":[{"type":"ellipse","id":"e1","c":"c","p":"p","r":3}],
+                 "constraints":[]},
+                {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}
+            ]
+        }"#;
+        let json = ck_json::parse(doc).unwrap();
+        let part = crate::Part::from_json(&json).unwrap();
+        let mut br = Brep::new();
+        crate::regen::regen(&part, &crate::regen::RegenOpts::default(), &mut br);
+        let src = br.body.as_ref().unwrap();
+        let (out, _) = build(src, 1.0, true, "F9", false, None).unwrap();
+        assert!(convex_steiner_ok(src, &out, 1.0), "valid grown elliptic cylinder must pass exact Steiner check");
+        // Wrong distance (different volume & area) must be rejected by Steiner check
+        assert!(!convex_steiner_ok(src, &out, 1.05), "mismatched distance must fail exact Steiner check");
+        // Source itself (un-grown) must be rejected
+        assert!(!convex_steiner_ok(src, src, 1.0), "ungrown body must fail exact Steiner check");
+    }
+
+    #[test]
+    fn prism_steiner_matches_l_block_and_catches_corruption() {
+        let doc = r#"{
+            "format": "ck-part", "version": 1, "name": "l-block-test",
+            "features": [
+                {"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},
+                 "points":[
+                   {"id":"p0","x":0,"y":0},{"id":"p1","x":20,"y":0},{"id":"p2","x":20,"y":8},
+                   {"id":"p3","x":8,"y":8},{"id":"p4","x":8,"y":20},{"id":"p5","x":0,"y":20}
+                 ],
+                 "entities":[
+                   {"type":"line","id":"e0","p1":"p0","p2":"p1"},{"type":"line","id":"e1","p1":"p1","p2":"p2"},
+                   {"type":"line","id":"e2","p1":"p2","p2":"p3"},{"type":"line","id":"e3","p1":"p3","p2":"p4"},
+                   {"type":"line","id":"e4","p1":"p4","p2":"p5"},{"type":"line","id":"e5","p1":"p5","p2":"p0"}
+                 ],
+                 "constraints":[]},
+                {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}
+            ]
+        }"#;
+        let json = ck_json::parse(doc).unwrap();
+        let part = crate::Part::from_json(&json).unwrap();
+        let mut br = Brep::new();
+        crate::regen::regen(&part, &crate::regen::RegenOpts::default(), &mut br);
+        let src = br.body.as_ref().unwrap();
+        assert!(!convex_steiner_ok(src, src, 1.0), "L-block is non-convex");
+        let (out, _) = build(src, 1.0, true, "F9", false, None).unwrap();
+        assert!(prism_steiner_ok(src, &out, 1.0), "valid grown L-block must pass exact prism Steiner check");
+        assert!(!prism_steiner_ok(src, &out, 1.05), "mismatched distance must fail prism Steiner check");
+        assert!(!prism_steiner_ok(src, src, 1.0), "ungrown body must fail prism Steiner check");
+        // Distance too large (2*d >= 8 -> non-adjacent edges within 2*d): must decline and fall back
+        assert!(!prism_steiner_ok(src, &out, 4.0), "colliding offset must decline prism Steiner check");
+    }
 }

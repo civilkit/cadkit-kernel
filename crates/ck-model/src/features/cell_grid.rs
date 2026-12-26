@@ -791,7 +791,7 @@ fn plan(spec: &Spec, grid: Grid, window: f64, ring: Option<usize>, fit: &mut dyn
                 }
             }
         }
-        if best.as_ref().map_or(true, |b| cells.len() > b.0.len()) {
+        if best.as_ref().is_none_or(|b| cells.len() > b.0.len()) {
             best = Some((cells, dropped));
         }
     }
@@ -1043,7 +1043,7 @@ fn wrapped(br: &mut Brep, state: &mut RegenState, f: &Feature, before: &Body, fi
     };
     let h = height.unwrap_or(v1 - v0);
     let vc = 0.5 * (v0 + v1) + offset[1];
-    let ring_w = width.map_or(true, |w| w >= circ * (1.0 - 1e-9));
+    let ring_w = width.is_none_or(|w| w >= circ * (1.0 - 1e-9));
     let ring = ring_w && spec.counts.is_none();
     let mut pitch = spec.pitch;
     let mut ring_cols = None;

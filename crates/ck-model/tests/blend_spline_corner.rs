@@ -174,7 +174,9 @@ fn vertical_edges_and_rim() {
     }
 }
 
-/// What does not build is refused by name: a vertical radius smaller than the rim's, the rim rounded before the vertical edge.
+/// What does not build is refused by name: a vertical radius smaller than the rim's. The rim rounded before the vertical
+/// edges (refused here before) is the corner the two in one feature give (docs/blend-notes.md, "Fillets added one after
+/// another").
 #[test]
 fn limits_are_named() {
     let sh = d_shape("D-sharp", 60.0, 18.0, 8);
@@ -183,5 +185,9 @@ fn limits_are_named() {
         assert!(named(&o), "rv 1 < rr 2 together={together}: {:?}", o.errors);
     }
     let o = run_rim_first(&sh, "F2.C1", 1.0, 1.0);
-    assert!(named(&o), "rim first: {:?} body {}", o.errors, o.body.is_some());
+    let j = judge(&sh, &["F2.C1"], false, 1.0, Some((1.0, false)), true, &o);
+    assert!(j.is_ok(), "rim first: {}", verdict(&o, &j));
+    let one = run(&sh, &["F2.C1"], false, 1.0, Some((1.0, false)), true);
+    let vol = |o: &Outcome| ck_topo::mass::mass_props(o.body.as_ref().unwrap()).volume;
+    assert!((vol(&o) - vol(&one)).abs() < 1e-6 * vol(&one), "rim first {} against one feature {}", vol(&o), vol(&one));
 }

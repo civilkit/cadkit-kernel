@@ -355,7 +355,7 @@ fn gather_with(body: &Body, want: Option<&Want>) -> Facts {
         .map(|f| {
             let light = want.is_some_and(|w| {
                 let id = body.face(f).name.id();
-                !w.faces.iter().any(|x| *x == id)
+                !w.faces.contains(&id)
             });
             face_fact(body, f, light)
         })

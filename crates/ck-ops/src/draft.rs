@@ -728,7 +728,7 @@ fn new_edge_curve(sa: &Surface, sb: &Surface, old: &Curve, near: Vec3, span: (Ve
                 let cv = c.curve();
                 let (_, q) = cv.closest_point(near);
                 let dd = q.dist(near);
-                if best.as_ref().map_or(true, |b| dd < b.0) {
+                if best.as_ref().is_none_or(|b| dd < b.0) {
                     best = Some((dd, cv.clone()));
                 }
             }

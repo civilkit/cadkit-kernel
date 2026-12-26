@@ -166,7 +166,7 @@ pub fn min_wall_reply(body: &Body, msg: &Json) -> Result<Json, String> {
             .build(),
         _ => Json::Null,
     };
-    let pass = min.map_or(true, |m| m >= thr - 1e-9);
+    let pass = min.is_none_or(|m| m >= thr - 1e-9);
     Ok(Obj::new()
         .put("rule", rule(ID, "min", Some(thr), "mm", "Wall thickness (inward ray from surface samples to the opposite wall) must be at least the threshold. Sampled: a sliver thinner than the sample spacing can be missed."))
         .put("supported", true)

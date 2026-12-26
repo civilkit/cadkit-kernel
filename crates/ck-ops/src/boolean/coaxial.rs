@@ -653,7 +653,7 @@ enum Side {
 
 /// Winding number of loops about `m` (a ray off the axes; ends count on the side where the piece starts).
 fn winding(loops: &[Vec<Piece>], pool: &Pool, m: Vec2) -> i32 {
-    let u = Vec2::new(0.8191520442889918, 0.5735764363510461); // 35 degrees
+    let u = Vec2::new(0.8191520442889918, 0.573_576_436_351_046); // 35 degrees
     let mut w = 0;
     for lp in loops {
         for p in lp {
@@ -705,7 +705,7 @@ fn side_of(p: &Piece, other: &[Vec<Piece>], pool: &Pool, tol: f64) -> Option<Sid
     let mut near: Option<(f64, &Piece)> = None;
     for q in other.iter().flatten() {
         let d = q.dist(pool, m);
-        if near.map_or(true, |(e, _)| d < e) {
+        if near.is_none_or(|(e, _)| d < e) {
             near = Some((d, q));
         }
     }

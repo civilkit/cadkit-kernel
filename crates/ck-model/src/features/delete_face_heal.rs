@@ -259,7 +259,7 @@ fn split_to_match(b: &mut Body, short: &mut Vec<CoedgeId>, long: &[CoedgeId]) {
             let (lo, hi) = (ed.t0.min(ed.t1), ed.t0.max(ed.t1));
             let t = t.clamp(lo, hi);
             let d = ed.curve.eval(t).dist(q).min(pt.dist(q));
-            if hi - lo > 1e-9 && t > lo + 1e-9 * (hi - lo) && t < hi - 1e-9 * (hi - lo) && best.map_or(true, |(_, _, bd)| d < bd) {
+            if hi - lo > 1e-9 && t > lo + 1e-9 * (hi - lo) && t < hi - 1e-9 * (hi - lo) && best.is_none_or(|(_, _, bd)| d < bd) {
                 best = Some((i, t, d));
             }
         }
@@ -457,7 +457,7 @@ fn heal_pairwise(src: &Body, del: &[FaceId]) -> Result<Body, HealError> {
             Ok(out) => {
                 let dv = (move_face::volume(&out) - v0).abs();
                 // equal change of volume: the lower reading number wins, as when they ran in that order
-                if best.as_ref().map_or(true, |(d, _)| dv < *d || (dv == *d && mask < best_mask)) {
+                if best.as_ref().is_none_or(|(d, _)| dv < *d || (dv == *d && mask < best_mask)) {
                     best = Some((dv, out));
                     best_mask = mask;
                 }

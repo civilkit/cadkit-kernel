@@ -477,7 +477,7 @@ impl<'a> R<'a> {
     /// A count of records of at least `min` bytes each, checked against the bytes left.
     pub fn count(&mut self, min: usize) -> Res<usize> {
         let n = self.u32()? as usize;
-        if n.checked_mul(min.max(1)).map_or(true, |t| t > self.b.len() - self.pos) {
+        if n.checked_mul(min.max(1)).is_none_or(|t| t > self.b.len() - self.pos) {
             return Err("count exceeds data".into());
         }
         Ok(n)
@@ -597,7 +597,7 @@ fn r_curve(r: &mut R, depth: usize) -> Res<Curve> {
 }
 
 fn check_spline(degree: usize, knots: usize, ctrl: usize, w: &Option<Vec<f64>>) -> Res<()> {
-    if degree == 0 || degree > 64 || ctrl == 0 || knots != ctrl + degree + 1 || w.as_ref().map_or(false, |w| w.len() != ctrl) {
+    if degree == 0 || degree > 64 || ctrl == 0 || knots != ctrl + degree + 1 || w.as_ref().is_some_and(|w| w.len() != ctrl) {
         return Err("inconsistent spline".into());
     }
     Ok(())
@@ -643,7 +643,7 @@ fn r_surface(r: &mut R, depth: usize) -> Res<Surface> {
             let weights = r.weights()?;
             check_spline(deg_u, knots_u.len(), nu, &None)?;
             check_spline(deg_v, knots_v.len(), nv, &None)?;
-            if nu.checked_mul(nv) != Some(ctrl.len()) || weights.as_ref().map_or(false, |w| w.len() != ctrl.len()) {
+            if nu.checked_mul(nv) != Some(ctrl.len()) || weights.as_ref().is_some_and(|w| w.len() != ctrl.len()) {
                 return Err("inconsistent spline surface".into());
             }
             Surface::BSpline(Box::new(ck_geom::nurbs::bsurf::BSplineSurface { deg_u, deg_v, knots_u, knots_v, nu, nv, ctrl, weights }))
@@ -852,20 +852,16 @@ mod tests {
         b.vertices[v1.idx()].tol = 3e-4;
         b.vertices.push(Vertex { p: Vec3::new(9.0, 9.0, 9.0), tol: 0.0, alive: false });
         let spline = BSplineCurve { degree: 2, knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0], ctrl: (0..4).map(|i| Vec3::new(i as f64, (i * i) as f64, 0.1)).collect(), weights: Some(vec![1.0, 0.5, 2.0, 1.0]) };
-        let curves = vec![
-            Curve::Line { o: Vec3::new(0.0, 0.0, 0.0), d: Vec3::new(1.0, 0.0, 0.0) },
+        let curves = [Curve::Line { o: Vec3::new(0.0, 0.0, 0.0), d: Vec3::new(1.0, 0.0, 0.0) },
             Curve::Circle { frame: fr, r: 2.5 },
             Curve::Ellipse { frame: fr, a: 3.0, b: 1.0 },
             Curve::Conic { frame: fr, p: 1.5, e: 0.3 },
             Curve::Sinusoid { frame: fr, amp: 1.0, freq: 2.0, phase: 0.25 },
-            Curve::BSpline(spline.clone()),
-        ];
-        let pcs = vec![
-            Curve2::Line { o: Vec2::new(0.0, 1.0), d: Vec2::new(1.0, 0.0) },
+            Curve::BSpline(spline.clone())];
+        let pcs = [Curve2::Line { o: Vec2::new(0.0, 1.0), d: Vec2::new(1.0, 0.0) },
             Curve2::Circle { c: Vec2::new(0.0, 0.0), x: Vec2::new(1.0, 0.0), r: 1.0, ccw: false },
             Curve2::Ellipse { c: Vec2::new(1.0, 0.0), x: Vec2::new(0.0, 1.0), a: 2.0, b: 1.0, ccw: true },
-            Curve2::BSpline(BSplineCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)], weights: None }),
-        ];
+            Curve2::BSpline(BSplineCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)], weights: None })];
         let surf = BSplineSurface { deg_u: 1, deg_v: 1, knots_u: vec![0.0, 0.0, 1.0, 1.0], knots_v: vec![0.0, 0.0, 1.0, 1.0], nu: 2, nv: 2, ctrl: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.1), Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.0, 1.0, 0.3)], weights: Some(vec![1.0, 2.0, 3.0, 4.0]) };
         let surfaces = vec![
             Surface::Plane { frame: fr },
@@ -879,12 +875,10 @@ mod tests {
             Surface::Screw { profile: Box::new(curves[0].clone()), axis_o: Vec3::new(0.0, 0.0, 0.0), axis: Vec3::new(0.0, 0.0, 1.0), rise: 0.5, urange: (0.0, 6.0), vrange: (-1.0, 1.0) },
             Surface::Offset { base: Box::new(Surface::Sphere { frame: fr, r: 2.0 }), dist: 0.25 },
         ];
-        let names = vec![
-            FaceName::side("F1", "e3"),
+        let names = [FaceName::side("F1", "e3"),
             FaceName::cap("F2", 1, Some(2)),
             FaceName::blend("F3", 4),
-            FaceName::other("F4", "I1F7"),
-        ];
+            FaceName::other("F4", "I1F7")];
         for (i, sf) in surfaces.into_iter().enumerate() {
             let mut n = names[i % names.len()].clone();
             if i == 3 {

@@ -256,7 +256,7 @@ fn face_shifted_gets_edge_tolerance() {
     assert!(r.remaining.is_empty(), "{:?}", r.remaining);
     assert!(has(&r, "EDGE_TOLERANCE"));
     let used = ck_check::tolerance_used(&b);
-    assert!(used >= 3e-3 && used < 4e-3, "{used}");
+    assert!((3e-3..4e-3).contains(&used), "{used}");
     assert!((vol(&b) - v0).abs() <= 1e-3 * v0);
     // a tight cap turns the same deviation into an error
     let mut o = tolerant(1e-5);

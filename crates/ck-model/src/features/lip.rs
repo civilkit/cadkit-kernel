@@ -251,7 +251,7 @@ pub fn exec_lip(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
         let mut pts: Vec<(f64, f64)> = vec![];
         let mut ents: Vec<Json> = vec![];
         let mut ent_pieces: Vec<(String, Piece)> = vec![];
-        let mut pt_id = |p: Vec2, pts: &mut Vec<(f64, f64)>| -> String {
+        let pt_id = |p: Vec2, pts: &mut Vec<(f64, f64)>| -> String {
             if let Some(i) = pts.iter().position(|q| (q.0 - p.x).abs() < 1e-9 && (q.1 - p.y).abs() < 1e-9) {
                 return format!("p{i}");
             }
@@ -309,8 +309,8 @@ pub fn exec_lip(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<()
             .build();
         let sk = Sketch::from_json(&sk_json);
         let ids: Vec<String> = (0..ents.len()).map(|k| format!("e{k}")).collect();
-        let off = sketch_offset(&sk, &ids, inset + width).map_err(|e| FeatureError::new(e))?;
-        let off_in = if inset > 0.0 { Some(sketch_offset(&sk, &ids, inset).map_err(|e| FeatureError::new(e))?) } else { None };
+        let off = sketch_offset(&sk, &ids, inset + width).map_err(FeatureError::new)?;
+        let off_in = if inset > 0.0 { Some(sketch_offset(&sk, &ids, inset).map_err(FeatureError::new)?) } else { None };
         if std::env::var_os("CK_LIP_DBG").is_some() {
             eprintln!("LIP chain of {} edges: {} pieces; offset chains {:?}", chain.len(), ent_pieces.len(), off.iter().map(|c| c.len()).collect::<Vec<_>>());
             for (k, (t, pc)) in ent_pieces.iter().enumerate() {

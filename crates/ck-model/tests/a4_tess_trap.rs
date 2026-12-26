@@ -48,7 +48,7 @@ fn daisy_n6_top_rim_half_meshes_as_a_refusal() {
     let case = cases
         .get_arr("cases")
         .unwrap()
-        .into_iter()
+        .iter()
         .find(|c| c.get_str("id") == Some("daisy-hub-n6-T-r0.5"))
         .expect("daisy-hub-n6-T-r0.5 is in the blend table");
     let base = bases.get(case.get_str("base").unwrap()).unwrap().as_arr().unwrap().to_vec();

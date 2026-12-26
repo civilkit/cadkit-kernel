@@ -287,7 +287,7 @@ pub fn base_layout(t: u16) -> Option<Layout> {
 }
 
 fn is_variable(l: &Layout) -> bool {
-    l.last().map_or(false, |x| x.n == VAR)
+    l.last().is_some_and(|x| x.n == VAR)
 }
 
 fn xerr(msg: impl Into<String>) -> SldprtError {
@@ -357,7 +357,7 @@ fn read_field_def(r: &mut Rd) -> R<Field> {
         VAR
     } else if n_elts == 0 {
         1
-    } else if n_elts < 0 || n_elts > 1_000_000 {
+    } else if !(0..=1_000_000).contains(&n_elts) {
         return Err(xerr(format!("bad field element count {n_elts}")));
     } else {
         n_elts as i32
@@ -683,7 +683,7 @@ pub fn apply_deltas(x: &mut XtFile, d: &Deltas, rule: DeltaRule) -> DeltaStats {
             for i in 0..k.min(d.maps.len()) {
                 let m = &d.maps[i];
                 for (xmt, kind) in &m.map {
-                    if x.nodes.get(xmt).map_or(false, |n| n.ty == *kind) {
+                    if x.nodes.get(xmt).is_some_and(|n| n.ty == *kind) {
                         x.nodes.remove(xmt);
                         st.removed += 1;
                     }

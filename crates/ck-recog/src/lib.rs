@@ -74,9 +74,9 @@ pub fn candidates(body: &Body) -> Vec<Recognition> {
     };
     prisms.sort_by_key(|p| score(p));
     let rev = revolve::analyze(&m);
-    let prism_clean = prisms.first().map_or(false, |p| p.leftover.is_empty());
+    let prism_clean = prisms.first().is_some_and(|p| p.leftover.is_empty());
     // a turned part is a revolve even when its stacked circles also read as a layered prism
-    let prefer_revolve = rev.is_some() && prisms.first().map_or(true, |p| !prism_clean || p.slabs > 1);
+    let prefer_revolve = rev.is_some() && prisms.first().is_none_or(|p| !prism_clean || p.slabs > 1);
     let from_rev = |r: &revolve::Rev| {
         let mut tree = Tree::default();
         let mut items = vec![];

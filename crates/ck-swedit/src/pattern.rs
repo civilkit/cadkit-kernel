@@ -316,7 +316,7 @@ pub(crate) fn face_img(m: &Model, s: FaceId, x: &Xform, p: FaceId) -> bool {
         return false;
     }
     let surf = &m.b.face(p).surface;
-    pts.iter().all(|&q| surf.closest_point_within(q, tol).map_or(false, |(_, _, c)| c.dist(q) < tol))
+    pts.iter().all(|&q| surf.closest_point_within(q, tol).is_some_and(|(_, _, c)| c.dist(q) < tol))
 }
 
 fn hits_of(m: &Model, sf: &[(usize, FaceId)], p: FaceId, xs: &[Xform]) -> Vec<Hit> {
@@ -930,7 +930,7 @@ fn greedy(all_hits: &[Vec<Hit>], nseeds: usize, nfp: usize) -> (Vec<usize>, Hash
                     continue;
                 }
                 let c = unexplained.iter().filter(|&&pi| all_hits[pi].iter().any(|h| h.seed == si && (h.moved || (placed && h.placed)))).count();
-                if c > 0 && best.map_or(true, |(_, bc)| c >= bc) {
+                if c > 0 && best.is_none_or(|(_, bc)| c >= bc) {
                     best = Some((si, c));
                 }
             }
@@ -976,7 +976,7 @@ fn mirror(cx: &mut Cx, sf: &[(usize, FaceId)], fp: &[FaceId]) -> Result<Found, S
         let c = cover(m, sf, fp, &xs);
         if c.tight() {
             if let Some(k) = seeds_needed(m, sf, fp, &xs) {
-                if best.as_ref().map_or(true, |b| k < b.0) {
+                if best.as_ref().is_none_or(|b| k < b.0) {
                     best = Some((k, g.0, xs));
                 }
             }

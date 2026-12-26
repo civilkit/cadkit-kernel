@@ -512,7 +512,7 @@ fn surface(t: &mut Tok, depth: u32) -> Result<RSurface, ImportError> {
             let nv = count(t)?;
             let nku = count(t)?;
             let nkv = count(t)?;
-            if nu.checked_mul(nv).map_or(true, |x| x > MAX_COUNT) {
+            if nu.checked_mul(nv).is_none_or(|x| x > MAX_COUNT) {
                 return Err(err("surfaces: a control net is out of range"));
             }
             let (poles, w) = net(t, nu, nv, ur || vr)?;
@@ -530,7 +530,7 @@ fn surface(t: &mut Tok, depth: u32) -> Result<RSurface, ImportError> {
 
 /// `nu * nv` poles, u outer and v inner, each followed by its weight when rational.
 fn net(t: &mut Tok, nu: usize, nv: usize, rational: bool) -> Result<(Vec<P3>, Option<Vec<f64>>), ImportError> {
-    if nu.checked_mul(nv).map_or(true, |x| x > MAX_COUNT) {
+    if nu.checked_mul(nv).is_none_or(|x| x > MAX_COUNT) {
         return Err(err("surfaces: a control net is out of range"));
     }
     poles3(t, nu * nv, rational)
@@ -646,8 +646,8 @@ fn parse_edge(lines: &[&str]) -> Result<REdge, ImportError> {
     let mut it = lines.iter().filter(|l| !l.trim().is_empty());
     let head: Vec<&str> = it.next().ok_or_else(|| err("shapes: an edge record is empty"))?.split_ascii_whitespace().collect();
     e.tol = head.first().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    e.same_parameter = head.get(1).map_or(true, |s| *s != "0");
-    e.degenerated = head.get(3).map_or(false, |s| *s != "0");
+    e.same_parameter = head.get(1).is_none_or(|s| *s != "0");
+    e.degenerated = head.get(3).is_some_and(|s| *s != "0");
     for l in it {
         let t: Vec<&str> = l.split_ascii_whitespace().collect();
         let num = |i: usize| -> Option<f64> { t.get(i).and_then(|s| s.parse().ok()) };
@@ -673,7 +673,7 @@ fn parse_edge(lines: &[&str]) -> Result<REdge, ImportError> {
                 let digits: String = second.chars().take_while(|c| c.is_ascii_digit()).collect();
                 let Ok(pc2) = digits.parse::<usize>() else { continue };
                 let mut k = 3;
-                if digits.len() == second.len() && t.get(3).map_or(false, |s| s.chars().next().map_or(false, |c| c.is_ascii_alphabetic())) {
+                if digits.len() == second.len() && t.get(3).is_some_and(|s| s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())) {
                     k = 4;
                 }
                 if let (Some(s), Some(loc), Some(a), Some(b)) = (idx(k), idx(k + 1), num(k + 2), num(k + 3)) {

@@ -524,7 +524,7 @@ fn t18_coil_profile_on_the_axis() {
     let o = run(&on_axis);
     o.say("t18 revolve of a line lying on the axis");
     eprintln!("   {:?}", o.res.errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
-    let o = run(&format!(r#"{{"type":"coil","id":"F1","op":"add","radius":1,"wireRadius":1,"pitch":5,"revolutions":3}}"#));
+    let o = run(&r#"{"type":"coil","id":"F1","op":"add","radius":1,"wireRadius":1,"pitch":5,"revolutions":3}"#.to_string());
     assert!(!o.errors().is_empty() || o.issues() == 0);
 }
 

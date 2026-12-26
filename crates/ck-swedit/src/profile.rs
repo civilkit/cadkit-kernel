@@ -120,7 +120,7 @@ pub fn classify_dir(m: &Model, faces: &[FaceId]) -> Result<Vec<(Vec3, Vec<FaceId
                         ok = false;
                     }
                 }
-                Kind::Other(_) if swept_dir(m, f).map_or(false, |a| a.dot(d).abs() > 1.0 - 1e-6) => sides.push(f),
+                Kind::Other(_) if swept_dir(m, f).is_some_and(|a| a.dot(d).abs() > 1.0 - 1e-6) => sides.push(f),
                 _ => ok = false,
             }
             if !ok {
@@ -195,7 +195,7 @@ pub fn rim_in(m: &Model, cap: FaceId, sides: &[FaceId]) -> bool {
         a.len()
     };
     let Some(outer) = b.face(cap).loops.iter().copied().max_by(|&x, &y| area(x).total_cmp(&area(y))) else { return false };
-    b.lp(outer).coedges.iter().all(|&c| m.across(b.coedge(c).edge, cap).map_or(false, |g| sides.contains(&g)))
+    b.lp(outer).coedges.iter().all(|&c| m.across(b.coedge(c).edge, cap).is_some_and(|g| sides.contains(&g)))
 }
 
 /// Merge consecutive collinear lines and co-circular arcs (pieces of one profile entity split by other features);
@@ -211,7 +211,7 @@ pub fn merge_segs(segs: &mut Vec<(Seg2, Vec<FaceId>)>) {
                 }
                 let cross = (u.0 * v.1 - u.1 * v.0) / (lu * lv);
                 let dot = (u.0 * v.0 + u.1 * v.1) / (lu * lv);
-                (cross.abs() < 1e-7 && dot > 0.0).then(|| Seg2::Line { a: *a1, b: *b2 })
+                (cross.abs() < 1e-7 && dot > 0.0).then_some(Seg2::Line { a: *a1, b: *b2 })
             }
             (Seg2::Arc { a: a1, b: b1, c: c1, ccw: w1 }, Seg2::Arc { a: a2, b: b2, c: c2, ccw: w2 }) if near2(*b1, *a2) && near2(*c1, *c2) && w1 == w2 => {
                 Some(Seg2::Arc { a: *a1, b: *b2, c: *c1, ccw: *w1 })
@@ -279,7 +279,7 @@ fn coedge_seg(m: &Model, c: ck_topo::body::CoedgeId, fr: &Fr) -> Result<Seg2, St
         Curve::BSpline(_) => {
             let ed = b.edge(ce.edge);
             let Curve::BSpline(mut c) = ed.curve.segment(ed.t0, ed.t1) else { unreachable!() };
-            if c.weights.as_ref().map_or(false, |w| w.iter().any(|x| (x - w[0]).abs() > 1e-12)) {
+            if c.weights.as_ref().is_some_and(|w| w.iter().any(|x| (x - w[0]).abs() > 1e-12)) {
                 return Err("profile edge is a rational spline".into());
             }
             if ce.rev {
@@ -493,7 +493,7 @@ pub fn side_cycles(m: &Model, sides: &HashSet<FaceId>, fr: &Fr) -> Result<Vec<Lo
     let vedges = |w: FaceId| -> Vec<EdgeId> {
         let mut out: Vec<EdgeId> = vec![];
         for e in m.edges(w) {
-            if vertical(e) && m.across(e, w).map_or(false, |g| sides.contains(&g)) && !out.iter().any(|&o| near2(pos(o), pos(e))) {
+            if vertical(e) && m.across(e, w).is_some_and(|g| sides.contains(&g)) && !out.iter().any(|&o| near2(pos(o), pos(e))) {
                 out.push(e);
             }
         }
@@ -765,7 +765,7 @@ pub fn side_chain(cx: &Cx, sides: &[FaceId], fr: &Fr, span: (f64, f64), cut: boo
                             d > eps && d < gap - eps
                         })
                         .count();
-                    if inside == 0 && best.map_or(true, |b| gap > b.0) {
+                    if inside == 0 && best.is_none_or(|b| gap > b.0) {
                         best = Some((gap, i));
                     }
                 }
@@ -853,7 +853,7 @@ pub fn side_chain(cx: &Cx, sides: &[FaceId], fr: &Fr, span: (f64, f64), cut: boo
         let truncates = |k: usize, p: P2| -> bool {
             let gi = ends[k].0;
             let Trace::Line { p: o, d: u } = &groups[gi].0 else { return false };
-            if groups[gi].1.is_empty() || !groups[gi].1.iter().all(|&g| cx.tags.get(g.idx()).map_or(false, |v| v.len() == 1)) {
+            if groups[gi].1.is_empty() || !groups[gi].1.iter().all(|&g| cx.tags.get(g.idx()).is_some_and(|v| v.len() == 1)) {
                 return false;
             }
             let tt = |q: P2| (q.0 - o.0) * u.0 + (q.1 - o.1) * u.1;
@@ -1235,7 +1235,7 @@ fn open_closure(cx: &Cx, fr: &Fr, span: (f64, f64), (e1, d1): (P2, Option<P2>), 
         } else if d.1 < -1e-9 {
             t = t.min((v0 - e.1) / d.1);
         }
-        (t.is_finite() && t > 0.0).then(|| (e.0 + t * d.0, e.1 + t * d.1))
+        (t.is_finite() && t > 0.0).then_some((e.0 + t * d.0, e.1 + t * d.1))
     };
     let (p1, p2) = (reach(e1, d1)?, reach(e2, d2)?);
     // position along the rectangle's boundary, counter-clockwise from its lower left corner
@@ -1330,7 +1330,7 @@ fn in_body(c: &ck_ops::contain::Containment, b: &ck_topo::body::Body, q: Vec3) -
     let far = 2.0 * (hi - lo).len() + 1.0;
     for d in [Vec3::new(0.36, 0.48, 0.8), Vec3::new(-0.6, 0.64, -0.48)] {
         let hits = c.ray_hits(q, d, far, TOL);
-        if !hits.iter().any(|h| h.tangent) && hits.len() % 2 == 0 {
+        if !hits.iter().any(|h| h.tangent) && hits.len().is_multiple_of(2) {
             return false;
         }
     }
@@ -1369,7 +1369,7 @@ fn run_on_to_floor(cx: &Cx, fr: &Fr, span: (f64, f64), (ei, di): (P2, P2), (ej, 
         let hit = |e: P2, dir: P2| -> Option<P2> {
             let c = n2.0 * dir.0 + n2.1 * dir.1;
             let s = (d2 - (n2.0 * e.0 + n2.1 * e.1)) / c;
-            (c < -1e-6 && s > 1e-6).then(|| (e.0 + dir.0 * s, e.1 + dir.1 * s))
+            (c < -1e-6 && s > 1e-6).then_some((e.0 + dir.0 * s, e.1 + dir.1 * s))
         };
         let (Some(pi), Some(pj)) = (hit(ei, di), hit(ej, dj)) else { continue };
         let far = dist2(ei, pi).max(dist2(ej, pj));
@@ -1424,7 +1424,7 @@ fn run_on_to_slant(cx: &Cx, fr: &Fr, span: (f64, f64), (ei, di): (P2, P2), (ej, 
             let hit = |e: P2, dir: P2| -> Option<P2> {
                 let c = n2.0 * dir.0 + n2.1 * dir.1;
                 let s = (rhs - (n2.0 * e.0 + n2.1 * e.1)) / c;
-                (c.abs() > 1e-6 && s > 1e-6).then(|| (e.0 + dir.0 * s, e.1 + dir.1 * s))
+                (c.abs() > 1e-6 && s > 1e-6).then_some((e.0 + dir.0 * s, e.1 + dir.1 * s))
             };
             let (Some(pi), Some(pj)) = (hit(ei, di), hit(ej, dj)) else { continue };
             let far = dist2(ei, pi).max(dist2(ej, pj));
@@ -1630,7 +1630,7 @@ fn hidden_corner(
         let w = (ej.0 - ei.0, ej.1 - ei.1);
         let s = (w.0 * v.1 - w.1 * v.0) / den;
         let t = (w.0 * u.1 - w.1 * u.0) / den;
-        (s > 1e-6 && t > 1e-6).then(|| (ei.0 + u.0 * s, ei.1 + u.1 * s))
+        (s > 1e-6 && t > 1e-6).then_some((ei.0 + u.0 * s, ei.1 + u.1 * s))
     };
     let ok = |c: P2| -> bool {
         let g = ((ei.0 + ej.0 + c.0) / 3.0, (ei.1 + ej.1 + c.1) / 3.0);
@@ -1848,7 +1848,7 @@ fn name_flush(cx: &mut Cx, pieces: &[(Seg2, String)], fr: &Fr, span: (f64, f64),
     let mut found: Vec<(FaceId, String)> = vec![];
     for &g in &m.faces {
         // only faces no geometry feature claims: a later feature's flush wall is named when that feature is read
-        if cx.names.contains_key(&g) || !cx.tags.get(g.idx()).map_or(true, |v| v.iter().all(|t| t.1 == KIND_SPLIT)) {
+        if cx.names.contains_key(&g) || !cx.tags.get(g.idx()).is_none_or(|v| v.iter().all(|t| t.1 == KIND_SPLIT)) {
             continue;
         }
         match m.kind(g) {
@@ -1883,7 +1883,7 @@ fn fillet_foot(cx: &Cx, feat: i64, sides: &[FaceId], fz: Vec3, end: f64, lower: 
                 continue;
             }
             let Some(h) = m.across(e, g) else { continue };
-            if !cx.tags.get(h.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.1 == 72 && t.0 > feat)) {
+            if !cx.tags.get(h.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.1 == 72 && t.0 > feat)) {
                 continue;
             }
             for e2 in m.edges(h) {
@@ -2020,7 +2020,7 @@ fn slab_cuts(cx: &mut Cx, faces: &[FaceId]) -> Option<Result<String, String>> {
     let mut groups: Vec<(Vec3, f64, Vec<FaceId>)> = vec![];
     for &g in faces {
         let Kind::Plane { n, d } = m.kind(g).clone() else { return None };
-        if m.edges(g).iter().any(|&e| m.across(e, g).map_or(false, |h| h != g && faces.contains(&h))) {
+        if m.edges(g).iter().any(|&e| m.across(e, g).is_some_and(|h| h != g && faces.contains(&h))) {
             return None;
         }
         match groups.iter_mut().find(|x| x.0.dot(n) > 1.0 - 1e-9 && (x.1 - d).abs() <= TOL * (1.0 + d.abs())) {
@@ -2223,7 +2223,7 @@ fn plate_outline(cx: &Cx, cap: FaceId, feat: i64, later: &HashSet<FaceId>, fr: &
         a.abs()
     };
     let outer = face.loops.iter().copied().max_by(|&x, &y| area_of(x).total_cmp(&area_of(y))).ok_or("cap without loops")?;
-    let round = |g: FaceId| cx.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 > feat && t.1 == KIND_FILLET));
+    let round = |g: FaceId| cx.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.0 > feat && t.1 == KIND_FILLET));
     let mut items: Vec<Option<Seg2>> = vec![];
     for &c in &b.lp(outer).coedges {
         let e = b.coedge(c).edge;
@@ -2232,7 +2232,7 @@ fn plate_outline(cx: &Cx, cap: FaceId, feat: i64, later: &HashSet<FaceId>, fr: &
             return Err(format!("rim borders {}", b.face_id_str(other)));
         }
         if round(other) {
-            if items.last().map_or(true, |x| x.is_some()) {
+            if items.last().is_none_or(|x| x.is_some()) {
                 items.push(None);
             }
         } else {
@@ -2325,7 +2325,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     let extent = |d: Vec3| extent_in(faces, d);
     // the faces only this feature made: a wall it shares with an earlier feature's face (the two merged into one
     // plane) runs on past the feature's own stretch
-    let own_faces: Vec<FaceId> = faces.iter().copied().filter(|&g| cx.tags.get(g.idx()).map_or(true, |v| v.iter().all(|t| t.0 >= f.id))).collect();
+    let own_faces: Vec<FaceId> = faces.iter().copied().filter(|&g| cx.tags.get(g.idx()).is_none_or(|v| v.iter().all(|t| t.0 >= f.id))).collect();
     let own_extent = |d: Vec3| -> Option<(f64, f64)> { if own_faces.is_empty() || own_faces.len() == faces.len() { None } else { Some(extent_in(&own_faces, d)) } };
     // the direction: the file's cap tags decide (kind 40 = end cap), then the extent that equals the listed depth,
     // then the most caps
@@ -2362,11 +2362,11 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     let score = |c: &(Vec3, Vec<FaceId>, Vec<FaceId>)| {
         let tagged_caps = c.1.iter().filter(|&&g| cx.is_cap(g, f.id)).count() as i64 - c.2.iter().filter(|&&g| cx.is_cap(g, f.id)).count() as i64;
         let (lo, hi) = extent(c.0);
-        let d1_match = d1.map_or(false, |v| (hi - lo - v).abs() <= 1e-3 * (1.0 + v)) as i64;
+        let d1_match = d1.is_some_and(|v| (hi - lo - v).abs() <= 1e-3 * (1.0 + v)) as i64;
         // a cap whose rim is not the feature's own sides counts against the direction (a wall of a through slot
         // reads as a cap of the cross direction)
         let quality: i64 = c.1.iter().map(|&g| if rim_in(m, g, &c.2) { 1 } else { -1 }).sum();
-        let d1_own = d1.map_or(false, |v| own_extent(c.0).map_or(false, |(lo, hi)| (hi - lo - v).abs() <= 1e-3 * (1.0 + v))) as i64;
+        let d1_own = d1.is_some_and(|v| own_extent(c.0).is_some_and(|(lo, hi)| (hi - lo - v).abs() <= 1e-3 * (1.0 + v))) as i64;
         (tagged_caps, d1_match, d1_own, quality)
     };
     cands.sort_by_key(|c| std::cmp::Reverse(score(c)));
@@ -2380,13 +2380,13 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
             .copied()
             .filter(|&g| {
                 !sides.contains(&g)
-                    && cx.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.1 == KIND_SPLIT))
+                    && cx.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.1 == KIND_SPLIT))
                     && match m.kind(g) {
                         Kind::Plane { n, .. } => n.dot(d).abs() < 1e-9,
                         Kind::Cyl { a, .. } => a.dot(d).abs() > 1.0 - 1e-9,
                         _ => false,
                     }
-                    && m.edges(g).iter().any(|&e| m.across(e, g).map_or(false, |h| sides.contains(&h) || caps.contains(&h)))
+                    && m.edges(g).iter().any(|&e| m.across(e, g).is_some_and(|h| sides.contains(&h) || caps.contains(&h)))
             })
             .collect();
         if more.is_empty() {
@@ -2626,13 +2626,13 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     }
     if plate.is_some() {
         // the outer outline of the caps as the later features left it (what they cut inside it they cut again)
-        let later: HashSet<FaceId> = m.faces.iter().copied().filter(|&g| cx.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 > f.id))).collect();
+        let later: HashSet<FaceId> = m.faces.iter().copied().filter(|&g| cx.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.0 > f.id))).collect();
         let mut best: Option<(f64, Loop2)> = None;
         for &g in &caps {
             match plate_outline(cx, g, f.id, &later, &fr) {
                 Ok(l) => {
                     let a = loop2_area(&l).abs();
-                    if best.as_ref().map_or(true, |b| a > b.0) {
+                    if best.as_ref().is_none_or(|b| a > b.0) {
                         best = Some((a, l));
                     }
                 }
@@ -2657,7 +2657,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
         let mut first: Option<Vec<Loop2>> = None;
         // a level whose caps are the feature's own first: a cap flush with an earlier feature's face is that face's
         // outline (the whole body's end, a hub the ring sits on), not this profile's
-        let flush = |cs: &Vec<FaceId>| cs.iter().any(|&g| cx.tags.get(g.idx()).map_or(false, |v| v.iter().any(|t| t.0 < f.id)));
+        let flush = |cs: &Vec<FaceId>| cs.iter().any(|&g| cx.tags.get(g.idx()).is_some_and(|v| v.iter().any(|t| t.0 < f.id)));
         let mut order = [&cap_lo, &cap_hi];
         if flush(order[0]) && !order[1].is_empty() && !flush(order[1]) {
             order.swap(0, 1);
@@ -2708,13 +2708,13 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
             .faces
             .iter()
             .copied()
-            .filter(|&g| cx.tags.get(g.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 > f.id)))
+            .filter(|&g| cx.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.0 > f.id)))
             .collect();
         let side_set: HashSet<FaceId> = sides.iter().copied().collect();
         for level_caps in [&cap_lo, &cap_hi] {
             let mut acc: Vec<Loop2> = vec![];
             // a cap flush with an earlier feature's face is that face's outline, not this profile's
-            let own_caps: Vec<FaceId> = level_caps.iter().copied().filter(|&g| cx.tags.get(g.idx()).map_or(true, |v| v.iter().all(|t| t.0 >= f.id))).collect();
+            let own_caps: Vec<FaceId> = level_caps.iter().copied().filter(|&g| cx.tags.get(g.idx()).is_none_or(|v| v.iter().all(|t| t.0 >= f.id))).collect();
             let mut all = !own_caps.is_empty();
             for &g in own_caps.iter() {
                 match cap_outline_later(m, g, &side_set, &later, &fr) {
@@ -2977,7 +2977,7 @@ pub(crate) fn body_scope(cx: &Cx, f: &SwFeature, sides: &[FaceId], caps: &[FaceI
                 let pc = face_points(m, cap);
                 m.faces.iter().any(|&h| {
                     h != cap
-                        && cx.tags.get(h.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 < f.id))
+                        && cx.tags.get(h.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.0 < f.id))
                         && matches!(m.kind(h), Kind::Plane { n, d } if (*n + nc).len() < 1e-7 && (d + dc).abs() < 1e-6 * (1.0 + dc.abs()))
                         && pc.iter().any(|&p| !matches!(ck_ops::boolean::classify::point_in_face(m.b, h, p, 1e-6), ck_ops::boolean::classify::Where::Out))
                 })

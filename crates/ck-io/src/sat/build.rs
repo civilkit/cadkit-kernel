@@ -444,18 +444,18 @@ impl<'a> B<'a> {
         let (f, l) = (mult[0], mult[n - 1]);
         let mut ks: Vec<f64> = vec![];
         for (v, m) in vals.iter().zip(&mult) {
-            ks.extend(std::iter::repeat(*v).take(*m));
+            ks.extend(std::iter::repeat_n(*v, *m));
         }
-        let ncp;
-        if f == deg && l == deg {
+        
+        let ncp = if f == deg && l == deg {
             ks.insert(0, vals[0]);
             ks.push(vals[n - 1]);
-            ncp = (total + 2).checked_sub(deg + 1).unwrap_or(0);
+            (total + 2).saturating_sub(deg + 1)
         } else if f == deg + 1 && l == deg + 1 {
-            ncp = total.checked_sub(deg + 1).unwrap_or(0);
+            total.saturating_sub(deg + 1)
         } else {
             return Err(SatError::at("sat.unsupported", c.r, "non-clamped (periodic-style) knot vector"));
-        }
+        };
         if ncp < deg + 1 {
             return Err(SatError::at("sat.parse", c.r, "too few control points for the degree"));
         }
@@ -821,11 +821,11 @@ impl<'a> B<'a> {
         if wrap.is_empty() {
             return Ok(loops);
         }
-        if let Surface::Sphere { frame, r } = surface {
+        if let Surface::Sphere { frame: _, r: _ } = surface {
             return self.sphere_seam(fr, surface, sense, loops, &wrap, &w);
         }
         let frame = match surface {
-            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => frame.clone(),
+            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => *frame,
             _ => return Err(SatError::at("sat.unsupported", fr, format!("{} face with a loop wrapping its axis (needs poles/seams)", surface.kind()))),
         };
         if wrap.len() != 2 || w[wrap[0]].abs() != 1 || w[wrap[1]].abs() != 1 {
@@ -898,10 +898,19 @@ impl<'a> B<'a> {
             let ring = loops[wrap[0]].clone();
             let va = self.ce_start(&ring[0]);
             let pa = self.body.vertices[va.idx()].p;
-            let pts = self.ce_points(&ring[0], 8);
-            let tan = pts[1] - pts[0];
-            let nrm = if sense { (pa - c).normalize() } else { -(pa - c).normalize() };
-            let north = nrm.cross(tan).dot(axis) > 0.0;
+            // the face lies to the left of the loop seen along its normal: north of a loop that goes round the axis the
+            // positive way on an outward face. The way round is that of the whole loop, not of one edge's tangent (on a
+            // notched rim an edge can run along a meridian, or back against the rim)
+            let mut turn = 0.0;
+            for ce in &ring {
+                let pts = self.ce_points(ce, 8);
+                for p in pts.windows(2) {
+                    let h = |p: Vec3| (p - c) - axis * (p - c).dot(axis);
+                    let (a, b) = (h(p[0]), h(p[1]));
+                    turn += a.cross(b).dot(axis).atan2(a.dot(b));
+                }
+            }
+            let north = (turn > 0.0) == sense;
             let xdir = if north { axis } else { -axis };
             let e = azimuth(pa)?;
             let t0 = (pa - c).dot(e).atan2((pa - c).dot(xdir));

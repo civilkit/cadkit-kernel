@@ -962,7 +962,7 @@ impl Tree {
 
     /// The tag of an edge of a panel that no wall roles should name (the strip side of a bend, tags of zones).
     pub fn is_zone_tag(tag: &str) -> bool {
-        tag == "z" || (tag.starts_with('z') && tag[1..].chars().next().map_or(false, |c| c.is_ascii_digit()))
+        tag == "z" || (tag.starts_with('z') && tag[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
     }
 
     /// Edge `i` of `panel` has a bend hanging on it (as parent), if any.
@@ -1002,7 +1002,7 @@ impl Tree {
 
     /// Add the flanges of one `edgeFlange` / `hem` feature. Every request names a panel and an edge of it (by index into its ring).
     pub fn add_flanges(&mut self, rule: &Rule, feature: &str, batch: usize, reqs: &[FlangeReq]) -> Result<(), String> {
-        let t = rule.thickness;
+        let _t = rule.thickness;
         struct Pending {
             panel: usize,
             tag: String,
@@ -1253,7 +1253,7 @@ impl Tree {
             let s = cross(sub(s0, p0), d) / den;
             add(p0, mul(d0, s))
         };
-        let (rw, rd) = relief.filter(|r| r.0 > 1e-9 && r.1 > 1e-9).map_or((0.0, 0.0), |r| r);
+        let (rw, rd) = relief.filter(|r| r.0 > 1e-9 && r.1 > 1e-9).unwrap_or((0.0, 0.0));
         let depth = b + rd;
         let tg = |c: &str| format!("rls{k}{c}");
         let mut s: Poly = vec![];
@@ -1810,7 +1810,7 @@ pub fn subtract(p: &Poly, r: &[P], tag: &str) -> (Vec<Poly>, Vec<Vec<P>>) {
     }
     // pieces: (a, b, tag)
     let mut edges: Vec<(P, P, String)> = vec![];
-    let mut push_split = |a: P, b: P, other: &[P], tg: &str, rev: bool, keep: &dyn Fn(P, P) -> bool, edges: &mut Vec<(P, P, String)>| {
+    let push_split = |a: P, b: P, other: &[P], tg: &str, rev: bool, keep: &dyn Fn(P, P) -> bool, edges: &mut Vec<(P, P, String)>| {
         let ts = split_params(a, b, other);
         let mut prev = 0.0;
         let pts: Vec<f64> = ts.into_iter().chain(std::iter::once(1.0)).collect();

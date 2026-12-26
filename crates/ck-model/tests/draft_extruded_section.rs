@@ -222,7 +222,7 @@ fn elliptical_boss_on_a_tilted_wall_drafts_about_its_cap() {
         {"type":"sketch","id":"F5","plane":{"kind":"feature","id":"F4"},"points":[{"id":"c","x":0,"y":100},{"id":"p","x":0,"y":160}],"entities":[{"type":"ellipse","id":"e1","c":"c","p":"p","r":45}],"constraints":[]},
         {"type":"extrude","id":"F6","op":"add","sketch":"F5","end":"blind","depth":45,"flip":true}"#
         .to_string();
-    let base = run(&[block.clone()]);
+    let base = run(std::slice::from_ref(&block));
     assert_clean("boss", &base);
     let (a, b) = (60.0, 45.0);
     let p = ellipse_perimeter(a, b);
@@ -257,7 +257,7 @@ fn a_boss_added_after_the_drafted_wall_adds_its_whole_volume() {
         "points":[{"id":"a","x":-140,"y":-90},{"id":"b","x":-100,"y":-90},{"id":"c","x":-100,"y":-50},{"id":"d","x":-140,"y":-50}],
         "entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}]},
         {"type":"extrude","id":"F10","op":"add","sketch":"F9","end":"blind","depth":20}"#;
-    let before = run(&[base.clone()]);
+    let before = run(std::slice::from_ref(&base));
     assert_clean("drafted", &before);
     let after = run(&[base, block.to_string()]);
     assert_clean("block added", &after);

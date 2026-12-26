@@ -1371,7 +1371,7 @@ impl<'a> Rd<'a> {
         // Map every solid/surface-model entity id to its owning (rep_id, product_name) for fallback naming & color
         let mut item_owner_rep: HashMap<u32, u32> = HashMap::new();
         let mut item_prod_name: HashMap<u32, String> = HashMap::new();
-        for (&pd, _) in &pd_to_reps {
+        for &pd in pd_to_reps.keys() {
             let pnm = pd_name(pd);
             for r in reps_for_pd(pd) {
                 if let Some(items) = rep_items.get(&r) {
@@ -2056,7 +2056,7 @@ fn iso(surf: &Surface, d: usize, s: f64) -> Option<Iso> {
             let (sn, cs) = s.sin_cos();
             let rot = move |v: Vec3| v * cs + a.cross(v) * sn + a * (a.dot(v) * (1.0 - cs));
             let o = *axis_o;
-            let c = profile.transform(move |p| o + rot(p - o), move |v| rot(v));
+            let c = profile.transform(move |p| o + rot(p - o), rot);
             Some(Iso { curve: c, k: 1.0 })
         }
         _ => None,
@@ -2386,8 +2386,153 @@ impl Rd<'_> {
         0.5 * s
     }
 
+    /// The loops of a sphere face are all holes: none goes round the axis or reaches a pole, and together they run against
+    /// the face sense in uv. The face is then the sphere outside them, which its bounds alone do not say (a writer that
+    /// gives a ball with holes through it no seam).
+    fn only_holes(&self, loops: &[Vec<Co>], sense: bool) -> bool {
+        let clear_of_poles = |c: &Co| {
+            let (a, z) = self.co_ts(c);
+            c.pc.as_ref().is_some_and(|p| (0..=8).all(|k| p.eval(a + (z - a) * k as f64 / 8.0).y.abs() < FRAC_PI_2 - 1e-6))
+        };
+        if loops.is_empty() || !loops.iter().all(|l| self.winding(l, 0, Some(TAU)) == Some(0) && l.iter().all(clear_of_poles)) {
+            return false;
+        }
+        let want = if sense { 1.0 } else { -1.0 };
+        loops.iter().map(|l| self.loop_area(l)).sum::<f64>() * want < -1e-9
+    }
+
+    /// Give a sphere face that is bounded by holes only its outer bound: the seam of a full sphere, on a sphere frame (the
+    /// ball is the same whatever its axis) whose seam meridian and poles miss every hole.
+    fn close_holed_sphere(&mut self, id: u32, surf: &Surface, sense: bool, mut loops: Vec<Vec<Co>>) -> R<(Surface, Vec<Vec<Co>>)> {
+        let fail = || ImportError::new("unsupported", Some(id), "a sphere face bounded by holes only, with no place for a seam between them".to_string());
+        let Surface::Sphere { frame, r } = surf else { return Err(fail()) };
+        // each hole as a cap: the mean direction of its points and the largest angle from it
+        let caps: Vec<(Vec3, f64)> = loops
+            .iter()
+            .map(|l| {
+                let dirs: Vec<Vec3> = l
+                    .iter()
+                    .flat_map(|c| {
+                        let (a, z) = self.co_ts(c);
+                        let curve = &self.b.edge(c.edge).curve;
+                        (0..16).map(move |k| (curve.eval(a + (z - a) * k as f64 / 16.0) - frame.o).normalize())
+                    })
+                    .collect();
+                let mid = dirs.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, &d| s + d).normalize();
+                let angle = dirs.iter().map(|d| d.dot(mid).clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
+                (mid, angle * 1.05 + 1e-4)
+            })
+            .collect();
+        if caps.iter().any(|c| !(c.0.is_finite() && c.1 < FRAC_PI_2)) {
+            return Err(fail());
+        }
+        // axes spread evenly over the sphere, each with a few seam azimuths
+        let golden = PI * (3.0 - 5f64.sqrt());
+        for k in 0..128 {
+            let h = 1.0 - (k as f64 + 0.5) / 64.0;
+            let (sn, cs) = (golden * k as f64).sin_cos();
+            let rho = (1.0 - h * h).max(0.0).sqrt();
+            let z = Vec3::new(rho * cs, rho * sn, h);
+            let other = if z.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+            let e1 = (other - z * other.dot(z)).normalize();
+            let e2 = z.cross(e1);
+            for j in 0..16 {
+                let (sj, cj) = (TAU * j as f64 / 16.0).sin_cos();
+                let x = e1 * cj + e2 * sj;
+                let y = z.cross(x);
+                let clear = caps.iter().all(|&(m, angle)| {
+                    let (mx, my, mz) = (m.dot(x), m.dot(y), m.dot(z));
+                    // (angle from the cap's middle to the seam meridian, the half circle on the +x side)
+                    let away = if mx > 0.0 { my.abs().min(1.0).asin() } else { mz.abs().min(1.0).acos() };
+                    away > angle
+                });
+                if !clear {
+                    continue;
+                }
+                let surface = Surface::Sphere { frame: ck_geom::Frame { o: frame.o, x, y, z }, r: *r };
+                for l in &mut loops {
+                    for c in l.iter_mut() {
+                        c.pc = Some(edge_pcurve(&self.b, c.edge, &surface).ok_or_else(fail)?);
+                    }
+                    self.unwrap_loop(l, Some(TAU), None);
+                    // whole periods over into the seam's (0, 2 pi)
+                    let u = self.co_uv(&l[0], true).ok_or_else(fail)?.x;
+                    let shift = Vec2::new(u.rem_euclid(TAU) - u, 0.0);
+                    for c in l.iter_mut() {
+                        c.pc = c.pc.as_ref().map(|p| translate(p, shift));
+                    }
+                }
+                let outer = self.full_periodic_loop(&surface, sense).ok_or_else(fail)?;
+                loops.insert(0, outer);
+                return Ok((surface, loops));
+            }
+        }
+        Err(fail())
+    }
+
+    /// Bounds that pass through a pole of a sphere or the apex of a cone. There `u` says nothing, so the walk into
+    /// (u, v), which goes on from coedge to coedge, can leave the singular point on the wrong branch. With one such point
+    /// the loop then ends a whole turn from where it starts: the coedges past the point are taken back that turn. With two
+    /// (and a face of one loop) it can close either way round: the way that runs with the face sense is taken.
+    fn settle_singular_points(&self, surf: &Surface, sense: bool, loops: &mut [Vec<Co>]) {
+        let single = loops.len() == 1;
+        for l in loops {
+            let n = l.len();
+            if n < 2 || l.iter().any(|c| c.pc.is_none()) {
+                continue;
+            }
+            let (Some(first), Some(last)) = (self.co_uv(&l[0], true), self.co_uv(&l[n - 1], false)) else { continue };
+            let singular = |q: Vec2| surf.partials(q.x, q.y).0.len() < 1e-6;
+            // the coedges that start at a singular point, the loop's first aside
+            let at: Vec<usize> = (1..n).filter(|&i| self.co_uv(&l[i], true).is_some_and(singular)).collect();
+            let shift = |l: &mut [Co], d: f64| {
+                for c in l {
+                    c.pc = c.pc.as_ref().map(|p| translate(p, Vec2::new(d, 0.0)));
+                }
+            };
+            let gap = last.x - first.x;
+            if (gap.abs() - TAU).abs() < 1e-6 && (last.y - first.y).abs() < 1e-6 && !singular(first) {
+                if let Some(&j) = at.first() {
+                    shift(&mut l[j..], -gap);
+                }
+            }
+            let (j, k) = match at[..] {
+                [j, k] => (j, k),
+                [k] if singular(first) => (0, k),
+                _ => continue,
+            };
+            if !single {
+                continue;
+            }
+            let want = if sense { 1.0 } else { -1.0 };
+            // runs with the face and goes no more than once round
+            let sound = |c: &[Co]| {
+                let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+                for co in c {
+                    let (a, z) = self.co_ts(co);
+                    for i in 0..=8 {
+                        let x = co.pc.as_ref().map_or(0.0, |p| p.eval(a + (z - a) * i as f64 / 8.0).x);
+                        (lo, hi) = (lo.min(x), hi.max(x));
+                    }
+                }
+                self.loop_area(c) * want > 1e-9 && hi - lo <= TAU + 1e-6
+            };
+            if sound(l) {
+                continue;
+            }
+            let moved = |d: f64| {
+                let mut c = l.clone();
+                shift(&mut c[j..k], d);
+                c
+            };
+            if let Some(c) = [TAU, -TAU, 2.0 * TAU, -2.0 * TAU].into_iter().map(moved).find(|c| sound(c)) {
+                *l = c;
+            }
+        }
+    }
+
     fn finalize_face(&mut self, shell: ShellId, spec: FaceSpec, name: FaceName, rest: &mut [Option<(ShellId, FaceSpec)>]) -> R<()> {
-        let FaceSpec { id, surface, mut sense, mut loops, .. } = spec;
+        let FaceSpec { id, mut surface, mut sense, mut loops, .. } = spec;
         let (pu, pv) = periods_of(&surface);
         let periodic = pu.is_some() || pv.is_some();
         // pcurves
@@ -2475,12 +2620,19 @@ impl Rd<'_> {
                 self.fix_seam_pair(l, &surface, sense, pu, pv);
             }
             loops = self.complete_periodic(id, &surface, sense, loops, pu, pv, rest)?;
+            if matches!(surface, Surface::Sphere { .. } | Surface::Cone { .. }) {
+                self.settle_singular_points(&surface, sense, &mut loops);
+            }
+            if matches!(surface, Surface::Sphere { .. }) && self.only_holes(&loops, sense) {
+                (surface, loops) = self.close_holed_sphere(id, &surface, sense, loops)?;
+            }
             // A cone face whose outer loop runs against the face sense in uv
             // (SolidWorks writes FACE_OUTER_BOUND .F. with sense .F. on the half
             // cones of a drill point): the edge directions agree with the
             // neighbouring faces, so the normal is the one the loop is CCW about.
-            if matches!(surface, Surface::Cone { .. }) && !loops.is_empty() && loops[0].iter().all(|c| c.pc.is_some()) {
-                let a = self.loop_area(&loops[0]);
+            // (the outer loop is the one that encloses most, whatever order the file lists the bounds in)
+            if matches!(surface, Surface::Cone { .. }) && loops.iter().flatten().all(|c| c.pc.is_some()) {
+                let a = loops.iter().map(|l| self.loop_area(l)).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
                 if a.abs() > 1e-9 && (a > 0.0) != sense {
                     sense = a > 0.0;
                 }
@@ -2882,7 +3034,7 @@ impl Rd<'_> {
         }
         let tol = 1e-5 * per;
         let ((u0, u1), (v0, v1)) = bs.domain();
-        let (s_lo, s_hi) = if d == 0 { (u0, u1) } else { (v0, v1) };
+        let (s_lo, _s_hi) = if d == 0 { (u0, u1) } else { (v0, v1) };
         // a boundary that winds once: from the seam round to the seam, its pcurves chained end to start
         let mut rings: Vec<Vec<Co>> = vec![];
         for li in 0..2 {
@@ -3161,7 +3313,7 @@ impl Rd<'_> {
             let u = comp(self.co_uv(c, true)?, d);
             let diff = ((u - s) / per).round() * per - (u - s);
             let e = diff.abs();
-            if best.map_or(true, |(_, be)| e < be) {
+            if best.is_none_or(|(_, be)| e < be) {
                 best = Some((i, e));
             }
         }
@@ -3372,20 +3524,18 @@ impl Rd<'_> {
         if d != 0 {
             return Err(fail("single winding boundary around the v direction"));
         }
-        // which way does the face lie from the boundary: left of the traversal
+        // which way does the face lie from the boundary: left of the traversal, seen along the face normal. The direction of
+        // the traversal is the loop's net winding round u: the tangent of any one coedge says nothing (on a notched rim the
+        // first coedge can run along a meridian, or back against the rim)
         let c0 = la.first().ok_or_else(|| fail("empty loop"))?;
         let a0 = self.co_uv(c0, true).ok_or_else(|| fail("no pcurve"))?;
         let ed = self.b.edge(c0.edge);
         let tm = 0.5 * (ed.t0 + ed.t1);
-        let mut tan = ed.curve.tangent(tm);
-        if c0.rev {
-            tan = -tan;
-        }
         let uvm = c0.pc.as_ref().map(|p| p.eval(tm)).ok_or_else(|| fail("no pcurve"))?;
-        let n = surf.normal(uvm.x, uvm.y) * if sense { 1.0 } else { -1.0 };
-        let left = n.cross(tan);
-        let sv = surf.partials(uvm.x, uvm.y).1;
-        let up = left.dot(sv) > 0.0;
+        // (whether the surface's normal is du x dv; at a singular point, take it that it is)
+        let (su, sv) = surf.partials(uvm.x, uvm.y);
+        let direct = surf.normal(uvm.x, uvm.y).dot(su.cross(sv)) >= 0.0;
+        let up = (wa > 0) == (sense == direct);
         let v_pole = match surf {
             Surface::Sphere { .. } => {
                 if up {
@@ -3745,14 +3895,14 @@ END-ISO-10303-21;";
     fn a_file_without_a_solid_is_refused_with_what_it_contains() {
         // a header and some geometry, no solid, no surface model
         let t = "ISO-10303-21;\nHEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('e','',(''),(''),'','','');FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(0.,0.,0.));#2=CARTESIAN_POINT('',(1.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;";
-        let e = read_step(t).err().expect("refused");
+        let e = read_step(t).expect_err("refused");
         assert_eq!(e.code, "noSolid");
         assert!(e.message.contains("2 CARTESIAN_POINT") && e.message.contains("Hint:"), "{}", e.message);
         // an empty DATA section
-        let e = read_step("ISO-10303-21;\nHEADER;ENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;").err().expect("refused");
+        let e = read_step("ISO-10303-21;\nHEADER;ENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;").expect_err("refused");
         assert!(e.message.contains("no solid, shell, face, curve or point entities"), "{}", e.message);
         // faces with no solid over them: said so
-        let e = read_step(&BOX.replace("#201=MANIFOLD_SOLID_BREP('box',#200);", "")).err().expect("refused");
+        let e = read_step(&BOX.replace("#201=MANIFOLD_SOLID_BREP('box',#200);", "")).expect_err("refused");
         assert_eq!(e.code, "noSolid");
         assert!(e.message.contains("6 ADVANCED_FACE") && e.message.contains("refers to them"), "{}", e.message);
     }

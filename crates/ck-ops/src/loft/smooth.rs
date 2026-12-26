@@ -76,7 +76,7 @@ pub fn through_local<const N: usize>(ts: &[f64], pts: &[[f64; N]]) -> Result<(us
         knots.push(*t);
         knots.push(*t);
     }
-    knots.extend(std::iter::repeat(ts[k - 1]).take(4));
+    knots.extend(std::iter::repeat_n(ts[k - 1], 4));
     let mut ctrl = vec![[0.0; N]; 2 * k];
     for ch in 0..N {
         let ys: Vec<f64> = pts.iter().map(|p| p[ch]).collect();
@@ -151,7 +151,7 @@ pub fn through<const N: usize>(ts: &[f64], pts: &[[f64; N]]) -> Result<(usize, V
     let n = k + 2;
     let mut knots = vec![ts[0]; 4];
     knots.extend_from_slice(&ts[1..k - 1]);
-    knots.extend(std::iter::repeat(ts[k - 1]).take(4));
+    knots.extend(std::iter::repeat_n(ts[k - 1], 4));
     let mut a = vec![vec![0.0; n]; n];
     let mut rhs = vec![[0.0; N]; n];
     for (r, (&t, q)) in ts.iter().zip(pts).enumerate() {
@@ -197,7 +197,7 @@ pub fn through_ends<const N: usize>(
     let n = k + 2;
     let mut knots = vec![ts[0]; 4];
     knots.extend_from_slice(&ts[1..k - 1]);
-    knots.extend(std::iter::repeat(ts[k - 1]).take(4));
+    knots.extend(std::iter::repeat_n(ts[k - 1], 4));
     let mut a = vec![vec![0.0; n]; n];
     let mut rhs = vec![[0.0; N]; n];
     for (r, (&t, q)) in ts.iter().zip(pts).enumerate() {

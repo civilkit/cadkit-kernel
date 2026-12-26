@@ -109,7 +109,7 @@ impl<'a> Containment<'a> {
     /// Does the (u, v) lie inside the face's uv region (f3488)?
     fn contains_uv(&self, i: usize, u: f64, v: f64) -> bool {
         let Some(c) = self.cell(i) else { return false };
-        let face = self.body.face(self.faces[i]);
+        let _face = self.body.face(self.faces[i]);
         // closed surface without boundary (full sphere / torus): everywhere
         if c.loops.iter().all(|l| l.len() < 3) {
             return true;
@@ -206,7 +206,7 @@ impl<'a> Containment<'a> {
         for e in self.body.face_edges(f) {
             let ed = self.body.edge(e);
             let (t, dd) = dist_in_range(&ed.curve, (ed.t0, ed.t1), q);
-            if dd.is_finite() && best.map_or(true, |b| dd < b.0) {
+            if dd.is_finite() && best.is_none_or(|b| dd < b.0) {
                 best = Some((dd, ed.curve.eval(t)));
             }
         }
@@ -227,19 +227,19 @@ impl<'a> Containment<'a> {
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut best: Option<(f64, FaceId, Vec3)> = None;
         for (lb, i) in order {
-            if best.map_or(false, |b| lb > b.0) {
+            if best.is_some_and(|b| lb > b.0) {
                 break;
             }
             let f = self.faces[i];
             let (u, v, p) = self.foot_on_face(i, q);
             let dist = p.dist(q);
-            if dist.is_finite() && best.map_or(true, |b| dist < b.0) && self.point_in_face(i, u, v, self.tol) != Where::Out {
+            if dist.is_finite() && best.is_none_or(|b| dist < b.0) && self.point_in_face(i, u, v, self.tol) != Where::Out {
                 best = Some((dist, f, p));
             }
             for e in self.body.face_edges(f) {
                 let ed = self.body.edge(e);
                 let (t, dd) = dist_in_range(&ed.curve, (ed.t0, ed.t1), q);
-                if dd.is_finite() && best.map_or(true, |b| dd < b.0) {
+                if dd.is_finite() && best.is_none_or(|b| dd < b.0) {
                     best = Some((dd, f, ed.curve.eval(t)));
                 }
             }
@@ -305,7 +305,7 @@ impl<'a> Containment<'a> {
             if !self.contains_uv(i, u, v) {
                 continue;
             }
-            if best.map_or(true, |b| dist < b.0) {
+            if best.is_none_or(|b| dist < b.0) {
                 best = Some((dist, i, u, v, p));
             }
         }

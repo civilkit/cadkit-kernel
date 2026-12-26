@@ -484,7 +484,7 @@ fn blend_edge_hint_inner0(
     };
     // `chamfer_legs_on_face`: the first leg belongs to the named face, whichever side of the pick it is on
     let swap_first = CHAMFER_FIRST.with(|c| {
-        c.borrow().as_ref().map_or(false, |(name, flip)| {
+        c.borrow().as_ref().is_some_and(|(name, flip)| {
             let base = |f: FaceId| {
                 let mut n = b.face(f).name.clone();
                 n.region = None;
@@ -1206,7 +1206,7 @@ fn blend_edge_hint_inner0(
                         let n = b.planar_normal(g);
                         if n.cross(od).len() < 1e-6 {
                             let t = (frame.o - pv).dot(od);
-                            if t > -1e-9 && t < cur && best.map_or(true, |x| t < x) {
+                            if t > -1e-9 && t < cur && best.is_none_or(|x| t < x) {
                                 best = Some(t.max(0.0));
                             }
                         }
@@ -1277,10 +1277,10 @@ fn blend_edge_hint_inner0(
             }
             let (t0, t1) = ((p0 - q).dot(dir), (q - p1).dot(dir));
             if t0.abs() < t1.abs() {
-                if e0.map_or(true, |x| t0.abs() < x.0.abs()) {
+                if e0.is_none_or(|x| t0.abs() < x.0.abs()) {
                     e0 = Some((t0, behind));
                 }
-            } else if e1.map_or(true, |x| t1.abs() < x.0.abs()) {
+            } else if e1.is_none_or(|x| t1.abs() < x.0.abs()) {
                 e1 = Some((t1, behind));
             }
         }
@@ -2077,7 +2077,7 @@ fn ball_chamfer_section_moment(b: &Body, faces: [FaceId; 2], legs: [Vec3; 2], p0
     let er = ((p0 - c) - axis * axis.dot(p0 - c)).try_normalize()?;
     let to2 = |q: Vec3| ((q - c).dot(er), (q - c).dot(axis));
     // (Gauss-Legendre on [0, 1], 8 points on each of 4 pieces of an arc: its integrand is a trigonometric polynomial)
-    const GX: [f64; 8] = [0.0198550717512319, 0.1016667612931866, 0.2372337950418355, 0.4082826787521751, 0.5917173212478249, 0.7627662049581645, 0.8983332387068134, 0.9801449282487681];
+    const GX: [f64; 8] = [0.0198550717512319, 0.1016667612931866, 0.2372337950418355, 0.4082826787521751, 0.591_717_321_247_825, 0.7627662049581645, 0.8983332387068134, 0.9801449282487681];
     const GW: [f64; 8] = [0.0506142681451881, 0.1111905172266872, 0.1568533229389436, 0.1813418916871811, 0.1813418916871811, 0.1568533229389436, 0.1111905172266872, 0.0506142681451881];
     let line = |a: (f64, f64), z: (f64, f64)| (z.1 - a.1) * (a.0 * a.0 + a.0 * z.0 + z.0 * z.0) / 6.0;
     // the integral along face `i` from the edge to its contact
@@ -2414,11 +2414,11 @@ fn convex_chain_meets_pick(b: &Body, e: EdgeId, junc: &EndConditions, tol: f64) 
             let xe = o.edge(x);
             matches!(xe.curve, Curve::Circle { .. }) && crate::boolean::imprint::dist_in_range(&xe.curve, (xe.t0.min(xe.t1), xe.t0.max(xe.t1)), mid).1 <= 10.0 * tol * (1.0 + mid.len())
         });
-        let r = match hit {
+        
+        match hit {
             Some(x) => meets(o, x),
             None => meets(b, e),
-        };
-        r
+        }
     })
 }
 
@@ -2519,7 +2519,7 @@ pub(super) fn continues_circle(b: &Body, e: EdgeId, q: Vec3, c: Vec3, axis: Vec3
             return false;
         }
         let fit = ed.curve.circle_info().map(|(c2, a2, r2)| (c2, a2.normalize(), r2)).or_else(|| fit_circle(&ed.curve, t0, t1).map(|x| (x.0, x.1, x.2)));
-        fit.map_or(false, |(c2, a2, r2)| (c2 - c).len() < 1e-7 * (1.0 + rad) && a2.cross(axis).len() < 1e-7 && (r2 - rad).abs() < 1e-7 * (1.0 + rad))
+        fit.is_some_and(|(c2, a2, r2)| (c2 - c).len() < 1e-7 * (1.0 + rad) && a2.cross(axis).len() < 1e-7 && (r2 - rad).abs() < 1e-7 * (1.0 + rad))
     })
 }
 

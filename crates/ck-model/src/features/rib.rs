@@ -170,7 +170,7 @@ fn rib_on(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), Feat
                 let st = mid[n_mid - 1].start();
                 mid[n_mid - 1] = ProfileSeg::line(&tag, st, b0);
             }
-            loop_segs.extend(mid.into_iter());
+            loop_segs.extend(mid);
             if !tail_line {
                 loop_segs.push(ProfileSeg::line("x1", b, b0));
             }
@@ -254,7 +254,7 @@ fn rib_on(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), Feat
             let mut tmp = Brep::new();
             tmp.body = Some(piece);
             round_free_edge(&mut tmp, &f.id, fillet)?;
-            br.spans.extend(tmp.spans.drain(..));
+            br.spans.append(&mut tmp.spans);
             piece = tmp.body.take().expect("the round keeps a body");
         }
         br.combine(&piece, Combine::Add, false)?;

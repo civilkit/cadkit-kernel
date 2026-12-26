@@ -403,7 +403,7 @@ fn a_face_the_reader_cannot_read_leaves_a_surface_body_and_repair_rebuilds_it() 
     let broken = with_a_face_broken(&step, 2);
     let o = run_doc(&doc_with_blob(&broken, ""));
     assert!(o.errors.is_empty(), "{:?}", o.errors);
-    assert!(o.body.as_ref().map_or(true, |b| b.num_faces() == 0));
+    assert!(o.body.as_ref().is_none_or(|b| b.num_faces() == 0));
     assert_eq!(o.surfs.len(), 1);
     assert_eq!(o.surfs[0].1.num_faces(), 5);
     let w = o.warnings.iter().find(|w| w.1 == "importStepParts").unwrap();

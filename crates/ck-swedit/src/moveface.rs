@@ -35,12 +35,12 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature, features: &[SwFeature], steps: &[Step
     let bc = Containment::new(&before, crate::TOL);
     let mut moved: Vec<FaceId> = vec![];
     for &g in &faces {
-        if !matches!(m.kind(g), Kind::Plane { .. }) || cx.tags.get(g.idx()).map_or(true, |v| v.len() != 1) {
+        if !matches!(m.kind(g), Kind::Plane { .. }) || cx.tags.get(g.idx()).is_none_or(|v| v.len() != 1) {
             continue;
         }
         let inside = m.edges(g).into_iter().any(|e| {
             let Some(h) = m.across(e, g) else { return false };
-            matches!(m.kind(h), Kind::Plane { .. }) && cx.tags.get(h.idx()).map_or(false, |v| !v.is_empty() && v.iter().all(|t| t.0 < fp.id)) && bc.classify_point(m.mid(e), crate::TOL) == Loc::In
+            matches!(m.kind(h), Kind::Plane { .. }) && cx.tags.get(h.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.0 < fp.id)) && bc.classify_point(m.mid(e), crate::TOL) == Loc::In
         });
         if inside {
             moved.push(g);

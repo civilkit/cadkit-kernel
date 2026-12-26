@@ -99,6 +99,29 @@ A `referenceLost` warning also carries `candidates` (faces `{id,text}` or edges 
 `sig_diff` still accepts as the old entity, closest first, at most 5) and, only when exactly one fits, `suggest`. `repair:true` adds
 `repaired` (the part with the unambiguous suggestions applied) and `repairs [{feature,from,to}]`; nothing is guessed between two.
 
+**Redrawn sketches** (`crates/ck-wasm/src/relink.rs`). When a sketch (same feature id) has lost curve ids, the old and new
+curves are matched by the drawing: type, and where each point sits *in order* among the sketch's x and y values (radii in
+order among the radii). This survives a resize, move or stretch. Nothing is matched unless both sketches have exactly the
+same descriptions and every id they share still means the same curve. A match is followed only when the whole drawing
+moved by one `x' = a x + b`, `y' = c y + d` (a, c positive) with every radius by one factor (1, or between a and c);
+otherwise it is offered in `tied` with no `suggest`. Two values fit any such map, so where an axis of the sketch has
+fewer than three and no closed outline spans it, a free-standing curve (circle, ellipse, lone line) is followed only to
+the very same place and radius. When width and height swap (to 1%, not a square) nothing is followed: it may be a
+quarter turn. A curve is also only offered when it may as well have stayed: its successor lands exactly where another
+old curve was, or a new curve sits exactly where it was (a row shifted by one pitch); `tied` then lists both places.
+Limits: matching is by position, so a turn that also changes the proportions reads as a resize, and a lone outline
+deleted with a different one drawn elsewhere is followed like a move and resize; and the
+stored point coordinates are compared, not what a parameter-driven dimension may solve them to at regeneration. Followed curves are re-pointed in side face ids (a rib's
+`l`/`r` sides too), edge and vertex picks (all faces or none), revolve axes, `profiles`/`entities`/`lines` subsets and
+`{sketch, entity}` references; a line drawn the other way is not followed where its direction matters (an axis, a rib's
+side). Each gets a
+`referenceLost` warning with `suggest`. A side face of a curve that is gone and has no match is never suggested from
+look-alike faces, and after a redraw nothing is suggested behind a feature that failed to build.
+
+`tied` (`candidates` is unchanged): what the reference may mean, not certain enough to follow, for the app to ask about:
+several curves on one place (at most 8), or the one match of a drawing that did not simply move. `[{id,text}]` for a face, `[{faces,text}]` for an edge, `[{id}]` for a bare curve id (the
+warning's `ref` is then the old curve id).
+
 ## section `{tag?, plane:{origin, normal}}` (verification)
 
 Read-only. The cross-section of the body (or tagged state) at a plane. Reply

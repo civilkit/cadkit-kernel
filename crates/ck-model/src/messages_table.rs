@@ -59,6 +59,7 @@ pub static TABLE: &[Msg] = &[
     m("blendRoundsCross", W, "The two fillets are wider than the face between them, so they meet in a sharp edge.", "Use smaller radii if you want a smooth surface between them."),
     m("blendSetbackAdjusted", W, "The setback was changed to fit the corner.", "Check the corner."),
     m("cornerStyleIgnored", W, "Smooth corners apply only where curved and straight sides of an extruded profile meet, so nothing changed.", "Use Crease (mitre) here, or pick the top edges of such a profile."),
+    m("filletCornerStep", W, "This fillet meets an earlier one at a corner that could not be rounded as one, so a small step may remain.", "Check the corner, or add these edges to the earlier fillet."),
     m("filletProfileIgnored", W, "This fillet type has one fixed shape, so the chosen profile was not used.", "Set the profile to Circular, or use a constant radius fillet to get that profile."),
     m("blendSetbackUnused", W, "The setback has no effect on these edges.", ""),
     m("blendSurfaceNoContact", E, "The fillet doesn't touch both faces along the span.", "Move the faces closer, or choose a span where they face each other."),

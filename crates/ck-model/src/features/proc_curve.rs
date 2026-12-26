@@ -164,7 +164,7 @@ fn sketch_entity(sk: &crate::regen::SketchResult, e: &SketchEntity) -> Option<Pi
                     let spans = ctrl.len() - p;
                     let mut k = vec![0.0; p + 1];
                     k.extend((1..spans).map(|i| i as f64 / spans as f64));
-                    k.extend(std::iter::repeat(1.0).take(p + 1));
+                    k.extend(std::iter::repeat_n(1.0, p + 1));
                     k
                 }
             };
@@ -252,7 +252,7 @@ fn feature_curve(br: &Brep, state: &RegenState, id: &str) -> Option<Vec<Piece>> 
     let step = pts.len().div_ceil(200).max(1);
     let mut p: Vec<Vec3> = pts.iter().step_by(step).copied().collect();
     let last = *pts.last()?;
-    if p.last().map_or(true, |q| q.dist(last) > 1e-9) {
+    if p.last().is_none_or(|q| q.dist(last) > 1e-9) {
         p.push(last);
     }
     let sp = ck_ops::spline_path::SplinePath::new(&p, None, None)?;
@@ -375,7 +375,7 @@ fn walk_chain(mut ps: Vec<Piece>, gap: f64, prefix: &str) -> Result<Vec<Piece>, 
         let mut best: Option<(f64, usize, bool)> = None;
         for (j, p) in ps.iter().enumerate() {
             for (d, r) in [(p.start().dist(tail), false), (p.end().dist(tail), true)] {
-                if d <= gap && best.map_or(true, |b| d < b.0) {
+                if d <= gap && best.is_none_or(|b| d < b.0) {
                     best = Some((d, j, r));
                 }
             }

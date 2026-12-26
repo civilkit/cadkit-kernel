@@ -139,7 +139,7 @@ pub fn match_faces(body: &Body, roles: &[RoleGeo]) -> Vec<(String, Option<String
                     }
                     _ => continue,
                 };
-                if best.map_or(true, |(s, _)| score < s) {
+                if best.is_none_or(|(s, _)| score < s) {
                     best = Some((score, i));
                 }
             }
@@ -244,7 +244,7 @@ pub fn parse_edge_role(s: &str) -> Result<EdgeRole, String> {
     let mut panel = None;
     for p in parts {
         let (n, face) = panel_face(p).ok_or_else(bad)?;
-        if panel.map_or(false, |q| q != n) {
+        if panel.is_some_and(|q| q != n) {
             return Err(bad());
         }
         panel = Some(n);

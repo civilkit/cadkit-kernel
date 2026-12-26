@@ -132,7 +132,7 @@ impl Ref {
             }
         }
         for (&e, &x) in &self.s {
-            if ef.get(&e).map_or(false, |f| f.len() == 2) {
+            if ef.get(&e).is_some_and(|f| f.len() == 2) {
                 let y = if x.is_infinite() { x } else { x - 1.0 };
                 if y > 0.0 {
                     s.insert(key(e.0, epi[&e]), y);

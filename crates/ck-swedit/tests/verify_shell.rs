@@ -11,7 +11,7 @@ use ck_topo::body::Body;
 /// for a straight line), with a hole of radius 5 at (`hx`, 30).
 fn plate(w: f64, bulge: f64, hx: f64) -> Body {
     let side = if bulge > 0.0 {
-        format!(r#"{{"id":"e2","type":"cvspline","pts":["p2","c1","c2","p3"],"degree":3,"knots":[0,0,0,0,1,1,1,1]}}"#)
+        r#"{"id":"e2","type":"cvspline","pts":["p2","c1","c2","p3"],"degree":3,"knots":[0,0,0,0,1,1,1,1]}"#.to_string()
     } else {
         r#"{"id":"e2","type":"line","p1":"p2","p2":"p3"}"#.to_string()
     };

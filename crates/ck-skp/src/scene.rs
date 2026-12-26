@@ -411,7 +411,7 @@ impl<'m> Baker<'m> {
     }
 
     fn layer_hidden(&self, name: &str) -> bool {
-        self.m.layer_by_name(name).map_or(false, |l| l.hidden)
+        self.m.layer_by_name(name).is_some_and(|l| l.hidden)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -511,7 +511,7 @@ impl<'m> Baker<'m> {
                 continue;
             }
             if !self.opt.include_hidden {
-                let lh = f.layer.and_then(|l| self.m.layer_id_to_name.get(&l)).map_or(false, |n| self.layer_hidden(n));
+                let lh = f.layer.and_then(|l| self.m.layer_id_to_name.get(&l)).is_some_and(|n| self.layer_hidden(n));
                 if f.hidden || lh {
                     self.scene.stats.skipped_hidden += 1;
                     continue;

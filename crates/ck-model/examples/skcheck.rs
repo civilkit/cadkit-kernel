@@ -1,5 +1,4 @@
 //! Evaluate the built equation system at given points (oracle check).
-use ck_json::Json;
 use ck_model::sketch::solver::build;
 use ck_model::Sketch;
 

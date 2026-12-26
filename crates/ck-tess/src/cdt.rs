@@ -71,14 +71,85 @@ pub mod predicates {
         (x, a.mul_add(b, -x))
     }
 
+    /// Stack-backed expansion buffer: stores up to `N` components inline without zero-initialising
+    /// the array (no `memset` on entry), spilling to a `Vec` only if an expansion ever exceeds `N`.
+    struct ExpBuf<const N: usize> {
+        inline: [std::mem::MaybeUninit<f64>; N],
+        len: usize,
+        spill: Vec<f64>,
+    }
+
+    impl<const N: usize> ExpBuf<N> {
+        #[inline]
+        fn new() -> Self {
+            Self { inline: [const { std::mem::MaybeUninit::uninit() }; N], len: 0, spill: Vec::new() }
+        }
+        #[inline]
+        fn clear(&mut self) {
+            self.len = 0;
+            self.spill.clear();
+        }
+        #[inline]
+        fn is_empty(&self) -> bool {
+            self.len == 0 && self.spill.is_empty()
+        }
+        #[inline]
+        fn push(&mut self, v: f64) {
+            if self.spill.is_empty() {
+                if self.len < N {
+                    self.inline[self.len].write(v);
+                    self.len += 1;
+                } else {
+                    self.spill.reserve(N * 2);
+                    // SAFETY: `self.inline[..self.len]` is initialised.
+                    let cur = unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast::<f64>(), self.len) };
+                    self.spill.extend_from_slice(cur);
+                    self.spill.push(v);
+                }
+            } else {
+                self.spill.push(v);
+            }
+        }
+        #[inline]
+        fn as_slice(&self) -> &[f64] {
+            if self.spill.is_empty() {
+                // SAFETY: `self.inline[..self.len]` is always initialised by `push` / `copy_from_slice`.
+                unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast::<f64>(), self.len) }
+            } else {
+                &self.spill
+            }
+        }
+        #[inline]
+        fn as_mut_slice(&mut self) -> &mut [f64] {
+            if self.spill.is_empty() {
+                // SAFETY: `self.inline[..self.len]` is always initialised by `push` / `copy_from_slice`.
+                unsafe { std::slice::from_raw_parts_mut(self.inline.as_mut_ptr().cast::<f64>(), self.len) }
+            } else {
+                &mut self.spill
+            }
+        }
+        #[inline]
+        fn copy_from_slice(&mut self, src: &[f64]) {
+            self.spill.clear();
+            if src.len() <= N {
+                for (dst, &v) in self.inline[..src.len()].iter_mut().zip(src) {
+                    dst.write(v);
+                }
+                self.len = src.len();
+            } else {
+                self.len = 0;
+                self.spill.extend_from_slice(src);
+            }
+        }
+    }
+
     /// An expansion: non-overlapping components in increasing magnitude.
     ///
-    /// The exact stages below build every expansion into buffers they reuse (`Bufs`), not a fresh `Vec` per step: the
-    /// arithmetic, and so every component and the value returned, is that of the plain versions kept in `oracle` (the
-    /// test module checks the two agree bit for bit); only the allocations are gone (the grow-by-one `add` allocated once
-    /// per component, which made the exact fallback, taken on every cocircular grid point, the dearest part of a mesh).
+    /// The exact stages below build every expansion into stack-backed buffers they reuse (`Bufs`), not a fresh `Vec` per step:
+    /// the arithmetic, and so every component and the value returned, is that of the plain versions kept in `oracle` (the
+    /// test module checks the two agree bit for bit); only the heap allocations are gone.
     #[inline]
-    fn grow_into(e: &[f64], b: f64, h: &mut Vec<f64>) {
+    fn grow_into<const N: usize>(e: &[f64], b: f64, h: &mut ExpBuf<N>) {
         h.clear();
         let mut q = b;
         for &c in e {
@@ -91,15 +162,20 @@ pub mod predicates {
 
     /// `r = add(r, f)` (grow `r` by each component of `f` in turn); `tmp` is scratch.
     #[inline]
-    fn add_assign(r: &mut Vec<f64>, f: &[f64], tmp: &mut Vec<f64>) {
+    fn add_assign<const N: usize>(r: &mut ExpBuf<N>, f: &[f64], tmp: &mut ExpBuf<N>) {
+        let mut cur: &mut ExpBuf<N> = r;
+        let mut nxt: &mut ExpBuf<N> = tmp;
         for &c in f {
-            grow_into(r, c, tmp);
-            std::mem::swap(r, tmp);
+            grow_into(cur.as_slice(), c, nxt);
+            std::mem::swap(&mut cur, &mut nxt);
+        }
+        if !f.len().is_multiple_of(2) {
+            nxt.copy_from_slice(cur.as_slice());
         }
     }
 
     #[inline]
-    fn scale_into(e: &[f64], b: f64, h: &mut Vec<f64>) {
+    fn scale_into<const N: usize>(e: &[f64], b: f64, h: &mut ExpBuf<N>) {
         h.clear();
         let (mut q, hh) = two_prod(e[0], b);
         if hh != 0.0 { h.push(hh); }
@@ -114,30 +190,33 @@ pub mod predicates {
         if q != 0.0 || h.is_empty() { h.push(q); }
     }
 
-    /// Scratch of the exact stages.
-    #[derive(Default)]
-    struct Bufs {
-        s: Vec<f64>,
-        tmp: Vec<f64>,
+    /// `out = mul(e, f)` using `s` and `tmp` of matching capacity `N`.
+    #[inline]
+    fn mul_into<const N: usize>(e: &[f64], f: &[f64], out: &mut ExpBuf<N>, s: &mut ExpBuf<64>, tmp: &mut ExpBuf<N>) {
+        out.clear();
+        out.push(0.0);
+        for &c in f {
+            scale_into(e, c, s);
+            add_assign(out, s.as_slice(), tmp);
+        }
     }
 
-    impl Bufs {
-        /// `out = mul(e, f)`: `[0]` grown by `scale(e, c)` for each component `c` of `f`.
-        fn mul(&mut self, e: &[f64], f: &[f64], out: &mut Vec<f64>) {
-            out.clear();
-            out.push(0.0);
-            for &c in f {
-                scale_into(e, c, &mut self.s);
-                add_assign(out, &self.s, &mut self.tmp);
-            }
-        }
-        /// `out = add(mul(a, b), neg(mul(c, d)))` (`m` scratch).
-        fn det2(&mut self, a: &[f64], b: &[f64], c: &[f64], d: &[f64], out: &mut Vec<f64>, m: &mut Vec<f64>) {
-            self.mul(a, b, out);
-            self.mul(c, d, m);
-            for x in m.iter_mut() { *x = -*x; }
-            add_assign(out, m, &mut self.tmp);
-        }
+    /// `out = add(mul(a, b), neg(mul(c, d)))` (`m`, `s`, `tmp` scratch).
+    #[inline]
+    fn det2_into<const N: usize>(
+        a: &[f64],
+        b: &[f64],
+        c: &[f64],
+        d: &[f64],
+        out: &mut ExpBuf<N>,
+        m: &mut ExpBuf<N>,
+        s: &mut ExpBuf<64>,
+        tmp: &mut ExpBuf<N>,
+    ) {
+        mul_into(a, b, out, s, tmp);
+        mul_into(c, d, m, s, tmp);
+        for x in m.as_mut_slice().iter_mut() { *x = -*x; }
+        add_assign(out, m.as_slice(), tmp);
     }
 
     /// An expansion of at most two components, on the stack: `(len, [low, high])` as `exp_from2` orders them.
@@ -239,13 +318,13 @@ pub mod predicates {
         let (acy, n2) = diff2(a[1], c[1]);
         let (bcx, n3) = diff2(b[0], c[0]);
         let (bcy, n4) = diff2(b[1], c[1]);
-        let mut bufs = Bufs::default();
-        let (mut d, mut m) = (Vec::with_capacity(16), Vec::with_capacity(16));
-        bufs.det2(&acx[..n1], &bcy[..n4], &acy[..n2], &bcx[..n3], &mut d, &mut m);
-        sign(&d)
+        let (mut d, mut m, mut s, mut tmp) = (ExpBuf::<32>::new(), ExpBuf::<32>::new(), ExpBuf::<64>::new(), ExpBuf::<32>::new());
+        det2_into(&acx[..n1], &bcy[..n4], &acy[..n2], &bcx[..n3], &mut d, &mut m, &mut s, &mut tmp);
+        sign(d.as_slice())
     }
 
-    /// The exact sign stage of [`incircle`].
+    /// The exact sign stage of [`incircle`] (kept for bit-for-bit oracle tests; runtime uses [`incircle_linear_exact`]).
+    #[cfg(test)]
     fn incircle_exact(a: Pt, b: Pt, c: Pt, d: Pt) -> f64 {
         let (adx, n_adx) = diff2(a[0], d[0]);
         let (ady, n_ady) = diff2(a[1], d[1]);
@@ -254,25 +333,27 @@ pub mod predicates {
         let (cdx, n_cdx) = diff2(c[0], d[0]);
         let (cdy, n_cdy) = diff2(c[1], d[1]);
         let (adx, ady, bdx, bdy, cdx, cdy) = (&adx[..n_adx], &ady[..n_ady], &bdx[..n_bdx], &bdy[..n_bdy], &cdx[..n_cdx], &cdy[..n_cdy]);
-        let mut bufs = Bufs::default();
-        let v = || Vec::with_capacity(32);
-        let (mut lift, mut lm, mut m, mut mm, mut t, mut term) = (v(), v(), v(), v(), Vec::with_capacity(64), Vec::with_capacity(64));
+        let mut s_buf = ExpBuf::<64>::new();
+        let mut tmp_sm = ExpBuf::<32>::new();
+        let mut tmp_lg = ExpBuf::<256>::new();
+        let (mut lift, mut lm, mut m, mut mm) = (ExpBuf::<32>::new(), ExpBuf::<32>::new(), ExpBuf::<32>::new(), ExpBuf::<32>::new());
+        let (mut t, mut term) = (ExpBuf::<256>::new(), ExpBuf::<256>::new());
         // t = add(add(mul(al, m1), mul(bl, m2)), mul(cl, m3)), al = add(mul(adx, adx), mul(ady, ady)), m1 = bdx cdy - cdx bdy, ...
         let parts: [(&[f64], &[f64], &[f64], &[f64], &[f64], &[f64]); 3] =
             [(adx, ady, bdx, cdy, cdx, bdy), (bdx, bdy, cdx, ady, adx, cdy), (cdx, cdy, adx, bdy, bdx, ady)];
         for (i, &(x, y, p, q, r, s)) in parts.iter().enumerate() {
-            bufs.mul(x, x, &mut lift);
-            bufs.mul(y, y, &mut lm);
-            add_assign(&mut lift, &lm, &mut bufs.tmp);
-            bufs.det2(p, q, r, s, &mut m, &mut mm);
+            mul_into(x, x, &mut lift, &mut s_buf, &mut tmp_sm);
+            mul_into(y, y, &mut lm, &mut s_buf, &mut tmp_sm);
+            add_assign(&mut lift, lm.as_slice(), &mut tmp_sm);
+            det2_into(p, q, r, s, &mut m, &mut mm, &mut s_buf, &mut tmp_sm);
             if i == 0 {
-                bufs.mul(&lift, &m, &mut t);
+                mul_into(lift.as_slice(), m.as_slice(), &mut t, &mut s_buf, &mut tmp_lg);
             } else {
-                bufs.mul(&lift, &m, &mut term);
-                add_assign(&mut t, &term, &mut bufs.tmp);
+                mul_into(lift.as_slice(), m.as_slice(), &mut term, &mut s_buf, &mut tmp_lg);
+                add_assign(&mut t, term.as_slice(), &mut tmp_lg);
             }
         }
-        sign(&t)
+        sign(t.as_slice())
     }
 
     /// Positive when `a`, `b`, `c` turn counter-clockwise, negative clockwise, zero exactly collinear.
@@ -284,6 +365,123 @@ pub mod predicates {
         if det > bound || -det > bound { return det; }
         if l == 0.0 && r == 0.0 { return 0.0; }
         orient2d_exact(a, b, c)
+    }
+
+    /// Shewchuk's `fast_expansion_sum_zeroelim`: exact sum of two non-overlapping expansions in
+    /// O(|e| + |f|) time (Theorem 13 of Shewchuk 1997). Output is non-overlapping with the exact
+    /// same mathematical sum and sign.
+    #[inline]
+    fn fast_sum_into<const N: usize>(e: &[f64], f: &[f64], h: &mut ExpBuf<N>) {
+        h.clear();
+        let (mut ei, mut fi) = (0usize, 0usize);
+        let (en, fn_) = (e.len(), f.len());
+        let mut enow = e[0];
+        let mut fnow = f[0];
+        let mut q;
+        if (fnow > enow) == (fnow > -enow) {
+            q = enow;
+            ei += 1;
+            if ei < en { enow = e[ei]; }
+        } else {
+            q = fnow;
+            fi += 1;
+            if fi < fn_ { fnow = f[fi]; }
+        }
+        if ei < en && fi < fn_ {
+            let hh;
+            if (fnow > enow) == (fnow > -enow) {
+                (q, hh) = fast_two_sum(enow, q);
+                ei += 1;
+                if ei < en { enow = e[ei]; }
+            } else {
+                (q, hh) = fast_two_sum(fnow, q);
+                fi += 1;
+                if fi < fn_ { fnow = f[fi]; }
+            }
+            if hh != 0.0 { h.push(hh); }
+            while ei < en && fi < fn_ {
+                let hh;
+                if (fnow > enow) == (fnow > -enow) {
+                    (q, hh) = two_sum(q, enow);
+                    ei += 1;
+                    if ei < en { enow = e[ei]; }
+                } else {
+                    (q, hh) = two_sum(q, fnow);
+                    fi += 1;
+                    if fi < fn_ { fnow = f[fi]; }
+                }
+                if hh != 0.0 { h.push(hh); }
+            }
+        }
+        while ei < en {
+            let hh;
+            (q, hh) = two_sum(q, e[ei]);
+            ei += 1;
+            if hh != 0.0 { h.push(hh); }
+        }
+        while fi < fn_ {
+            let hh;
+            (q, hh) = two_sum(q, f[fi]);
+            fi += 1;
+            if hh != 0.0 { h.push(hh); }
+        }
+        if q != 0.0 || h.is_empty() { h.push(q); }
+    }
+
+    /// Exact product of two expansions using linear-time [`fast_sum_into`].
+    #[inline]
+    fn fast_mul_into<const N: usize>(e: &[f64], f: &[f64], out: &mut ExpBuf<N>, s: &mut ExpBuf<64>, tmp: &mut ExpBuf<N>) {
+        if f.len() == 1 {
+            scale_into(e, f[0], out);
+            return;
+        }
+        scale_into(e, f[0], out);
+        let mut cur: &mut ExpBuf<N> = out;
+        let mut nxt: &mut ExpBuf<N> = tmp;
+        for &c in &f[1..] {
+            scale_into(e, c, s);
+            fast_sum_into(cur.as_slice(), s.as_slice(), nxt);
+            std::mem::swap(&mut cur, &mut nxt);
+        }
+        if (f.len() - 1) % 2 == 1 {
+            nxt.copy_from_slice(cur.as_slice());
+        }
+    }
+
+    /// Linear-time exact `incircle` sign (exact mathematical sum via [`fast_sum_into`]).
+    fn incircle_linear_exact(a: Pt, b: Pt, c: Pt, d: Pt) -> f64 {
+        let (adx, n_adx) = diff2(a[0], d[0]);
+        let (ady, n_ady) = diff2(a[1], d[1]);
+        let (bdx, n_bdx) = diff2(b[0], d[0]);
+        let (bdy, n_bdy) = diff2(b[1], d[1]);
+        let (cdx, n_cdx) = diff2(c[0], d[0]);
+        let (cdy, n_cdy) = diff2(c[1], d[1]);
+        let (adx, ady, bdx, bdy, cdx, cdy) = (&adx[..n_adx], &ady[..n_ady], &bdx[..n_bdx], &bdy[..n_bdy], &cdx[..n_cdx], &cdy[..n_cdy]);
+        let mut s_buf = ExpBuf::<64>::new();
+        let mut tmp_sm = ExpBuf::<32>::new();
+        let mut tmp_lg = ExpBuf::<256>::new();
+        let (mut x2, mut y2, mut lift) = (ExpBuf::<32>::new(), ExpBuf::<32>::new(), ExpBuf::<32>::new());
+        let (mut pq, mut rs, mut m) = (ExpBuf::<32>::new(), ExpBuf::<32>::new(), ExpBuf::<32>::new());
+        let (mut t, mut term, mut t_next) = (ExpBuf::<256>::new(), ExpBuf::<256>::new(), ExpBuf::<256>::new());
+        let parts: [(&[f64], &[f64], &[f64], &[f64], &[f64], &[f64]); 3] =
+            [(adx, ady, bdx, cdy, cdx, bdy), (bdx, bdy, cdx, ady, adx, cdy), (cdx, cdy, adx, bdy, bdx, ady)];
+        for (i, &(x, y, p, q, r, s)) in parts.iter().enumerate() {
+            fast_mul_into(x, x, &mut x2, &mut s_buf, &mut tmp_sm);
+            fast_mul_into(y, y, &mut y2, &mut s_buf, &mut tmp_sm);
+            fast_sum_into(x2.as_slice(), y2.as_slice(), &mut lift);
+            fast_mul_into(p, q, &mut pq, &mut s_buf, &mut tmp_sm);
+            fast_mul_into(r, s, &mut rs, &mut s_buf, &mut tmp_sm);
+            for v in rs.as_mut_slice().iter_mut() { *v = -*v; }
+            fast_sum_into(pq.as_slice(), rs.as_slice(), &mut m);
+            if i == 0 {
+                fast_mul_into(lift.as_slice(), m.as_slice(), &mut t, &mut s_buf, &mut tmp_lg);
+            } else {
+                fast_mul_into(lift.as_slice(), m.as_slice(), &mut term, &mut s_buf, &mut tmp_lg);
+                fast_sum_into(t.as_slice(), term.as_slice(), &mut t_next);
+                std::mem::swap(&mut t, &mut t_next);
+            }
+        }
+        sign(t.as_slice())
     }
 
     /// Positive when `d` lies strictly inside the circle through counter-clockwise `a`, `b`, `c`, negative outside, zero exactly on it.
@@ -301,7 +499,7 @@ pub mod predicates {
         let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift + (adxbdy.abs() + bdxady.abs()) * clift;
         let bound = (10.0 + 96.0 * EPS) * EPS * permanent;
         if det > bound || -det > bound { return det; }
-        incircle_exact(a, b, c, d)
+        incircle_linear_exact(a, b, c, d)
     }
 
     #[cfg(test)]
@@ -362,7 +560,14 @@ pub mod predicates {
                 let p: Vec<Pt> = pts.iter().enumerate().map(|(j, q)| [nudge(q[0], k >> (j * 3)), nudge(q[1], k >> (j * 3 + 12))]).collect();
                 for perm in [[0, 1, 2, 3], [1, 2, 3, 0], [2, 0, 1, 3], [3, 1, 0, 2]] {
                     let (a, b, c, d) = (p[perm[0]], p[perm[1]], p[perm[2]], p[perm[3]]);
-                    assert_eq!(incircle_exact(a, b, c, d).to_bits(), oracle::incircle_exact(a, b, c, d).to_bits(), "incircle {a:?} {b:?} {c:?} {d:?}");
+                    let ref_ic = oracle::incircle_exact(a, b, c, d);
+                    assert_eq!(incircle_exact(a, b, c, d).to_bits(), ref_ic.to_bits(), "incircle {a:?} {b:?} {c:?} {d:?}");
+                    let lin_ic = incircle_linear_exact(a, b, c, d);
+                    if ref_ic.is_nan() {
+                        assert!(lin_ic.is_nan(), "linear incircle NaN {a:?} {b:?} {c:?} {d:?}: {lin_ic}");
+                    } else {
+                        assert_eq!(lin_ic.total_cmp(&0.0), ref_ic.total_cmp(&0.0), "linear incircle sign {a:?} {b:?} {c:?} {d:?}: {lin_ic} vs {ref_ic}");
+                    }
                     assert_eq!(orient2d_exact(a, b, c).to_bits(), oracle::orient2d_exact(a, b, c).to_bits(), "orient2d {a:?} {b:?} {c:?}");
                     n += 1;
                 }

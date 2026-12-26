@@ -145,7 +145,8 @@ fn count(t: &str, kw: &str) -> usize {
 /// two ORIENTED_EDGEs.
 #[test]
 fn r1203_shared_edges_and_vertices_on_export() {
-    for (name, v, e) in [("box", 8, 12)] {
+    {
+        let (name, v, e) = ("box", 8, 12);
         let t = write_step(&bodies::build(name), name, &StepOpts::default());
         assert_eq!(count(&t, "VERTEX_POINT"), v, "{name} vertices");
         assert_eq!(count(&t, "EDGE_CURVE"), e, "{name} edges");

@@ -158,7 +158,7 @@ impl Spine {
         let mut p: Vec<Vec3> = vec![];
         let mut map: Vec<usize> = vec![];
         for q in &cin.pts {
-            if p.last().map_or(true, |l| l.dist(*q) > 1e-12) {
+            if p.last().is_none_or(|l| l.dist(*q) > 1e-12) {
                 p.push(*q);
             }
             map.push(p.len() - 1);
@@ -194,7 +194,7 @@ impl Spine {
         let a = p[0];
         let chord = (p[n - 1] - a).try_normalize();
         let len = s[n - 1];
-        let straight = chord.map_or(false, |d| p.iter().all(|q| (*q - a).cross(d).len() < STRAIGHT_EPS * (1.0 + len)) && (p[n - 1] - a).dot(d) > 0.0);
+        let straight = chord.is_some_and(|d| p.iter().all(|q| (*q - a).cross(d).len() < STRAIGHT_EPS * (1.0 + len)) && (p[n - 1] - a).dot(d) > 0.0);
         // kinks at the entity joints
         let mut kinks = vec![];
         for &j in &cin.joints {

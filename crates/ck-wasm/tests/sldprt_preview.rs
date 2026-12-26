@@ -93,7 +93,7 @@ fn container_with(name: &str, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&((5 + data.len()) as u32).to_le_bytes());
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend(name.bytes().map(|b| (b << 4) | (b >> 4)));
+    out.extend(name.bytes().map(|b| b.rotate_right(4)));
     out.push(1);
     out.extend_from_slice(&(data.len() as u16).to_le_bytes());
     out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());

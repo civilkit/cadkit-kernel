@@ -438,7 +438,7 @@ impl<'a> Posed<'a> {
                 }
                 if near > 0.0 {
                     let (d, p) = distance(ta, tb);
-                    if d < near && best.as_ref().map_or(true, |c| d < c.distance) {
+                    if d < near && best.as_ref().is_none_or(|c| d < c.distance) {
                         best = Some(Contact { a: i, b: j, kind: Kind::Near, distance: d, at: p });
                     }
                 }
@@ -676,7 +676,7 @@ fn pair(i: usize, j: usize, ti: &[Tri], tj: &[Tri], bi: (Vec3, Vec3), bj: (Vec3,
             }
             if near > 0.0 {
                 let (d, p) = distance(ta, tb);
-                if d < near && best.as_ref().map_or(true, |c| d < c.distance) {
+                if d < near && best.as_ref().is_none_or(|c| d < c.distance) {
                     best = Some(Contact { a: i, b: j, kind: Kind::Near, distance: d, at: p });
                 }
             }

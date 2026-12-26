@@ -133,8 +133,8 @@ pub fn exec_shell(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
     // is the body shrunk by the wall, which for a body with no concave edge is the moved faces run on until they meet; built
     // from the half-section (offsetBody's turned path) and cut from the body
     let shelled = match shelled {
-        Err(e) if !*outward && open.is_empty() && over.is_empty() => turned_closed_shell(target, t).map_or(Err(e), Ok),
-        Err(e) if !*outward && !open.is_empty() && over.is_empty() => turned_open_shell_fallback(target, &open, t).map_or(Err(e), Ok),
+        Err(e) if !*outward && open.is_empty() && over.is_empty() => turned_closed_shell(target, t).ok_or(e),
+        Err(e) if !*outward && !open.is_empty() && over.is_empty() => turned_open_shell_fallback(target, &open, t).ok_or(e),
         r => r,
     };
     let out = shelled.map_err(|e| {

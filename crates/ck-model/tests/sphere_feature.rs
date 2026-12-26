@@ -87,9 +87,7 @@ fn joined_and_cut_against_a_block_it_is_the_revolved_ball() {
 
 #[test]
 fn radius_is_an_expression_and_must_be_positive() {
-    let src = format!(
-        r#"{{"format":"ck-part","version":1,"variables":[{{"name":"r","expr":"2*3"}}],"features":[{{"type":"sphere","id":"F1","op":"add","center":[0,0,0],"radius":"=r"}}]}}"#
-    );
+    let src = r#"{"format":"ck-part","version":1,"variables":[{"name":"r","expr":"2*3"}],"features":[{"type":"sphere","id":"F1","op":"add","center":[0,0,0],"radius":"=r"}]}"#.to_string();
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     let r = regen::regen(&part, &RegenOpts::default(), &mut ex);

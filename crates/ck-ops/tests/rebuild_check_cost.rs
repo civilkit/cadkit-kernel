@@ -18,7 +18,7 @@ fn knots(p: usize, n: usize) -> Vec<f64> {
     for i in 1..n {
         k.push(i as f64 + 0.3 * (i as f64 * 1.7).sin());
     }
-    k.extend(std::iter::repeat(n as f64).take(p + 1));
+    k.extend(std::iter::repeat_n(n as f64, p + 1));
     k
 }
 

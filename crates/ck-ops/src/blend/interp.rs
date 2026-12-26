@@ -1549,7 +1549,7 @@ mod tests {
     fn smooth_law_box() {
         let b = bx();
         let law = SizeLaw::ends(1.0, 3.0, RadiusLaw::Smooth);
-        let out = variable_fillet_laws(&b, &pick(4.0), &[law.clone()], spec(FilletProfile::Circular, [1.0, 3.0]), "F3", 1e-6).expect("smooth");
+        let out = variable_fillet_laws(&b, &pick(4.0), std::slice::from_ref(&law), spec(FilletProfile::Circular, [1.0, 3.0]), "F3", 1e-6).expect("smooth");
         let issues = ck_topo::check::check(&out, 1e-6);
         assert!(issues.is_empty(), "{issues:?}");
         assert_eq!(out.num_faces(), 7);
@@ -1572,7 +1572,7 @@ mod tests {
         assert!(e < 2e-5 * 2.0, "two radii: {e:.3e}");
         // an inner point where the radius turns back (2 -> 4 -> 2) and a linear law with a kink
         let law = SizeLaw { law: RadiusLaw::Smooth, stations: vec![(0.0, 2.0), (0.5, 4.0), (1.0, 2.0)] };
-        let out = variable_fillet_laws(&b, &pick(4.0), &[law.clone()], spec(FilletProfile::Circular, [2.0, 2.0]), "F3", 1e-6).expect("smooth point");
+        let out = variable_fillet_laws(&b, &pick(4.0), std::slice::from_ref(&law), spec(FilletProfile::Circular, [2.0, 2.0]), "F3", 1e-6).expect("smooth point");
         assert!(ck_topo::check::check(&out, 1e-6).is_empty());
         let e = law_station_error(&out, &law);
         eprintln!("law error inner point {e:.3e}");

@@ -667,3 +667,274 @@ fn a_connector_revolute_on_the_world_is_driven() {
     let exp = turned(q, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), 40.0);
     assert!(out[0].places[1].1.point(q).dist(exp) < 1e-6);
 }
+
+/// Every connector revolute of a solved pose measured from the placed connectors: origins together, axes in line, and the angle
+/// (degrees, `b`'s x to `a`'s x about `b`'s z) returned per joint in mate order.
+fn revolutes(r: &Run, places: &[(String, Xf)]) -> Vec<f64> {
+    let frame = |e: &ck_model::features::mate_kinds::ConnEndpoint| e.comp.map_or(e.local, |c| places[c].1.frame(&e.local));
+    r.asm
+        .mates
+        .iter()
+        .map(|m| {
+            let e = m.ext.as_deref().unwrap();
+            let (a, b) = (frame(e.conn_m.as_ref().unwrap()), frame(e.conn_t.as_ref().unwrap()));
+            assert!(a.o.dist(b.o) < 1e-6 && a.z.dist(b.z) < 1e-8, "{}: open by {} mm, {} rad", m.id, a.o.dist(b.o), a.z.dist(b.z));
+            b.z.dot(b.x.cross(a.x)).atan2(b.x.dot(a.x)).to_degrees()
+        })
+        .collect()
+}
+
+#[test]
+fn a_joint_written_from_parent_to_child_lets_the_child_follow() {
+    let mut f = pan_tilt("revolute");
+    f[4] = joint("M2", "revolute", ("F2", "Q"), ("F3", "T"));
+    let r = run(&f);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 30.0)]), pose(&[("M2", 20.0)])]).unwrap();
+    for (p, want) in out.iter().zip([[30.0, 0.0], [30.0, 20.0]]) {
+        assert!(p.error.is_none(), "{:?} {:?}", p.error, p.mates);
+        let got = revolutes(&r, &p.places);
+        assert!(near(got[0], want[0], 1e-6) && near(got[1], want[1], 1e-6), "{got:?} want {want:?}");
+    }
+    // (driving the second joint turns the child: the pan is held by the base)
+    assert!(out[1].places[1].1.point(Vec3::new(9.0, 0.0, 0.0)).dist(out[0].places[1].1.point(Vec3::new(9.0, 0.0, 0.0))) < 1e-6);
+}
+
+#[test]
+fn two_hinges_between_the_same_two_parts_are_driven_by_either() {
+    let conns = [("L", [0.0, 0.0, 0.0], Z, X), ("H", [0.0, 0.0, 80.0], Z, X)];
+    let r = run(&[
+        ins("F1", &jointed(10.0, &conns), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &conns), ""),
+        joint("M1", "revolute", ("F2", "L"), ("F1", "L")),
+        joint("M2", "revolute", ("F2", "H"), ("F1", "H")),
+    ]);
+    let angles = [("M1", 40.0), ("M2", -10.0), ("M1", 135.0)];
+    let poses: Vec<_> = angles.iter().map(|a| pose(&[*a])).collect();
+    for (p, (_, door)) in motion::solve_poses(&r.body, &r.asm, &poses).unwrap().iter().zip(angles) {
+        assert!(p.error.is_none(), "{:?} {:?}", p.error, p.mates);
+        let got = revolutes(&r, &p.places);
+        assert!(near(got[0], door, 1e-6) && near(got[1], door, 1e-6), "{got:?} want {door}");
+    }
+}
+
+/// A plate hinged on the frame, written as the `a` side of its hinge and of the joints to two pins it carries: the pins go with
+/// it, and driving a pin's joint turns the pin, the plate being held.
+#[test]
+fn a_part_that_is_the_a_side_of_several_revolutes_is_driven() {
+    let f = [
+        ins("F1", &jointed(10.0, &[("B", [0.0; 3], Z, X)]), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &[("B", [0.0; 3], Z, X), ("U", [60.0, 0.0, 0.0], Z, X), ("V", [0.0, 40.0, 0.0], Z, X)]), ""),
+        ins("F3", &jointed(5.0, &[("U", [60.0, 0.0, 0.0], Z, X)]), ""),
+        ins("F4", &jointed(5.0, &[("V", [0.0, 40.0, 0.0], Z, X)]), ""),
+        joint("M1", "revolute", ("F2", "B"), ("F1", "B")),
+        joint("M2", "revolute", ("F2", "U"), ("F3", "U")),
+        joint("M3", "revolute", ("F2", "V"), ("F4", "V")),
+    ];
+    let r = run(&f);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 25.0)]), pose(&[("M2", 15.0)])]).unwrap();
+    for (p, want) in out.iter().zip([[25.0, 0.0, 0.0], [25.0, 15.0, 0.0]]) {
+        assert!(p.error.is_none(), "{:?} {:?}", p.error, p.mates);
+        let got = revolutes(&r, &p.places);
+        assert!(got.iter().zip(want).all(|(g, w)| near(*g, w, 1e-6)), "{got:?} want {want:?}");
+    }
+    let q = Vec3::new(60.0, 0.0, 0.0);
+    let pin = turned(q, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 25.0);
+    assert!(out[1].places[2].1.point(q).dist(pin) < 1e-6);
+}
+
+/// Two hinges on different axes hold a part to the frame: no angle of either exists, and nothing moves.
+#[test]
+fn hinges_on_different_axes_are_still_refused() {
+    let conns = [("L", [0.0, 0.0, 0.0], Z, X), ("H", [70.0, 0.0, 0.0], Z, X)];
+    let r = run(&[
+        ins("F1", &jointed(10.0, &conns), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &conns), ""),
+        joint("M1", "revolute", ("F2", "L"), ("F1", "L")),
+        joint("M2", "revolute", ("F2", "H"), ("F1", "H")),
+    ]);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 40.0)])]).unwrap();
+    assert!(out[0].error.is_some());
+    assert!(out[0].places.iter().zip(&r.asm.components).all(|(p, c)| p.1 == c.place));
+}
+
+/// The second hinge of a door has a range: the door is driven up to it, and past it the pose is refused with nothing moved.
+#[test]
+fn a_range_on_a_joint_that_follows_is_kept() {
+    let conns = [("L", [0.0, 0.0, 0.0], Z, X), ("H", [0.0, 0.0, 80.0], Z, X)];
+    let ranged = joint("M2", "revolute", ("F2", "H"), ("F1", "H")).replacen(r#""kind":"revolute""#, r#""kind":"revolute","max":30"#, 1);
+    let r = run(&[ins("F1", &jointed(10.0, &conns), r#","fixed":true"#), ins("F2", &jointed(10.0, &conns), ""), joint("M1", "revolute", ("F2", "L"), ("F1", "L")), ranged]);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 25.0)]), pose(&[("M1", 45.0)])]).unwrap();
+    assert!(out[0].error.is_none(), "{:?} {:?}", out[0].error, out[0].mates);
+    assert!(near(revolutes(&r, &out[0].places)[1], 25.0, 1e-6));
+    assert!(out[1].error.is_some(), "{:?}", revolutes(&r, &out[1].places));
+    assert!(out[1].places.iter().zip(&out[0].places).all(|(a, b)| a.1 == b.1));
+}
+
+/// Every part of a pose against the assembled one turned about +z through the origin.
+fn all_turned(r: &Run, p: &[(String, Xf)], deg: f64) {
+    for (k, c) in r.asm.components.iter().enumerate().skip(1) {
+        for q in [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(3.0, 8.0, 5.0)] {
+            let want = turned(c.place.point(q), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), deg);
+            let got = p[k].1.point(q);
+            assert!(got.dist(want) < 1e-6, "{deg}: part {k} {got:?} want {want:?}");
+        }
+    }
+}
+
+/// An arm on a fixed base, its joints written either way round, carrying a cylindrical and a planar joint: driving the base
+/// joint, by any amount in one step (half a turn too), moves the whole arm as one body, so every other motion keeps its value.
+#[test]
+fn an_arm_turns_as_one_body_and_keeps_its_free_motions() {
+    let at = |x: f64, y: f64| [x, y, 0.0];
+    let r = run(&[
+        ins("F1", &jointed(10.0, &[("A", at(0.0, 0.0), Z, X)]), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &[("A", at(0.0, 0.0), Z, X), ("B", at(40.0, 0.0), Z, X)]), ""),
+        ins("F3", &jointed(10.0, &[("B", at(40.0, 0.0), Z, X), ("C", at(70.0, 30.0), X, Y), ("D", at(70.0, -30.0), Y, X)]), ""),
+        ins("F4", &jointed(10.0, &[("C", at(70.0, 30.0), X, Y)]), ""),
+        ins("F5", &jointed(10.0, &[("D", at(70.0, -30.0), Y, X)]), ""),
+        joint("M1", "revolute", ("F2", "A"), ("F1", "A")),
+        joint("M2", "revolute", ("F2", "B"), ("F3", "B")),
+        joint("M3", "cylindrical", ("F3", "C"), ("F4", "C")),
+        joint("M4", "planar", ("F3", "D"), ("F5", "D")),
+    ]);
+    let angles = [180.0, 0.0, 165.0, -15.0, 200.0];
+    let poses: Vec<_> = angles.iter().map(|a| pose(&[("M1", *a)])).collect();
+    for (p, a) in motion::solve_poses(&r.body, &r.asm, &poses).unwrap().iter().zip(angles) {
+        assert!(p.error.is_none(), "{a}: {:?} {:?}", p.error, p.mates);
+        all_turned(&r, &p.places, a);
+    }
+}
+
+/// A long chain written from parent to child is driven at its base.
+#[test]
+fn a_long_chain_written_from_parent_to_child_is_driven() {
+    let n = 60;
+    let mut f = vec![];
+    for i in 0..n {
+        let at = |k: usize| [20.0 * k as f64, 0.0, 0.0];
+        let part = jointed(10.0, &[("A", at(i), Z, X), ("B", at(i + 1), Z, X)]);
+        f.push(ins(&format!("P{i}"), &part, if i == 0 { r#","fixed":true"# } else { "" }));
+    }
+    for i in 1..n {
+        f.push(joint(&format!("M{i}"), "revolute", (&format!("P{}", i - 1), "B"), (&format!("P{i}"), "A")));
+    }
+    let r = run(&f);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M30", 90.0)])]).unwrap();
+    assert!(out[0].error.is_none(), "{:?} {:?}", out[0].error, out[0].mates);
+    let got = revolutes(&r, &out[0].places);
+    for (i, v) in got.iter().enumerate() {
+        assert!(near(v.abs(), if i == 29 { 90.0 } else { 0.0 }, 1e-6), "M{}: {v}", i + 1);
+    }
+}
+
+/// A pin turning in a plate carries a washer: a cylindrical joint holds the washer on the pin and a planar one lays it on the
+/// plate, so the joints form a loop. The washer goes round with the pin, keeping its place on it.
+#[test]
+fn a_washer_tied_to_the_pin_and_the_plate_goes_round_with_the_pin() {
+    let at = |z: f64| [0.0, 0.0, z];
+    let r = run(&[
+        ins("F1", &jointed(10.0, &[("H", at(0.0), Z, X), ("S", at(10.0), Z, X)]), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &[("H", at(0.0), Z, X), ("W", at(10.0), Z, X)]), ""),
+        ins("F3", &jointed(5.0, &[("W", at(10.0), Z, X), ("S", at(10.0), Z, X)]), ""),
+        joint("M1", "revolute", ("F1", "H"), ("F2", "H")),
+        joint("M2", "cylindrical", ("F2", "W"), ("F3", "W")),
+        joint("M3", "planar", ("F1", "S"), ("F3", "S")),
+    ]);
+    let angles = [180.0, 30.0];
+    let poses: Vec<_> = angles.iter().map(|a| pose(&[("M1", *a)])).collect();
+    let out = motion::solve_poses(&r.body, &r.asm, &poses).unwrap();
+    for (p, a) in out.iter().zip(angles) {
+        assert!(p.error.is_none(), "{a}: {:?} {:?}", p.error, p.mates);
+        let (pin, washer) = (&p.places[1].1, &p.places[2].1);
+        for q in [Vec3::new(10.0, 0.0, 10.0), Vec3::new(3.0, 8.0, 12.0)] {
+            let (got, with) = (washer.point(q), pin.point(q));
+            assert!(got.dist(with) < 1e-6, "{a}: washer {got:?} pin {with:?}");
+            assert!(near(got.z, q.z, 1e-6));
+        }
+    }
+}
+
+/// Only the joints that tie the two sides are left out of the moving side: a part that lies on the turned one by a planar (or
+/// sits on it by a coaxial cylindrical) joint still goes with it when a washer (sleeve) elsewhere ties that side to the frame.
+#[test]
+fn a_joint_that_does_not_tie_the_sides_stays_in_the_moving_side() {
+    let at = |x: f64, y: f64, z: f64| [x, y, z];
+    for (on_x, to_frame) in [("planar", "planar"), ("cylindrical", "cylindrical"), ("planar", "cylindrical"), ("cylindrical", "planar")] {
+        // B's joint on X, off the axis when it is planar, on it when it is cylindrical
+        let b = if on_x == "planar" { at(30.0, 0.0, 5.0) } else { at(0.0, 0.0, 20.0) };
+        let w = at(0.0, 0.0, 10.0);
+        let r = run(&[
+            ins("F1", &jointed(10.0, &[("A", at(0.0, 0.0, 0.0), Z, X), ("W", w, Z, X)]), r#","fixed":true"#),
+            ins("F2", &jointed(10.0, &[("A", at(0.0, 0.0, 0.0), Z, X), ("B", b, Z, X), ("W", w, Z, X)]), ""),
+            ins("F3", &jointed(5.0, &[("B", b, Z, X)]), ""),
+            ins("F4", &jointed(5.0, &[("W", w, Z, X)]), ""),
+            joint("M1", "revolute", ("F2", "A"), ("F1", "A")),
+            joint("MB", on_x, ("F3", "B"), ("F2", "B")),
+            joint("MW", "cylindrical", ("F4", "W"), ("F2", "W")),
+            joint("MF", to_frame, ("F4", "W"), ("F1", "W")),
+        ]);
+        let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 90.0)])]).unwrap();
+        assert!(out[0].error.is_none(), "{on_x} {to_frame}: {:?} {:?}", out[0].error, out[0].mates);
+        for k in [1, 2, 3] {
+            let q = Vec3::new(30.0, 4.0, 5.0);
+            let want = turned(r.asm.components[k].place.point(q), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 90.0);
+            let got = out[0].places[k].1.point(q);
+            assert!(got.dist(want) < 1e-6, "{on_x} {to_frame}: part {k} {got:?} want {want:?}");
+        }
+    }
+}
+
+/// A driver listed at the value it has moves nothing, so it does not stand in the way of another, though it sits on a closed loop.
+#[test]
+fn a_driver_listed_at_its_value_does_not_stop_another() {
+    let at = |x: f64, y: f64| [x, y, 0.0];
+    let r = run(&[
+        ins("F1", &jointed(10.0, &[("A", at(0.0, 0.0), Z, X), ("D", at(100.0, 0.0), Z, X), ("E", at(-60.0, 0.0), Z, X)]), r#","fixed":true"#),
+        ins("F2", &jointed(10.0, &[("A", at(0.0, 0.0), Z, X), ("B", at(0.0, 40.0), Z, X)]), ""),
+        ins("F3", &jointed(10.0, &[("D", at(100.0, 0.0), Z, X), ("C", at(100.0, 40.0), Z, X)]), ""),
+        ins("F4", &jointed(10.0, &[("B", at(0.0, 40.0), Z, X), ("C", at(100.0, 40.0), Z, X)]), ""),
+        ins("F5", &jointed(10.0, &[("E", at(-60.0, 0.0), Z, X), ("G", at(-60.0, 30.0), Z, X)]), ""),
+        ins("F6", &jointed(10.0, &[("G", at(-60.0, 30.0), Z, X)]), ""),
+        joint("M1", "revolute", ("F2", "A"), ("F1", "A")),
+        joint("M2", "revolute", ("F3", "D"), ("F1", "D")),
+        joint("M3", "revolute", ("F4", "B"), ("F2", "B")),
+        joint("M4", "revolute", ("F4", "C"), ("F3", "C")),
+        joint("M6", "revolute", ("F5", "E"), ("F1", "E")),
+        // written from parent to child: only moving the child's side reaches it
+        joint("M7", "revolute", ("F5", "G"), ("F6", "G")),
+    ]);
+    let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M4", 0.0), ("M7", 25.0)])]).unwrap();
+    assert!(out[0].error.is_none(), "{:?} {:?}", out[0].error, out[0].mates);
+    let got = revolutes(&r, &out[0].places);
+    assert!(near(got[5].abs(), 25.0, 1e-6) && got[..5].iter().all(|v| v.abs() < 1e-6), "{got:?}");
+}
+
+/// Both parts of a driven joint held to the frame by a joint the motion does not disturb: the `a` side turns, whichever of the
+/// two holding joints is listed first.
+#[test]
+fn the_side_that_moves_does_not_depend_on_the_order_of_the_mates() {
+    let at = |z: f64| [0.0, 0.0, z];
+    for kind in ["planar", "cylindrical"] {
+        for x_first in [true, false] {
+            let gx = joint("GX", kind, ("F2", "G"), ("F1", "G"));
+            let gy = joint("GY", kind, ("F3", "H"), ("F1", "H"));
+            let (first, second) = if x_first { (gx, gy) } else { (gy, gx) };
+            let r = run(&[
+                ins("F1", &jointed(10.0, &[("G", at(10.0), Z, X), ("H", at(20.0), Z, X)]), r#","fixed":true"#),
+                ins("F2", &jointed(10.0, &[("A", at(0.0), Z, X), ("G", at(10.0), Z, X)]), ""),
+                ins("F3", &jointed(5.0, &[("A", at(0.0), Z, X), ("H", at(20.0), Z, X)]), ""),
+                joint("M1", "revolute", ("F2", "A"), ("F3", "A")),
+                first,
+                second,
+            ]);
+            let out = motion::solve_poses(&r.body, &r.asm, &[pose(&[("M1", 90.0)])]).unwrap();
+            assert!(out[0].error.is_none(), "{kind} {x_first}: {:?} {:?}", out[0].error, out[0].mates);
+            let q = Vec3::new(30.0, 4.0, 5.0);
+            for (k, deg) in [(1, 90.0), (2, 0.0)] {
+                let want = turned(r.asm.components[k].place.point(q), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), deg);
+                let got = out[0].places[k].1.point(q);
+                assert!(got.dist(want) < 1e-6, "{kind} {x_first}: part {k} {got:?} want {want:?}");
+            }
+        }
+    }
+}

@@ -1,12 +1,12 @@
-//! Exact algebraic representation of Cylinder × Quadric (cylinder–sphere, cylinder–cylinder)
+//! Exact algebraic representation of Cylinder × Quadric (cylinder-sphere, cylinder-cylinder)
 //! intersection curves parametrized by angle `θ` around the cylinder axis, using 106-bit `Dd`
-//! arithmetic and Sturm–Tarski root isolation (`ck_geom::alg`) via half-angle tangent `t = tan(θ/2)`.
+//! arithmetic and Sturm-Tarski root isolation (`ck_geom::alg`) via half-angle tangent `t = tan(θ/2)`.
 //!
 //! Along each cylinder ruling `p(θ, z) = o + r(cos θ x + sin θ y) + z k`, a sphere or second
 //! cylinder cuts the ruling in a quadratic `A z^2 + B(θ) z + C(θ) = 0`, so
 //! `z(θ) = m(θ) ± sqrt(D(θ))`. Substituting `cos θ = (1 - t^2)/(1 + t^2)` and `sin θ = 2t/(1 + t^2)`
 //! turns both branch-turn/node detection (`D(θ) = 0`) and triple-surface plane crossings into exact
-//! univariate polynomials solved by Sturm–Tarski isolation — cleanly separating a true node from a
+//! univariate polynomials solved by Sturm-Tarski isolation - cleanly separating a true node from a
 //! near-node bridge (e.g. `r_A = 2` vs `r_B = 1.999999`).
 
 use super::ss::SsCurve;
@@ -54,7 +54,7 @@ impl TrigPoly {
         p0.add(&pc).add(&ps).add(&pcc).add(&pcs).add(&pss)
     }
 
-    /// Exact angles `θ ∈ (-π, π]` where `self(θ) = 0`, found via Sturm–Tarski isolation in `t = tan(θ/2)`.
+    /// Exact angles `θ ∈ (-π, π]` where `self(θ) = 0`, found via Sturm-Tarski isolation in `t = tan(θ/2)`.
     pub fn roots_theta(&self) -> Vec<f64> {
         let mut out: Vec<f64> = isolate_roots(&self.half_angle_poly(), None)
             .into_iter()
@@ -246,11 +246,10 @@ impl AlongCurve {
             for sg in [-1.0, 1.0] {
                 if let Some(p) = self.eval(th, sg) {
                     let dist = (p - plane_o).dot(plane_n.normalize()).abs();
-                    if dist < 1e-10 * (1.0 + p.len()) {
-                        if !hits.iter().any(|&(_, _, q): &(f64, f64, Vec3)| p.dist(q) < 1e-9) {
+                    if dist < 1e-10 * (1.0 + p.len())
+                        && !hits.iter().any(|&(_, _, q): &(f64, f64, Vec3)| p.dist(q) < 1e-9) {
                             hits.push((th, sg, p));
                         }
-                    }
                 }
             }
         }

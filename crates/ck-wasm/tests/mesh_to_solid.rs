@@ -85,7 +85,7 @@ fn open_mesh_is_refused() {
     assert_eq!(e[1].get_str("code"), Some("meshNotWatertight"));
     assert_eq!(e[1].path(&["params", "openEdges"]).and_then(|v| v.as_f64()), Some(3.0));
     assert!(e[1].path(&["params", "hint"]).is_some());
-    assert!(res.get("body").map_or(true, |b| b.is_null()));
+    assert!(res.get("body").is_none_or(|b| b.is_null()));
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn dry_run_answers_the_report_and_the_fill_and_leaves_the_tag_alone() {
     let res = result(&r);
     assert_eq!(res.get_arr("errors").map(|a| a.len()), Some(0), "{}", ck_json::to_string(res).chars().take(600).collect::<String>());
     assert_eq!(res.get_bool("dryRun"), Some(true));
-    assert!(res.get("body").map_or(true, |b| b.is_null()), "no body is built");
+    assert!(res.get("body").is_none_or(|b| b.is_null()), "no body is built");
     let imp = res.get("import").expect("import report");
     assert_eq!(imp.get_bool("dryRun"), Some(true));
     assert!(imp.get("faces").is_none() && imp.get("volume").is_none());

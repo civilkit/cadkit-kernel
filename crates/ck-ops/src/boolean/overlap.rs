@@ -126,7 +126,7 @@ fn witness_impl(a: &Body, b: &Body, tol: f64, deepest: bool) -> (Option<(Vec3, f
                     break;
                 }
                 if let Some((d, side)) = nearest_boundary_in(other, &[f], *p) {
-                    if best.map_or(true, |(bd, _)| d < bd) {
+                    if best.is_none_or(|(bd, _)| d < bd) {
                         best = Some((d, side));
                     }
                 }

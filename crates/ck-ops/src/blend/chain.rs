@@ -68,7 +68,7 @@ pub(super) fn split_rings(b: &Body, eids: &[EdgeId]) -> (Vec<bool>, Vec<bool>) {
         let grp: Vec<usize> = (0..n)
             .filter(|&j| {
                 !used[j]
-                    && info[j].as_ref().map_or(false, |(c2, a2, r2, _, f2)| {
+                    && info[j].as_ref().is_some_and(|(c2, a2, r2, _, f2)| {
                         f2.iter().any(|f| fs.contains(f)) && (*c2 - *c).len() < 1e-7 * (1.0 + r) && a2.cross(*a).len() < 1e-7 && (r2 - r).abs() < 1e-7 * (1.0 + r)
                     })
             })

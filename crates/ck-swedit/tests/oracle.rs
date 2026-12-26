@@ -12,7 +12,7 @@ fn find(dir: &Path, stem: &str) -> Option<PathBuf> {
             if let Some(f) = find(&p, stem) {
                 return Some(f);
             }
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) && p.display().to_string().contains(stem) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) && p.display().to_string().contains(stem) {
             return Some(p);
         }
     }

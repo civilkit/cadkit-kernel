@@ -102,7 +102,7 @@ impl Bottle {
                 pts.push(($id.to_string(), $x, $y))
             };
         }
-        let mut line = |ents: &mut Vec<String>, id: &str, a: &str, b: &str| ents.push(format!(r#"{{"type":"line","id":"{id}","p1":"{a}","p2":"{b}"}}"#));
+        let line = |ents: &mut Vec<String>, id: &str, a: &str, b: &str| ents.push(format!(r#"{{"type":"line","id":"{id}","p1":"{a}","p2":"{b}"}}"#));
         add!("top0", 0.0, h);
         add!("c0", 0.0, if self.pushup { self.dome } else { 0.0 });
         line(&mut ents, "e1", "top0", "c0");

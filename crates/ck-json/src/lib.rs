@@ -1,6 +1,6 @@
 //! Zero-dependency JSON DOM, parser and writer.
 //!
-//! The original kernel has no serde — this is the single JSON layer shared by
+//! The original kernel has no serde - this is the single JSON layer shared by
 //! every crate (wire format, .ckpart files, config). Float output MUST be
 //! shortest round-trip (Rust `{}`/ryu style) to match the oracle goldens
 //! byte-for-byte.
@@ -81,12 +81,12 @@ impl Json {
     /// Number as i64 when it is integral and in range.
     pub fn as_i64(&self) -> Option<i64> {
         let n = self.as_f64()?;
-        (n.is_finite() && n == n.trunc() && n.abs() < 9.2e18).then(|| n as i64)
+        (n.is_finite() && n == n.trunc() && n.abs() < 9.2e18).then_some(n as i64)
     }
     /// Number as usize when it is a non-negative integer.
     pub fn as_usize(&self) -> Option<usize> {
         let n = self.as_i64()?;
-        (n >= 0).then(|| n as usize)
+        (n >= 0).then_some(n as usize)
     }
     /// Array element.
     pub fn at(&self, i: usize) -> Option<&Json> {
@@ -141,7 +141,7 @@ impl Json {
         }
         self
     }
-    /// Append `key: value` to an object in place (no dedup — like the
+    /// Append `key: value` to an object in place (no dedup - like the
     /// original writer, which streams keys in code order).
     pub fn push(&mut self, key: &str, value: impl Into<Json>) {
         if let Json::Obj(m) = self {
@@ -261,7 +261,7 @@ pub const MAX_DEPTH: usize = 512;
 /// quirks, all pinned by oracle probes):
 ///
 /// - whitespace is only ` \t\n\r` (form feed and a UTF-8 BOM are rejected);
-/// - numbers: `-? digit+ ( . digit* )? ( [eE] [+-]? digit+ )?` — leading zeros
+/// - numbers: `-? digit+ ( . digit* )? ( [eE] [+-]? digit+ )?` - leading zeros
 ///   (`01`) and a bare trailing dot (`1.`, `-01.e5`) are ACCEPTED; `.5`, `+1`,
 ///   `-`, `1e`, `1e+`, `0x1`, `NaN`, `Infinity` are rejected; overflow
 ///   (`1e999`) parses to infinity;

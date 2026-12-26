@@ -8,7 +8,7 @@
 //! Parameter `s` runs over `[0, length]` (sum of chord lengths).
 //!
 //! Also: the control-point spline (`cvspline`) evaluation used by the sketch
-//! solver — the client's `ze` (definition validation + default knots) and
+//! solver - the client's `ze` (definition validation + default knots) and
 //! `Se`/`ei`/`go`/`ul`/`ho`/`fl` (derivative evaluation), dimension-generic
 //! so the 2D solver and the 3D solver share it.
 
@@ -216,11 +216,11 @@ impl InterpSpline {
         }
         if closed && n.len() > 2 {
             let (f, l) = (n[0], n[n.len() - 1]);
-            if {
+            let res = {
                 let dx = f[0] - l[0];
                 let dy = f[1] - l[1];
                 (dx * dx + dy * dy).sqrt() < 1e-12
-            } {
+            }; if res {
                 n.pop();
             }
         }
@@ -559,7 +559,7 @@ pub fn default_knots(n: usize, p: usize, closed: bool) -> Vec<f64> {
     for i in 0..=inner {
         k.push(i as f64);
     }
-    k.extend(std::iter::repeat(inner as f64).take(p));
+    k.extend(std::iter::repeat_n(inner as f64, p));
     k
 }
 
@@ -586,7 +586,7 @@ pub struct BsDef {
 /// client's `null` defaults).
 pub fn bs_def(n_pts: usize, degree: Option<f64>, knots: Option<&[f64]>, closed: bool) -> Option<BsDef> {
     let d = degree.map(|d| (d + 0.5).floor()).unwrap_or_else(|| default_degree(n_pts, closed));
-    if !(d >= 1.0 && d <= 9.0) || d.fract() != 0.0 {
+    if !(1.0..=9.0).contains(&d) || d.fract() != 0.0 {
         return None;
     }
     let p = d as usize;
@@ -709,7 +709,7 @@ impl<const D: usize> Bspline<D> {
         n
     }
 
-    /// Knot span (client `go` — FindSpan with the walks past repeated knots).
+    /// Knot span (client `go` - FindSpan with the walks past repeated knots).
     pub fn go(&self, n: f64) -> usize {
         let t = self.c.len();
         let (e, r) = (self.p, &self.u);

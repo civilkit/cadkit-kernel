@@ -35,9 +35,9 @@ pub fn find_local_header(data: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while i + 4 <= data.len() {
         // memchr-like scan for 'P'
-        match data[i..].iter().position(|&b| b == 0x50) {
-            None => return None,
-            Some(p) => i += p,
+        {
+            let p = data[i..].iter().position(|&b| b == 0x50)?;
+            i += p
         }
         if data.get(i..i + 4) == Some(&sig[..]) {
             return Some(i);
@@ -77,7 +77,7 @@ impl<'a> Zip<'a> {
         if n > lim.max_entries {
             return Err(SkpError::at("limit.entries", e, format!("{n} ZIP entries exceed the limit of {}", lim.max_entries)));
         }
-        if cd_off.checked_add(cd_size).map_or(true, |end| end > data.len()) {
+        if cd_off.checked_add(cd_size).is_none_or(|end| end > data.len()) {
             return Err(SkpError::at("zip.bad_directory", e, "central directory lies outside the file"));
         }
         let mut entries = Vec::with_capacity(n.min(4096));

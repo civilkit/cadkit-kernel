@@ -48,15 +48,15 @@ fn check_reports_pass_fail_and_measured() {
     let pass: Vec<bool> = results(&r).iter().map(|x| x.get_bool("pass").unwrap()).collect();
     // bbox z extent depends on the sketch-plane orientation; the fixed expectations are
     // checked below against `measured`, so only assert the orientation-free ones here
-    assert_eq!(pass[0], true, "{}", ck_json::to_string(&r));
-    assert_eq!(pass[1], false);
-    assert_eq!(pass[3], false);
-    assert_eq!(pass[4], true);
-    assert_eq!(pass[5], true);
-    assert_eq!(pass[6], true);
-    assert_eq!(pass[7], true);
-    assert_eq!(pass[8], true);
-    assert_eq!(pass[9], false);
+    assert!(pass[0], "{}", ck_json::to_string(&r));
+    assert!(!pass[1]);
+    assert!(!pass[3]);
+    assert!(pass[4]);
+    assert!(pass[5]);
+    assert!(pass[6]);
+    assert!(pass[7]);
+    assert!(pass[8]);
+    assert!(!pass[9]);
     assert_eq!(r.get_bool("ok"), Some(false));
     let m = r.get("measured").unwrap();
     assert_eq!(m.get_f64("holes"), Some(1.0));
@@ -173,7 +173,7 @@ const SA_PART: &str = r#"{"format":"ck-part","version":1,"features":[
 {"type":"extrude","id":"F3","op":"add","sketch":"F2","end":"blind","depth":5}]}"#;
 
 /// One open chain with a 0.0206 gap: `sketchAnalyze` through the full
-/// server path — inline `part`, then the tag's snapshot, then the errors.
+/// server path - inline `part`, then the tag's snapshot, then the errors.
 #[test]
 fn sketch_analyze_replies_findings_chains_and_profile_reason() {
     let gap = 0.02f64.hypot(0.005);

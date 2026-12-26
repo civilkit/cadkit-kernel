@@ -148,7 +148,7 @@ fn regen_hook(part: &Json, cx: &mut Cx) -> Result<(Json, State), String> {
     let opts = RegenOpts::from_json(cx.msg.get("opts"));
     let n = opts.up_to.map_or(part.features.len(), |u| part.features.len().min(u as usize));
     let o = cx.msg.get("opts");
-    let flag = |k: &str| o.map_or(false, |o| o.get_bool(k) == Some(true));
+    let flag = |k: &str| o.is_some_and(|o| o.get_bool(k) == Some(true));
     let auto_heal = o.filter(|o| o.get_bool("autoHeal") == Some(true)).map(|o| o.get_f64("healTol").unwrap_or(1e-5));
     if let Some(cap) = o.and_then(|o| o.get_f64("cacheCap")).filter(|c| *c >= 0.0) {
         regen_cache::with(|c| c.set_cap(cap as usize));
@@ -546,7 +546,7 @@ fn built_export_hook(cx: &mut Cx) -> Result<Json, String> {
     let only = cx.msg.get_str("feature").map(str::to_string);
     let entries = ck_model::features::built_cache::kept()
         .into_iter()
-        .filter(|e| only.as_ref().map_or(true, |f| *f == e.feature))
+        .filter(|e| only.as_ref().is_none_or(|f| *f == e.feature))
         .map(|e| {
             let mut o = Obj::new()
                 .put("feature", e.feature.as_str())
@@ -848,13 +848,13 @@ fn import_f3d_hook(cx: &mut Cx) -> Result<(Json, Option<State>), String> {
         let bytes = base64_decode(&data, "importF3d")?;
         let o = cx.msg.get("opts");
         let opts = ck_wasm_f3d::Options { history: o.and_then(|o| o.get_bool("history")).unwrap_or(false), all_bodies: o.and_then(|o| o.get_bool("allBodies")).unwrap_or(false) };
-        return match ck_wasm_f3d::decode(&bytes, &name, &opts) {
+        match ck_wasm_f3d::decode(&bytes, &name, &opts) {
             Ok(d) => Ok(import_reply(cx, out, d.solid, d.surfaces, d.info)),
             Err(e) => {
                 set_key(&mut out, "errors", import_error_list(&e.code, &e.message));
                 Ok((out, None))
             }
-        };
+        }
     }
     #[cfg(not(feature = "f3d"))]
     {
@@ -1089,7 +1089,7 @@ fn body_static(b: &Body, tess: &ck_tess::mesh::Tess, renorm: &(Vec<(usize, usize
     // additive: the body (lump) index of each face, parallel to `faces` (docs/spec-agent-interface.md "Body identity")
     kv.push(("faceBody".into(), Json::Arr(ck_topo::mass::face_bodies(b).into_iter().map(|i| Json::Num(i as f64)).collect())));
     // additive: the name of each body, indexed like `faceBody` (null when unnamed)
-    kv.push(("bodyNames".into(), Json::Arr(ck_topo::mass::body_names(b).into_iter().map(|n| n.map_or(Json::Null, |n| Json::Str(n))).collect())));
+    kv.push(("bodyNames".into(), Json::Arr(ck_topo::mass::body_names(b).into_iter().map(|n| n.map_or(Json::Null, Json::Str)).collect())));
     Json::Obj(kv)
 }
 
@@ -1188,7 +1188,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
     match ty {
         "massProps" => {
             let s = snapshot(cx)?;
-            let mut bodies = cx.msg.get("bodies").map_or(false, |b| matches!(b, Json::Bool(true)));
+            let mut bodies = cx.msg.get("bodies").is_some_and(|b| matches!(b, Json::Bool(true)));
             let n = s.body.num_lumps();
             // `densities` implies `bodies:true`; a length that is not one per
             // lump is an error naming the expected count (was: silently dropped).
@@ -1310,7 +1310,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "check" => {
             let body = &snapshot(cx)?.body;
             let tol = cx.msg.get_f64("tol").unwrap_or(1e-6);
-            Ok(ck_ops::agent::check(body, &cx.msg, &|| ck_check::validate(body, tol).len()))
+            Ok(ck_ops::agent::check(body, cx.msg, &|| ck_check::validate(body, tol).len()))
         }
         "section" => ck_ops::section::section_reply(&snapshot(cx)?.body, cx.msg),
         "sections" => {
@@ -1357,8 +1357,8 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "dfmPocketRatio" => ck_ops::dfm::pocket_ratio_reply(&snapshot(cx)?.body, cx.msg),
         "dfmOverhang" => ck_ops::dfm::overhang_reply(&snapshot(cx)?.body, cx.msg),
         "dfmConstantSection" => ck_ops::dfm::constant_section_reply(&snapshot(cx)?.body, cx.msg),
-        "resolve" => Ok(ck_ops::agent::resolve(&snapshot(cx)?.body, &cx.msg)),
-        "describe" => Ok(ck_ops::agent::describe(&snapshot(cx)?.body, &cx.msg)),
+        "resolve" => Ok(ck_ops::agent::resolve(&snapshot(cx)?.body, cx.msg)),
+        "describe" => Ok(ck_ops::agent::describe(&snapshot(cx)?.body, cx.msg)),
         "refDiff" => crate::refdiff::reply(cx),
         "profiles" => Ok(crate::profile_q::profiles()),
         "checkProfile" => {
@@ -1399,17 +1399,17 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "continuity" => {
             // the solid's edges exactly as before, then those of the surface bodies (checked, `body: id`)
             let s = snapshot(cx)?;
-            Ok(ck_ops::continuity::reply_with_surfaces(&s.body, &s.surfaces, &cx.msg))
+            Ok(ck_ops::continuity::reply_with_surfaces(&s.body, &s.surfaces, cx.msg))
         }
-        "measure" => Ok(ck_ops::measure::reply(&snapshot(cx)?.body, &cx.msg)),
+        "measure" => Ok(ck_ops::measure::reply(&snapshot(cx)?.body, cx.msg)),
         "blendOptions" => ck_model::features::blend_options::reply(&snapshot(cx)?.body, cx.msg),
         "faceRun" => {
             let s = snapshot(cx)?;
-            Ok(ck_model::features::press_pull::face_run(&s.body, &cx.msg, &s.ends))
+            Ok(ck_model::features::press_pull::face_run(&s.body, cx.msg, &s.ends))
         }
         "drag" => {
             let s = snapshot(cx)?;
-            Ok(crate::drag::reply(&s.body, &s.asm, &cx.msg))
+            Ok(crate::drag::reply(&s.body, &s.asm, cx.msg))
         }
         "sweepDriver" => {
             let s = snapshot(cx)?;
@@ -1421,7 +1421,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         }
         "interference" => Ok(ck_ops::interference::reply(&snapshot(cx)?.body)),
         "bodyBoolean" => Ok(ck_model::features::combine::preview(&snapshot(cx)?.body, cx.msg)),
-        "comb" => Ok(comb(&snapshot(cx)?.body, &cx.msg)),
+        "comb" => Ok(comb(&snapshot(cx)?.body, cx.msg)),
         "exportMesh" => {
             let body = &snapshot(cx)?.body;
             let quality = match cx.msg.get("quality") {
@@ -1498,8 +1498,8 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "convert" => {
             let s = snapshot(cx)?;
             Ok(match cx.msg.get("ref").and_then(|r| r.get_str("kind")) {
-                Some("sketchCurve") => crate::sketch_q::convert(&s.sketches, &cx.msg),
-                _ => ck_ops::convert_proj::reply(&s.body, &cx.msg),
+                Some("sketchCurve") => crate::sketch_q::convert(&s.sketches, cx.msg),
+                _ => ck_ops::convert_proj::reply(&s.body, cx.msg),
             })
         }
         "refCurve" => {
@@ -1514,22 +1514,22 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
         "surfaceNet" => {
             // the control net of a face of the solid or of a surface body, checked against the face before it is returned
             let s = snapshot(cx)?;
-            Ok(with_registry_text(ck_ops::surface_net::reply(&s.body, &s.surfaces, &cx.msg)))
+            Ok(with_registry_text(ck_ops::surface_net::reply(&s.body, &s.surfaces, cx.msg)))
         }
         "freeformNet" => {
             // the net the Freeform feature would rebuild a face as, run on the body as it is (not changed), checked
             let s = snapshot(cx)?;
-            Ok(with_registry_text(ck_ops::freeform_net::reply(&s.body, &s.surfaces, &cx.msg)))
+            Ok(with_registry_text(ck_ops::freeform_net::reply(&s.body, &s.surfaces, cx.msg)))
         }
-        "netCurvature" => Ok(with_registry_text(ck_ops::surface_net::net_curvature_reply(&cx.msg))),
+        "netCurvature" => Ok(with_registry_text(ck_ops::surface_net::net_curvature_reply(cx.msg))),
         "curvatureAt" => {
             // a face of the solid answers as before; a face of a surface body is checked and carries `body`
             let s = snapshot(cx)?;
-            Ok(ck_ops::curvature_at::reply_with_surfaces(&s.body, &s.surfaces, &cx.msg))
+            Ok(ck_ops::curvature_at::reply_with_surfaces(&s.body, &s.surfaces, cx.msg))
         }
         "drawing" => {
             let s = snapshot(cx)?;
-            Ok(ck_ops::drawing::reply(&s.body, &cx.msg))
+            Ok(ck_ops::drawing::reply(&s.body, cx.msg))
         }
         "step" => {
             // Reply: the whole STEP file as one JSON string (oracle); `name`
@@ -1673,8 +1673,8 @@ fn inspect(cx: &mut Cx) -> Result<Json, String> {
 /// segment curves (8 × 8-point Gauss-Legendre per segment).
 /// GUESS: last-ulp rounding vs the oracle (40×20 -> 800.0000000000001).
 fn region_area(r: &ck_model::sketch::profile::Region) -> f64 {
-    const X: [f64; 4] = [0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
-    const W: [f64; 4] = [0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+    const X: [f64; 4] = [0.1834346424956498, 0.525_532_409_916_329, 0.7966664774136267, 0.9602898564975363];
+    const W: [f64; 4] = [0.362_683_783_378_362, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
     let lp = |l: &Vec<ck_model::sketch::profile::Seg>| -> f64 {
         let mut a = 0.0;
         for s in l {
@@ -1772,7 +1772,7 @@ fn match_edges_hook(part_json: &Json, cx: &mut Cx) -> Result<Json, String> {
         ex.brep.body
     });
     Ok(match body {
-        Some(b) => ck_ops::match_edges::reply(&b, &cx.msg),
+        Some(b) => ck_ops::match_edges::reply(&b, cx.msg),
         None => Json::Arr(vec![]),
     })
 }

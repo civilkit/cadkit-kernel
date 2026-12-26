@@ -22,7 +22,7 @@ pub enum Param {
     Centripetal,
 }
 
-/// Parameters in [0,1] for the data points (eq. 9.4–9.6).
+/// Parameters in [0,1] for the data points (eq. 9.4-9.6).
 pub fn params<P: Pt>(pts: &[P], kind: Param) -> Vec<f64> {
     let n = pts.len();
     if n < 2 {
@@ -59,7 +59,7 @@ pub fn averaged_knots(u: &[f64], p: usize) -> Vec<f64> {
     for j in 1..=n.saturating_sub(p) {
         k.push(u[j..j + p].iter().sum::<f64>() / p as f64);
     }
-    k.extend(std::iter::repeat(1.0).take(p + 1));
+    k.extend(std::iter::repeat_n(1.0, p + 1));
     k
 }
 
@@ -324,7 +324,7 @@ pub fn interpolate_cubic_tangents<P: Pt>(pts: &[P], d0: P, dn: P, kind: Param) -
 }
 
 /// Least-squares approximation with `n_ctrl` control points, degree `p`,
-/// end points interpolated (§9.4.1, knots by eq. 9.68–9.69).
+/// end points interpolated (§9.4.1, knots by eq. 9.68-9.69).
 pub fn approximate<P: Pt>(pts: &[P], p: usize, n_ctrl: usize, kind: Param) -> Result<BSplineCurve<P>, String> {
     let m = pts.len() - 1;
     if n_ctrl > pts.len() {
@@ -344,7 +344,7 @@ pub fn approximate<P: Pt>(pts: &[P], p: usize, n_ctrl: usize, kind: Param) -> Re
         let alpha = j as f64 * d - i as f64;
         knots.push((1.0 - alpha) * u[i - 1] + alpha * u[i]);
     }
-    knots.extend(std::iter::repeat(1.0).take(p + 1));
+    knots.extend(std::iter::repeat_n(1.0, p + 1));
     approximate_with(pts, p, &u, knots)
 }
 

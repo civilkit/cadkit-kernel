@@ -1169,75 +1169,6 @@ impl ToolBuilder {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::blend::build::{apply_tool, blend_edges, find_edge, Spec};
-    use crate::boolean::tests::box_body;
-    use ck_topo::mass::mass_props;
-
-    #[test]
-    fn box_corner_sphere() {
-        let b = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
-        let sel = [
-            ("F2.C1".to_string(), "F2.S.e1".to_string(), Vec3::new(20., 10., 0.)),
-            ("F2.C1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 10., -10.)),
-            ("F2.S.e1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 5., 0.)),
-        ];
-        let mitred = blend_edges(&b, &sel, Spec::Fillet(2.0, crate::blend::build::FilletProfile::Circular), "F3", 1e-6).unwrap();
-        let ids: Vec<EdgeId> = sel.iter().map(|(a, bb, at)| find_edge(&b, a, bb, *at).unwrap()).collect();
-        let corners = find_corner(&b, &ids);
-        assert_eq!(corners.len(), 1);
-        let name = FaceName::other("F3", "V0");
-        let tool = sphere_corner_tool(&b, &corners[0], 2.0, "F3", &name, 1e-6).unwrap();
-        assert!(ck_topo::check::check(&tool, 1e-6).is_empty());
-        // block 5^3 minus the ball octant
-        assert!((mass_props(&tool).volume - (125.0 - std::f64::consts::PI * 4.0 / 3.0)).abs() < 1e-9);
-        let (mut r, _) = apply_tool(&mitred, &tool, Op::Cut, &name, vec![], 1e-6).unwrap();
-        fix_sphere_pcurves(&mut r, &name.id());
-        assert!(ck_topo::check::check(&r, 1e-6).is_empty());
-        let faces: Vec<String> = r.face_ids().map(|f| r.face_id_str(f)).collect();
-        assert_eq!(faces[faces.len() - 4..], ["F3.B0", "F3.B1", "F3.B2", "F3.V0"]);
-        // oracle volume of filletCorner3 (exact: 8000 - 64(1-pi/4)4/4... see tools/brep_cases.mjs)
-        assert!((mass_props(&r).volume - 7941.250719950454).abs() < 1e-6, "{}", mass_props(&r).volume);
-    }
-
-    #[test]
-    fn box_corner_explicit_setback_varies_patch_area_and_volume() {
-        use crate::blend::build::{fillet_unequal, fillet_with_opts, BlendOpts, BlendOptsGuard};
-        let b = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
-        let sel = [
-            ("F2.C1".to_string(), "F2.S.e1".to_string(), Vec3::new(20., 10., 0.)),
-            ("F2.C1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 10., -10.)),
-            ("F2.S.e1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 5., 0.)),
-        ];
-
-        let mut areas = vec![];
-        let mut vols = vec![];
-        for sb in [2.0, 3.0, 4.0] {
-            let opts = BlendOpts { start_offset: None, end_offset: None, setback: Some(sb) };
-            let out = fillet_with_opts(&b, &sel, 2.0, opts, "F3", 1e-6).unwrap();
-            assert!(ck_topo::check::check(&out, 1e-6).is_empty(), "check failed for setback={sb}");
-            assert!(ck_check::validate(&out, 1e-6).is_empty(), "validate failed for setback={sb}: {:?}", ck_check::validate(&out, 1e-6));
-            // the sphere patch F3.V0, or the three pieces of the G1 patch (F3.V0, F3.V0b, F3.V0c)
-            let patch: Vec<FaceId> = ["F3.V0", "F3.V0b", "F3.V0c"].iter().filter_map(|n| out.find_face(n)).collect();
-            assert!(!patch.is_empty(), "corner patch F3.V0");
-            let patch_area = ck_topo::mass::faces_moments(&out, &patch, Vec3::ZERO).area.abs();
-            let vol = mass_props(&out).volume;
-            areas.push(patch_area);
-            vols.push(vol);
-        }
-        assert!(areas[0] < areas[1] && areas[1] < areas[2], "patch areas should grow with setback: {areas:?}");
-        assert!(vols[0] > vols[1] && vols[1] > vols[2], "volumes should shrink with larger convex setback: {vols:?}");
-
-        // Unequal radii at a 3-edge corner with explicit setback
-        let _g = BlendOptsGuard::new(BlendOpts { start_offset: None, end_offset: None, setback: Some(3.5) });
-        let out_unequal = fillet_unequal(&b, &sel, &[1.5, 2.0, 2.5], "F3", 1e-6).unwrap();
-        assert!(ck_check::validate(&out_unequal, 1e-6).is_empty(), "unequal setback validate: {:?}", ck_check::validate(&out_unequal, 1e-6));
-        assert!(out_unequal.find_face("F3.V0").is_some());
-    }
-}
-
 /// A convex corner of two planes and a cylinder whose three edges are all selected: a rim arc round the cylinder's axis (between
 /// the cylinder and the top plane, square to the axis), the line where the two planes meet, and a line along the cylinder (between
 /// the cylinder and the wall plane, which is parallel to the axis). `None` for any other shape.
@@ -1419,4 +1350,73 @@ pub(super) fn cyl_corner_geom(b: &Body, corner: &Corner, r: f64) -> Result<CylGe
 fn cyl_corner_tool(b: &Body, corner: &Corner, r: f64, feature: &str, name: &FaceName) -> Result<Body, BlendError> {
     let g = cyl_corner_geom(b, corner, r)?;
     sphere_block_minus_ball(g.c, g.u, g.outer, r, feature, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blend::build::{apply_tool, blend_edges, find_edge, Spec};
+    use crate::boolean::tests::box_body;
+    use ck_topo::mass::mass_props;
+
+    #[test]
+    fn box_corner_sphere() {
+        let b = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let sel = [
+            ("F2.C1".to_string(), "F2.S.e1".to_string(), Vec3::new(20., 10., 0.)),
+            ("F2.C1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 10., -10.)),
+            ("F2.S.e1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 5., 0.)),
+        ];
+        let mitred = blend_edges(&b, &sel, Spec::Fillet(2.0, crate::blend::build::FilletProfile::Circular), "F3", 1e-6).unwrap();
+        let ids: Vec<EdgeId> = sel.iter().map(|(a, bb, at)| find_edge(&b, a, bb, *at).unwrap()).collect();
+        let corners = find_corner(&b, &ids);
+        assert_eq!(corners.len(), 1);
+        let name = FaceName::other("F3", "V0");
+        let tool = sphere_corner_tool(&b, &corners[0], 2.0, "F3", &name, 1e-6).unwrap();
+        assert!(ck_topo::check::check(&tool, 1e-6).is_empty());
+        // block 5^3 minus the ball octant
+        assert!((mass_props(&tool).volume - (125.0 - std::f64::consts::PI * 4.0 / 3.0)).abs() < 1e-9);
+        let (mut r, _) = apply_tool(&mitred, &tool, Op::Cut, &name, vec![], 1e-6).unwrap();
+        fix_sphere_pcurves(&mut r, &name.id());
+        assert!(ck_topo::check::check(&r, 1e-6).is_empty());
+        let faces: Vec<String> = r.face_ids().map(|f| r.face_id_str(f)).collect();
+        assert_eq!(faces[faces.len() - 4..], ["F3.B0", "F3.B1", "F3.B2", "F3.V0"]);
+        // oracle volume of filletCorner3 (exact: 8000 - 64(1-pi/4)4/4... see tools/brep_cases.mjs)
+        assert!((mass_props(&r).volume - 7941.250719950454).abs() < 1e-6, "{}", mass_props(&r).volume);
+    }
+
+    #[test]
+    fn box_corner_explicit_setback_varies_patch_area_and_volume() {
+        use crate::blend::build::{fillet_unequal, fillet_with_opts, BlendOpts, BlendOptsGuard};
+        let b = box_body("F2", 0.0, 0.0, 40.0, 20.0, 0.0, 10.0);
+        let sel = [
+            ("F2.C1".to_string(), "F2.S.e1".to_string(), Vec3::new(20., 10., 0.)),
+            ("F2.C1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 10., -10.)),
+            ("F2.S.e1".to_string(), "F2.S.e2".to_string(), Vec3::new(40., 5., 0.)),
+        ];
+
+        let mut areas = vec![];
+        let mut vols = vec![];
+        for sb in [2.0, 3.0, 4.0] {
+            let opts = BlendOpts { start_offset: None, end_offset: None, setback: Some(sb) };
+            let out = fillet_with_opts(&b, &sel, 2.0, opts, "F3", 1e-6).unwrap();
+            assert!(ck_topo::check::check(&out, 1e-6).is_empty(), "check failed for setback={sb}");
+            assert!(ck_check::validate(&out, 1e-6).is_empty(), "validate failed for setback={sb}: {:?}", ck_check::validate(&out, 1e-6));
+            // the sphere patch F3.V0, or the three pieces of the G1 patch (F3.V0, F3.V0b, F3.V0c)
+            let patch: Vec<FaceId> = ["F3.V0", "F3.V0b", "F3.V0c"].iter().filter_map(|n| out.find_face(n)).collect();
+            assert!(!patch.is_empty(), "corner patch F3.V0");
+            let patch_area = ck_topo::mass::faces_moments(&out, &patch, Vec3::ZERO).area.abs();
+            let vol = mass_props(&out).volume;
+            areas.push(patch_area);
+            vols.push(vol);
+        }
+        assert!(areas[0] < areas[1] && areas[1] < areas[2], "patch areas should grow with setback: {areas:?}");
+        assert!(vols[0] > vols[1] && vols[1] > vols[2], "volumes should shrink with larger convex setback: {vols:?}");
+
+        // Unequal radii at a 3-edge corner with explicit setback
+        let _g = BlendOptsGuard::new(BlendOpts { start_offset: None, end_offset: None, setback: Some(3.5) });
+        let out_unequal = fillet_unequal(&b, &sel, &[1.5, 2.0, 2.5], "F3", 1e-6).unwrap();
+        assert!(ck_check::validate(&out_unequal, 1e-6).is_empty(), "unequal setback validate: {:?}", ck_check::validate(&out_unequal, 1e-6));
+        assert!(out_unequal.find_face("F3.V0").is_some());
+    }
 }

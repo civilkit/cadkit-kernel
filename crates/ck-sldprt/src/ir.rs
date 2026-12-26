@@ -287,7 +287,7 @@ impl<'a> Ex<'a> {
         };
         let uknots = get("u_knots", "u_knot_mult");
         let vknots = get("v_knots", "v_knot_mult");
-        if nu.checked_mul(nv).map_or(true, |t| t > 10_000_000) || vdim < 3 || verts.len() < nu * nv * vdim || uknots.len() != nu + p + 1 || vknots.len() != nv + q + 1 {
+        if nu.checked_mul(nv).is_none_or(|t| t > 10_000_000) || vdim < 3 || verts.len() < nu * nv * vdim || uknots.len() != nu + p + 1 || vknots.len() != nv + q + 1 {
             return Err(SldprtError::new("xt.geometry", format!("inconsistent B-surface ({nu}x{nv} vertices, degrees {p},{q}, knots {},{})", uknots.len(), vknots.len())));
         }
         let mut ctrl = Vec::with_capacity(nu * nv);
@@ -361,7 +361,7 @@ impl<'a> Ex<'a> {
                         }
                     }
                     let sp = n.i("spine");
-                    let spine_plus = self.xt.get(sp).map_or(true, |c| c.plus("sense"));
+                    let spine_plus = self.xt.get(sp).is_none_or(|c| c.plus("sense"));
                     let spine = self.curve(sp, depth + 1);
                     let r = n.af("range");
                     let range = if r.len() >= 2 { [r[0], r[1]] } else { [0.0, 0.0] };
@@ -407,12 +407,12 @@ impl<'a> Ex<'a> {
                         let ends = |k: &str| self.xt.deref(n, k).filter(|l| matches!(l.c("type"), b'T' | b'L')).and_then(|l| l.av("hvec").first().copied());
                         let dist = |a: &V3, b: &V3| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
                         if let Some(q) = ends("start") {
-                            if pts.first().map_or(true, |p| dist(&q, p) > 1e-9) {
+                            if pts.first().is_none_or(|p| dist(&q, p) > 1e-9) {
                                 pts.insert(0, q);
                             }
                         }
                         if let Some(q) = ends("end") {
-                            if pts.last().map_or(true, |p| dist(&q, p) > 1e-9) {
+                            if pts.last().is_none_or(|p| dist(&q, p) > 1e-9) {
                                 pts.push(q);
                             }
                         }
@@ -480,7 +480,7 @@ impl<'a> Ex<'a> {
         let other = fin.and_then(|f| self.xt.deref(f, "other"));
         // `fin.vertex` is the vertex at the end of the fin's own travel; the edge's start/end follow the '+' fin.
         let (va, vb) = (fin.map(|f| f.i("vertex")), other.map(|f| f.i("vertex")));
-        let fin_plus = fin.map_or(true, |f| f.plus("sense"));
+        let fin_plus = fin.is_none_or(|f| f.plus("sense"));
         let (s_idx, e_idx) = if fin_plus { (vb, va) } else { (va, vb) };
         let start = s_idx.and_then(|v| self.vertex(v));
         let end = e_idx.and_then(|v| self.vertex(v));

@@ -1,4 +1,4 @@
-//! Closed-profile (region) detection for a sketch — the `profiles` object of
+//! Closed-profile (region) detection for a sketch - the `profiles` object of
 //! a regen sketch result: `{"regions":[{"outer":[seg..],"holes":[[seg..]..]}],
 //! "open":bool}` with `seg = {"kind":"line"|"arc"|"spline","tag":<entity id>,
 //! "a":[x,y],"b":[x,y]}`.
@@ -315,7 +315,7 @@ fn default_knots(n: usize, p: usize, closed: bool) -> Vec<f64> {
         for i in 1..inner {
             k.push(i as f64 / inner as f64);
         }
-        k.extend(std::iter::repeat(1.0).take(p + 1));
+        k.extend(std::iter::repeat_n(1.0, p + 1));
         k
     }
 }
@@ -841,7 +841,7 @@ impl Graph {
                     for dy in -1..=1 {
                         if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy)) {
                             for &i in bucket {
-                                if best.map_or(true, |b| i < b) && near(self.verts[i], p, tol) {
+                                if best.is_none_or(|b| i < b) && near(self.verts[i], p, tol) {
                                     best = Some(i);
                                 }
                             }
@@ -964,7 +964,7 @@ fn dedup_sorted(v: &mut Vec<f64>, tol: f64) {
     v.sort_by(|a, b| a.total_cmp(b));
     let mut out: Vec<f64> = Vec::new();
     for x in v.iter() {
-        if out.last().map_or(true, |l| (x - l).abs() > tol) {
+        if out.last().is_none_or(|l| (x - l).abs() > tol) {
             out.push(*x);
         }
     }
@@ -974,7 +974,7 @@ fn dedup_sorted(v: &mut Vec<f64>, tol: f64) {
 /// Half-edge `h`: piece `h/2`, forward if even.
 fn he_start_param(pcs: &[Piece], h: usize) -> f64 {
     let p = &pcs[h / 2];
-    if h % 2 == 0 {
+    if h.is_multiple_of(2) {
         p.t0
     } else {
         p.t1
@@ -982,21 +982,21 @@ fn he_start_param(pcs: &[Piece], h: usize) -> f64 {
 }
 fn he_end_param(pcs: &[Piece], h: usize) -> f64 {
     let p = &pcs[h / 2];
-    if h % 2 == 0 {
+    if h.is_multiple_of(2) {
         p.t1
     } else {
         p.t0
     }
 }
 fn he_from(pcs: &[Piece], h: usize) -> usize {
-    if h % 2 == 0 {
+    if h.is_multiple_of(2) {
         pcs[h / 2].v0
     } else {
         pcs[h / 2].v1
     }
 }
 fn he_to(pcs: &[Piece], h: usize) -> usize {
-    if h % 2 == 0 {
+    if h.is_multiple_of(2) {
         pcs[h / 2].v1
     } else {
         pcs[h / 2].v0
@@ -1011,7 +1011,7 @@ fn he_dir(curves: &[Curve], pcs: &[Piece], h: usize) -> (f64, f64) {
     let mut d = g.d1(t);
     let dd = g.d2(t);
     let sgn = if (p.t1 - p.t0) >= 0.0 { 1.0 } else { -1.0 };
-    let fwd = h % 2 == 0;
+    let fwd = h.is_multiple_of(2);
     let s = if fwd { sgn } else { -sgn };
     d = [d[0] * s, d[1] * s];
     let sp = d[0].hypot(d[1]);
@@ -1425,7 +1425,7 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     }
     let mut fills: Vec<(usize, Region)> = Vec::new();
     for (i, f) in faces.iter().enumerate() {
-        if depth[i] % 2 == 0 || comp_counts.get(&face_comp[i]).copied().unwrap_or(0) < 2 {
+        if depth[i].is_multiple_of(2) || comp_counts.get(&face_comp[i]).copied().unwrap_or(0) < 2 {
             continue;
         }
         let mut cyc = f.clone();
@@ -1505,7 +1505,7 @@ fn move_line_end(s: &mut Seg, end: bool, to: P) {
 /// profile): `None` unless they form a single simple path (no closed
 /// curve, branch, cycle or second component). Oracle probes (surface
 /// loft, 3-line chain in every entity order / direction): the chain runs
-/// in the direction of the first-listed entity that has a free end — from
+/// in the direction of the first-listed entity that has a free end - from
 /// that free end when the entity starts there, from the other end of the
 /// chain when it ends there. No intersections are split.
 pub fn open_chain(sk: &Sketch) -> Option<Vec<Seg>> {
@@ -1575,6 +1575,56 @@ pub fn open_chain(sk: &Sketch) -> Option<Vec<Seg>> {
         });
     }
     Some(out)
+}
+
+/// Open sketch chains for surface features (`surfaceRevolve` /
+/// `surfaceExtrude` over a sketch without regions): the non-construction
+/// curves joined end to end (tolerance 1e-6). Each chain runs in the first
+/// entity's direction, later curves are appended (or prepended) and flipped
+/// where needed. No intersection splitting.
+pub fn open_chains(sk: &Sketch) -> Vec<Vec<Seg>> {
+    let (curves, _) = curves_of(sk);
+    let seg_of = |c: &Curve, rev: bool| -> Seg {
+        let (ta, tb) = if rev { (c.t1, c.t0) } else { (c.t0, c.t1) };
+        Seg { kind: c.kind, tag: c.tag.clone(), a: c.geom.eval(ta), b: c.geom.eval(tb), curve: SegGeom { geom: c.geom.clone(), ta, tb } }
+    };
+    let mut used = vec![false; curves.len()];
+    let mut chains = vec![];
+    for i in 0..curves.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut chain = vec![seg_of(&curves[i], false)];
+        let closed = |ch: &Vec<Seg>| dist(ch[0].a, ch[ch.len() - 1].b) < 1e-6;
+        let mut grew = true;
+        while grew && !(chain.len() > 1 && closed(&chain)) {
+            grew = false;
+            for j in 0..curves.len() {
+                if used[j] {
+                    continue;
+                }
+                let (tail, head) = (chain[chain.len() - 1].b, chain[0].a);
+                let fwd = seg_of(&curves[j], false);
+                let rev = seg_of(&curves[j], true);
+                if dist(fwd.a, tail) < 1e-6 {
+                    chain.push(fwd);
+                } else if dist(rev.a, tail) < 1e-6 {
+                    chain.push(rev);
+                } else if dist(fwd.b, head) < 1e-6 {
+                    chain.insert(0, fwd);
+                } else if dist(rev.b, head) < 1e-6 {
+                    chain.insert(0, rev);
+                } else {
+                    continue;
+                }
+                used[j] = true;
+                grew = true;
+            }
+        }
+        chains.push(chain);
+    }
+    chains
 }
 
 #[cfg(test)]
@@ -1715,54 +1765,4 @@ mod tests {
             r#"{"regions": [{"outer": [{"kind": "line", "tag": "e1", "a": [-9.499999902516906, 0.50000009027764], "b": [20.500000097511588, 0.50000009027764]}, {"kind": "line", "tag": "e2", "a": [20.500000097511588, 0.50000009027764], "b": [20.500000097513997, 5.499999999894264]}, {"kind": "line", "tag": "e3", "a": [20.500000097513997, 5.499999999894265], "b": [-9.499999902526266, 5.499999999894264]}, {"kind": "line", "tag": "e4", "a": [-9.499999902526271, 5.499999999894264], "b": [-9.499999902516906, 0.5000000902776405]}], "holes": []}], "open": false}"#,
         );
     }
-}
-
-/// Open sketch chains for surface features (`surfaceRevolve` /
-/// `surfaceExtrude` over a sketch without regions): the non-construction
-/// curves joined end to end (tolerance 1e-6). Each chain runs in the first
-/// entity's direction, later curves are appended (or prepended) and flipped
-/// where needed. No intersection splitting.
-pub fn open_chains(sk: &Sketch) -> Vec<Vec<Seg>> {
-    let (curves, _) = curves_of(sk);
-    let seg_of = |c: &Curve, rev: bool| -> Seg {
-        let (ta, tb) = if rev { (c.t1, c.t0) } else { (c.t0, c.t1) };
-        Seg { kind: c.kind, tag: c.tag.clone(), a: c.geom.eval(ta), b: c.geom.eval(tb), curve: SegGeom { geom: c.geom.clone(), ta, tb } }
-    };
-    let mut used = vec![false; curves.len()];
-    let mut chains = vec![];
-    for i in 0..curves.len() {
-        if used[i] {
-            continue;
-        }
-        used[i] = true;
-        let mut chain = vec![seg_of(&curves[i], false)];
-        let closed = |ch: &Vec<Seg>| dist(ch[0].a, ch[ch.len() - 1].b) < 1e-6;
-        let mut grew = true;
-        while grew && !(chain.len() > 1 && closed(&chain)) {
-            grew = false;
-            for j in 0..curves.len() {
-                if used[j] {
-                    continue;
-                }
-                let (tail, head) = (chain[chain.len() - 1].b, chain[0].a);
-                let fwd = seg_of(&curves[j], false);
-                let rev = seg_of(&curves[j], true);
-                if dist(fwd.a, tail) < 1e-6 {
-                    chain.push(fwd);
-                } else if dist(rev.a, tail) < 1e-6 {
-                    chain.push(rev);
-                } else if dist(fwd.b, head) < 1e-6 {
-                    chain.insert(0, fwd);
-                } else if dist(rev.b, head) < 1e-6 {
-                    chain.insert(0, rev);
-                } else {
-                    continue;
-                }
-                used[j] = true;
-                grew = true;
-            }
-        }
-        chains.push(chain);
-    }
-    chains
 }

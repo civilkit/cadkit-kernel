@@ -79,7 +79,7 @@ struct Res {
 fn run(p: &P, tag: &str) -> Res {
     let r = call(&format!(r#"{{"type":"regen","tag":"{tag}","part":{},"opts":{{"solveSketches":true}}}}"#, p.text()));
     let res = r.get("result").unwrap();
-    let errors: Vec<String> = res.get_arr("errors").map(|a| a.iter().map(|e| ck_json::to_string(e)).collect()).unwrap_or_default();
+    let errors: Vec<String> = res.get_arr("errors").map(|a| a.iter().map(ck_json::to_string).collect()).unwrap_or_default();
     let faces = res.get("body").and_then(|b| b.get_arr("faces")).map_or(0, |f| f.len());
     let m = call(&format!(r#"{{"type":"massProps","tag":"{tag}"}}"#));
     let v = call(&format!(r#"{{"type":"validate","tag":"{tag}"}}"#));
@@ -105,7 +105,7 @@ fn step_roundtrip(tag: &str) -> (f64, usize) {
         ("data".into(), Json::Str(text)),
     ]));
     let imp = call(&msg);
-    assert!(imp.get("result").and_then(|r| r.get("body")).map_or(false, |b| !matches!(b, Json::Null)), "import failed {:?}", imp.get("result"));
+    assert!(imp.get("result").and_then(|r| r.get("body")).is_some_and(|b| !matches!(b, Json::Null)), "import failed {:?}", imp.get("result"));
     let m = call(r#"{"type":"massProps","tag":"imp"}"#);
     let v = call(r#"{"type":"validate","tag":"imp"}"#);
     (num(m.get("result").unwrap(), "volume"), v.get("result").and_then(|r| r.get_arr("issues")).map_or(usize::MAX, |i| i.len()))

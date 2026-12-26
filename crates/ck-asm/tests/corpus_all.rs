@@ -128,13 +128,13 @@ fn run(bytes: &[u8], all_bodies: bool, history: bool, neutral: &BTreeMap<(usize,
     for (ib, p) in imp.bodies.iter().zip(&sorted.parts) {
         r.counts.faces_built += ib.faces_built;
         r.counts.faces_total += ib.faces_total;
-        r.counts.reader_solids += usize::from(neutral.get(&(ib.blob, ib.record)).map_or(false, |n| n.0));
+        r.counts.reader_solids += usize::from(neutral.get(&(ib.blob, ib.record)).is_some_and(|n| n.0));
         match p.outcome {
             Outcome::Solid => r.counts.solids += 1,
             Outcome::Surface => r.counts.surfaces += 1,
             Outcome::Refused => r.counts.refused += 1,
         }
-        if p.outcome != Outcome::Solid && neutral.get(&(ib.blob, ib.record)).map_or(false, |n| n.0) {
+        if p.outcome != Outcome::Solid && neutral.get(&(ib.blob, ib.record)).is_some_and(|n| n.0) {
             r.lost_solids += 1;
             let mut keys: BTreeMap<String, usize> = BTreeMap::new();
             for s in &ib.skipped {
@@ -309,7 +309,7 @@ fn the_whole_corpus_through_the_import() {
         .build();
     eprintln!("TOTALS {}", ck_json::to_string(&totals));
     for (k, c) in &causes_def {
-        eprintln!("CAUSE(design) {} solids {} faces {}: {k}", c.solids, c.faces, "");
+        eprintln!("CAUSE(design) {} solids {} faces : {k}", c.solids, c.faces);
     }
     if let Ok(p) = std::env::var("CK_F3D_REPORT") {
         let out = Obj::new()

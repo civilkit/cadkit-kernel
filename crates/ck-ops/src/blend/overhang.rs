@@ -10,7 +10,7 @@
 //! leaves on the box faces (so the union closes with no steps: the step caps
 //! lose the sharp material that supported them to the zone, where `K`
 //! replaces it), and its seventh face is one B-spline patch through the
-//! hexagon where the four trimmed stripes end — G1 to each stripe along its
+//! hexagon where the four trimmed stripes end - G1 to each stripe along its
 //! arc, tangent to the two wall planes along the two straight sides. The two
 //! antipodal pairs may carry different radii: each stripe is cut at the
 //! *other* pair's radius along its own edge, so the four arc ends still pair
@@ -308,7 +308,7 @@ fn side_path(segs: &[Seg], ia: usize, ib: usize) -> Option<Vec<Seg>> {
         if run.is_empty() || (run.len() > 1 && run.iter().any(|s| s.arc.is_some())) {
             continue;
         }
-        if best.as_ref().map_or(true, |b| run.len() < b.len()) {
+        if best.as_ref().is_none_or(|b| run.len() < b.len()) {
             best = Some(run);
         }
     }
@@ -431,7 +431,7 @@ fn arc_sweep(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64) {
 /// Point at fraction `t` of the compound chain of arcs
 /// `(from, to, centre, axis, radius)`; the rotation runs the shorter way, so
 /// the axis is derived from the arc's own endpoints (a strike direction has
-/// no consistent sign across the four arcs — trusting it mirrors two of them
+/// no consistent sign across the four arcs - trusting it mirrors two of them
 /// off the hexagon).
 fn chain_at(segs: &[(Vec3, Vec3, Vec3, Vec3, f64)], t: f64) -> Vec3 {
     let sweeps: Vec<(Vec3, Vec3, Vec3, f64, f64)> = segs
@@ -536,7 +536,7 @@ fn harmonic_fill(grid: &mut [Vec<Vec3>], n: usize) {
 /// neighbours at an angle, so no tangency is asked of the patch.
 fn chamfer_patch_surface(h: &[Vec3; 6], n: usize) -> Result<BSplineSurface, BlendError> {
     let fail = |d: &str| BlendError::detail("blendUnsupported", &format!("overhang corner: chamfer patch fit: {d}"));
-    if n < 5 || n % 2 == 0 {
+    if n < 5 || n.is_multiple_of(2) {
         return Err(fail("grid size"));
     }
     let bl = |a: Vec3, b: Vec3, t: f64| a + (b - a) * t;
@@ -573,7 +573,7 @@ fn patch_surface(
     n: usize,
 ) -> Result<BSplineSurface, BlendError> {
     let fail = |d: &str| BlendError::detail("blendUnsupported", &format!("overhang corner: patch fit: {d}"));
-    if n < 5 || n % 2 == 0 {
+    if n < 5 || n.is_multiple_of(2) {
         return Err(fail("grid size"));
     }
     let bl = |a: Vec3, b: Vec3, t: f64| a + (b - a) * t;
@@ -721,7 +721,7 @@ fn refit_pcurve(surf: &Surface, curve: &Curve, t0: f64, t1: f64, tol: f64) -> Op
 /// The pcurve of a curve lying on a B-spline surface's parametric boundary
 /// (the hexagon chains of the corner patch): the boundary isoline is exactly
 /// on the surface, so the uv is solved one-dimensionally along whichever of
-/// the four isolines the curve follows — the generic projection fits jump
+/// the four isolines the curve follows - the generic projection fits jump
 /// between near-equal closest points on the patch and come out ~1 mm off.
 fn boundary_pcurve(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<ck_geom::curve2::Curve2> {
     let Surface::BSpline(bs) = surf else { return None };
@@ -781,9 +781,9 @@ fn boundary_pcurve(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Opt
 }
 
 /// Repair the union's two known defects, locally (nothing in the boolean walk or assemble
-/// is touched): `check`'s open seam twins — a face kept its own copy of the shared curve
+/// is touched): `check`'s open seam twins - a face kept its own copy of the shared curve
 /// (the stripe's circle on one side, the patch's copy on the other) because the arrangement
-/// did not unify them — are merged onto the analytic curve, and pcurves whose fit is off
+/// did not unify them - are merged onto the analytic curve, and pcurves whose fit is off
 /// (`PcurveOff`) are refit or dropped (a missing pcurve is valid; the projection fallback
 /// recomputes one when needed).
 fn weld_seams(b: &mut Body, tol: f64) {
@@ -908,7 +908,7 @@ fn refit_pcurves(b: &mut Body, tol: f64) {
 }
 
 /// Replace the striped body's zone box about the corner with `K` (module
-/// doc). `Err` leaves the caller with the striped body unchanged — a valid,
+/// doc). `Err` leaves the caller with the striped body unchanged - a valid,
 /// nearly right solid, never a refusal.
 pub(super) fn splice(body: &Body, c: &Corner, feature: &str, tag: usize, tol: f64) -> Result<Body, BlendError> {
     let fail = |d: &str| BlendError::detail("blendUnsupported", &format!("overhang corner: {d}"));
@@ -959,7 +959,7 @@ pub(super) fn splice(body: &Body, c: &Corner, feature: &str, tag: usize, tol: f6
     // The hexagon's vertices sit on the box faces: its arc vertices on the two
     // end planes (each pair cut at the other's radius along its own edge) and its
     // line vertices on the two spring-line planes (each at its own pair's radius).
-    // So take the box from them — with unequal pair radii the faces of an axis are
+    // So take the box from them - with unequal pair radii the faces of an axis are
     // at different distances, and the spring-line sides must land exactly on them.
     let mut ext = {
         let d0 = std::array::from_fn::<_, 3, _>(|k| (hex[0] - c.v).dot(axes[k]));
@@ -1098,8 +1098,8 @@ pub(super) fn splice(body: &Body, c: &Corner, feature: &str, tag: usize, tol: f6
     }
     // The union runs through the public imprint/select/build pipeline (nothing in the boolean
     // walk or assemble is edited): P0 touches the four stripes and the two wall planes
-    // tangentially — their whole intersection is the shared boundary edges, which the marcher
-    // cannot cross (blend/freeform's tangent-contact rule) — and it grazes the zone section
+    // tangentially - their whole intersection is the shared boundary edges, which the marcher
+    // cannot cross (blend/freeform's tangent-contact rule) - and it grazes the zone section
     // planes along the boundary arcs, where a marched curve would run beside the exact circle
     // instead of on it; both pairs are declared disjoint and the shared edges weld directly.
     let pname = FaceName::other(feature, &format!("P{tag}"));

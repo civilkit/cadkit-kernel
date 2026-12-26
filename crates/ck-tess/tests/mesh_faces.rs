@@ -211,7 +211,7 @@ fn torus_wedge(u0: f64, u1: f64, sense: bool, big: f64, small: f64, down: bool) 
     let lump = b.add_lump();
     let shell = b.add_shell(lump);
     let f = b.add_face(shell, surface, sense, FaceName::other("test", "wedge"));
-    let mut mk = |b: &mut Body, u: f64, rev: bool| {
+    let mk = |b: &mut Body, u: f64, rev: bool| {
         let vtx = b.add_vertex(radial(u) * (big + small));
         let e = b.add_edge(mer(u), 0.0, TAU, vtx, vtx);
         let lp = b.add_loop(f);
@@ -309,7 +309,7 @@ fn closed_barrel_spline() -> ck_geom::nurbs::bsurf::BSplineSurface {
         deg_u: 2,
         deg_v: 2,
         knots_u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        knots_v: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0].iter().map(|k| k * TAU).collect(),
+        knots_v: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0].iter().map(|k| k * TAU).collect(),
         nu: 3,
         nv: 9,
         ctrl,

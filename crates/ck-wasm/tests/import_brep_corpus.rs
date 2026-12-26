@@ -66,7 +66,7 @@ fn every_stored_shape_of_the_corpus_against_freecads_measurements() {
     let tmp = std::env::temp_dir().join(format!("ck-brep-corpus-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let mut docs: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "FCStd")).collect();
+    let mut docs: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "FCStd")).collect();
     docs.sort();
     let (mut shapes, mut solids_expected, mut imported_solid, mut matched) = (0, 0, 0, 0);
     let (mut nonsolid, mut nonsolid_ok) = (0, 0);
@@ -109,7 +109,7 @@ fn every_stored_shape_of_the_corpus_against_freecads_measurements() {
             if n_solids >= 1.0 {
                 solids_expected += 1;
                 if errors > 0 {
-                    rows.push(Row { label, outcome: "error".into(), detail: format!("{:?}", res.get_arr("errors").and_then(|e| e.first()).map(|e| ck_json::to_string(e))) });
+                    rows.push(Row { label, outcome: "error".into(), detail: format!("{:?}", res.get_arr("errors").and_then(|e| e.first()).map(ck_json::to_string)) });
                     continue;
                 }
                 if nsol as f64 != n_solids {

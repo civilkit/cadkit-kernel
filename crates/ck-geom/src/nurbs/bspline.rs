@@ -19,14 +19,14 @@ pub struct BSplineCurve<P: Pt = Vec3> {
     pub weights: Option<Vec<f64>>,
 }
 
-/// 8-point Gauss–Legendre nodes/weights on [-1,1].
+/// 8-point Gauss-Legendre nodes/weights on [-1,1].
 pub(crate) const GL8: [(f64, f64); 8] = [
     (-0.9602898564975363, 0.1012285362903763),
     (-0.7966664774136267, 0.2223810344533745),
-    (-0.5255324099163290, 0.3137066458778873),
-    (-0.1834346424956498, 0.3626837833783620),
-    (0.1834346424956498, 0.3626837833783620),
-    (0.5255324099163290, 0.3137066458778873),
+    (-0.525_532_409_916_329, 0.3137066458778873),
+    (-0.1834346424956498, 0.362_683_783_378_362),
+    (0.1834346424956498, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.3137066458778873),
     (0.7966664774136267, 0.2223810344533745),
     (0.9602898564975363, 0.1012285362903763),
 ];
@@ -123,7 +123,7 @@ impl<P: Pt> BSplineCurve<P> {
     pub fn bezier(ctrl: Vec<P>) -> Self {
         let p = ctrl.len() - 1;
         let mut knots = vec![0.0; p + 1];
-        knots.extend(std::iter::repeat(1.0).take(p + 1));
+        knots.extend(std::iter::repeat_n(1.0, p + 1));
         BSplineCurve { degree: p, knots, ctrl, weights: None }
     }
 
@@ -164,6 +164,18 @@ impl<P: Pt> BSplineCurve<P> {
         let (a, b) = self.domain();
         let u = u.clamp(a, b);
         let span = find_span(self.n(), p, u, &self.knots);
+        if p == 1 {
+            let left1 = u - self.knots[span];
+            let right1 = self.knots[span + 1] - u;
+            let den = right1 + left1;
+            let temp = if den != 0.0 { 1.0 / den } else { 0.0 };
+            let n = [right1 * temp, left1 * temp];
+            return self.dot_basis(span, 1, &n);
+        }
+        if p == 2 {
+            let n = self.basis_a22::<3>(span, u, 2);
+            return self.dot_basis(span, 2, &n);
+        }
         if p == 3 {
             // (cubic: 4-wide table and literal degree)
             let n = self.basis_a22::<4>(span, u, 3);
@@ -220,6 +232,20 @@ impl<P: Pt> BSplineCurve<P> {
             let (a, b) = self.domain();
             let u = u.clamp(a, b);
             let span = find_span(self.n(), p, u, &self.knots);
+            if p == 1 {
+                let left1 = u - self.knots[span];
+                let right1 = self.knots[span + 1] - u;
+                let den = right1 + left1;
+                let temp = if den != 0.0 { 1.0 / den } else { 0.0 };
+                let (c0, c1) = (self.ctrl[span - 1], self.ctrl[span]);
+                let mut ad = [P::default(); 3];
+                ad[0] = (ad[0] + c0 * (right1 * temp)) + c1 * (left1 * temp);
+                if d >= 1 {
+                    let inv = if den != 0.0 { 1.0 / den } else { 0.0 };
+                    ad[1] = (ad[1] + c0 * (-inv)) + c1 * inv;
+                }
+                return ad;
+            }
             if p == 3 {
                 // (cubic: 4-wide basis rows and literal degree)
                 let nd = basis::ders_basis_funs2_p3(span, u, d, &self.knots);
@@ -361,7 +387,7 @@ impl<P: Pt> BSplineCurve<P> {
         let mp = np + p + 1;
         let mut uq = Vec::with_capacity(uk.len() + r);
         uq.extend_from_slice(&uk[..=k]);
-        uq.extend(std::iter::repeat(u).take(r));
+        uq.extend(std::iter::repeat_n(u, r));
         uq.extend_from_slice(&uk[k + 1..=mp]);
         let mut qw = vec![Hom::default(); np + 1 + r];
         for i in 0..=(k - p) {
@@ -410,7 +436,7 @@ impl<P: Pt> BSplineCurve<P> {
         let shared = first - 1; // ctrl index where curve passes through C(u)
         let lh = c.hom();
         let mut lk: Vec<f64> = c.knots[..first].to_vec();
-        lk.extend(std::iter::repeat(u).take(p + 1));
+        lk.extend(std::iter::repeat_n(u, p + 1));
         let left_ctrl = &lh[..=shared];
         let mut rk: Vec<f64> = vec![u; p + 1];
         rk.extend_from_slice(&c.knots[last + 1..]);
@@ -513,7 +539,7 @@ impl<P: Pt> BSplineCurve<P> {
         breaks.push(b);
         for (si, w) in breaks.windows(2).enumerate() {
             let mut kn = vec![w[0]; p + 1];
-            kn.extend(std::iter::repeat(w[1]).take(p + 1));
+            kn.extend(std::iter::repeat_n(w[1], p + 1));
             let seg = &h[si * p..=si * p + p];
             out.push(Self::from_hom_parts(p, kn, seg, keep));
         }
@@ -542,10 +568,10 @@ impl<P: Pt> BSplineCurve<P> {
             let skip = if si == 0 { 0 } else { 1 };
             hall.extend_from_slice(&e[skip..]);
             if si + 1 < segs.len() {
-                knots.extend(std::iter::repeat(interior[si].0).take(q));
+                knots.extend(std::iter::repeat_n(interior[si].0, q));
             }
         }
-        knots.extend(std::iter::repeat(b).take(q + 1));
+        knots.extend(std::iter::repeat_n(b, q + 1));
         let mut c = Self::from_hom_parts(q, knots, &hall, self.weights.is_some());
         // Original continuity C^(p-m) at a knot of multiplicity m => the elevated
         // curve needs multiplicity m + t there.
@@ -624,7 +650,7 @@ impl<P: Pt> BSplineCurve<P> {
         true
     }
 
-    /// Arc length over [u0,u1] (Gauss–Legendre per knot span, 4 sub-pieces).
+    /// Arc length over [u0,u1] (Gauss-Legendre per knot span, 4 sub-pieces).
     pub fn length_between(&self, u0: f64, u1: f64) -> f64 {
         let (lo, hi) = if u0 <= u1 { (u0, u1) } else { (u1, u0) };
         let mut breaks = vec![lo];
@@ -697,7 +723,7 @@ impl<P: Pt> BSplineCurve<P> {
             // (convex hull) of the remaining ones is farther than the best
             let p = self.degree;
             let m = (p + 1) * 4;
-            let mut sample = |s: usize, best: &mut (f64, f64), aux: &mut dyn ScanAux<P>| {
+            let sample = |s: usize, best: &mut (f64, f64), aux: &mut dyn ScanAux<P>| {
                 let (k0, k1) = (self.knots[s].max(a), self.knots[s + 1].min(b));
                 // a sample farther from q than `best` by more than the curve can travel to the next one cannot
                 // replace it (strict <): skip it unevaluated; the sampled points that remain are the same
@@ -1190,6 +1216,38 @@ mod seam_tests {
             let t = 0.75 + i as f64 / 100.0;
             let old = if t > 1.0 { t - 1.0 } else { t };
             assert!(r.eval(t).dist(c.eval(old)) < 1e-12, "t {t}");
+        }
+    }
+
+    #[test]
+    fn deg1_and_deg2_fast_paths_match_derivs_bit_for_bit() {
+        let c1 = BSplineCurve::new(
+            1,
+            vec![0.0, 0.0, 0.3, 0.7, 1.0, 1.0],
+            vec![Vec3::new(0., 0., 0.), Vec3::new(1., 2., -1.), Vec3::new(3., -1., 4.), Vec3::new(5., 0., 2.)],
+        )
+        .unwrap();
+        let c2 = BSplineCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0],
+            vec![Vec3::new(0., 0., 0.), Vec3::new(1., 3., 1.), Vec3::new(4., -2., 2.), Vec3::new(6., 1., -1.)],
+        )
+        .unwrap();
+        for c in [&c1, &c2] {
+            for i in 0..=40 {
+                let u = -0.05 + 1.1 * i as f64 / 40.0;
+                let d0 = c.derivs(u, 0)[0];
+                let ev = c.eval(u);
+                assert_eq!((ev.x.to_bits(), ev.y.to_bits(), ev.z.to_bits()), (d0.x.to_bits(), d0.y.to_bits(), d0.z.to_bits()));
+                let d2 = c.derivs(u, 2);
+                let arr = c.derivs_arr(u, 2);
+                for k in 0..=2 {
+                    assert_eq!(
+                        (arr[k].x.to_bits(), arr[k].y.to_bits(), arr[k].z.to_bits()),
+                        (d2[k].x.to_bits(), d2[k].y.to_bits(), d2[k].z.to_bits())
+                    );
+                }
+            }
         }
     }
 }

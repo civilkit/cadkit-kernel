@@ -1223,7 +1223,7 @@ pub fn flat_pattern_fold(fp: &FlatPattern) -> Result<Json, String> {
     }
     let ends = |h: usize| -> (usize, usize) {
         let (u, v, _, _) = edges[h / 2];
-        if h % 2 == 0 {
+        if h.is_multiple_of(2) {
             (u, v)
         } else {
             (v, u)

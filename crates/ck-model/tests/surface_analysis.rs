@@ -120,7 +120,7 @@ fn ok(j: &Json) -> &Json {
 fn refused<'a>(j: &'a Json, codes: &[&str]) -> &'a str {
     let code = j.get_str("error").unwrap_or_else(|| panic!("expected a refusal: {}", ck_json::to_string(j)));
     assert!(codes.contains(&code), "code {code}: {}", ck_json::to_string(j));
-    assert!(j.get_str("detail").map_or(false, |d| d.len() > 20), "{}", ck_json::to_string(j));
+    assert!(j.get_str("detail").is_some_and(|d| d.len() > 20), "{}", ck_json::to_string(j));
     assert!(j.get("k1").is_none() && j.get("n").is_none());
     code
 }

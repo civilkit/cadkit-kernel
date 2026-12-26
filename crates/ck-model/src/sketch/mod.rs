@@ -340,11 +340,11 @@ impl SketchEntity {
 
 impl Constraint {
     pub fn from_json(j: &Json) -> Constraint {
-        let refs_ok = j.get("refs").and_then(|r| r.as_arr()).map_or(false, |a| a.iter().all(|x| x.as_str().is_some()));
+        let refs_ok = j.get("refs").and_then(|r| r.as_arr()).is_some_and(|a| a.iter().all(|x| x.as_str().is_some()));
         let kind = jstr(j, "type");
         let num_or = |k: &str, d: f64| jnum_opt(j.get(k)).unwrap_or(d);
         let (value, point) = match j.get("value") {
-            Some(Json::Arr(a)) if a.len() >= 2 => (None, Some([jnum(a.get(0)), jnum(a.get(1))])),
+            Some(Json::Arr(a)) if a.len() >= 2 => (None, Some([jnum(a.first()), jnum(a.get(1))])),
             v => (jnum_opt(v), None),
         };
         Constraint {
@@ -383,7 +383,7 @@ impl Sketch {
             entities: arr("entities").iter().filter_map(SketchEntity::from_json).collect(),
             constraints: arr("constraints").iter().map(Constraint::from_json).collect(),
             seq: jnum_opt(j.get("seq")).unwrap_or(0.0).max(0.0) as u32,
-            visible: j.get("visible").map_or(true, |v| jtruthy(Some(v))),
+            visible: j.get("visible").is_none_or(|v| jtruthy(Some(v))),
             raw: j.clone(),
         }
     }
@@ -392,7 +392,7 @@ impl Sketch {
     /// differs from the current one only in cosmetic keys (see the regen cache's `COSMETIC_KEYS`).
     pub fn set_cosmetic_raw(&mut self, raw: Json) {
         self.name = jstr(&raw, "name");
-        self.visible = raw.get("visible").map_or(true, |v| jtruthy(Some(v)));
+        self.visible = raw.get("visible").is_none_or(|v| jtruthy(Some(v)));
         self.raw = raw;
     }
 
@@ -409,7 +409,7 @@ impl Sketch {
     }
 
     /// Point position by id, also accepting point entities and circle/arc/
-    /// ellipse ids (their centre) — client `Tl()`.
+    /// ellipse ids (their centre) - client `Tl()`.
     pub fn point_xy(&self, id: &str) -> Option<[f64; 2]> {
         if let Some(p) = self.point(id) {
             return Some([p.x, p.y]);

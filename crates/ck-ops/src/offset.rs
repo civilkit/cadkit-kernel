@@ -58,28 +58,28 @@ const CENTRE: &str = "the offset passes the surface's centre of curvature";
 const EPS: f64 = ck_core::linalg::EPS_POINT;
 
 /// Offset `s` by `d` along its natural normal. `None`: collapses (`Err`
-/// path of the caller: offsetTooLarge) — unsupported kinds return
+/// path of the caller: offsetTooLarge) - unsupported kinds return
 /// `Err(offsetUnsupported)` via [`offset_surface`].
 fn offset_surface(s: &Surface, d: f64) -> Result<Surface, OffsetError> {
     // the offset reaches the centre of curvature: `r` is the radius it ran into (measured along the normal)
     let big_r = |r: f64| OffsetError::new("offsetTooLarge", CENTRE).with_limit(OffsetLimit { kind: "curvature", min_radius: r, max_thickness: floor_hundredth(LIMIT_SAFETY * r), face: None });
     match s {
-        Surface::Plane { frame } => Ok(Surface::Plane { frame: Frame { o: frame.o + frame.z.scale(d), ..frame.clone() } }),
+        Surface::Plane { frame } => Ok(Surface::Plane { frame: Frame { o: frame.o + frame.z.scale(d), ..*frame } }),
         Surface::Cylinder { frame, r } => {
             let r2 = r + d;
-            if r2 > EPS { Ok(Surface::Cylinder { frame: frame.clone(), r: r2 }) } else { Err(big_r(*r)) }
+            if r2 > EPS { Ok(Surface::Cylinder { frame: *frame, r: r2 }) } else { Err(big_r(*r)) }
         }
         Surface::Cone { frame, r, semi_angle } => {
             let r2 = r + d / semi_angle.cos();
-            if r2 > EPS { Ok(Surface::Cone { frame: frame.clone(), r: r2, semi_angle: *semi_angle }) } else { Err(big_r(*r * semi_angle.cos())) }
+            if r2 > EPS { Ok(Surface::Cone { frame: *frame, r: r2, semi_angle: *semi_angle }) } else { Err(big_r(*r * semi_angle.cos())) }
         }
         Surface::Sphere { frame, r } => {
             let r2 = r + d;
-            if r2 > EPS { Ok(Surface::Sphere { frame: frame.clone(), r: r2 }) } else { Err(big_r(*r)) }
+            if r2 > EPS { Ok(Surface::Sphere { frame: *frame, r: r2 }) } else { Err(big_r(*r)) }
         }
         Surface::Torus { frame, major, minor } => {
             let m2 = minor + d;
-            if m2 > EPS { Ok(Surface::Torus { frame: frame.clone(), major: *major, minor: m2 }) } else { Err(big_r(*minor)) }
+            if m2 > EPS { Ok(Surface::Torus { frame: *frame, major: *major, minor: m2 }) } else { Err(big_r(*minor)) }
         }
         _ => Err(OffsetError::new("offsetUnsupported", "surface type")),
     }
@@ -149,7 +149,7 @@ fn fit_face_with_margin(src: &Body, f: FaceId, d: f64, reach: f64, reach_k0: u32
 
 /// [`offset_face_surface`] for a thickness that varies over the face: the offset of a point `p`
 /// is `d_at(p)` along the natural normal (a blade's tapering `thicken`). The analytic shortcuts
-/// (exact quadric offsets) do not apply to a varying distance — the grid fit covers every
+/// (exact quadric offsets) do not apply to a varying distance - the grid fit covers every
 /// surface kind, a plane included. `d_rep` is a representative thickness (margin, messages).
 pub fn offset_face_surface_by(src: &Body, f: FaceId, d_at: &dyn Fn(Vec3) -> f64, d_rep: f64, reach: f64) -> Result<Surface, OffsetError> {
     fit_face_with_margin_by(src, f, d_at, d_rep, reach)
@@ -2012,7 +2012,7 @@ pub fn move_faces_body(src: &Body, mv: &dyn Fn(FaceId) -> FaceMove) -> Result<Bo
                     return Err(shrink());
                 }
                 let _ = r;
-                let nf = Frame { o: c, ..frame.clone() };
+                let nf = Frame { o: c, ..*frame };
                 // Angular extent is kept where the end vertices stay on their radial lines. An end vertex that
                 // slides along the circle's own plane (a meridian arc of a sphere whose end moves with a
                 // neighbouring flat face) changes the angle: the range follows the moved vertices.

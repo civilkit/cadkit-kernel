@@ -14,7 +14,7 @@
 //!   bytes with align 1, panicking on failure;
 //! - `ck_request` (i32,i32->i32): one-time init, borrows the global server
 //!   (RefCell flag @8527280) and takes ownership of the request buffer
-//!   (capacity `max(len, 1)` — it is freed after the call);
+//!   (capacity `max(len, 1)` - it is freed after the call);
 //! - `ck_reply`: borrows the global reply Vec (RefCell flag @8527208) and
 //!   returns its data pointer;
 //! - `ck_commit` returns a static string, `ck_commit_len` its length: `"ck <revision>"`, the revision being
@@ -37,6 +37,7 @@ pub mod mesh_decimate;
 pub mod mesh_features;
 pub mod profile_q;
 pub mod refdiff;
+mod relink;
 pub mod regen_cache;
 pub mod view_cache;
 pub mod sketch_q;
@@ -141,7 +142,7 @@ pub extern "C" fn ck_alloc(n: usize) -> *mut u8 {
 pub unsafe extern "C" fn ck_request(ptr: *mut u8, len: usize) -> u32 {
     init();
     // GUESS (consistent with the WAT): the buffer was allocated with
-    // capacity max(len, 1) — hosts always alloc exactly `len` bytes.
+    // capacity max(len, 1) - hosts always alloc exactly `len` bytes.
     let body = Vec::from_raw_parts(ptr, len, len.max(1));
     let reply = ck_server::handle(&body);
     drop(body);

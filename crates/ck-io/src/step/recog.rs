@@ -31,7 +31,7 @@ use std::f64::consts::TAU;
 pub const TOL_REL: f64 = 1e-8;
 
 fn positive(w: &Option<Vec<f64>>) -> bool {
-    w.as_ref().map_or(true, |w| w.iter().all(|&x| x.is_finite() && x > 0.0))
+    w.as_ref().is_none_or(|w| w.iter().all(|&x| x.is_finite() && x > 0.0))
 }
 
 fn finite_pts(pts: &[Vec3]) -> bool {
@@ -146,7 +146,7 @@ pub fn spline_as_circle(bs: &BSplineCurve) -> Option<Curve> {
         }
         prev = ang;
     }
-    if !(sweep <= TAU + 1e-6 && sweep >= 1e-6) {
+    if !(1e-6..=TAU + 1e-6).contains(&sweep) {
         return None;
     }
     Some(Curve::Circle { frame: f, r })

@@ -655,15 +655,27 @@ fn general(c: &Curve, r: (f64, f64), s: &Surface, tol: f64, out: &mut CsResult) 
         _ => 96,
     };
     let ts: Vec<f64> = (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect();
+    let screw_prep = s.screw_foot_prep();
     // signed distance along the sample (sign from the surface normal)
-    let sd: Vec<(f64, (f64, f64))> = ts
-        .iter()
-        .map(|&t| {
-            let p = c.eval(t);
-            let (u, v, q) = s.closest_point(p);
-            ((p - q).dot(s.normal(u, v)), (u, v))
-        })
-        .collect();
+    let sd: Vec<(f64, (f64, f64))> = match screw_prep.as_ref() {
+        Some(prep) => ts
+            .iter()
+            .map(|&t| {
+                let p = c.eval(t);
+                let (u, v) = prep.closest_param(s, p);
+                let q = s.eval(u, v);
+                ((p - q).dot(s.normal(u, v)), (u, v))
+            })
+            .collect(),
+        None => ts
+            .iter()
+            .map(|&t| {
+                let p = c.eval(t);
+                let (u, v, q) = s.closest_point(p);
+                ((p - q).dot(s.normal(u, v)), (u, v))
+            })
+            .collect(),
+    };
     let mut seeds = vec![];
     for i in 0..n {
         let (d0, d1) = (sd[i].0, sd[i + 1].0);

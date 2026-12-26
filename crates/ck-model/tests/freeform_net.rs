@@ -168,7 +168,7 @@ fn compare(label: &str, base: &[String], name: &str, (du, dv, su, sv): (usize, u
     let ferr = after.errors.iter().find(|(f, _)| f == "FX").map(|(_, c)| c.clone());
     if let Some(code) = q.get_str("error") {
         assert!(q.get("points").is_none());
-        assert!(q.get_str("detail").map_or(false, |d| !d.is_empty()) && q.get_str("hint").is_some(), "{label}: {}", ck_json::to_string(&q));
+        assert!(q.get_str("detail").is_some_and(|d| !d.is_empty()) && q.get_str("hint").is_some(), "{label}: {}", ck_json::to_string(&q));
         return match ferr {
             Some(c) => {
                 assert_eq!(c, code, "{label}: the feature refused {c}, the query {code}");
@@ -179,7 +179,7 @@ fn compare(label: &str, base: &[String], name: &str, (du, dv, su, sv): (usize, u
                 // library's evaluator, that the feature's net is off the face by more than the tolerance somewhere
                 assert_eq!(code, "surfaceNetMismatch", "{label}: {}", ck_json::to_string(&q));
                 let tol = q.get_f64("tol").unwrap();
-                assert!(q.get_f64("maxDeviation").map_or(true, |d| d > tol), "{label}");
+                assert!(q.get_f64("maxDeviation").is_none_or(|d| d > tol), "{label}");
                 let off = feature_net_off_face(&m, &after, name, (du, dv, su, sv));
                 assert!(off > tol, "{label}: the query refused, but the feature's net is within {off:e} of the face");
                 eprintln!("{label}: stricter than the feature, whose net is {off:.3e} mm off the face");
@@ -535,7 +535,7 @@ fn a_narrow_spike_on_an_edge_is_inside_the_window() {
         .expect("a 20 mm side");
     let up = (side.curve.eval(side.t1) - side.curve.eval(side.t0)).normalize();
     // 64 samples off the ends' fractions (as the sampled window of round 2 took them)
-    let top = |n: usize| (0..n).map(|k| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (k as f64 + 0.2763932022500210) / n as f64)).map(|p| p.dot(up).abs()).fold(0.0, f64::max);
+    let top = |n: usize| (0..n).map(|k| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (k as f64 + 0.276_393_202_250_021) / n as f64)).map(|p| p.dot(up).abs()).fold(0.0, f64::max);
     let (coarse, fine) = (top(64), top(400000));
     eprintln!("spike: 64 samples reach {coarse}, 400000 reach {fine}");
     assert!(fine - coarse > 1e-5, "the spike is not between the samples: {coarse} vs {fine}");

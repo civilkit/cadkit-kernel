@@ -6,7 +6,6 @@ use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts};
 use ck_model::Part;
 use ck_topo::body::Body;
-use std::f64::consts::PI;
 
 struct Exec(Brep);
 impl FeatureExec for Exec {
@@ -42,7 +41,7 @@ fn run(features: &[String]) -> Out {
     let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
     let wire = r.to_json();
     // the entry of the last feature that made one (entries are sorted by id)
-    let last_id = features.iter().rev().filter_map(|f| ck_json::parse(f).ok()).find(|j| j.get_str("type").map_or(false, |t| ["baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "mirror"].contains(&t))).and_then(|j| j.get_str("id").map(str::to_string));
+    let last_id = features.iter().rev().filter_map(|f| ck_json::parse(f).ok()).find(|j| j.get_str("type").is_some_and(|t| ["baseFlange", "edgeFlange", "hem", "fold", "contourFlange", "unfold", "refold", "sheetCorner", "sheetCut", "sheetConvert", "mirror"].contains(&t))).and_then(|j| j.get_str("id").map(str::to_string));
     let last = wire.get_arr("sheetMetal").and_then(|a| a.iter().find(|e| e.get("flatPattern").is_some() && e.get_str("id").map(str::to_string) == last_id).cloned());
     Out {
         brep: ex.0,

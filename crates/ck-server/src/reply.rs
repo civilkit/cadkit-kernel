@@ -60,7 +60,7 @@ impl Buffers {
         // no gaps. JS typed-array views need offset % element_size == 0, so
         // a u8 buffer followed by f32/f64 must be padded; zero-pad to the
         // element size.
-        while self.data.len() % ty.size() != 0 {
+        while !self.data.len().is_multiple_of(ty.size()) {
             self.data.push(0);
         }
         let offset = self.data.len();
@@ -110,7 +110,7 @@ pub fn encode(json: &str, bufs: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode a reply frame back into (json text, binary area) — for tests/tools.
+/// Decode a reply frame back into (json text, binary area) - for tests/tools.
 pub fn decode(reply: &[u8]) -> Option<(&str, &[u8])> {
     let jl = u32::from_le_bytes(reply.get(0..4)?.try_into().ok()?) as usize;
     let json = std::str::from_utf8(reply.get(4..4 + jl)?).ok()?;

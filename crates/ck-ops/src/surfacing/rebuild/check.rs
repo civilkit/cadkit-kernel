@@ -511,7 +511,7 @@ fn bilinear(s: &Surface, uw: (f64, f64), vw: (f64, f64)) -> Poly {
 
 /// No weights, or all the same (the rational form is then the polynomial one).
 fn polynomial(w: &Option<Vec<f64>>) -> bool {
-    w.as_ref().map_or(true, |w| w.iter().all(|&x| x == w[0] && x > 0.0))
+    w.as_ref().is_none_or(|w| w.iter().all(|&x| x == w[0] && x > 0.0))
 }
 
 /// The face's surface in an exact polynomial tensor form, and the uv window (its domain) that holds the face. `Err`:

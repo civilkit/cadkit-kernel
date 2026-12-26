@@ -499,7 +499,7 @@ pub fn twist_extrude(feature: &str, profile: &Profile, o: ExtrudeOpts, twist: f6
     if depth < TOL {
         return Err("zeroDepth".into());
     }
-    if o.dir.map_or(false, |d| d.cross(fr.z).len() > 1e-9) {
+    if o.dir.is_some_and(|d| d.cross(fr.z).len() > 1e-9) {
         return Err("twistUnsupported".into());
     }
     if o.draft != 0.0 {
@@ -886,7 +886,7 @@ fn spline_track_knots(phis: &[f64], at: &[usize]) -> Vec<f64> {
         let local = scaled_knots(&phis[w[0]..=w[1]], p);
         knots.extend_from_slice(&local[p + 1..local.len() - p - 1]);
         let mult = if k + 2 == at.len() { p + 1 } else { p };
-        knots.extend(std::iter::repeat(phis[w[1]]).take(mult));
+        knots.extend(std::iter::repeat_n(phis[w[1]], mult));
     }
     knots
 }
@@ -1119,7 +1119,7 @@ fn split_closed(p: &Profile, keep: &dyn Fn(&ProfileSeg) -> bool) -> Profile {
 /// Side surface of one profile segment (curve `c` over [t0, t1]).
 /// Parameters: u = φ (rotation angle, 0..angle), v = t (profile parameter),
 /// except cylinders (u = angle about the axis, v = height).
-fn side_geom(sc: &Screw, phis: &[f64], c: &Curve, t0: f64, t1: f64, _va: &VertGeom, _vb: &VertGeom) -> Option<Result<SideGeom, String>> {
+fn side_geom(sc: &Screw, _phis: &[f64], c: &Curve, t0: f64, t1: f64, _va: &VertGeom, _vb: &VertGeom) -> Option<Result<SideGeom, String>> {
     let (pa, pb) = (c.eval(t0), c.eval(t1));
     let angle = sc.angle;
     let a = sc.a;

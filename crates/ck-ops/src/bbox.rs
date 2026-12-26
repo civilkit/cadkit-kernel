@@ -129,7 +129,7 @@ fn widen_by_face(b: &Body, f: FaceId, lo: &mut Vec3, hi: &mut Vec3) -> bool {
             fhi = fhi.max(p);
             for (k, d) in DIRS.iter().enumerate() {
                 let val = p.dot(*d);
-                if best[k].map_or(true, |x| val > x.0) {
+                if best[k].is_none_or(|x| val > x.0) {
                     best[k] = Some((val, i, j));
                 }
             }

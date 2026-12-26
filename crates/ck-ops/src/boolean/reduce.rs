@@ -394,7 +394,7 @@ fn region(cons: &[Con], eps: f64) -> Option<Region> {
                         d
                     }
                 };
-                if best.map_or(true, |(b, _)| key < b) {
+                if best.is_none_or(|(b, _)| key < b) {
                     best = Some((key, w));
                 }
             }

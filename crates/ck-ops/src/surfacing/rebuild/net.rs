@@ -15,7 +15,7 @@ pub fn uniform_knots(deg: usize, spans: usize) -> Vec<f64> {
     for i in 1..spans {
         k.push(i as f64);
     }
-    k.extend(std::iter::repeat(spans as f64).take(deg + 1));
+    k.extend(std::iter::repeat_n(spans as f64, deg + 1));
     debug_assert_eq!(k.len(), 2 * deg + spans + 1);
     k
 }

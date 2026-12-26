@@ -824,7 +824,7 @@ fn two_counts(msg: &Json, key: &str) -> Result<Option<[f64; 2]>, Refusal> {
 /// The net of a `netCurvature` request, checked.
 fn parse_net(msg: &Json) -> Result<BSplineSurface, Refusal> {
     let whole = |x: f64, what: &str| -> Result<usize, Refusal> {
-        if x.is_finite() && x.fract() == 0.0 && x >= 0.0 && x <= 1e6 {
+        if x.is_finite() && x.fract() == 0.0 && (0.0..=1e6).contains(&x) {
             Ok(x as usize)
         } else {
             Err(net_invalid(format!("{what} must be whole numbers, got {x}")))

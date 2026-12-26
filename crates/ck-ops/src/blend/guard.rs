@@ -26,7 +26,7 @@ use ck_geom::Vec3;
 use ck_topo::body::{Body, EdgeId, FaceId, FaceName, Role, VertexId};
 
 fn enabled() -> bool {
-    std::env::var_os("CK_BLEND_GUARD").map_or(true, |v| v != "0")
+    std::env::var_os("CK_BLEND_GUARD").is_none_or(|v| v != "0")
 }
 
 fn debug() -> bool {
@@ -74,6 +74,11 @@ struct Reach {
     side: f64,
     /// bound at each end (`side` combined with the end's run-on)
     end: [f64; 2],
+    /// AABB of `poly` (unpadded)
+    lo: Vec3,
+    hi: Vec3,
+    /// Maximum possible bound (`side.max(end[0]).max(end[1])`)
+    max_lim: f64,
 }
 
 fn reaches(input: &Body, sel: &[EdgeId], r: f64) -> Vec<Reach> {
@@ -118,8 +123,15 @@ fn reaches(input: &Body, sel: &[EdgeId], r: f64) -> Vec<Reach> {
             };
             let n = if matches!(ed.curve, ck_geom::curve::Curve::Line { .. }) { 1 } else { 64 };
             let poly: Vec<Vec3> = (0..=n).map(|i| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / n as f64)).collect();
+            let (mut lo, mut hi) = (poly[0], poly[0]);
+            for &p in &poly[1..] {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            let end_arr = [end(ed.v0), end(ed.v1)];
+            let max_lim = side.max(end_arr[0]).max(end_arr[1]);
             // the polyline runs from t0 to t1: its first point is v0 when t0 is the start
-            Some(Reach { poly, side, end: [end(ed.v0), end(ed.v1)] })
+            Some(Reach { poly, side, end: end_arr, lo, hi, max_lim })
         })
         .collect()
 }
@@ -396,15 +408,25 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
         (hi - lo).len()
     };
     let pad = 2.0 * chord + 10.0 * tol;
-    let boxes: Vec<(FaceId, Vec3, Vec3)> = out.face_ids().map(|f| {
+    let n_faces = out.faces.len();
+    let mut face_boxes: Vec<Option<(Vec3, Vec3)>> = vec![None; n_faces];
+    let mut boxes: Vec<(FaceId, Vec3, Vec3)> = Vec::new();
+    for f in out.face_ids() {
         let (lo, hi) = out.bbox_of_faces(&[f]);
-        (f, lo - Vec3::new(pad, pad, pad), hi + Vec3::new(pad, pad, pad))
-    }).collect();
-    let bx = |f: FaceId| boxes.iter().find(|x| x.0 == f).map(|x| (x.1, x.2)).unwrap();
+        let b = (lo - Vec3::new(pad, pad, pad), hi + Vec3::new(pad, pad, pad));
+        face_boxes[f.idx()] = Some(b);
+        boxes.push((f, b.0, b.1));
+    }
+    let bx = |f: FaceId| face_boxes[f.idx()].unwrap();
     let meets = |a: (Vec3, Vec3), c: (Vec3, Vec3)| !(a.1.x < c.0.x || c.1.x < a.0.x || a.1.y < c.0.y || c.1.y < a.0.y || a.1.z < c.0.z || c.1.z < a.0.z);
+    let mut in_need = vec![false; n_faces];
     let mut need: Vec<FaceId> = new.clone();
+    for &f in &new {
+        in_need[f.idx()] = true;
+    }
     for &(g, lo, hi) in &boxes {
-        if !need.contains(&g) && new.iter().any(|&f| meets(bx(f), (lo, hi))) {
+        if !in_need[g.idx()] && new.iter().any(|&f| meets(bx(f), (lo, hi))) {
+            in_need[g.idx()] = true;
             need.push(g);
         }
     }
@@ -430,26 +452,54 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
     // ---- extent
     let reach = reaches(input, &sel, r);
     let ptol = 10.0 * tol + 1e-9 * size;
+    let reach_in = |rc: &Reach, q: Vec3| -> bool {
+        let pad = SLACK * rc.max_lim + ptol;
+        q.x >= rc.lo.x - pad
+            && q.x <= rc.hi.x + pad
+            && q.y >= rc.lo.y - pad
+            && q.y <= rc.hi.y + pad
+            && q.z >= rc.lo.z - pad
+            && q.z <= rc.hi.z + pad
+    };
     for &f in &new {
         if !matches!(out.face(f).name.role, Role::Blend(_)) {
             continue;
         }
         let Some(ps) = verts.get(&f.idx()) else { continue };
+        let mut last_hit = 0usize;
         for &q in ps {
             let mut ok = false;
-            let mut worst = (f64::INFINITY, 0.0);
-            for rc in &reach {
-                let (d, end) = nearest(&rc.poly, q);
-                let lim = SLACK * end.map_or(rc.side, |i| rc.end[i]) + ptol;
-                if d <= lim {
-                    ok = true;
-                    break;
-                }
-                if d - lim < worst.0 {
-                    worst = (d - lim, d);
+            if let Some(rc) = reach.get(last_hit) {
+                if reach_in(rc, q) {
+                    let (d, end) = nearest(&rc.poly, q);
+                    if d <= SLACK * end.map_or(rc.side, |i| rc.end[i]) + ptol {
+                        ok = true;
+                    }
                 }
             }
             if !ok {
+                for (ri, rc) in reach.iter().enumerate() {
+                    if ri == last_hit || !reach_in(rc, q) {
+                        continue;
+                    }
+                    let (d, end) = nearest(&rc.poly, q);
+                    let lim = SLACK * end.map_or(rc.side, |i| rc.end[i]) + ptol;
+                    if d <= lim {
+                        ok = true;
+                        last_hit = ri;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                let mut worst = (f64::INFINITY, 0.0);
+                for rc in &reach {
+                    let (d, end) = nearest(&rc.poly, q);
+                    let lim = SLACK * end.map_or(rc.side, |i| rc.end[i]) + ptol;
+                    if d - lim < worst.0 {
+                        worst = (d - lim, d);
+                    }
+                }
                 return Err(refuse(
                     "extent",
                     format!("{} reaches ({:.4}, {:.4}, {:.4}), {:.4} mm from the blended edges, more than the blend of size {r} can (it runs on past an edge end, e.g. a fin past a corner)", out.face_id_str(f), q.x, q.y, q.z, worst.1),
@@ -462,8 +512,8 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
         let ctol = (100.0 * tol).max(1e-9 * size);
         let reach_tol = (0.02 * r).max(100.0 * tol);
         let solid = crate::boolean::classify::Solid::new(input, ctol);
-        // a second, independent classifier (ray parity over a face BVH): a point is judged misplaced only when both agree
-        let cont = crate::contain::Containment::new(input, ctol);
+        // a second, independent classifier (ray parity over a face BVH): built lazily only when `solid` flags a point
+        let mut cont: Option<crate::contain::Containment<'_>> = None;
         for &f in &new {
             let Some(ps) = verts.get(&f.idx()) else { continue };
             for &q in ps {
@@ -472,14 +522,19 @@ pub(super) fn check(input: &Body, out: &Body, picks: &[(String, String, Vec3)], 
                 }
                 let c = solid.classify(q, Vec3::Z);
                 use crate::boolean::classify::Class;
+                let suspect = if convex { c == Class::Out } else { c == Class::In };
+                if !suspect {
+                    continue;
+                }
+                let cont_ref = cont.get_or_insert_with(|| crate::contain::Containment::new(input, ctol));
                 let bad = if convex {
-                    c == Class::Out && cont.classify_point(q, ctol) == crate::contain::Loc::Out
+                    cont_ref.classify_point(q, ctol) == crate::contain::Loc::Out
                 } else {
-                    c == Class::In && cont.classify_point(q, ctol) == crate::contain::Loc::In
+                    cont_ref.classify_point(q, ctol) == crate::contain::Loc::In
                 };
                 // (and farther from the input's boundary than a fitted blend surface can stray: a free-form round is an
                 // approximation, and its contact lines lie on edges of the input)
-                let off = if bad { cont.nearest(q).map_or(f64::INFINITY, |(d, _, _)| d) } else { 0.0 };
+                let off = if bad { cont_ref.nearest(q).map_or(f64::INFINITY, |(d, _, _)| d) } else { 0.0 };
                 // (a free-form round fitted to a twisted or swept face strays farther: up to 0.1 r outside the solid on
                 // a 45 to 60 degree twisted extrude, which the twist tests accept; analytic rounds keep the tight bound)
                 let fitted = matches!(out.face(f).surface, ck_geom::surface::Surface::BSpline(_));

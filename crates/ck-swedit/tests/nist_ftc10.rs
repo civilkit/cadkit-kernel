@@ -13,15 +13,15 @@ fn find(dir: &Path, stem: &str) -> Option<PathBuf> {
     es.sort();
     for p in es {
         if p.is_dir() {
-            if p.file_name().map_or(false, |n| n == stem) {
-                if let Some(f) = std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()).find(|f| f.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt"))) {
+            if p.file_name().is_some_and(|n| n == stem) {
+                if let Some(f) = std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()).find(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt"))) {
                     return Some(f);
                 }
             }
             if let Some(f) = find(&p, stem) {
                 return Some(f);
             }
-        } else if p.file_stem().map_or(false, |n| n == stem) && p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+        } else if p.file_stem().is_some_and(|n| n == stem) && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
             return Some(p);
         }
     }

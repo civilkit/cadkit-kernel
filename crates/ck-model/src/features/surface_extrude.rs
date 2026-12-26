@@ -114,7 +114,7 @@ pub fn split_by_axis_side(profile: &Profile, o: Vec3, d: Vec3) -> (Profile, Prof
         }
         if neg { far.push(reg.clone()) } else { near.push(reg.clone()) }
     }
-    (Profile::new(profile.frame.clone(), near), Profile::new(profile.frame.clone(), far))
+    (Profile::new(profile.frame, near), Profile::new(profile.frame, far))
 }
 
 /// The (radius, height along the axis) box of a region about the axis `(o, d)`.
@@ -340,7 +340,7 @@ pub fn axis_symmetric_half(profile: &Profile, o: Vec3, d: Vec3) -> Result<Profil
         segs.push(ProfileSeg::line(&format!("{tag}~axis"), at, lo));
         regions.push(ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] });
     }
-    Ok(Profile::new(profile.frame.clone(), regions))
+    Ok(Profile::new(profile.frame, regions))
 }
 
 pub fn exec_surface_revolve(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {

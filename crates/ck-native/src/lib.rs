@@ -232,7 +232,7 @@ enum ReadErr {
 fn read_req(r: &mut BufReader<TcpStream>) -> Result<Req, ReadErr> {
     let mut budget = MAX_HEADER_BYTES;
     let mut line = String::new();
-    let mut next = |r: &mut BufReader<TcpStream>, line: &mut String, budget: &mut u64| -> Result<usize, ReadErr> {
+    let next = |r: &mut BufReader<TcpStream>, line: &mut String, budget: &mut u64| -> Result<usize, ReadErr> {
         line.clear();
         let mut t = r.by_ref().take(*budget);
         let n = t.read_line(line).map_err(|_| ReadErr::Closed)?;
@@ -443,7 +443,7 @@ fn route(sh: &Arc<Shared>, req: &Req, r: &mut BufReader<TcpStream>) -> Resp {
     resp
 }
 
-/// `POST /pair {code, origin, label}` — the one-time code from `ck-native --pair` in exchange
+/// `POST /pair {code, origin, label}` - the one-time code from `ck-native --pair` in exchange
 /// for a per-client token bound to `origin` (and recorded with `label`). No bearer token.
 fn dispatch_pair(sh: &Arc<Shared>, req: &Req, r: &mut BufReader<TcpStream>) -> Resp {
     let body = match read_body(sh, req, r) {

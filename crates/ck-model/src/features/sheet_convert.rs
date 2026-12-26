@@ -9,7 +9,7 @@ use super::sheet::{Sheet, P};
 use super::sheet_features::{rule_of, unsupported, Model};
 use super::sheet_tree::{ccw, BendKind, Flat3, FlatArc, Panel, Poly, TBend, Tree};
 use super::Brep;
-use crate::regen::{codes, FeatureError, RegenState};
+use crate::regen::{FeatureError, RegenState};
 use crate::Feature;
 use ck_core::linalg::{Frame, Vec3};
 use ck_geom::curve::Curve;
@@ -151,7 +151,7 @@ struct Panel3 {
 }
 
 pub fn exec_sheet_convert(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
-    let body = br.body.clone().ok_or_else(|| crate::messages::no_body())?;
+    let body = br.body.clone().ok_or_else(crate::messages::no_body)?;
     let hint = "convert a bent plate of constant thickness: planar panels and cylindrical bends";
     let mut rule = rule_of(br, f)?;
     super::sheet_features::metal_only(&rule, "sheetConvert")?;

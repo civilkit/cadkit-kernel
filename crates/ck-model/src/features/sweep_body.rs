@@ -128,7 +128,7 @@ pub fn exec_sweep_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Re
                 Ok(s) => Ok(s),
                 Err(e @ SweepSolidError::Unsupported { .. }) => {
                     if let Motion::Translate(v) = m {
-                        rounded_box_slid(&f.id, &one, v).map_or(Err(e), Ok)
+                        rounded_box_slid(&f.id, &one, v).ok_or(e)
                     } else {
                         Err(e)
                     }

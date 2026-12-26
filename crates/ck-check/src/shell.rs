@@ -43,7 +43,7 @@ pub fn check(b: &Body, out: &mut Vec<Issue>) {
 fn euler_components(b: &Body, out: &mut Vec<Issue>) {
     let faces: Vec<FaceId> = b
         .shell_ids()
-        .flat_map(|s| b.shell(s).faces.iter().copied().collect::<Vec<_>>())
+        .flat_map(|s| b.shell(s).faces.to_vec())
         .filter(|&f| b.face(f).alive)
         .collect();
     let mut by_edge: HashMap<EdgeId, Vec<usize>> = HashMap::new();

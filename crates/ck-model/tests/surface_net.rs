@@ -95,7 +95,7 @@ fn ok(j: &Json) -> &Json {
 
 fn refused<'a>(j: &'a Json, code: &str) -> &'a Json {
     assert_eq!(j.get_str("error"), Some(code), "{}", ck_json::to_string(j));
-    assert!(j.get_str("detail").map_or(false, |d| d.len() > 20) && j.get_str("hint").map_or(false, |h| !h.is_empty()), "{}", ck_json::to_string(j));
+    assert!(j.get_str("detail").is_some_and(|d| d.len() > 20) && j.get_str("hint").is_some_and(|h| !h.is_empty()), "{}", ck_json::to_string(j));
     assert!(j.get("points").is_none());
     j
 }
@@ -709,7 +709,7 @@ fn net_curvature_of_a_general_net_matches_own_differences_and_refuses_bad_nets()
     // malformed nets, each with its code and a hint
     let code = |m: &str| {
         let r = curvature(m);
-        assert!(r.get_str("hint").map_or(false, |h| !h.is_empty()), "{}", ck_json::to_string(&r));
+        assert!(r.get_str("hint").is_some_and(|h| !h.is_empty()), "{}", ck_json::to_string(&r));
         r.get_str("error").unwrap().to_string()
     };
     let p9 = "[0,0,0],[0,1,0],[0,2,0],[1,0,0],[1,1,1],[1,2,0],[2,0,0],[2,1,0],[2,2,0]";

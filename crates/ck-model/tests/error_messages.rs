@@ -31,9 +31,9 @@ fn has_word(low: &str, word: &str) -> bool {
     let mut from = 0;
     while let Some(i) = low[from..].find(word) {
         let at = from + i;
-        let before_ok = low[..at].chars().next_back().map_or(true, |c| !is_alnum(c));
+        let before_ok = low[..at].chars().next_back().is_none_or(|c| !is_alnum(c));
         let after = low[at + word.len()..].chars().next();
-        let after_ok = word.len() > 3 || after.map_or(true, |c| !is_alnum(c));
+        let after_ok = word.len() > 3 || after.is_none_or(|c| !is_alnum(c));
         if before_ok && after_ok {
             return true;
         }
@@ -126,11 +126,10 @@ fn violations(cause: &str, action: Option<&str>, error: bool) -> Vec<String> {
         }
         // M13 numbers
         let numeric: String = t.chars().filter(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == 'e' || *ch == '-').collect();
-        if t.chars().next().map_or(false, |ch| ch.is_ascii_digit()) && numeric.len() == t.len() {
-            if t.contains('e') || sig_digits(t) > lim("sig_digits") {
+        if t.chars().next().is_some_and(|ch| ch.is_ascii_digit()) && numeric.len() == t.len()
+            && (t.contains('e') || sig_digits(t) > lim("sig_digits")) {
                 out.insert("M13");
             }
-        }
     }
     // M6 length and sentence count
     if c.len() > lim("cause") || sentences(&c) > 1 {
@@ -174,7 +173,7 @@ fn violations(cause: &str, action: Option<&str>, error: bool) -> Vec<String> {
     if list(&r, "glossary_forbidden").iter().any(|w| has_word(&low, w) || low.contains(w.as_str()) && w.starts_with('(')) || low.contains("the blend") || low.contains("a blend") {
         out.insert("M11");
     }
-    if !c.chars().next().map_or(false, |ch| ch.is_uppercase()) || !c.ends_with('.') {
+    if !c.chars().next().is_some_and(|ch| ch.is_uppercase()) || !c.ends_with('.') {
         out.insert("M6");
     }
     out.into_iter().map(String::from).collect()
@@ -209,7 +208,7 @@ fn source_codes() -> BTreeSet<String> {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.extension().map_or(false, |x| x == "rs") {
+            } else if p.extension().is_some_and(|x| x == "rs") {
                 out.push(p);
             }
         }
@@ -232,7 +231,7 @@ fn source_codes() -> BTreeSet<String> {
                 while let Some(i) = rest.find(pat) {
                     rest = &rest[i + pat.len()..];
                     let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-                    if rest[name.len()..].starts_with('"') && name.chars().next().map_or(false, |c| c.is_ascii_lowercase()) {
+                    if rest[name.len()..].starts_with('"') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
                         out.insert(name);
                     }
                 }
@@ -240,7 +239,7 @@ fn source_codes() -> BTreeSet<String> {
             if l.starts_with("pub const ") && l.contains(": &str = \"") {
                 let v = l.split(": &str = \"").nth(1).unwrap_or("");
                 let name: String = v.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-                if v[name.len()..].starts_with('"') && name.chars().next().map_or(false, |c| c.is_ascii_lowercase()) {
+                if v[name.len()..].starts_with('"') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
                     out.insert(name);
                 }
             }
@@ -389,7 +388,7 @@ fn no_code_emits_a_wire_field_name_as_a_legacy_param() {
             let p = e.path();
             if p.is_dir() {
                 walk(&p, out);
-            } else if p.extension().map_or(false, |x| x == "rs") {
+            } else if p.extension().is_some_and(|x| x == "rs") {
                 out.push(p);
             }
         }

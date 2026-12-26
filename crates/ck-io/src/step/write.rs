@@ -1,4 +1,4 @@
-//! STEP AP214 (ISO 10303-21) writer — `step` request (ck-io/src/step/write.rs).
+//! STEP AP214 (ISO 10303-21) writer - `step` request (ck-io/src/step/write.rs).
 //!
 //! Evidence (all byte-pinned against the ORIGINAL kernel's `step` reply,
 //! see tests/step_oracle.rs and tests/golden/*.step):
@@ -23,7 +23,7 @@
 //!   ORIENTED_EDGE, then EDGE_LOOP + bound; ADVANCED_FACE; CLOSED_SHELL
 //!   after each shell; all MANIFOLD_SOLID_BREPs after all shells.
 //! - DIRECTIONs are shared through a cache keyed by the exact f64 bit
-//!   patterns (so (-0,1,0) and (0,1,0) are distinct entities — that is the
+//!   patterns (so (-0,1,0) and (0,1,0) are distinct entities - that is the
 //!   only rule that reproduces the oracle's reuse pattern; both print
 //!   `0.`). CARTESIAN_POINTs and VECTORs are never shared.
 //! - seams (both coedges on one face) are not written; a loop is cut into
@@ -350,7 +350,7 @@ impl StepWriter {
                 // (the oracle writes .T. for the periodic extrusion profile
                 // of a closed spline and .F. for its open halves).
                 let closed = bs.ctrl.len() > 1
-                    && bs.ctrl.first().zip(bs.ctrl.last()).map_or(false, |(a, b)| a.dist(*b) <= 1e-9 * (1.0 + a.len()));
+                    && bs.ctrl.first().zip(bs.ctrl.last()).is_some_and(|(a, b)| a.dist(*b) <= 1e-9 * (1.0 + a.len()));
                 let (m, k) = knot_mults(&bs.knots);
                 // all-ones weights are a non-rational curve
                 let weights = bs.weights.as_ref().filter(|w| w.iter().any(|&x| x != 1.0));
@@ -381,7 +381,7 @@ impl StepWriter {
             Curve::Conic { frame, p, e } if *e >= 0.0 && *p > 0.0 && e.is_finite() => {
                 if *e == 0.0 {
                     let a = self.frame(frame);
-                    return self.ent(&format!("CIRCLE('',#{a},{})", real(*p)));
+                    self.ent(&format!("CIRCLE('',#{a},{})", real(*p)))
                 } else if *e < 1.0 {
                     let a = p / (1.0 - e * e);
                     let b = p / (1.0 - e * e).sqrt();
@@ -608,7 +608,7 @@ impl StepWriter {
             let same_run = |a: CoedgeId, b: CoedgeId| head(a) == head(b) && body.coedge(a).rev == body.coedge(b).rev;
             let mut cs: Vec<CoedgeId> = Vec::new();
             for &c in piece {
-                if cs.last().map_or(true, |&p| !same_run(p, c)) {
+                if cs.last().is_none_or(|&p| !same_run(p, c)) {
                     cs.push(c);
                 }
             }
@@ -796,7 +796,7 @@ fn sphere_poles_off_boundary(body: &Body, f: FaceId) -> Option<Surface> {
                 }
                 let z = (frame.x * i as f64 + frame.y * j as f64 + frame.z * k as f64).normalize();
                 let c = clearance(z);
-                if best.map_or(true, |(b, _)| c > b + 1e-9 * *r) {
+                if best.is_none_or(|(b, _)| c > b + 1e-9 * *r) {
                     best = Some((c, z));
                 }
             }
@@ -880,7 +880,7 @@ fn split_chains(body: &Body, chains: Vec<Vec<EdgeId>>) -> Vec<Vec<EdgeId>> {
                 // else (a slit line ending on the circle) cannot use it
                 if body.edge(*ch.last().unwrap()).v1 == body.edge(ch[0]).v0 {
                     let [prev, _] = adj(i);
-                    let starts_run = prev.map_or(true, |j| pos.get(&edge_at(j)).map(|p| p.0) != Some(ci));
+                    let starts_run = prev.is_none_or(|j| pos.get(&edge_at(j)).map(|p| p.0) != Some(ci));
                     let x = body.coedge_start(piece[i]);
                     if starts_run && x != body.edge(ch[0]).v0 {
                         if let Some(j) = ch.iter().position(|&m| body.edge(m).v1 == x) {
@@ -1038,7 +1038,7 @@ fn outer_piece(body: &Body, f: FaceId, pieces: &[Vec<CoedgeId>]) -> Option<usize
             a = a + pts[i].cross(pts[(i + 1) % pts.len()]);
         }
         let area = a.dot(n);
-        if area > 0.0 && best.map_or(true, |(_, b)| area > b) {
+        if area > 0.0 && best.is_none_or(|(_, b)| area > b) {
             best = Some((k, area));
         }
     }

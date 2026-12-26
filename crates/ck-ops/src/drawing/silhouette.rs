@@ -146,34 +146,6 @@ pub fn face_contours(m: &ck_tess::mesh::Mesh, face_wi: i32, z: Vec3, scale: f64,
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Two triangles of one face whose vertex normals swing through the view
-    /// plane give one contour segment of the expected length.
-    #[test]
-    fn contour_of_two_triangles() {
-        let mut m = ck_tess::mesh::Mesh::default();
-        let v = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
-        let n = [[0.0f32, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
-        for t in [[0usize, 1, 2], [0, 2, 3]] {
-            for &i in &t {
-                m.positions.extend_from_slice(&v[i]);
-                m.normals.extend_from_slice(&n[i]);
-            }
-            m.tri_face.push(0);
-        }
-        let c = face_contours(&m, 0, Vec3::new(0.0, 0.0, 1.0), 1.0, 1e-6);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].len(), 2);
-        let l = (c[0][1].0 - c[0][0].0).len();
-        assert!((l - 1.0).abs() < 1e-6, "{l}");
-        // a face id with no triangles has no contour
-        assert!(face_contours(&m, 1, Vec3::new(0.0, 0.0, 1.0), 1.0, 1e-6).is_empty());
-    }
-}
-
 fn polyline_len(p: &[(Vec3, Vec3)]) -> f64 {
     p.windows(2).map(|w| (w[1].0 - w[0].0).len()).sum()
 }
@@ -222,4 +194,32 @@ fn simplify_dp(p: &[Vec3], eps: f64) -> Vec<usize> {
         }
     }
     (0..n).filter(|&i| keep[i]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two triangles of one face whose vertex normals swing through the view
+    /// plane give one contour segment of the expected length.
+    #[test]
+    fn contour_of_two_triangles() {
+        let mut m = ck_tess::mesh::Mesh::default();
+        let v = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let n = [[0.0f32, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
+        for t in [[0usize, 1, 2], [0, 2, 3]] {
+            for &i in &t {
+                m.positions.extend_from_slice(&v[i]);
+                m.normals.extend_from_slice(&n[i]);
+            }
+            m.tri_face.push(0);
+        }
+        let c = face_contours(&m, 0, Vec3::new(0.0, 0.0, 1.0), 1.0, 1e-6);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].len(), 2);
+        let l = (c[0][1].0 - c[0][0].0).len();
+        assert!((l - 1.0).abs() < 1e-6, "{l}");
+        // a face id with no triangles has no contour
+        assert!(face_contours(&m, 1, Vec3::new(0.0, 0.0, 1.0), 1.0, 1e-6).is_empty());
+    }
 }

@@ -137,7 +137,8 @@ fn hole_biting_a_shelled_wall() {
 /// polygon sags 1e-4 inside its rim).
 #[test]
 fn coaxial_cut_leaves_a_thin_wall() {
-    for o in [[0.0, 0.0, 0.0]] {
+    {
+        let o = [0.0, 0.0, 0.0];
         let f = format!(
             r#"[{},{},{{"id":"F3","type":"extrude","name":"A","op":"newBody","body":"A","sketch":"F2","end":"blind","depth":0.3}},{},{},
 {{"id":"F6","type":"extrude","name":"K","op":"cut","sketch":"F5","target":[{{"body":"A"}}],"end":"blind","depth":0.15,"flip":true}}]"#,
@@ -156,7 +157,8 @@ fn coaxial_cut_leaves_a_thin_wall() {
 /// and dropped, and a retry at 1e-4 merged it into the hole's wall (2e-5 off it).
 #[test]
 fn countersink_2e_5_wider_than_its_hole() {
-    for o in [[0.0, 0.0, 0.0]] {
+    {
+        let o = [0.0, 0.0, 0.0];
         let f = format!(
             r#"[{{"id":"F1","type":"box","op":"newBody","body":"A","name":"A","center":[{},{},{}],"size":[0.6,0.4,0.25]}},{},
 {{"id":"F3","type":"sketch","name":"Hole","plane":{{"kind":"feature","id":"F2"}},"points":[{{"id":"h1","x":0,"y":0,"fixed":true}}],"entities":[{{"id":"e1","type":"point","p":"h1"}}],"constraints":[]}},
@@ -231,7 +233,7 @@ fn cone_apex_piercing_a_floor_joins_or_is_refused() {
 
 /// Regression for the Round-2 adversarial probe (`u_block_20gon_apex`, `p = 5e-5`):
 /// a piercing lump with many vertices/edges inside the partner lump's bounding box must never
-/// bypass `lumps_overlap` via subsampling — it must either merge into 1 lump or refuse.
+/// bypass `lumps_overlap` via subsampling - it must either merge into 1 lump or refuse.
 #[test]
 fn many_vertex_piercing_cone_never_escapes_lumps_overlap() {
     for n in [20usize, 40usize] {

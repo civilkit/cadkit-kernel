@@ -442,7 +442,7 @@ fn resolve_can_restrict_to_a_named_body() {
     let a = boxf(2, 0.0, 10.0, "add", "");
     let r = run(&format!(r#"{a},{{"type":"moveBody","id":"M","copy":true,"body":"Case"}}"#));
     r.clean();
-    let q = |d: &str| ck_ops::agent::resolve(&r.body.as_ref().unwrap(), &ck_json::parse(&format!(r#"{{"description":{d}}}"#)).unwrap());
+    let q = |d: &str| ck_ops::agent::resolve(r.body.as_ref().unwrap(), &ck_json::parse(&format!(r#"{{"description":{d}}}"#)).unwrap());
     let count = |j: ck_json::Json| j.get("results").and_then(|a| a.as_arr()).and_then(|a| a[0].get("count")).and_then(|c| c.as_f64()).unwrap();
     assert_eq!(count(q(r#"{"kind":"face"}"#)), 12.0);
     assert_eq!(count(q(r#"{"kind":"face","body":"Case"}"#)), 6.0);

@@ -24,7 +24,7 @@ thread_local! {
 /// feature with geometry after `a`.
 fn candidates(t: &Tagged, m: &Model) -> Vec<(usize, usize)> {
     let geo: Vec<usize> = (0..t.features.len()).filter(|&i| classify(&t.features[i]) != Class::Skip).collect();
-    let has = |f: ck_topo::body::FaceId, id: i64| t.tags.get(f.idx()).map_or(false, |v| v.iter().any(|x| x.0 == id));
+    let has = |f: ck_topo::body::FaceId, id: i64| t.tags.get(f.idx()).is_some_and(|v| v.iter().any(|x| x.0 == id));
     let mut out = vec![];
     for w in geo.windows(2) {
         let (fa, fb) = (&t.features[w[0]], &t.features[w[1]]);
@@ -34,7 +34,7 @@ fn candidates(t: &Tagged, m: &Model) -> Vec<(usize, usize)> {
         let hit = m.faces.iter().any(|&g| {
             has(g, fa.id)
                 && matches!(m.kind(g), Kind::Torus { .. })
-                && m.edges(g).into_iter().any(|e| m.across(e, g).map_or(false, |h| has(h, fb.id) && !has(h, fa.id) && matches!(m.kind(h), Kind::Cyl { .. })))
+                && m.edges(g).into_iter().any(|e| m.across(e, g).is_some_and(|h| has(h, fb.id) && !has(h, fa.id) && matches!(m.kind(h), Kind::Cyl { .. })))
         });
         if hit {
             out.push((w[0], w[1]));

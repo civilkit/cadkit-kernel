@@ -84,7 +84,7 @@ fn cut_back(r: &Rail, c: f64) -> Result<Rail, String> {
         return Err("the cut leaves too few control points".into());
     }
     let mut knots = x.knots[..k].to_vec();
-    knots.extend(std::iter::repeat(c).take(p + 1));
+    knots.extend(std::iter::repeat_n(c, p + 1));
     Ok(Rail { degree: p, knots, pw: x.pw[..k].to_vec() })
 }
 
@@ -151,7 +151,7 @@ fn mirrored(r: &Rail, refl: f64, curvature: bool) -> Result<Rail, String> {
     // the first point after the joint lies on the last leg's line: its image is exactly `2 pn - x`
     let mut q: Vec<Hom> = piece.iter().skip(1).enumerate().map(|(i, &x)| if i == 0 { lin(2.0, pn, -1.0, x) } else { map(x) }).collect();
     let mut knots: Vec<f64> = inner.iter().rev().map(|&x| 2.0 * b - x).collect();
-    knots.extend(std::iter::repeat(2.0 * b - refl).take(p + 1));
+    knots.extend(std::iter::repeat_n(2.0 * b - refl, p + 1));
     if curvature && p >= 2 {
         // the C2 condition across the joint on the homogeneous rows:
         // Q2 = Q1 + g2 [(g1 / h1) ((Pn - Pn1) / h1 - (Pn1 - Pn2) / h2) + (Q1 - Pn) / g1]

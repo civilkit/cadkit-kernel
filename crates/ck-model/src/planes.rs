@@ -566,7 +566,7 @@ fn fit_normal(pts: &[Vec3]) -> Option<Vec3> {
         for b in pts {
             let z = (*a - c).cross(*b - c);
             let l = z.len();
-            if best.map_or(true, |(bl, _)| l > bl) {
+            if best.is_none_or(|(bl, _)| l > bl) {
                 best = Some((l, z));
             }
         }

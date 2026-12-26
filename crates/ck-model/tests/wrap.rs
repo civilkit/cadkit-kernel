@@ -348,7 +348,7 @@ fn taper_walls_and_refusal() {
     assert_eq!(code_of(&o), "wrapTaperTooLarge", "{:?}", o.errors);
     let params = &o.errors[0].2;
     assert!(params.contains("maxTaper"), "{params}");
-    assert!(o.body.as_ref().map_or(true, |b| faces_named(b, "F3").is_empty()));
+    assert!(o.body.as_ref().is_none_or(|b| faces_named(b, "F3").is_empty()));
     let o = run(&format!("{base},{},{}", rect("S2", -0.5, 0.5, 40.0, 60.0), wrap("F3", "S2", "F1.S.e1", "cut", 3.0, r#","taper":60"#)));
     assert_eq!(code_of(&o), "invalidValue");
 }
@@ -421,10 +421,8 @@ fn one_turn_limit_and_off_face() {
     assert_eq!(code_of(&o), "wrapProfileOffFace", "{:?}", o.errors);
     assert!(o.errors[0].2.contains("profile") && o.errors[0].2.contains("at"));
     // over a through hole (a cylinder cut across the whole tube)
-    let hole = format!(
-        r#"{{"type":"sketch","id":"SH","plane":{{"kind":"std","id":"yz"}},"points":[{{"id":"c","x":0,"y":45}}],"entities":[{{"type":"circle","id":"h","c":"c","r":4}}],"constraints":[]}},
-        {{"type":"extrude","id":"FH","op":"cut","sketch":"SH","end":"throughBoth","depth":100}}"#
-    );
+    let hole = r#"{"type":"sketch","id":"SH","plane":{"kind":"std","id":"yz"},"points":[{"id":"c","x":0,"y":45}],"entities":[{"type":"circle","id":"h","c":"c","r":4}],"constraints":[]},
+        {"type":"extrude","id":"FH","op":"cut","sketch":"SH","end":"throughBoth","depth":100}"#.to_string();
     for (u0, u1) in [(-8.0, 8.0), (-2.0, 12.0)] {
         let o = run(&format!("{base},{hole},{},{}", rect("S2", u0, u1, 40.0, 50.0), wrap("F3", "S2", "F1.S.e1", "cut", 0.5, "")));
         assert_eq!(code_of(&o), "wrapProfileOffFace", "{u0}: {:?}", o.errors);

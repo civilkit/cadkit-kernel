@@ -330,7 +330,7 @@ pub fn measure_n(body: &Body, is_patch: &dyn Fn(FaceId) -> bool, required: u8, t
     };
     let mut worst: Option<(i32, f64)> = None;
     let mut note = |j: &mut Join, l: Option<u8>, excess: f64, at: Vec3| {
-        if worst.map_or(true, |(wr, we)| rank(l) < wr || (rank(l) == wr && excess > we)) {
+        if worst.is_none_or(|(wr, we)| rank(l) < wr || (rank(l) == wr && excess > we)) {
             worst = Some((rank(l), excess));
             j.at = at;
         }

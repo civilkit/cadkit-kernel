@@ -19,7 +19,7 @@ fn walk(d: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             walk(&p, out);
-        } else if p.extension().map_or(false, |x| x == "brp") {
+        } else if p.extension().is_some_and(|x| x == "brp") {
             out.push(p);
         }
     }

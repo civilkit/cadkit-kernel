@@ -280,7 +280,7 @@ fn hex_cut_and_add(go: fn(&str) -> Run, slot: Vec<(f64, f64)>, plate: Vec<(f64, 
     base.clean();
     let wall0: f64 = base.volumes_of("wall").iter().sum();
     let loose: f64 = base.volumes_of("").iter().sum();
-    let cut = go(&format!("{},{}", hex_wall(true), extrude(20, &[slot.clone()], "cut", 10.0, r#","target":{"body":"wall"}"#)));
+    let cut = go(&format!("{},{}", hex_wall(true), extrude(20, std::slice::from_ref(&slot), "cut", 10.0, r#","target":{"body":"wall"}"#)));
     cut.clean();
     let alone = go(&format!("{},{}", hex_wall(false), extrude(20, &[slot], "cut", 10.0, "")));
     alone.clean();
@@ -288,7 +288,7 @@ fn hex_cut_and_add(go: fn(&str) -> Run, slot: Vec<(f64, f64)>, plate: Vec<(f64, 
     assert!((got + loose - alone.volume()).abs() < 1e-6 * wall0, "targeted {got} + {loose} vs alone {}", alone.volume());
     assert!(got < wall0 - 1.0, "{got} of {wall0}");
     assert!(near_all(&cut.volumes_of("other"), &[1000.0]), "{:?}", cut.lumps());
-    let add = go(&format!("{},{}", hex_wall(true), extrude(20, &[plate.clone()], "add", 10.0, r#","target":{"body":"wall"}"#)));
+    let add = go(&format!("{},{}", hex_wall(true), extrude(20, std::slice::from_ref(&plate), "add", 10.0, r#","target":{"body":"wall"}"#)));
     add.clean();
     let alone = go(&format!("{},{}", hex_wall(false), extrude(20, &[plate], "add", 10.0, "")));
     alone.clean();

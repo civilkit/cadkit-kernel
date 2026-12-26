@@ -41,7 +41,7 @@ fn fnv(s: &str) -> u64 {
 
 /// Numbers in a text (DXF, CSV) rounded like `round`.
 fn round_text(s: &str) -> String {
-    s.split(|c: char| c == '\n' || c == ',')
+    s.split(['\n', ','])
         .map(|w| {
             let t = w.trim();
             match t.parse::<f64>() {

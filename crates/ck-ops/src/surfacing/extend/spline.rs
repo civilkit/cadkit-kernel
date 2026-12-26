@@ -1806,7 +1806,7 @@ mod tests {
                 }
                 // the seam side: past 360 degrees, onto the face's own start
                 let e = edge_near(&sheet, Vec3::new(stretch * r, 0.0, 5.0));
-                let err = extend(&sheet, &[e], Shape::Same, &End::Distance(r * 10f64.to_radians()), "F2", 1e-6).err().expect("seam side accepted");
+                let err = extend(&sheet, &[e], Shape::Same, &End::Distance(r * 10f64.to_radians()), "F2", 1e-6).expect_err("seam side accepted");
                 assert!(err.code == "extendFolds" && err.detail.contains("curls back"), "r {r} x{stretch} seam side: {err}");
             }
         }
@@ -1832,7 +1832,7 @@ mod tests {
         }
         let sheet = patch_sheet("T", &s, None).unwrap();
         let e = edge_near(&sheet, Vec3::new(-4.0, 0.0, 10.0));
-        let err = extend(&sheet, &[e], Shape::Same, &End::Distance(2.0), "F2", 1e-6).err().expect("open seam glued");
+        let err = extend(&sheet, &[e], Shape::Same, &End::Distance(2.0), "F2", 1e-6).expect_err("open seam glued");
         assert_eq!(err.code, "extendFolds", "{err}");
     }
 
@@ -1848,7 +1848,7 @@ mod tests {
         let sheet = patch_sheet("T", &cone, None).unwrap();
         let e = edge_near(&sheet, Vec3::new(-1.0, 0.0, 10.0));
         extend(&sheet, &[e], Shape::Linear, &End::Distance(1.0), "F2", 1e-6).unwrap_or_else(|err| panic!("short of the apex: {err}"));
-        let err = extend(&sheet, &[e], Shape::Linear, &End::Distance(6.0), "F2", 1e-6).err().expect("past the apex accepted");
+        let err = extend(&sheet, &[e], Shape::Linear, &End::Distance(6.0), "F2", 1e-6).expect_err("past the apex accepted");
         assert_eq!(err.code, "extendFolds", "{err}");
 
         // a tube of two turns (closed: its end rows agree), the second lying on the first

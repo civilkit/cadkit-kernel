@@ -202,7 +202,7 @@ pub const KNOWN_TYPES: &[&str] = &[
 ];
 
 /// The error the oracle reports for each known type when the payload is
-/// empty (no references at all, no body yet) — a checklist for the geometry
+/// empty (no references at all, no body yet) - a checklist for the geometry
 /// implementations of [`FeatureExec`]. (`projectCurve`: with no body it is
 /// `projectCurveNoFaces`; once a body exists an empty payload is
 /// `projectCurveNoInput`, see tests/project_curve.rs.)
@@ -576,7 +576,7 @@ pub fn frame_json(f: &Frame) -> Json {
 
 /// Everything a regen produces. `errors`, `planes`, `sketches` and
 /// `sketches3` are maps keyed by feature id in the kernel (oracle: output is
-/// sorted by id string — `F17 < F20 < F3` — and a repeated id overwrites);
+/// sorted by id string - `F17 < F20 < F3` - and a repeated id overwrites);
 /// use the `put_*` helpers, `to_json` sorts. Geometry hooks push into `components`,
 /// `markers`, `curves`, `body`, `surfaces` (kept as JSON until the geometry
 /// crates define their own result types).
@@ -816,6 +816,8 @@ pub struct RegenState<'p> {
     pub fold_union: bool,
     /// `opts.noEffectOk` ([`RegenOpts::no_effect_ok`]).
     pub no_effect_ok: bool,
+    /// How many features of `part` this regen runs ([`run_len`]: `upTo` / `rollback`).
+    pub run_len: usize,
 }
 
 impl<'p> RegenState<'p> {
@@ -1012,9 +1014,9 @@ pub(crate) fn detached_ref_warning(ref_label: Option<&str>) -> FeatureError {
     match ref_label.filter(|s| !s.is_empty()) {
         Some(r) => FeatureError::new(codes::DETACHED_REFERENCE)
             .with("ref", Json::Str(r.to_string()))
-            .with("hint", Json::Str(format!("reference {r} no longer exists; holding its last known position — reattach to a face or plane"))),
+            .with("hint", Json::Str(format!("reference {r} no longer exists; holding its last known position - reattach to a face or plane"))),
         None => FeatureError::new(codes::DETACHED_REFERENCE)
-            .with("hint", Json::Str("a reference no longer exists; holding its last known position — reattach to a face or plane".to_string())),
+            .with("hint", Json::Str("a reference no longer exists; holding its last known position - reattach to a face or plane".to_string())),
     }
 }
 
@@ -1406,7 +1408,7 @@ pub fn regen(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec) -> Regen
 /// every feature.
 pub fn regen_from(part: &Part, opts: &RegenOpts, exec: &mut dyn FeatureExec, resume: Option<Resume>, mut ck: Option<&mut dyn Checkpoint>) -> RegenResult {
     let res = expr::resolve_variables(&part.variables);
-    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate, fold_fraction: opts.fold_fraction, fold_union: opts.fold_union, no_effect_ok: opts.no_effect_ok };
+    let mut state = RegenState { part, vars: res.values, result: RegenResult::default(), axes: vec![], sketch_status: opts.sketch_status, solve_sketches: opts.solve_sketches, validate: opts.validate, fold_fraction: opts.fold_fraction, fold_union: opts.fold_union, no_effect_ok: opts.no_effect_ok, run_len: run_len(part, opts) };
     let mut start = 0;
     if let Some(r) = resume {
         start = r.next;

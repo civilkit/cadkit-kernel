@@ -4,7 +4,7 @@
 //! surface (registered under the feature id) holds the 5 remaining faces
 //! with their names; the deleted face's edges survive as OPEN edges of
 //! their other face (`F2.S.e0#5`), and the edge list keeps the original
-//! body's edge order (rails #0-3, bottom #4-7… — the copy walks the body's
+//! body's edge order (rails #0-3, bottom #4-7… - the copy walks the body's
 //! edges in order, then the faces).
 //!
 //! HOW TO WIRE (ck-model, Gate B): feature `deleteFace {faces, mode:
@@ -151,8 +151,8 @@ mod tests {
         let top: Vec<_> = p.iter().map(|&(x, y)| b.add_vertex(Vec3::new(x, y, 10.0))).collect();
         // the sweep's creation order: rails first, then per segment its
         // C0 and C1 edges
-        let mut bot_e = vec![ck_topo::body::EdgeId(0); 4];
-        let mut top_e = vec![ck_topo::body::EdgeId(0); 4];
+        let mut bot_e = [ck_topo::body::EdgeId(0); 4];
+        let mut top_e = [ck_topo::body::EdgeId(0); 4];
         let mut rails = Vec::new();
         for i in 0..4 {
             rails.push(b.add_edge(Curve::line_through(p[i].into3(0.0), p[i].into3(10.0)), 0.0, 10.0, bot[i], top[i]));
@@ -241,7 +241,7 @@ mod tests {
         };
         assert!(p.dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-9 && q.dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-9);
         // the top edge of e0 sits at index 5 (rails, then per side its
-        // bottom + top — the oracle probe's order)
+        // bottom + top - the oracle probe's order)
         let (p, q) = {
             let ed = b.edge(eids[5]);
             (b.vertex(ed.v0).p, b.vertex(ed.v1).p)

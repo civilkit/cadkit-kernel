@@ -164,7 +164,7 @@ fn into_face(n: &Neighbour, p: Vec3, reach: f64) -> Option<Vec3> {
             let co = b.coedge(c);
             let e = b.edge(co.edge);
             let (t, d) = dist_in_range(&e.curve, (e.t0, e.t1), p);
-            if d <= reach && best.map_or(true, |x| d < x.0) {
+            if d <= reach && best.is_none_or(|x| d < x.0) {
                 let tan = e.curve.deriv(t);
                 best = Some((d, if co.rev { -tan } else { tan }));
             }
@@ -315,7 +315,7 @@ fn turned(raw: &[(Curve, f64, f64)], order: [usize; 4]) -> Vec<Side> {
             sides.push(mk(k, rev));
         }
         let total: f64 = (0..4).map(|k| sides[k].end().dist(sides[(k + 1) % 4].start())).sum();
-        if best.as_ref().map_or(true, |b| total < b.0) {
+        if best.as_ref().is_none_or(|b| total < b.0) {
             best = Some((total, sides));
         }
     }

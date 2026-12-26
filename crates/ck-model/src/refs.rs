@@ -6,7 +6,7 @@
 //! * `z` = the face's OUTWARD normal;
 //! * `o` = the world origin projected onto the face plane (`z·(z·p)`);
 //! * `x` = `normalize(Y × z)`, except when `|z.y| > 0.99` (bisected between
-//!   0.98997 and 0.99002), where `x = X` exactly — NOT projected into the
+//!   0.98997 and 0.99002), where `x = X` exactly - NOT projected into the
 //!   plane, so near-horizontal faces get a slightly skew frame (oracle:
 //!   `z = (0.0994, 0.995, 0)` -> `x = (1,0,0)`);
 //! * `y = z × x`, unnormalised (oracle: `y = (0,0,-0.995)` in that case).
@@ -177,7 +177,7 @@ pub fn missing_face<'a>(bodies: impl IntoIterator<Item = &'a Body>, id: &str) ->
         let prefix = format!("{sfeat}.S{key}.");
         let stable = |n: &String| n.split('.').next() == Some(sfeat) && subd_face_key(n).is_some();
         if names.iter().any(stable) && !names.iter().any(|n| n.starts_with(&prefix)) {
-            let c: Vec<String> = cands.iter().filter(|n| stable(*n)).cloned().collect();
+            let c: Vec<String> = cands.iter().filter(|n| stable(n)).cloned().collect();
             let hint = format!(
                 "face {id} was made from cage face {key} of {sfeat}, which is no longer in its cage (deleted, or the cage was rebuilt): pick a face of a cage face that remains{}, or undo the cage edit",
                 if c.is_empty() { String::new() } else { format!(" ({})", c.join(", ")) }

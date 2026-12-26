@@ -236,7 +236,7 @@ pub(crate) fn most_recent_config(t: &str) -> Option<u32> {
             continue;
         }
         let get = |k: &str| attrs.iter().find(|a| a.0 == k).map(|a| a.1.as_str());
-        if get("swMostRecentConfiguration").map_or(false, |v| v.eq_ignore_ascii_case("YES")) {
+        if get("swMostRecentConfiguration").is_some_and(|v| v.eq_ignore_ascii_case("YES")) {
             let id = get("swID").and_then(|v| v.trim().parse::<u32>().ok())?;
             if found.is_some_and(|f| f != id) {
                 return None;
@@ -350,7 +350,7 @@ fn keywords(t: &str) -> (Vec<SwFeature>, Vec<SwConfig>) {
         let Some((tag, attrs, self_closing, end)) = element(t, at) else { break };
         i = end;
         if let Some(name) = tag.strip_prefix('/') {
-            if open.as_ref().map_or(false, |o| o.0 == name) {
+            if open.as_ref().is_some_and(|o| o.0 == name) {
                 open = None;
             }
             continue;
@@ -472,7 +472,7 @@ pub(crate) fn unescape(s: &str) -> String {
 /// The first decimal number in `s` (`R1` -> 1, `360°` -> 360, `Ø20` -> 20, `-2.5e-3` -> -0.0025).
 fn first_number(s: &str) -> Option<f64> {
     let b = s.as_bytes();
-    let start = (0..b.len()).find(|&i| b[i].is_ascii_digit() || (b[i] == b'.' && b.get(i + 1).map_or(false, u8::is_ascii_digit)))?;
+    let start = (0..b.len()).find(|&i| b[i].is_ascii_digit() || (b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)))?;
     let start = if start > 0 && b[start - 1] == b'-' { start - 1 } else { start };
     let mut end = start + 1;
     while end < b.len() && (b[end].is_ascii_digit() || b[end] == b'.') {
@@ -619,7 +619,7 @@ fn ole_props(d: &[u8], fmtid: &[u8; 16]) -> Vec<(u32, Option<String>, String)> {
             0x13 => u32at(p + 4).map(|v| v.to_string()),
             5 => d.get(p + 4..p + 12).map(|b| f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]).to_string()),
             0x0B => u16at(p + 4).map(|v| if v != 0 { "Yes".to_string() } else { "No".to_string() }),
-            0x1E => u32at(p + 4).and_then(|l| d.get(p + 8..p + 8 + l as usize)).map(|b| text(b)),
+            0x1E => u32at(p + 4).and_then(|l| d.get(p + 8..p + 8 + l as usize)).map(&text),
             0x1F => u32at(p + 4).and_then(|l| d.get(p + 8..p + 8 + 2 * l as usize)).map(|b| {
                 let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
                 String::from_utf16_lossy(&u)

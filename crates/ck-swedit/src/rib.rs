@@ -37,7 +37,7 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature, faces: &[FaceId]) -> Result<String, S
             }
             let (a, b) = m.b.bbox_of_faces(&[planes[i].0, planes[j].0]);
             let ext = (b - a).len();
-            if best.map_or(true, |x| ext > x.0) {
+            if best.is_none_or(|x| ext > x.0) {
                 best = Some((ext, i, j));
             }
         }
@@ -69,7 +69,7 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature, faces: &[FaceId]) -> Result<String, S
         segs.push(((o.0 + lo * d.0, o.1 + lo * d.1), (o.0 + hi * d.0, o.1 + hi * d.1), g));
     }
     // chain them end to end
-    let scale = segs.iter().map(|s| ((s.1 .0 - s.0 .0).hypot(s.1 .1 - s.0 .1))).fold(0.0, f64::max);
+    let scale = segs.iter().map(|s| (s.1 .0 - s.0 .0).hypot(s.1 .1 - s.0 .1)).fold(0.0, f64::max);
     let near = |a: P2, b: P2| (a.0 - b.0).hypot(a.1 - b.1) < 1e-4 * (1.0 + scale);
     let mut chain: Vec<(P2, P2, FaceId)> = vec![segs.remove(0)];
     while !segs.is_empty() {

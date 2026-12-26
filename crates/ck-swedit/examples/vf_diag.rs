@@ -67,7 +67,7 @@ fn main() {
                         continue;
                     }
                     let rs = [(-b1 + disc.sqrt()) / (2.0 * a2), (-b1 - disc.sqrt()) / (2.0 * a2)];
-                    if let Some(r) = rs.iter().copied().filter(|r| *r > 0.0 && (q - mv * *r).dot(-mv) > 0.0).next() {
+                    if let Some(r) = rs.iter().copied().find(|r| *r > 0.0 && (q - mv * *r).dot(-mv) > 0.0) {
                         rows.push((t, r));
                     }
                 }

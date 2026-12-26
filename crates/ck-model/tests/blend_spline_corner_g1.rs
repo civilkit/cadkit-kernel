@@ -148,7 +148,7 @@ fn check(sh: &Shape, rim: &str, s: f64) -> String {
     let (mit, em) = build(sh, rim, s, None);
     let (sm, es) = build(sh, rim, s, Some("smooth"));
     if !em.is_empty() {
-        return format!("mitre refused");
+        return "mitre refused".to_string();
     }
     if !es.is_empty() {
         return format!("SMOOTH REFUSED {es:?}");

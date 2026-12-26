@@ -68,7 +68,7 @@ fn run(features: &str) -> Run {
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     let result = regen::regen(&part, &RegenOpts::default(), &mut ex);
-    let mp = ex.brep.body.as_ref().map(|b| ck_topo::mass::mass_props(b));
+    let mp = ex.brep.body.as_ref().map(ck_topo::mass::mass_props);
     Run { result, body: ex.brep.body.clone(), volume: mp.as_ref().map_or(0.0, |m| m.volume), com: mp.map_or(Vec3::ZERO, |m| m.com) }
 }
 

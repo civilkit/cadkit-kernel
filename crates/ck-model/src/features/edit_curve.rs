@@ -72,7 +72,7 @@ pub fn exec_edit_curve(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Re
             weight: e.get("weight").and_then(|w| w.as_f64()),
             disabled: crate::sketch::jtruthy(e.get("disabled")),
             ref_point: None,
-            ref_missing: e.get("ref").map_or(false, |r| !matches!(r, Json::Null)),
+            ref_missing: e.get("ref").is_some_and(|r| !matches!(r, Json::Null)),
         });
     }
     let planar = flag("planar", false);

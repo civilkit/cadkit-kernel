@@ -1,8 +1,8 @@
 //! Pairing records and one-time codes in the config dir (mode 700, files mode 600).
 //!
 //! Two files next to the shared `token`:
-//! - `clients.json` — paired clients: id, **hashed** token, bound origin, label, creation time.
-//! - `pairing.json` — the one-time code a `ck-native --pair` wrote: code + expiry (unix seconds).
+//! - `clients.json` - paired clients: id, **hashed** token, bound origin, label, creation time.
+//! - `pairing.json` - the one-time code a `ck-native --pair` wrote: code + expiry (unix seconds).
 //!
 //! The service keeps `clients.json` in a mtime-stamped cache (reloaded on change, so a
 //! `ck-native revoke` takes effect on the running service), the CLI reads and writes the
@@ -174,6 +174,12 @@ pub struct Cache {
     stamp: Option<(u64, u64)>,
     loaded: bool,
     records: Vec<Record>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Cache {

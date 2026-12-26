@@ -706,7 +706,7 @@ fn angle(a: Vec3, b: Vec3) -> f64 {
 /// its boundary, or a loop that is degenerate or folds back so no central split exists.
 pub fn n_sided_patch(sides: &[NSidedSide], tol: f64) -> Result<NSidedPatch, NSidedError> {
     let n = sides.len();
-    if n < MIN_SIDES || n > MAX_SIDES {
+    if !(MIN_SIDES..=MAX_SIDES).contains(&n) {
         return Err(input(format!("{n} sides (need {MIN_SIDES} to {MAX_SIDES})")));
     }
     if !(tol.is_finite() && tol > 0.0) {

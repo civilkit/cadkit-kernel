@@ -50,7 +50,7 @@ fn build(features: &[String]) -> Result<(Body, Vec<(String, Body)>), String> {
     if !r.errors.is_empty() {
         return Err(format!("regen errors: {:?}", r.errors.iter().map(|e| (&e.feature, &e.error.code)).collect::<Vec<_>>()));
     }
-    Ok((ex.brep.body.clone().unwrap_or_else(Body::new), ex.brep.surfs.clone()))
+    Ok((ex.brep.body.clone().unwrap_or_default(), ex.brep.surfs.clone()))
 }
 
 fn sk(id: &str, plane: &str, points: &str, entities: &str) -> String {
@@ -922,7 +922,7 @@ fn hemisphere_window_diag() {
         }
         println!("DIAG mesh vertex u range (closest_param, [0, 2pi)) {lo:.4} .. {hi:.4}");
         let r = ck_ops::surface_net::reply(&b, &[], &ck_json::parse(&format!(r#"{{"face":"{}"}}"#, b.face_id_str(f))).unwrap());
-        println!("DIAG reply window {} domain {} loops[0][..6] {:?}", ck_json::to_string(r.get("window").unwrap()), ck_json::to_string(r.get("domain").unwrap()), r.get_arr("loops").unwrap()[0].as_arr().unwrap().iter().take(6).map(|x| ck_json::to_string(x)).collect::<Vec<_>>());
+        println!("DIAG reply window {} domain {} loops[0][..6] {:?}", ck_json::to_string(r.get("window").unwrap()), ck_json::to_string(r.get("domain").unwrap()), r.get_arr("loops").unwrap()[0].as_arr().unwrap().iter().take(6).map(ck_json::to_string).collect::<Vec<_>>());
         // a face point in the middle of the face (u = mid of mesh range, v = 0): on the net?
         let net = Net::from_reply(&r);
         for u in [lo + 0.05, 0.5 * (lo + hi), hi - 0.05] {

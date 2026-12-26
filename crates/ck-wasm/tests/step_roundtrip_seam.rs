@@ -29,7 +29,7 @@ fn roundtrip(case: &str, upto: usize) -> Result<(), String> {
         }
     }
     let r = call(&format!(r#"{{"type":"regen","tag":"main","part":{}}}"#, ck_json::to_string(&part)));
-    if r.get("result").and_then(|r| r.get("body")).map_or(true, |b| matches!(b, Json::Null)) {
+    if r.get("result").and_then(|r| r.get("body")).is_none_or(|b| matches!(b, Json::Null)) {
         return Err(format!("{case}@{upto}: no body"));
     }
     let step = call(r#"{"type":"step","tag":"main","name":"rt"}"#);
@@ -44,7 +44,7 @@ fn roundtrip(case: &str, upto: usize) -> Result<(), String> {
         ("data".into(), Json::Str(text)),
     ]));
     let imp = call(&msg);
-    if imp.get("result").and_then(|r| r.get("body")).map_or(true, |b| matches!(b, Json::Null)) {
+    if imp.get("result").and_then(|r| r.get("body")).is_none_or(|b| matches!(b, Json::Null)) {
         return Err(format!("{case}@{upto}: import failed {:?}", imp.get("result")));
     }
     let a = call(r#"{"type":"massProps","tag":"main"}"#);
@@ -57,7 +57,7 @@ fn roundtrip(case: &str, upto: usize) -> Result<(), String> {
         }
     }
     let v = call(r#"{"type":"validate","tag":"imp"}"#);
-    if !v.get("result").and_then(|r| r.get_arr("issues")).map_or(false, |i| i.is_empty()) {
+    if !v.get("result").and_then(|r| r.get_arr("issues")).is_some_and(|i| i.is_empty()) {
         errs.push(format!("validate {:?}", v.get("result")));
     }
     if errs.is_empty() { Ok(()) } else { Err(format!("{case}@{upto}: {}", errs.join("; "))) }

@@ -115,7 +115,7 @@ pub fn decode(bytes: &[u8]) -> Result<Sorted, String> {
         return Err("not a saved import".into());
     }
     let mut r = R::new(&data[4..]);
-    let mut sub = |r: &mut R| -> Result<ck_topo::body::Body, String> {
+    let sub = |r: &mut R| -> Result<ck_topo::body::Body, String> {
         let n = r.count(1)?;
         codec::decode(r.bytes(n)?)
     };

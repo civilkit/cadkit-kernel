@@ -907,7 +907,7 @@ pub fn decimate(pts: &[Vec3], tris: &[[u32; 3]], o: &DecimateOpts) -> Result<Dec
     // feature graph: boundary edges, creases
     let nv = pts.len();
     let mut feat: Vec<Vec<u32>> = vec![vec![]; nv];
-    let mut add = |a: u32, b: u32, feat: &mut Vec<Vec<u32>>| {
+    let add = |a: u32, b: u32, feat: &mut Vec<Vec<u32>>| {
         if !feat[a as usize].contains(&b) {
             feat[a as usize].push(b);
             feat[b as usize].push(a);

@@ -478,9 +478,7 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
     }
     let r = cands
         .into_iter()
-        .filter_map(|d| read_dir(m, faces, d))
-        .filter(|r| !r.sides.is_empty())
-        .next()
+        .filter_map(|d| read_dir(m, faces, d)).find(|r| !r.sides.is_empty())
         .ok_or_else(|| "faces are no drafted extrusion (sides not tilted by one angle about a cap normal or cone axis)".to_string())?;
     let fz = match principal(r.d) {
         Some((i, _)) => PlaneSpec::for_axis(i).zs,

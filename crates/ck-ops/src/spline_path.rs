@@ -21,7 +21,7 @@ impl SplinePath {
     pub fn new(points: &[Vec3], start_tan: Option<Vec3>, end_tan: Option<Vec3>) -> Option<SplinePath> {
         let mut pts: Vec<Vec3> = vec![];
         for &p in points {
-            if pts.last().map_or(true, |q| q.dist(p) > 1e-9) {
+            if pts.last().is_none_or(|q| q.dist(p) > 1e-9) {
                 pts.push(p);
             }
         }

@@ -9,7 +9,7 @@
 //! last bit by the golden tests below).
 //!
 //! * Unknowns: `x`,`y` of every non-fixed point, then `r` of every circle
-//!   (not `ext`/`from`) and ellipse — in document order.
+//!   (not `ext`/`from`) and ellipse - in document order.
 //! * Equations: one `|ac|-|bc|` per arc (radius consistency), then every
 //!   constraint's residual(s) in document order.
 //! * Solve: Gauss-Newton on the minimum-norm step
@@ -232,7 +232,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-fn refn<'b>(refs: &'b [String], i: usize) -> Result<&'b str, String> {
+fn refn(refs: &[String], i: usize) -> Result<&str, String> {
     refs.get(i).map(|s| s.as_str()).ok_or_else(|| "missing ref".to_string())
 }
 
@@ -678,7 +678,7 @@ enum Other {
     Arc { c: P2, p1: P2, p2: P2 },
     Ellipse { c: P2, p: P2, r: V },
     /// `end`: the shared end is control point 0 / the last one (`None` =
-    /// interior point or closed — closest-param search).
+    /// interior point or closed - closest-param search).
     /// `tangents`: the tangent handle per point (`spline::tangent_slots`).
     Spline { pts: Vec<P2>, closed: bool, end: Option<usize>, tangents: Vec<Option<[f64; 2]>> },
     CvSpline { pts: Vec<P2>, degree: f64, knots: Option<Vec<f64>>, closed: bool, end: Option<usize> },
@@ -846,7 +846,7 @@ pub(crate) fn pad3(d: &[[f64; 2]; 4]) -> [[f64; 3]; 4] {
     ]
 }
 
-/// Arc-length frame of the derivative triple `(d1, d2, d3)` — the kernel's
+/// Arc-length frame of the derivative triple `(d1, d2, d3)` - the kernel's
 /// `As` (WAT f1250). `None` when `|d1| <= 1e-150`.
 pub fn as_1250(e: [f64; 3], t: [f64; 3], n: [f64; 3]) -> Option<([[f64; 3]; 3], f64)> {
     let s = (e[0] * e[0] + e[1] * e[1]) + e[2] * e[2];
@@ -1132,7 +1132,7 @@ pub(crate) fn ar_closest(
 }
 
 /// Length of a shared curve's primary radius/direction (plain `sqrt`,
-/// kernel f821/f1267 style — NOT the correctly-rounded `hypot`).
+/// kernel f821/f1267 style - NOT the correctly-rounded `hypot`).
 pub(crate) fn ln_len(dx: f64, dy: f64) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
@@ -1167,7 +1167,7 @@ impl Curve2 {
     }
 
     /// `(t0, t1)` for the current values; `None` = the curve does not exist
-    /// (degenerate geometry) — the residual falls back to the constant 1.
+    /// (degenerate geometry) - the residual falls back to the constant 1.
     fn span(&self, x: &[f64]) -> Option<(f64, f64)> {
         match self {
             Curve2::Line { a, b } => {
@@ -1986,7 +1986,7 @@ mod tests {
         let mut s = sk(src);
         assert!(solve_sketch(&mut s, &SolveOpts::default()).unwrap().ok);
         let a = s.point("a").unwrap();
-        assert_eq!((a.x, a.y), (0.1738969082785374, 0.69516546434418081));
+        assert_eq!((a.x, a.y), (0.1738969082785374, 0.695_165_464_344_180_8));
         // g1 to a line at the shared end (bit-exact vs the oracle)
         let src = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},
 "points":[{"id":"O","x":0,"y":0,"fixed":true},{"id":"a","x":2,"y":0},{"id":"b","x":4,"y":2},{"id":"c","x":7,"y":1},{"id":"d","x":9,"y":4}],

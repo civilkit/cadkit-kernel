@@ -206,7 +206,7 @@ pub(crate) fn thin_edge(b: &Body, tol: f64) -> Option<f64> {
             continue;
         }
         let len = b.edge_length(e);
-        if len <= lim && worst.map_or(true, |w| len < w) {
+        if len <= lim && worst.is_none_or(|w| len < w) {
             worst = Some(len);
         }
     }
@@ -762,7 +762,7 @@ fn boolean_at_merge(a: &Body, b: &Body, op: Op, tol: f64, merge: bool) -> Result
     // faces but walked as untouched)
     let whole_a = |f: &super::assemble::OutFace| f.group == 0 || (f.group == 4 && f.walk.len() == 1 && f.walk[0].0 .0 == 0);
     let untouched_a = faces.iter().filter(|f| whole_a(f)).count();
-    if op == Op::Cut && untouched_a == a_faces && faces.iter().all(|f| whole_a(f)) {
+    if op == Op::Cut && untouched_a == a_faces && faces.iter().all(&whole_a) {
         return Ok(BoolOut { body: a0.clone(), no_effect: true, mismatch: None, disjoint: false });
     }
     // A union whose tool lies inside the target (every tool fragment In, or on a target face the same way) keeps every
@@ -770,7 +770,7 @@ fn boolean_at_merge(a: &Body, b: &Body, op: Op, tol: f64, merge: bool) -> Result
     // target's faces at the welding tolerance, and where the tool touches the target's boundary only along a line (a hub
     // lip inside a boss whose rim a tangent pocket touches) the imprint leaves a piece of edge a few tolerances long at
     // the touch that four faces share (nonManifoldEdge). (The volume check still runs on the result.)
-    if op == Op::Union && untouched_a == a_faces && faces.iter().all(|f| whole_a(f)) {
+    if op == Op::Union && untouched_a == a_faces && faces.iter().all(whole_a) {
         return Ok(BoolOut { body: a0.clone(), no_effect: false, mismatch: None, disjoint: false });
     }
     let tm = ck_core::budget::mark();
@@ -1242,7 +1242,7 @@ pub fn relocate_seams(b: &Body, other: &Body, drop: Class, tol: f64) -> Body {
             }
             let blocked = c.2.iter().any(|&e| {
                 b.edge_faces(e).into_iter().any(|g| {
-                    g != *f && matches!(b.face(g).surface, Surface::Cylinder { .. } | Surface::Cone { .. }) && ids.get(&g).map_or(true, |&k| !ok[k])
+                    g != *f && matches!(b.face(g).surface, Surface::Cylinder { .. } | Surface::Cone { .. }) && ids.get(&g).is_none_or(|&k| !ok[k])
                 })
             });
             if blocked {

@@ -155,11 +155,11 @@ fn valid(b: &Aabb) -> bool {
 impl Bvh {
     pub fn build(boxes: &[Aabb]) -> Bvh {
         let items: Vec<usize> = (0..boxes.len()).filter(|&i| valid(&boxes[i])).collect();
-        let mut bvh = Bvh { nodes: vec![], items, boxes: boxes.to_vec() };
-        if !bvh.items.is_empty() {
+        let n = items.len();
+        let mut bvh = Bvh { nodes: Vec::with_capacity(n.saturating_mul(2).min(n + 1).max(1)), items, boxes: boxes.to_vec() };
+        if n > 0 {
             let cent: Vec<Vec3> = boxes.iter().map(|b| (b.min + b.max) * 0.5).collect();
             bvh.nodes.push(Node { bbox: Aabb::EMPTY, start: 0, count: 0, left: usize::MAX, right: usize::MAX });
-            let n = bvh.items.len();
             bvh.build_rec(0, 0, n, &cent);
         }
         bvh
@@ -227,23 +227,34 @@ impl Bvh {
                 bins[k] = bins[k].union(&self.boxes[i]);
                 counts[k] += 1;
             }
+            // Prefix/suffix scans over the 12 bins: 22 box unions instead of 132,
+            // bit-identical because min/max are associative.
+            let mut left_box = [Aabb::EMPTY; 12];
+            let mut left_cnt = [0usize; 12];
+            let (mut lb, mut nl) = (Aabb::EMPTY, 0usize);
+            for j in 0..11 {
+                lb = lb.union(&bins[j]);
+                nl += counts[j];
+                left_box[j + 1] = lb;
+                left_cnt[j + 1] = nl;
+            }
+            let mut right_box = [Aabb::EMPTY; 12];
+            let mut right_cnt = [0usize; 12];
+            let (mut rb, mut nr) = (Aabb::EMPTY, 0usize);
+            for j in (1..12).rev() {
+                rb = rb.union(&bins[j]);
+                nr += counts[j];
+                right_box[j] = rb;
+                right_cnt[j] = nr;
+            }
             let mut best = f64::INFINITY;
             let mut best_k = 0usize;
             for k in 1..12 {
-                let (mut lb, mut rb) = (Aabb::EMPTY, Aabb::EMPTY);
-                let (mut nl, mut nr) = (0usize, 0usize);
-                for j in 0..k {
-                    lb = lb.union(&bins[j]);
-                    nl += counts[j];
-                }
-                for j in k..12 {
-                    rb = rb.union(&bins[j]);
-                    nr += counts[j];
-                }
+                let (nl, nr) = (left_cnt[k], right_cnt[k]);
                 if nl == 0 || nr == 0 {
                     continue;
                 }
-                let cost = area(&lb) * nl as f64 + area(&rb) * nr as f64;
+                let cost = area(&left_box[k]) * nl as f64 + area(&right_box[k]) * nr as f64;
                 if cost < best {
                     best = cost;
                     best_k = k;
@@ -287,8 +298,16 @@ impl Bvh {
         if self.nodes.is_empty() {
             return false;
         }
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        let mut overflow: Vec<usize> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
             let node = &self.nodes[n];
             if !node.bbox.overlaps(q) {
                 continue;
@@ -298,8 +317,14 @@ impl Bvh {
                     return true;
                 }
             } else {
-                stack.push(node.left);
-                stack.push(node.right);
+                for child in [node.left, node.right] {
+                    if sp < stack.len() {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
             }
         }
         false
@@ -310,8 +335,16 @@ impl Bvh {
         if self.nodes.is_empty() {
             return out;
         }
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        let mut overflow: Vec<usize> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
             let node = &self.nodes[n];
             if !node.bbox.overlaps(q) {
                 continue;
@@ -323,12 +356,57 @@ impl Bvh {
                     }
                 }
             } else {
-                stack.push(node.left);
-                stack.push(node.right);
+                for child in [node.left, node.right] {
+                    if sp < stack.len() {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
             }
         }
         out.sort_unstable();
         out
+    }
+
+    /// Visit every item whose box is hit by the ray `o + t d`, t ∈ [t0, t1], in traversal order
+    /// without allocating or sorting. Stops early as soon as `f(item)` returns `false`.
+    pub fn visit_ray(&self, o: Vec3, d: Vec3, t0: f64, t1: f64, mut f: impl FnMut(usize) -> bool) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        let mut overflow: Vec<usize> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            let node = &self.nodes[n];
+            if node.bbox.ray_hit(o, d, t0, t1).is_none() {
+                continue;
+            }
+            if self.is_leaf(n) {
+                for &i in &self.items[node.start..node.start + node.count] {
+                    if self.boxes[i].ray_hit(o, d, t0, t1).is_some() && !f(i) {
+                        return;
+                    }
+                }
+            } else {
+                for child in [node.left, node.right] {
+                    if sp < stack.len() {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
+            }
+        }
     }
 
     /// Items whose box is hit by the ray `o + t d`, t ∈ [t0, t1], sorted by
@@ -338,8 +416,16 @@ impl Bvh {
         if self.nodes.is_empty() {
             return out;
         }
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        let mut overflow: Vec<usize> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
             let node = &self.nodes[n];
             if node.bbox.ray_hit(o, d, t0, t1).is_none() {
                 continue;
@@ -351,8 +437,14 @@ impl Bvh {
                     }
                 }
             } else {
-                stack.push(node.left);
-                stack.push(node.right);
+                for child in [node.left, node.right] {
+                    if sp < stack.len() {
+                        stack[sp] = child;
+                        sp += 1;
+                    } else {
+                        overflow.push(child);
+                    }
+                }
             }
         }
         out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));

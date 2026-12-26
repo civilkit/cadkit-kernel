@@ -420,7 +420,7 @@ fn foot_at(cx: &mut Cx, state: &RegenState, part: &Json, m: &Member, k: usize) -
     cx.add(part, |tag| lathe(tag, at, out, radial, &pts))
 }
 
-fn part_of<'a>(j: Option<&'a Json>) -> Option<&'a Json> {
+fn part_of(j: Option<&Json>) -> Option<&Json> {
     j.filter(|p| matches!(p, Json::Obj(_)))
 }
 
@@ -475,7 +475,7 @@ pub fn place(state: &RegenState, f: &Feature, ms: &[Member], joints: &[JointAt],
             .put("corner", j.corner);
         if let (Some(k), Some(cp)) = (j.node3, corner3_part) {
             let n3 = &nodes3[k];
-            let own = joints.iter().any(|o| o.node3 == Some(k) && find_ov(ms[o.a].seg.key.as_str(), ms[o.b].seg.key.as_str()).map_or(false, |x| x.get("connector").is_some()));
+            let own = joints.iter().any(|o| o.node3 == Some(k) && find_ov(ms[o.a].seg.key.as_str(), ms[o.b].seg.key.as_str()).is_some_and(|x| x.get("connector").is_some()));
             if !own {
                 if node_out[k].is_none() {
                     node_out[k] = Some(corner3(&mut cx, state, cp, ms, n3)?);

@@ -348,7 +348,7 @@ fn side_component(s: &Side, operands: &[String], comps: &[(String, [f64; 16], bo
     let top_fits = |i: usize| -> bool {
         let Some(top) = s.top_placement else { return true };
         let first = comps[i].0.split('/').next().unwrap_or("");
-        comps.iter().find(|c| c.0 == first).map_or(false, |c| close_placement(&c.1, &top))
+        comps.iter().find(|c| c.0 == first).is_some_and(|c| close_placement(&c.1, &top))
     };
     let at_own: Vec<usize> = (0..comps.len()).filter(|&i| leaves[i] && close_placement(&comps[i].1, &pl)).collect();
     if at_own.is_empty() {
@@ -361,7 +361,7 @@ fn side_component(s: &Side, operands: &[String], comps: &[(String, [f64; 16], bo
     let pick: Vec<usize> = if at.len() == 1 {
         at
     } else {
-        let by_name: Vec<usize> = at.iter().copied().filter(|&i| s.name.as_deref().map_or(false, |n| name_fits(n, &comps[i].0))).collect();
+        let by_name: Vec<usize> = at.iter().copied().filter(|&i| s.name.as_deref().is_some_and(|n| name_fits(n, &comps[i].0))).collect();
         if by_name.len() == 1 {
             by_name
         } else {
@@ -627,7 +627,7 @@ pub fn convert(tree: &AsmTree, list: &MateList, body_of: BodyOf) -> Conversion {
         .collect();
     let mut joints = vec![];
     for ((ba, bb), ms) in pairs {
-        let may = |set: &Option<BTreeSet<String>>, b: &str| set.as_ref().map_or(true, |x| x.contains(b));
+        let may = |set: &Option<BTreeSet<String>>, b: &str| set.as_ref().is_none_or(|x| x.contains(b));
         let joins = |sides: &[Option<BTreeSet<String>>]| (0..sides.len()).any(|i| (0..sides.len()).any(|j| i != j && may(&sides[i], &ba) && may(&sides[j], &bb)));
         if let Some((mi, _)) = skipped.iter().find(|(_, sides)| joins(sides)) {
             let o = &list.mates[*mi];
@@ -891,13 +891,13 @@ mod tests {
         };
         // coincident planes: planar
         let c = run("moMateCoincident", SideGeomM::Plane([0.0, 0.0, 0.02], Z), SideGeomM::Plane([0.1, 0.0, 0.02], Z));
-        assert_eq!(c.joints.get(0).map(|j| j.kind), Some(JointKind::Planar), "{:?}", c.outcomes);
+        assert_eq!(c.joints.first().map(|j| j.kind), Some(JointKind::Planar), "{:?}", c.outcomes);
         // concentric axes: cylindrical
         let c = run("moMateConcentric", SideGeomM::Axis([0.05, 0.0, 0.0], X, 0.003), SideGeomM::Axis([0.07, 0.0, 0.0], X, 0.003));
-        assert_eq!(c.joints.get(0).map(|j| j.kind), Some(JointKind::Cylindrical), "{:?}", c.outcomes);
+        assert_eq!(c.joints.first().map(|j| j.kind), Some(JointKind::Cylindrical), "{:?}", c.outcomes);
         // distance between parallel planes 5 mm apart: planar at the stored gap
         let c = run("moMateDistanceDim_c", SideGeomM::Plane([0.0, 0.0, 0.02], Z), SideGeomM::Plane([0.1, 0.0, 0.025], [0.0, 0.0, -1.0]));
-        assert_eq!(c.joints.get(0).map(|j| j.kind), Some(JointKind::Planar), "{:?}", c.outcomes);
+        assert_eq!(c.joints.first().map(|j| j.kind), Some(JointKind::Planar), "{:?}", c.outcomes);
         // a parallel mate alone leaves four free motions: skipped
         let c = run("moMateParallel", SideGeomM::Plane([0.0, 0.0, 0.02], Z), SideGeomM::Plane([0.1, 0.0, 0.07], Z));
         assert!(c.joints.is_empty());

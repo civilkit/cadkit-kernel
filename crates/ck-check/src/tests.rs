@@ -157,7 +157,7 @@ fn far_thin_solids_have_the_sign_of_their_volume() {
     let tube = {
         let outer = ProfileLoop::new(vec![ProfileSeg::circle("o", Vec2::new(0.0, 0.0), 0.1)]);
         let hole = ProfileLoop::new(vec![ProfileSeg::circle("h", Vec2::new(0.0, 0.0), 0.09998)]);
-        extrude("F2", &Profile::new(fr.clone(), vec![ProfileRegion { outer, holes: vec![hole] }]).normalized(), ExtrudeOpts::blind(0.15)).unwrap()
+        extrude("F2", &Profile::new(fr, vec![ProfileRegion { outer, holes: vec![hole] }]).normalized(), ExtrudeOpts::blind(0.15)).unwrap()
     };
     let pi = std::f64::consts::PI;
     let want = pi * (0.01 - 0.09998f64 * 0.09998) * 0.15;

@@ -39,7 +39,7 @@ fn shell(t: f64) -> (Vec<(String, Option<f64>)>, f64, Vec<String>) {
                 ("maxThickness", Json::Num(x)) if *x > 0.0 => Some(*x),
                 _ => None,
             });
-            (format!("{}", e.error.describe()), offered)
+            (e.error.describe().to_string(), offered)
         })
         .collect();
     let b = ex.0.body.as_ref().unwrap();

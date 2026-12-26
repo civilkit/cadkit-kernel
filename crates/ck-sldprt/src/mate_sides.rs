@@ -106,7 +106,7 @@ fn f64s<const N: usize>(d: &[u8], p: usize) -> Option<[f64; N]> {
 }
 
 fn version_ok(v: u32) -> bool {
-    v % 1000 == 0 && (5000..=40000).contains(&v)
+    v.is_multiple_of(1000) && (5000..=40000).contains(&v)
 }
 
 /// A placement (`01 00 r [9 f64] 3 f64 1.0`) at `s`: the 16 numbers as `swTransform` writes them (metres) and its end.
@@ -181,7 +181,7 @@ fn frame_at(d: &[u8], q: usize) -> bool {
         Some(0) => 3,
         _ => return false,
     };
-    (0..n).all(|i| f64_at(d, q + 1 + 8 * i).map_or(false, |v| v.is_finite() && v.abs() < 1e4)) && f64_at(d, q + 1 + 8 * n) == Some(1.0)
+    (0..n).all(|i| f64_at(d, q + 1 + 8 * i).is_some_and(|v| v.is_finite() && v.abs() < 1e4)) && f64_at(d, q + 1 + 8 * n) == Some(1.0)
 }
 
 /// The byte offsets of the geometry after an anchor: at once (Mitcad, older files), or 8 to 16 bytes on. Real 15000 files

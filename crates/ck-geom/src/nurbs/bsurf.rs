@@ -443,11 +443,11 @@ impl BSplineSurface {
         let ((u0, u1), (v0, v1)) = self.domain();
         let u = u.clamp(u0, u1);
         let v = v.clamp(v0, v1);
-        if cache.u.as_ref().map_or(true, |c| c.0 != u.to_bits()) {
+        if cache.u.as_ref().is_none_or(|c| c.0 != u.to_bits()) {
             let su = find_span(self.nu - 1, 3, u, &self.knots_u);
             cache.u = Some((u.to_bits(), su, basis::ders_basis_funs2_p3(su, u, 2, &self.knots_u)));
         }
-        if cache.v.as_ref().map_or(true, |c| c.0 != v.to_bits()) {
+        if cache.v.as_ref().is_none_or(|c| c.0 != v.to_bits()) {
             let sv = find_span(self.nv - 1, 3, v, &self.knots_v);
             cache.v = Some((v.to_bits(), sv, basis::ders_basis_funs2_p3(sv, v, 2, &self.knots_v)));
         }
@@ -724,7 +724,7 @@ impl BSplineSurface {
         }
         let n = self.ctrl.len();
         for j in 0..16usize.min(n) {
-            let c = self.ctrl[j * n / 16.max(1)];
+            let c = self.ctrl[j * n / 16];
             mix(c.x.to_bits() ^ c.y.to_bits().rotate_left(7) ^ c.z.to_bits().rotate_left(13));
         }
         if let Some(w) = &self.weights {

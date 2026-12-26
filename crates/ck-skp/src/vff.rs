@@ -450,7 +450,7 @@ fn parse_materials(zip: &Zip, lim: &Limits, total: &mut usize, tex_bytes: &mut u
             }
             if data.is_none() {
                 let ip = tags[ti + 1..].iter().find(|t| t.name == "image").and_then(|t| t.attr("path")).unwrap_or("");
-                let ip = ip.trim_start_matches(|c| c == '.' || c == '/');
+                let ip = ip.trim_start_matches(['.', '/']);
                 for c in [ip.to_string(), format!("{xml_folder}/{ip}")] {
                     if !c.is_empty() {
                         if let Some(ent) = zip.find(&c) {
@@ -602,9 +602,7 @@ pub fn parse(data: &[u8], lim: &Limits) -> R<Model> {
     m.root = root;
 
     // layers: id table entries without a Layer_ material are kept with the default colour; the default layer always exists
-    if !m.layer_id_to_name.contains_key(&1) {
-        m.layer_id_to_name.insert(1, "Layer0".into());
-    }
+    m.layer_id_to_name.entry(1).or_insert_with(|| "Layer0".into());
     let mut names: Vec<String> = m.layers.iter().map(|l| l.name.clone()).collect();
     let mut ids: Vec<_> = m.layer_id_to_name.iter().map(|(k, v)| (*k, v.clone())).collect();
     ids.sort();

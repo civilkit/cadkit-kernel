@@ -203,7 +203,7 @@ fn flat_area_rect_and_sketch_region() {
     let o = run(&f);
     let b = built(&o, "sketch");
     let n = o.cells.unwrap();
-    assert!(n >= 10 && n <= 20, "{n} cells in a 15 mm disc");
+    assert!((10..=20).contains(&n), "{n} cells in a 15 mm disc");
     let want = n as f64 * PI * 4.0 * h;
     assert!((v0 - volume(&b) - want).abs() <= 1e-6 * want);
 }

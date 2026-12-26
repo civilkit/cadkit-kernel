@@ -146,7 +146,7 @@ pub fn reply_with_surfaces(solid: &Body, surfaces: &[(String, Body)], msg: &Json
             .iter()
             .map(|e| {
                 let id = e.get_str("face");
-                if id.map_or(true, |id| solid.find_face(id).is_some()) || surfaces.is_empty() {
+                if id.is_none_or(|id| solid.find_face(id).is_some()) || surfaces.is_empty() {
                     return probe(solid, e);
                 }
                 let id = id.unwrap();

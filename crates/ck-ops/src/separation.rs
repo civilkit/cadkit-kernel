@@ -345,7 +345,7 @@ pub fn separation(a: &Body, b: &Body) -> Option<Separation> {
         if !gap.is_finite() {
             continue;
         }
-        if best.map_or(true, |s| gap > s.gap) {
+        if best.is_none_or(|s| gap > s.gap) {
             best = Some(Separation { dir: n, gap, top, bottom });
         }
     }
@@ -366,7 +366,7 @@ pub fn slab_volume_bound(a: &Body, s: &Separation) -> Option<f64> {
     }
     let area = ck_topo::mass::faces_moments(a, &reach, Vec3::ZERO).area.abs();
     // (the face areas are quadratures, good to far better than 1%)
-    area.is_finite().then(|| depth * area * 1.01)
+    area.is_finite().then_some(depth * area * 1.01)
 }
 
 #[cfg(test)]

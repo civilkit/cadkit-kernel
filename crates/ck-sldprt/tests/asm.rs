@@ -15,7 +15,7 @@ pub fn container_with(streams: &[(&str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&(comp as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend(name.bytes().map(|b| (b << 4) | (b >> 4)));
+        out.extend(name.bytes().map(|b| b.rotate_right(4)));
         out.push(1);
         out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
@@ -61,7 +61,7 @@ fn a_container_without_the_tree_and_damaged_inputs_are_errors_not_panics() {
 #[test]
 fn a_part_file_is_not_an_assembly() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let Some(p) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|e| e.path()).find(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("sldprt")))) else { return };
+    let Some(p) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sldprt")))) else { return };
     let e = asm::read_asm(&std::fs::read(p).unwrap()).unwrap_err();
     assert_eq!(e.code, "asm.no_tree");
 }
@@ -72,7 +72,7 @@ fn find(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             find(&p, out);
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldasm")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldasm")) {
             out.push(p);
         }
     }

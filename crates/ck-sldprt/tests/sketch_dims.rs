@@ -23,7 +23,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in es {
         if p.is_dir() {
             files(&p, out);
-        } else if p.extension().map_or(false, |x| x.eq_ignore_ascii_case("sldprt")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sldprt")) {
             out.push(p);
         }
     }
@@ -156,7 +156,7 @@ fn corpus_dimensions_measure_their_operands() {
                 let Some(scale) = scale else { continue };
                 checked += 1;
                 let tree = meta.features.iter().filter(|kf| kf.name == s.name).flat_map(|kf| kf.dims.iter()).any(|kd| {
-                    kd.name == d.name && kd.value.map_or(false, |v| (v - if angle { d.value.to_degrees() } else { d.value * scale }).abs() <= 1e-3 * (1.0 + v.abs()))
+                    kd.name == d.name && kd.value.is_some_and(|v| (v - if angle { d.value.to_degrees() } else { d.value * scale }).abs() <= 1e-3 * (1.0 + v.abs()))
                 });
                 named += tree as usize;
                 // a dimension the tree lists by name but with another value would be a wrong record taken for the driving one

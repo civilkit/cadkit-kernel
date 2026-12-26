@@ -409,7 +409,7 @@ fn nearest_edge_pick(b: &Body, at: [f64; 3]) -> String {
         }
         let m = b.edge_mid(e);
         let d = ((m.x - at[0]).powi(2) + (m.y - at[1]).powi(2) + (m.z - at[2]).powi(2)).sqrt();
-        if best.as_ref().map_or(true, |x| d < x.0) {
+        if best.as_ref().is_none_or(|x| d < x.0) {
             best = Some((d, format!(r#"{{"faces":["{}","{}"],"at":[{},{},{}]}}"#, fs[0], fs[1], m.x, m.y, m.z)));
         }
     }
@@ -474,7 +474,7 @@ fn wall_edge_blends_are_exact_and_stay_inside_the_cylinder() {
                     }
                     let single_chamfer_e67 = kind == "chamfer" && (set == ["E6"] || set == ["E7"]);
                     let tol = if single_chamfer_e67 { 0.015 * want.unwrap_or(0.0).abs() } else if set.len() == 1 { 2e-3 * want.unwrap_or(0.0).abs() + 1e-3 } else { 2.0 * d * d * d + 1e-3 };
-                    let vol_ok = want.map_or(true, |w| (dv - w).abs() <= tol);
+                    let vol_ok = want.is_none_or(|w| (dv - w).abs() <= tol);
                     let ok = defects.is_empty() && vol_ok;
                     println!("WALL {} {tag} dv={dv:.4} want={} {}", if ok { "ok" } else { "BAD" }, want.map_or("-".into(), |w| format!("{w:.4}")), defects.first().cloned().unwrap_or_default());
                     if !ok {
@@ -601,7 +601,7 @@ fn emit_corpus() {
         let o = strict_run(&bases[base], &feat);
         let secs = t.elapsed().as_secs_f64();
         let (reference, exp) = if let Some(e) = o.errs.first() {
-            ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("refused: {e}")).to_string()))
+            ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("refused: {e}"))))
         } else {
             let ob = o.body.as_ref().unwrap();
             let v = ck_topo::mass::mass_props(ob).volume;
@@ -609,7 +609,7 @@ fn emit_corpus() {
             if iss.is_empty() {
                 (format!(r#"{{"ok":true,"volume":{v},"base_volume":{v0},"source":"baseline"}}"#), format!(r#""{id}":{{"expect":"pass","observed":"passes"}}"#))
             } else {
-                ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("invalid: {}", iss[0])).to_string()))
+                ("null".to_string(), format!(r#""{id}":{{"expect":"expected_fail","observed":{}}}"#, ck_json::Json::Str(format!("invalid: {}", iss[0]))))
             }
         };
         println!("EMIT {id} {} t={secs:.2}", exp.split_once(':').unwrap().1);
@@ -677,7 +677,7 @@ fn corner_selection_probe() {
                                 let vol = ck_topo::mass::mass_props(ob).volume;
                                 let bad: Vec<String> = shell_defects_r(ob, 15.0, r).into_iter().filter(|x| !x.starts_with("short edge")).collect();
                                 if !bad.is_empty() {
-                                    ("WRONG", format!("{}", bad[0]))
+                                    ("WRONG", bad[0].to_string())
                                 } else if !(vol < v0 + 1e-6) {
                                     ("WRONG", format!("volume grew {v0} -> {vol}"))
                                 } else {
@@ -870,7 +870,7 @@ fn corner_defects(b: &Body, rr: f64, zs: f64) -> Vec<String> {
     shell_defects_r(b, 15.0, rr)
         .into_iter()
         .filter(|d| {
-            let z = d.split("z: ").nth(1).and_then(|t| t.split(|c: char| c == ' ' || c == '}' || c == ',').next()).and_then(|t| t.parse::<f64>().ok());
+            let z = d.split("z: ").nth(1).and_then(|t| t.split([' ', '}', ',']).next()).and_then(|t| t.parse::<f64>().ok());
             !(d.starts_with("short edge") && z.is_some_and(|z| z * zs < 0.0))
         })
         .collect()
@@ -883,7 +883,7 @@ fn g1_defects(b: &Body, zs: f64) -> Vec<String> {
     blend_g1(b)
         .into_iter()
         .filter(|(n, a)| {
-            let z = n.split("z: ").nth(1).and_then(|t| t.split(|c: char| c == ' ' || c == '}' || c == ',').next()).and_then(|t| t.parse::<f64>().ok());
+            let z = n.split("z: ").nth(1).and_then(|t| t.split([' ', '}', ',']).next()).and_then(|t| t.parse::<f64>().ok());
             *a > 2e-3 && !n.contains("F2.C1~1") && !z.is_some_and(|z| z * zs < 0.0)
         })
         .map(|(n, a)| format!("not tangent: {a:.3e} rad at {n}"))

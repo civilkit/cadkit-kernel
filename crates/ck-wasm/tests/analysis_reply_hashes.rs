@@ -38,7 +38,7 @@ fn hashes() -> ([u64; 3], usize) {
     let mut parts = 0;
     for (_, case) in g.as_obj().unwrap() {
         let (reg, _) = call(&obj(vec![("type", "regen".into()), ("tag", "main".into()), ("part", case.get("part").unwrap().clone())]));
-        if reg.path(&["result", "body"]).map_or(true, |b| b.is_null()) {
+        if reg.path(&["result", "body"]).is_none_or(|b| b.is_null()) {
             continue;
         }
         parts += 1;

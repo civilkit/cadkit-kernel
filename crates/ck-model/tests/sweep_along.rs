@@ -66,7 +66,7 @@ fn run(features: &str) -> Run {
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec { brep: Brep::new(), labels: Noop };
     let result = regen::regen(&part, &RegenOpts::default(), &mut ex);
-    let mp = ex.brep.body.as_ref().map(|b| ck_topo::mass::mass_props(b));
+    let mp = ex.brep.body.as_ref().map(ck_topo::mass::mass_props);
     Run { result, body: ex.brep.body.clone(), volume: mp.as_ref().map_or(0.0, |m| m.volume) }
 }
 
@@ -350,7 +350,7 @@ fn a_cone_slid_along_its_axis_is_not_taken_here() {
 /// 16-point Gauss-Legendre over [a, b] in n panels (for the independent level-by-level volumes below).
 fn gauss16(a: f64, b: f64, n: usize, f: &dyn Fn(f64) -> f64) -> f64 {
     const X: [f64; 8] = [
-        0.0950125098376374, 0.2816035507792589, 0.4580167776572274, 0.6178762444026438, 0.7554044083550030, 0.8656312023878318,
+        0.0950125098376374, 0.2816035507792589, 0.4580167776572274, 0.6178762444026438, 0.755_404_408_355_003, 0.8656312023878318,
         0.9445750230732326, 0.9894009349916499,
     ];
     const W: [f64; 8] = [

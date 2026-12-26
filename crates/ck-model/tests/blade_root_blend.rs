@@ -81,7 +81,7 @@ fn root_loop_is_a_closed_ring_of_shared_vertices() {
 fn open_subchain_of_the_root_loop_is_refused_cleanly() {
     let b = regen_doc(DOC);
     let picks: Vec<_> = root_picks(&b).into_iter().take(3).collect();
-    let e = ck_ops::blend::fillet(&b, &picks, 1.0, "F9", 1e-6).err().expect("an open sub-chain must not blend");
+    let e = ck_ops::blend::fillet(&b, &picks, 1.0, "F9", 1e-6).expect_err("an open sub-chain must not blend");
     eprintln!("open sub-chain: {} {:?}", e.code, e.detail);
     assert_eq!(e.code, "blendUnsupported");
 }

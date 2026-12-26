@@ -2,12 +2,12 @@
 //!
 //! Analytic cases (exact carriers, untrimmed):
 //! - plane/plane → line; coincident planes → `Coincident`
-//! - plane/cylinder → 0–2 axial lines, circle (perpendicular), ellipse
+//! - plane/cylinder → 0-2 axial lines, circle (perpendicular), ellipse
 //! - plane/sphere → circle
 //! - plane/cone → circle, ellipse (closed-form axes from the meridian
 //!   generators), 2 generator lines through the apex; parabola/hyperbola
 //!   fall through to marching
-//! - plane/torus → 1–2 latitude circles (perpendicular) or the 2 meridian
+//! - plane/torus → 1-2 latitude circles (perpendicular) or the 2 meridian
 //!   circles (plane through the axis)
 //! - cylinder/cylinder with parallel axes → lines; coaxial → `Coincident`
 //!   (same radius) or disjoint
@@ -18,7 +18,7 @@
 //!
 //! GUESS: circle reference directions (`x`) follow the first surface's
 //! frame x (oracle: box C0 ∩ blind-cut cylinder gives a circle starting
-//! at c + r·x_sketch, n = cylinder axis — probe `blindcut`).
+//! at c + r·x_sketch, n = cylinder axis - probe `blindcut`).
 
 use super::solve3;
 use ck_geom::curve::Curve;
@@ -182,6 +182,9 @@ fn intersect_uncached(s1: &Surface, s2: &Surface, bounds: Option<Bounds>, tol: f
         }
     }
     if let Some(r) = screw_rev(s1, s2, tol).or_else(|| screw_rev(s2, s1, tol)) {
+        return r;
+    }
+    if let Some(r) = coaxial_screw_screw(s1, s2, bounds, tol) {
         return r;
     }
     if let Some(b) = bounds {
@@ -726,7 +729,7 @@ fn cylinder_extrusion_parallel(cf: &Frame, r: f64, profile: &Curve, dir: Vec3, t
 fn near_coincident_planes(s1: &Surface, s2: &Surface, bounds: Option<Bounds>, tol: f64) -> Option<SsResult> {
     let (Surface::Plane { frame: a }, Surface::Plane { frame: b }, Some(bd)) = (s1, s2, bounds) else { return None };
     let s = a.z.cross(b.z).len();
-    if !(s >= 1e-12 && s < 1e-11) {
+    if !(1e-12..1e-11).contains(&s) {
         return None;
     }
     let (pa, pb) = (a.plane(), b.plane());
@@ -1267,6 +1270,270 @@ impl<'a> Patch<'a> {
 /// `ρ(u, v) = ρ(v)`, `h(u, v) = h(v) + k (u - u0)` (a helical-sweep side
 /// face: u = rotation angle) meets it in curves that follow from the
 /// meridian alone: a cylinder gives iso-v lines, the other surfaces one
+/// Fast exact `Disjoint` / `Coincident` / helix-crossing solver for two coaxial `Surface::Screw`
+/// surfaces with the same pitch `rise`. Every point `p` on a screw of axis `(o, a)` and pitch `c`
+/// moves along a helix that crosses the plane `z = 0` at polar coordinates `(rho, psi)` where
+/// `psi = theta - z / c`. Thus two coaxial same-pitch screw surfaces intersect iff their 2D
+/// cross-section curves `gamma(v) = (rho(v) cos psi(v), rho(v) sin psi(v))` intersect (and their
+/// `z`/`u` extents overlap); every transverse crossing `(v1*, v2*)` yields an exact helix
+/// `u -> s1.eval(u, v1*)` over the overlapping `u` interval.
+fn coaxial_screw_screw(s1: &Surface, s2: &Surface, bounds: Option<Bounds>, tol: f64) -> Option<SsResult> {
+    let (
+        Surface::Screw { profile: p1, axis_o: o1, axis: a1, rise: c1, urange: (u10, u11), vrange: (v10, v11) },
+        Surface::Screw { profile: p2, axis_o: o2, axis: a2, rise: c2, urange: (u20, u21), vrange: (v20, v21) },
+    ) = (s1, s2) else {
+        return None;
+    };
+    if c1.abs() < 1e-9 || (c1 - c2).abs() > 1e-8 * (1.0 + c1.abs()) {
+        return None;
+    }
+    if a1.cross(*a2).len() > 1e-9 {
+        return None;
+    }
+    let a = *a1;
+    let d_ax = (*o2 - *o1).cross(a).len();
+    if d_ax > 1e-7 * (1.0 + o1.len() + o2.len()) {
+        return None;
+    }
+    let e1 = ck_geom::any_perp(a);
+    let e2 = a.cross(e1);
+    let inv_c = 1.0 / *c1;
+    let sgn2 = if a.dot(*a2) >= 0.0 { 1.0 } else { -1.0 };
+
+    let gamma_at = |prof: &Curve, v: f64| -> ((f64, f64), f64, f64) {
+        let w = prof.eval(v) - *o1;
+        let z = w.dot(a);
+        let x = w.dot(e1);
+        let y = w.dot(e2);
+        let r = x.hypot(y);
+        let psi = y.atan2(x) - z * inv_c;
+        let (sp, cp) = psi.sin_cos();
+        ((r * cp, r * sp), r, z)
+    };
+
+    // Choose sample count adaptively so `psi` steps stay small even when the profile spans several turns in `z`.
+    let z_span = |prof: &Curve, v0: f64, v1: f64| -> f64 {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..=8 {
+            let z = (prof.eval(v0 + (v1 - v0) * i as f64 / 8.0) - *o1).dot(a);
+            lo = lo.min(z);
+            hi = hi.max(z);
+        }
+        hi - lo
+    };
+    let n1 = ((z_span(p1, *v10, *v11) * inv_c.abs() * 8.0).ceil() as usize).clamp(32, 256);
+    let n2 = ((z_span(p2, *v20, *v21) * inv_c.abs() * 8.0).ceil() as usize).clamp(32, 256);
+
+    let sample_prof = |prof: &Curve, v0: f64, v1: f64, u0: f64, u1: f64, sgn: f64, n: usize| -> (Vec<(f64, f64)>, f64, f64, f64, f64, f64) {
+        let mut pts = Vec::with_capacity(n + 1);
+        let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut max_seg = 0.0f64;
+        for i in 0..=n {
+            let v = v0 + (v1 - v0) * i as f64 / n as f64;
+            let (q, r, z) = gamma_at(prof, v);
+            pts.push(q);
+            rmin = rmin.min(r);
+            rmax = rmax.max(r);
+            zmin = zmin.min(z);
+            zmax = zmax.max(z);
+            if i > 0 {
+                let prev = pts[i - 1];
+                max_seg = max_seg.max((q.0 - prev.0).hypot(q.1 - prev.1));
+            }
+        }
+        let dz0 = *c1 * sgn * u0;
+        let dz1 = *c1 * sgn * u1;
+        let zlo = zmin + dz0.min(dz1);
+        let zhi = zmax + dz0.max(dz1);
+        (pts, rmin, rmax, zlo, zhi, max_seg)
+    };
+
+    let (pts1, r10, r11, z10, z11, seg1) = sample_prof(p1, *v10, *v11, *u10, *u11, 1.0, n1);
+    let (pts2, r20, r21, z20, z21, seg2) = sample_prof(p2, *v20, *v21, *u20, *u21, sgn2, n2);
+
+    let pad = 10.0 * tol + 1e-6;
+    if r11 + pad < r20 || r21 + pad < r10 || z11 + pad < z20 || z21 + pad < z10 {
+        return Some(SsResult::Disjoint);
+    }
+
+    let seg_dist2 = |q: (f64, f64), a: (f64, f64), b: (f64, f64)| -> f64 {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 > 0.0 { (((q.0 - a.0) * dx + (q.1 - a.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let ex = a.0 + t * dx - q.0;
+        let ey = a.1 + t * dy - q.1;
+        ex * ex + ey * ey
+    };
+
+    let mut min_d2 = f64::INFINITY;
+    let mut max1_d2 = 0.0f64;
+    for &q in &pts1 {
+        let mut best = f64::INFINITY;
+        for w in pts2.windows(2) {
+            best = best.min(seg_dist2(q, w[0], w[1]));
+        }
+        min_d2 = min_d2.min(best);
+        max1_d2 = max1_d2.max(best);
+    }
+    let mut max2_d2 = 0.0f64;
+    for &q in &pts2 {
+        let mut best = f64::INFINITY;
+        for w in pts1.windows(2) {
+            best = best.min(seg_dist2(q, w[0], w[1]));
+        }
+        min_d2 = min_d2.min(best);
+        max2_d2 = max2_d2.max(best);
+    }
+
+    let safe_disjoint = seg1 + seg2 + pad;
+    if min_d2 > safe_disjoint * safe_disjoint {
+        return Some(SsResult::Disjoint);
+    }
+    let Some(_) = bounds else {
+        return None;
+    };
+    let coinc_tol = (10.0 * tol).max(1e-5);
+    if max1_d2 <= coinc_tol * coinc_tol || max2_d2 <= coinc_tol * coinc_tol {
+        let z_ov_lo = z10.max(z20);
+        let z_ov_hi = z11.min(z21);
+        let on_other = |src: &Surface, dst: &Surface, prof: &Curve, (ua, ub): (f64, f64), (va, vb): (f64, f64), sgn: f64| -> bool {
+            for k in 1..=5 {
+                let f = k as f64 / 6.0;
+                let v = va + (vb - va) * f;
+                let z_prof = (prof.eval(v) - *o1).dot(a);
+                let z_target = z_ov_lo + (z_ov_hi - z_ov_lo) * f;
+                let u = ((z_target - z_prof) / (*c1 * sgn)).clamp(ua.min(ub), ua.max(ub));
+                let p = src.eval(u, v);
+                if dst.distance(p) > coinc_tol {
+                    return false;
+                }
+            }
+            true
+        };
+        if z_ov_lo <= z_ov_hi + pad
+            && (on_other(s1, s2, p1, (*u10, *u11), (*v10, *v11), 1.0)
+                || on_other(s2, s1, p2, (*u20, *u21), (*v20, *v21), sgn2))
+        {
+            return Some(SsResult::Coincident);
+        }
+    }
+
+    // Solve transverse crossings of the 2D cross-section curves `gamma1(v1) = gamma2(v2)`.
+    // Each transverse crossing is an exact helix `u -> s1.eval(u, v1*)`.
+    let dv1 = (*v11 - *v10) / n1 as f64;
+    let dv2 = (*v21 - *v20) / n2 as f64;
+    let near_pad = (seg1 + seg2).max(1e-3);
+    let mut roots: Vec<(f64, f64)> = vec![];
+    for i in 0..n1 {
+        let (a0, a1) = (pts1[i], pts1[i + 1]);
+        let (ax0, ax1) = (a0.0.min(a1.0) - near_pad, a0.0.max(a1.0) + near_pad);
+        let (ay0, ay1) = (a0.1.min(a1.1) - near_pad, a0.1.max(a1.1) + near_pad);
+        for j in 0..n2 {
+            let (b0, b1) = (pts2[j], pts2[j + 1]);
+            if b0.0.max(b1.0) < ax0 || b0.0.min(b1.0) > ax1 || b0.1.max(b1.1) < ay0 || b0.1.min(b1.1) > ay1 {
+                continue;
+            }
+            let (da, db) = ((a1.0 - a0.0, a1.1 - a0.1), (b1.0 - b0.0, b1.1 - b0.1));
+            let det = da.0 * (-db.1) - da.1 * (-db.0);
+            let (s_seed, t_seed) = if det.abs() > 1e-14 {
+                let (rx, ry) = (b0.0 - a0.0, b0.1 - a0.1);
+                let s = (rx * (-db.1) - ry * (-db.0)) / det;
+                let t = (da.0 * ry - da.1 * rx) / det;
+                if !(-0.25..=1.25).contains(&s) || !(-0.25..=1.25).contains(&t) {
+                    continue;
+                }
+                (s.clamp(0.0, 1.0), t.clamp(0.0, 1.0))
+            } else {
+                // Near-parallel segments close together: bail to general marcher.
+                if seg_dist2(a0, b0, b1).min(seg_dist2(a1, b0, b1)) <= near_pad * near_pad {
+                    return None;
+                }
+                continue;
+            };
+            let mut v1 = (*v10 + (i as f64 + s_seed) * dv1).clamp(*v10, *v11);
+            let mut v2 = (*v20 + (j as f64 + t_seed) * dv2).clamp(*v20, *v21);
+            let h1 = 1e-7 * (*v11 - *v10).abs().max(1.0);
+            let h2 = 1e-7 * (*v21 - *v20).abs().max(1.0);
+            let mut converged = false;
+            for _ in 0..16 {
+                let (g1, r1, _) = gamma_at(p1, v1);
+                let (g2, _, _) = gamma_at(p2, v2);
+                let fx = g1.0 - g2.0;
+                let fy = g1.1 - g2.1;
+                if fx.hypot(fy) <= 1e-10 * (1.0 + r1) {
+                    converged = true;
+                    break;
+                }
+                let (g1p, _, _) = gamma_at(p1, (v1 + h1).min(*v11));
+                let (g1m, _, _) = gamma_at(p1, (v1 - h1).max(*v10));
+                let dv1_eff = (v1 + h1).min(*v11) - (v1 - h1).max(*v10);
+                let (g2p, _, _) = gamma_at(p2, (v2 + h2).min(*v21));
+                let (g2m, _, _) = gamma_at(p2, (v2 - h2).max(*v20));
+                let dv2_eff = (v2 + h2).min(*v21) - (v2 - h2).max(*v20);
+                if dv1_eff <= 0.0 || dv2_eff <= 0.0 {
+                    break;
+                }
+                let j00 = (g1p.0 - g1m.0) / dv1_eff;
+                let j10 = (g1p.1 - g1m.1) / dv1_eff;
+                let j01 = -(g2p.0 - g2m.0) / dv2_eff;
+                let j11 = -(g2p.1 - g2m.1) / dv2_eff;
+                let jdet = j00 * j11 - j01 * j10;
+                let nrm = (j00.hypot(j10) * j01.hypot(j11)).max(1e-30);
+                if jdet.abs() < 1e-7 * nrm {
+                    // Tangent crossing: fall back to general marcher.
+                    return None;
+                }
+                let step1 = (fx * j11 - fy * j01) / jdet;
+                let step2 = (j00 * fy - j10 * fx) / jdet;
+                v1 = (v1 - step1).clamp(*v10, *v11);
+                v2 = (v2 - step2).clamp(*v20, *v21);
+            }
+            if converged {
+                let dedup1 = 1e-5 * (*v11 - *v10).abs().max(1.0);
+                let dedup2 = 1e-5 * (*v21 - *v20).abs().max(1.0);
+                if !roots.iter().any(|&(rv1, rv2)| (rv1 - v1).abs() < dedup1 && (rv2 - v2).abs() < dedup2) {
+                    roots.push((v1, v2));
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        // Only claim Disjoint if no segment pair was closer than `safe_disjoint` (already handled above).
+        return None;
+    }
+
+    let (a2_u, b2_u) = if sgn2 > 0.0 { (*u20, *u21) } else { (-*u21, -*u20) };
+    let mut out: Vec<SsCurve> = vec![];
+    for (v1, v2) in roots {
+        let (_, _, z1) = gamma_at(p1, v1);
+        let (_, _, z2) = gamma_at(p2, v2);
+        let delta = (z1 - z2) * inv_c;
+        let u_lo = u10.max(a2_u - delta);
+        let u_hi = u11.min(b2_u - delta);
+        if u_hi - u_lo <= 1e-9 {
+            continue;
+        }
+        let n = ((48.0 * (u_hi - u_lo) / std::f64::consts::TAU).ceil() as usize + 1).max(8);
+        let us: Vec<f64> = (0..=n).map(|i| u_lo + (u_hi - u_lo) * i as f64 / n as f64).collect();
+        let pts: Vec<Vec3> = us.iter().map(|&u| s1.eval(u, v1)).collect();
+        // Verify 3 interior points lie on `s2` within `tol`; otherwise fall back to `march`.
+        for k in [n / 4, n / 2, (3 * n) / 4] {
+            if s2.distance(pts[k]) > (10.0 * tol).max(1e-5) {
+                return None;
+            }
+        }
+        let Ok(curve) = ck_geom::fit::interpolate_with(&pts, 5, &us, ck_geom::fit::scaled_knots(&us, 5)) else {
+            return None;
+        };
+        let n_samp = (n * 2).max(16);
+        let (c0, c1_k) = (curve.knots[curve.degree], curve.knots[curve.knots.len() - 1 - curve.degree]);
+        let spts: Vec<Vec3> = (0..=n_samp).map(|i| curve.eval(c0 + (c1_k - c0) * i as f64 / n_samp as f64)).collect();
+        out.push(SsCurve::Fitted { pts: spts, curve: Curve::BSpline(curve), closed: false });
+    }
+    Some(if out.is_empty() { SsResult::Disjoint } else { SsResult::Curves(out) })
+}
+
 /// `u = φ(v)` curve per meridian branch. Replaces marching a 7-19 turn
 /// spline (minutes). `None` = not such a pair (march instead).
 fn screw_rev(sp: &Surface, rev: &Surface, tol: f64) -> Option<SsResult> {
@@ -1406,7 +1673,7 @@ fn screw_rev(sp: &Surface, rev: &Surface, tol: f64) -> Option<SsResult> {
             let mut pts: Vec<Vec3> = vec![];
             for v in vlist {
                 let p = bs.eval(phi(v)?, v);
-                if pts.last().map_or(true, |q| q.dist(p) > 1e-9) {
+                if pts.last().is_none_or(|q| q.dist(p) > 1e-9) {
                     pts.push(p);
                 }
             }
@@ -1528,7 +1795,7 @@ fn long_spline_implicit(sp: &Surface, other: &Surface, b: Bounds, tol: f64) -> O
         let (ia, ib) = (i.saturating_sub(1), (j + 1).min(spans.len() - 1));
         let mut tracks: Vec<Vec<(f64, f64)>> = vec![];
         let mut active: Vec<usize> = vec![];
-        let mut finish = |tr: Vec<(f64, f64)>, out: &mut Vec<SsCurve>| {
+        let finish = |tr: Vec<(f64, f64)>, out: &mut Vec<SsCurve>| {
             if tr.len() < 2 {
                 return;
             }
@@ -1680,10 +1947,14 @@ fn uv_box(s: &Surface, b: &Bounds) -> ((f64, f64), (f64, f64)) {
     let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     // (the spline's content hash once, not once per lattice point)
     let fp = s.foot_key();
+    let sp = s.screw_foot_prep();
     for i in 0..27 {
         let f = |k: usize, a: f64, c: f64| a + (c - a) * 0.5 * k as f64;
         let p = Vec3::new(f(i % 3, b.lo.x, b.hi.x), f((i / 3) % 3, b.lo.y, b.hi.y), f(i / 9, b.lo.z, b.hi.z));
-        let (u, v) = s.closest_param_keyed(p, fp);
+        let (u, v) = match &sp {
+            Some(prep) => prep.closest_param(s, p),
+            None => s.closest_param_keyed(p, fp),
+        };
         u0 = u0.min(u);
         u1 = u1.max(u);
         v0 = v0.min(v);
@@ -1858,7 +2129,10 @@ pub fn march(s1: &Surface, s2: &Surface, b: Bounds, tol: f64, step: f64) -> Vec<
     let diag = (b.hi - b.lo).len().max(step);
     let pad = step * 2.0;
     let mut seeds: Vec<MPt> = vec![];
-    let mut grid_seeds = grid_seeds_on() || std::env::var_os("CK_SSI_GRID").is_some();
+    static SSI_GRID_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SSI_LOG_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ssi_log = *SSI_LOG_ENV.get_or_init(|| std::env::var_os("CK_SSI_LOG").is_some());
+    let mut grid_seeds = grid_seeds_on() || *SSI_GRID_ENV.get_or_init(|| std::env::var_os("CK_SSI_GRID").is_some());
     let t_all = super::patch::now();
     if !grid_seeds {
         let t_seed = super::patch::now();
@@ -1867,7 +2141,7 @@ pub fn march(s1: &Surface, s2: &Surface, b: Bounds, tol: f64, step: f64) -> Vec<
         let g2 = super::patch::grid(s2, uv_box(s2, &b), tol);
         let r = super::patch::seeds(s1, s2, &g1, &g2, &b, tol, step, pad);
         super::patch::add_time(5, t_seed);
-        if std::env::var_os("CK_SSI_LOG").is_some() {
+        if ssi_log {
             let st = super::patch::stats();
             eprintln!("ssi: {} x {} step {step:.4} diag {diag:.3}: {:?} seeds, cumulative pairs {} newtons {}", s1.kind(), s2.kind(), r.as_ref().map(|(v, strong)| (v.len(), *strong)), st[1], st[2]);
         }
@@ -1883,7 +2157,7 @@ pub fn march(s1: &Surface, s2: &Surface, b: Bounds, tol: f64, step: f64) -> Vec<
                 }
                 // boxes overlap but no boundary / centre seed: the projection grids, for robustness
                 super::patch::STATS[4].fetch_add(1, Ordering::Relaxed);
-                if std::env::var_os("CK_SSI_LOG").is_some() {
+                if ssi_log {
                     eprintln!("ssi: patch seeding found nothing for {} x {}: projection-grid fallback", s1.kind(), s2.kind());
                 }
                 grid_seeds = true;
@@ -2039,7 +2313,7 @@ fn extend_to_domain_edge(s1: &Surface, s2: &Surface, last: &MPt, before: &MPt, b
                 }
                 let q = (s1.eval(x[0], x[1]) + s2.eval(x[2], x[3])) * 0.5;
                 let d = q.dist(last.p);
-                if d > 1e-9 && d <= 2.0 * step && (q - last.p).dot(t) > 0.0 && inside(b, q, pad) && best.as_ref().map_or(true, |(bd, _)| d < *bd) {
+                if d > 1e-9 && d <= 2.0 * step && (q - last.p).dot(t) > 0.0 && inside(b, q, pad) && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                     best = Some((d, MPt { p: q, uv: x }));
                 }
             }

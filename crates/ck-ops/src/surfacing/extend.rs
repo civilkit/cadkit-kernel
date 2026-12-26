@@ -44,7 +44,7 @@
 //! current body (`missingReference`), then
 //! `extend::extend(&body, &edges, shape, end, &feat_id, 1e-6)`; the result
 //! body registers under the feature id. `end` = Distance(d) or
-//! Surface(plane) — resolve the target ref first. `shape`
+//! Surface(plane) - resolve the target ref first. `shape`
 //! same/linear/soft/reflective all extend naturally on analytic surfaces
 //! (see extend/shape.rs; ck-model refuses the other shapes on them, where
 //! the oracle adds a separate face), and differ on B-spline faces.
@@ -237,7 +237,7 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
             };
             let new_v = v + dir * dist;
             let centre = frame.o + frame.z.scale(new_v);
-            Curve::Circle { frame: Frame { o: centre, ..cf.clone() }, r: *r }
+            Curve::Circle { frame: Frame { o: centre, ..*cf }, r: *r }
         }
         _ => return Err(ExtendError::code("extendUnsupported")),
     };
@@ -249,7 +249,7 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
     let corner_start = moved.eval(mt0); // image of the original v0 corner
     let corner_end = moved.eval(mt1); // image of the original v1 corner
 
-    // kill the old edges (single-face bodies only — checked above)
+    // kill the old edges (single-face bodies only - checked above)
     let old_edges: Vec<EdgeId> = loop0.iter().map(|&(x, _)| x).collect();
 
     // new edges in walk order (the loop rotated to the moved edge);

@@ -254,7 +254,7 @@ fn chain(segs: &[Seg], diag: f64, owner: &dyn Fn(Vec3, Vec3) -> Option<usize>) -
     }
     // the last point of a closed chain is the closing duplicate (never pushed)
     for c in closed.iter_mut() {
-        if c.last().map_or(false, |l| l.1 == usize::MAX) {
+        if c.last().is_some_and(|l| l.1 == usize::MAX) {
             c.pop();
         }
     }
@@ -384,7 +384,7 @@ pub fn section(body: &Body, tess: &Tess, o: Vec3, n: Vec3) -> Section {
                 continue;
             }
             let d = s.closest_point(a).2.dist(a) + s.closest_point(b).2.dist(b);
-            if d < 2e-4 * diag && best.map_or(true, |x| d < x.0) {
+            if d < 2e-4 * diag && best.is_none_or(|x| d < x.0) {
                 best = Some((d, i));
             }
         }
