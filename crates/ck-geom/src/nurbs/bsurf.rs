@@ -8,7 +8,7 @@
 //! ordering, which the STEP writer emits as nested lists per u).
 //! STEP: B_SPLINE_SURFACE_WITH_KNOTS / RATIONAL_B_SPLINE_SURFACE.
 
-use super::basis::{self, ders_basis_funs, find_span};
+use super::basis::{self, ders_basis_funs, find_span, WIDE};
 use super::bspline::BSplineCurve;
 use super::rational::{rat_surface_derivs, validate_weights};
 use crate::surface::SurfDerivs;
@@ -280,13 +280,53 @@ impl BSplineSurface {
             }
             return a / w;
         }
+        if self.deg_u < WIDE && self.deg_v < WIDE {
+            let ((u0, u1), (v0, v1)) = self.domain();
+            let (u, v) = (u.clamp(u0, u1), v.clamp(v0, v1));
+            let su = find_span(self.nu - 1, self.deg_u, u, &self.knots_u);
+            let sv = find_span(self.nv - 1, self.deg_v, v, &self.knots_v);
+            return self.point_wide(su, sv, &basis::basis_funs2_wide(su, u, self.deg_u, &self.knots_u), &basis::basis_funs2_wide(sv, v, self.deg_v, &self.knots_v));
+        }
         self.derivs(u, v, 0)[0][0]
+    }
+
+    /// The point from the spans and basis rows, for degrees below 26 (the arithmetic of `derivs(.., 0)`).
+    fn point_wide(&self, su: usize, sv: usize, nu: &[f64; WIDE], nv: &[f64; WIDE]) -> Vec3 {
+        let (p, q) = (self.deg_u, self.deg_v);
+        let (mut a, mut w) = (Vec3::ZERO, 0.0);
+        for s in 0..=q {
+            let (mut tp, mut tw) = (Vec3::ZERO, 0.0);
+            for r in 0..=p {
+                let (i, j) = (su - p + r, sv - q + s);
+                let wt = self.weight(i, j);
+                tp = tp + self.cp(i, j) * (nu[r] * wt);
+                tw += nu[r] * wt;
+            }
+            a = a + tp * nv[s];
+            w += tw * nv[s];
+        }
+        if self.weights.is_none() {
+            a
+        } else {
+            a / w
+        }
     }
 
     /// Points on the grid `us x vs` (row-major, `i * vs.len() + j`), each
     /// bit-identical to `eval(us[i], vs[j])`: the basis functions are computed
     /// once per row / column instead of once per point.
     pub fn eval_grid(&self, us: &[f64], vs: &[f64]) -> Vec<Vec3> {
+        if (self.deg_u >= 12 || self.deg_v >= 12) && self.deg_u < WIDE && self.deg_v < WIDE {
+            let ((u0, u1), (v0, v1)) = self.domain();
+            let row = |t: f64, a: f64, b: f64, n: usize, p: usize, knots: &[f64]| {
+                let t = t.clamp(a, b);
+                let s = find_span(n - 1, p, t, knots);
+                (s, basis::basis_funs2_wide(s, t, p, knots))
+            };
+            let rows: Vec<_> = us.iter().map(|&u| row(u, u0, u1, self.nu, self.deg_u, &self.knots_u)).collect();
+            let cols: Vec<_> = vs.iter().map(|&v| row(v, v0, v1, self.nv, self.deg_v, &self.knots_v)).collect();
+            return rows.iter().flat_map(|(su, nu)| cols.iter().map(move |(sv, nv)| self.point_wide(*su, *sv, nu, nv))).collect();
+        }
         if self.deg_u >= 12 || self.deg_v >= 12 {
             return us.iter().flat_map(|&u| vs.iter().map(move |&v| self.eval(u, v))).collect();
         }
@@ -413,11 +453,11 @@ impl BSplineSurface {
         Some([a[3][0], a[2][1], a[1][2], a[0][3]])
     }
 
-    /// `(S, S_u, S_v)` of a non-rational surface (degrees 1 to 11 in both directions), the entries
+    /// `(S, S_u, S_v)` of a non-rational surface (degrees 1 to 25 in both directions), the entries
     /// `derivs(u, v, 1)` gives for them, bit for bit, without allocating. `None` for any other surface.
     pub fn derivs1_nr(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
         let (p, q) = (self.deg_u, self.deg_v);
-        if self.weights.is_some() || p == 0 || q == 0 || p >= 12 || q >= 12 {
+        if self.weights.is_some() || p == 0 || q == 0 || p >= WIDE || q >= WIDE {
             return None;
         }
         let ((u0, u1), (v0, v1)) = self.domain();
@@ -430,6 +470,11 @@ impl BSplineSurface {
             let nu = basis::ders_basis_funs2_p3(su, u, 1, &self.knots_u);
             let nv = basis::ders_basis_funs2_p3(sv, v, 1, &self.knots_v);
             return Some(self.accumulate1(su, sv, &nu, &nv, 3, 3));
+        }
+        if p >= 12 || q >= 12 {
+            let nu = basis::ders_basis_funs2_wide(su, u, p, 1, &self.knots_u);
+            let nv = basis::ders_basis_funs2_wide(sv, v, q, 1, &self.knots_v);
+            return Some(self.accumulate1(su, sv, &nu, &nv, p, q));
         }
         let nu = basis::ders_basis_funs2(su, u, p, 1, &self.knots_u);
         let nv = basis::ders_basis_funs2(sv, v, q, 1, &self.knots_v);
@@ -547,41 +592,74 @@ impl BSplineSurface {
             let sv = find_span(self.nv - 1, q, v, &self.knots_v);
             let nu = basis::ders_basis_funs2(su, u, p, 2, &self.knots_u);
             let nv = basis::ders_basis_funs2(sv, v, q, 2, &self.knots_v);
-            let mut a = [[Vec3::ZERO; 3]; 3];
-            let mut w = [[0.0f64; 3]; 3];
-            for k in 0..=2usize.min(p) {
-                let mut tp = [Vec3::ZERO; 12];
-                let mut tw = [0.0f64; 12];
-                for s in 0..=q {
-                    for r in 0..=p {
-                        let (i, j) = (su - p + r, sv - q + s);
-                        let wt = self.weight(i, j);
-                        tp[s] = tp[s] + self.cp(i, j) * (nu[k][r] * wt);
-                        tw[s] += nu[k][r] * wt;
-                    }
-                }
-                for l in 0..=(2 - k).min(q) {
-                    for s in 0..=q {
-                        a[k][l] = a[k][l] + tp[s] * nv[l][s];
-                        w[k][l] += tw[s] * nv[l][s];
-                    }
-                }
-            }
-            let w0 = w[0][0];
-            let pt = a[0][0] / w0;
-            let du = (a[1][0] - pt * w[1][0]) / w0;
-            let dv = (a[0][1] - pt * w[0][1]) / w0;
-            let duu = (a[2][0] - du * (2.0 * w[1][0]) - pt * w[2][0]) / w0;
-            let dvv = (a[0][2] - dv * (2.0 * w[0][1]) - pt * w[0][2]) / w0;
-            let duv = (a[1][1] - dv * w[1][0] - du * w[0][1] - pt * w[1][1]) / w0;
-            return SurfDerivs { p: pt, du, dv, duu, duv, dvv };
+            return self.accumulate2_rational(false, su, sv, &nu, &nv, p, q);
+        }
+        if p < WIDE && q < WIDE {
+            return self.derivs2_wide(u, v);
         }
         let s = self.derivs(u, v, 2);
         SurfDerivs { p: s[0][0], du: s[1][0], dv: s[0][1], duu: s[2][0], duv: s[1][1], dvv: s[0][2] }
     }
 
+    /// The homogeneous control point sums of `derivs2` for a rational surface, then the quotient rule to second order;
+    /// `wide` takes its terms in the order of the general path, for the degrees from 12 on.
+    #[inline(always)]
+    fn accumulate2_rational<const W: usize>(&self, wide: bool, su: usize, sv: usize, nu: &[[f64; W]; 3], nv: &[[f64; W]; 3], p: usize, q: usize) -> SurfDerivs {
+        let mut a = [[Vec3::ZERO; 3]; 3];
+        let mut w = [[0.0f64; 3]; 3];
+        for k in 0..=2usize.min(p) {
+            let mut tp = [Vec3::ZERO; W];
+            let mut tw = [0.0f64; W];
+            for s in 0..=q {
+                for r in 0..=p {
+                    let (i, j) = (su - p + r, sv - q + s);
+                    let wt = self.weight(i, j);
+                    tp[s] = tp[s] + self.cp(i, j) * (nu[k][r] * wt);
+                    tw[s] += nu[k][r] * wt;
+                }
+            }
+            for l in 0..=(2 - k).min(q) {
+                for s in 0..=q {
+                    a[k][l] = a[k][l] + tp[s] * nv[l][s];
+                    w[k][l] += tw[s] * nv[l][s];
+                }
+            }
+        }
+        let w0 = w[0][0];
+        let pt = a[0][0] / w0;
+        let du = (a[1][0] - pt * w[1][0]) / w0;
+        let dv = (a[0][1] - pt * w[0][1]) / w0;
+        let duu = (a[2][0] - du * (2.0 * w[1][0]) - pt * w[2][0]) / w0;
+        let dvv = (a[0][2] - dv * (2.0 * w[0][1]) - pt * w[0][2]) / w0;
+        let duv = if wide {
+            // (the order of the terms in `rat_surface_derivs`, which these degrees went through)
+            (a[1][1] - du * w[0][1] - dv * w[1][0] - (Vec3::ZERO + pt * w[1][1])) / w0
+        } else {
+            (a[1][1] - dv * w[1][0] - du * w[0][1] - pt * w[1][1]) / w0
+        };
+        SurfDerivs { p: pt, du, dv, duu, duv, dvv }
+    }
+
+    /// `derivs2` for the degrees 12 to 25: tables on the stack, the same arithmetic as `derivs`.
+    #[inline(never)]
+    fn derivs2_wide(&self, u: f64, v: f64) -> SurfDerivs {
+        let (p, q) = (self.deg_u, self.deg_v);
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let u = u.clamp(u0, u1);
+        let v = v.clamp(v0, v1);
+        let su = find_span(self.nu - 1, p, u, &self.knots_u);
+        let sv = find_span(self.nv - 1, q, v, &self.knots_v);
+        let nu = basis::ders_basis_funs2_wide(su, u, p, 2, &self.knots_u);
+        let nv = basis::ders_basis_funs2_wide(sv, v, q, 2, &self.knots_v);
+        if self.weights.is_none() {
+            return self.accumulate2(su, sv, &nu, &nv, p, q);
+        }
+        self.accumulate2_rational(true, su, sv, &nu, &nv, p, q)
+    }
+
     /// Evaluator for repeated first-order evaluation along one iso-v line
-    /// (None for very high degree). A rational surface collapses the homogeneous coordinates the same way
+    /// (None from degree 12 on: the area integral takes its panels by it, and other panels are other last digits).
+    /// A rational surface collapses the homogeneous coordinates the same way
     /// and divides at the end.
     /// The v basis is computed once; `segment` collapses the v direction
     /// for one u knot span so each `eval1` costs only a degree-p u basis.
@@ -2160,6 +2238,52 @@ mod tests {
                 let b = s.derivs(u, v, 2);
                 for (x, y) in [(a.p, b[0][0]), (a.du, b[1][0]), (a.dv, b[0][1]), (a.duu, b[2][0]), (a.duv, b[1][1]), (a.dvv, b[0][2])] {
                     assert_eq!((x.x.to_bits(), x.y.to_bits(), x.z.to_bits()), (y.x.to_bits(), y.y.to_bits(), y.z.to_bits()));
+                }
+            }
+        }
+    }
+
+    /// Degrees 12 to 25 (and just past them), plain and rational: every evaluator gives the numbers of `derivs`, bit
+    /// for bit, inside spans, at knots and outside the domain.
+    #[test]
+    fn wide_degrees_are_bit_identical_to_derivs() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let bits = |v: Vec3| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
+        for (p, q) in [(12usize, 12usize), (12, 3), (2, 13), (1, 25), (25, 1), (16, 16), (25, 25), (11, 12), (26, 4), (5, 27)] {
+            for rational in [false, true] {
+                let (nu, nv) = (p + 3, q + 4);
+                let ctrl: Vec<Vec3> = (0..nu * nv).map(|_| Vec3::new(rnd() - 0.5, rnd() * 40.0, rnd())).collect();
+                let w = rational.then(|| (0..nu * nv).map(|_| 0.4 + rnd()).collect());
+                let s = BSplineSurface::new(p, q, basis::clamped_uniform(nu, p), basis::clamped_uniform(nv, q), nu, nv, ctrl, w).unwrap();
+                let mut us = vec![-0.1, 0.0, 1.0 / 3.0, 1.0, 1.1];
+                let mut vs = vec![0.25, 1.2, 0.5, -0.3, 1.0];
+                for _ in 0..12 {
+                    us.push(rnd());
+                    vs.push(rnd());
+                }
+                let grid = s.eval_grid(&us, &vs);
+                for (i, &u) in us.iter().enumerate() {
+                    for (j, &v) in vs.iter().enumerate() {
+                        let b = s.derivs(u, v, 2);
+                        let a = s.derivs2(u, v);
+                        for (x, y) in [(a.p, b[0][0]), (a.du, b[1][0]), (a.dv, b[0][1]), (a.duu, b[2][0]), (a.duv, b[1][1]), (a.dvv, b[0][2])] {
+                            assert_eq!(bits(x), bits(y), "{p} {q} {rational} {u} {v}");
+                        }
+                        let e = s.derivs(u, v, 0)[0][0];
+                        assert_eq!((bits(s.eval(u, v)), bits(grid[i * vs.len() + j])), (bits(e), bits(e)), "{p} {q} {rational} {u} {v}");
+                        if let Some((x, du, dv)) = s.derivs1_nr(u, v) {
+                            let c = s.derivs(u, v, 1);
+                            assert_eq!((bits(x), bits(du), bits(dv)), (bits(c[0][0]), bits(c[1][0]), bits(c[0][1])));
+                        } else {
+                            assert!(rational || p > 25 || q > 25);
+                        }
+                    }
                 }
             }
         }

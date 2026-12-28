@@ -971,6 +971,42 @@ fn dedup_sorted(v: &mut Vec<f64>, tol: f64) {
     *v = out;
 }
 
+/// Of the cuts `ts` (sorted) of a curve that is no line, those next to each other on one vertex become one; an end of an open
+/// curve stays. A stub between them would be a loop on that vertex, and a curve that lost it would not reach its own end.
+fn merge_close(c: &Curve, ts: &mut Vec<f64>, g: &mut Graph) {
+    if matches!(c.geom, Geom::Line { .. }) {
+        return;
+    }
+    // (the vertices tell, not the distance: the curves that cross here end on them)
+    let mut short = |a: f64, b: f64| {
+        let (p, q) = (c.geom.eval(a), c.geom.eval(b));
+        let small = (b - a).abs() < 0.25 * (c.t1 - c.t0).abs() && dist(p, q) <= 2.0 * g.tol && dist(p, c.geom.eval((a + b) / 2.0)) <= 2.0 * g.tol;
+        small && g.vertex(p) == g.vertex(q)
+    };
+    let mut k = 0;
+    while k + 1 < ts.len() {
+        if !short(ts[k], ts[k + 1]) {
+            k += 1;
+        } else if c.closed || k + 2 < ts.len() {
+            ts.remove(k + 1);
+        } else if k > 0 {
+            ts.remove(k);
+            k -= 1;
+        } else {
+            break;
+        }
+    }
+    if c.closed && ts.len() > 1 && short(ts[ts.len() - 1], ts[0] + (c.t1 - c.t0)) {
+        ts.pop();
+    }
+}
+
+/// About as thin as what a solid cannot tell apart (1e-6 mm): what is left between two lines that nearly coincide.
+fn thin(poly: &[P]) -> bool {
+    let round: f64 = (0..poly.len()).map(|i| dist(poly[i], poly[(i + 1) % poly.len()])).sum();
+    area(poly) < 0.5 * round * 2e-6
+}
+
 /// Half-edge `h`: piece `h/2`, forward if even.
 fn he_start_param(pcs: &[Piece], h: usize) -> f64 {
     let p = &pcs[h / 2];
@@ -1019,6 +1055,47 @@ fn he_dir(curves: &[Curve], pcs: &[Piece], h: usize) -> (f64, f64) {
     // unchanged by parameter reversal, first derivative flips.
     let k = if sp > 1e-300 { cross(d, dd) / (sp * sp * sp) } else { 0.0 };
     (d[1].atan2(d[0]), k)
+}
+
+/// Pieces that leave a vertex (`out`, sorted) in nearly one direction but from points a hair apart: which of them lies to the
+/// left is told by where they are half way along the shortest, since they do not cross before their next cut.
+fn side_by_side(curves: &[Curve], pcs: &[Piece], out: &mut [(f64, f64, usize)]) {
+    let from = |h: usize| curves[pcs[h / 2].curve].geom.eval(he_start_param(pcs, h));
+    if out.len() < 3 || out.iter().all(|x| dist(from(x.2), from(out[0].2)) <= 1e-11) {
+        return;
+    }
+    // (round the circle from its widest gap, so that no group is cut in two)
+    let gap = |k: usize| if k == 0 { out[0].0 + 2.0 * PI - out[out.len() - 1].0 } else { out[k].0 - out[k - 1].0 };
+    let first = (0..out.len()).max_by(|&a, &b| gap(a).total_cmp(&gap(b))).unwrap_or(0);
+    out[..first].iter_mut().for_each(|x| x.0 += 2.0 * PI);
+    out.rotate_left(first);
+    let mut i = 0;
+    while i < out.len() {
+        let n = 1 + out[i..].windows(2).take_while(|w| w[1].0 - w[0].0 < 0.1).count();
+        let g = &mut out[i..i + n];
+        i += n;
+        let p = from(g[0].2);
+        if n < 2 {
+            continue;
+        }
+        let long = |h: usize| {
+            let q = &pcs[h / 2];
+            let c = &curves[q.curve].geom;
+            dist(c.eval(q.t0), c.eval((q.t0 + q.t1) / 2.0))
+        };
+        let half = g.iter().map(|x| long(x.2)).fold(f64::MAX, f64::min);
+        let (sin, cos) = g[0].0.sin_cos();
+        let left = |h: usize| {
+            let q = &pcs[h / 2];
+            let (c, t) = (&curves[q.curve].geom, he_start_param(pcs, h));
+            let d = c.d1(t);
+            let to = if (t == q.t0) == (q.t1 >= q.t0) { 1.0 } else { -1.0 };
+            cross([cos, sin], sub(c.eval(t + to * half / d[0].hypot(d[1]).max(1e-300)), p))
+        };
+        let mut by: Vec<(f64, (f64, f64, usize))> = g.iter().map(|x| (left(x.2), *x)).collect();
+        by.sort_by(|a, b| a.0.total_cmp(&b.0));
+        g.iter_mut().zip(by).for_each(|(x, b)| *x = b.1);
+    }
 }
 
 fn loop_polygon(curves: &[Curve], pcs: &[Piece], cyc: &[usize]) -> Vec<P> {
@@ -1204,6 +1281,9 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     for (ci, c) in curves.iter().enumerate() {
         let mut ts = params[ci].clone();
         dedup_sorted(&mut ts, EPS_T * (c.t1 - c.t0).abs().max(1.0));
+        if !c.closed {
+            merge_close(c, &mut ts, &mut g);
+        }
         let mut cuts: Vec<(f64, f64)> = Vec::new();
         if c.closed {
             // interior split params (excluding the seam unless it's a real cut)
@@ -1217,6 +1297,7 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
             if seam_cut {
                 inner.insert(0, c.t0);
             }
+            merge_close(c, &mut inner, &mut g);
             if inner.is_empty() {
                 if let Geom::Spline(_) | Geom::BSpline { .. } = c.geom {
                     // oracle: closed splines are split at half length
@@ -1250,9 +1331,11 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
             // a piece too short to be told from its own vertex (the stub a line keeps past a crossing when its end
             // overshoots the line it was meant to end on by less than the vertex tolerance) is no edge: kept, it is a
             // loop on one vertex that no pruning removes and that breaks the faces next to it
-            // (Lines only: a closed circle, ellipse or spline is also one vertex to itself, and its own size can sit
-            // under ten vertex tolerances far from the origin, where the tolerance scales with the coordinates)
-            if matches!(c.geom, Geom::Line { .. }) && v0 == v1 && dist(mid, pa) <= g.tol * 10.0 && dist(pa, pb) <= g.tol {
+            // (a closed circle, ellipse or spline is also one vertex to itself, and its own size can sit under ten vertex
+            // tolerances far from the origin, where the tolerance scales with the coordinates: only a small part of such a
+            // curve is a stub, as the one an arc keeps when another curve crosses it next to the joint where it ends)
+            let part = matches!(c.geom, Geom::Line { .. }) || (b - a).abs() < 0.25 * (c.t1 - c.t0).abs();
+            if part && v0 == v1 && dist(mid, pa) <= g.tol * 10.0 && dist(pa, pb) <= g.tol {
                 continue;
             }
             // drop exact duplicates of an earlier piece
@@ -1308,6 +1391,7 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
                 x.0.total_cmp(&y.0)
             }
         });
+        side_by_side(&curves, &pcs, o);
     }
     let next = |h: usize| -> usize {
         let v = he_to(&pcs, h);
@@ -1399,9 +1483,32 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
             holes_of[inner].push((key, hole));
         }
     }
+    let at = joints(&curves, &pcs, g.verts.len(), exact_tol);
+    let segs_of = |hs: &[usize]| -> Vec<Seg> {
+        hs.iter()
+            .map(|&h| {
+                let mut s = seg_of(&curves, &pcs, h);
+                let (a, b) = (at[he_from(&pcs, h)], at[he_to(&pcs, h)]);
+                match s.curve.geom {
+                    Geom::Line { .. } => {
+                        a.into_iter().for_each(|p| move_line_end(&mut s, false, p));
+                        b.into_iter().for_each(|p| move_line_end(&mut s, true, p));
+                    }
+                    Geom::Circle { .. } if a.or(b).is_some() && he_from(&pcs, h) != he_to(&pcs, h) => {
+                        let (a, b) = (a.unwrap_or(s.a), b.unwrap_or(s.b));
+                        move_arc_ends(&mut s, a, b);
+                    }
+                    _ => {}
+                }
+                s
+            })
+            .collect()
+    };
+    // (a sketch of nothing else keeps them: what is made of it says what is wrong)
+    let drop_thin = (0..faces.len()).any(|i| depth[i] % 2 == 0 && !thin(&face_poly[i]));
     let mut regions: Vec<(usize, Region)> = Vec::new();
     for (i, f) in faces.iter().enumerate() {
-        if depth[i] % 2 == 1 {
+        if depth[i] % 2 == 1 || drop_thin && thin(&face_poly[i]) {
             continue;
         }
         let mut cyc = f.clone();
@@ -1412,8 +1519,8 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
         regions.push((
             cyc[0],
             Region {
-                outer: cyc.iter().map(|&h| seg_of(&curves, &pcs, h)).collect(),
-                holes: hs.iter().map(|(_, h)| h.iter().map(|&x| seg_of(&curves, &pcs, x)).collect()).collect(),
+                outer: segs_of(&cyc),
+                holes: hs.iter().map(|(_, h)| segs_of(h)).collect(),
             },
         ));
     }
@@ -1436,8 +1543,8 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
         fills.push((
             cyc[0],
             Region {
-                outer: cyc.iter().map(|&h| seg_of(&curves, &pcs, h)).collect(),
-                holes: hs.iter().map(|(_, h)| h.iter().map(|&x| seg_of(&curves, &pcs, x)).collect()).collect(),
+                outer: segs_of(&cyc),
+                holes: hs.iter().map(|(_, h)| segs_of(h)).collect(),
             },
         ));
     }
@@ -1456,6 +1563,29 @@ pub fn profiles_with(sk: &Sketch, texts: &[super::text::TextLayout]) -> Profiles
     fills.iter_mut().for_each(snap_region);
     regions.extend(super::text::regions(texts));
     Profiles { open: regions.is_empty() && any, regions, fills }
+}
+
+/// The one point of every vertex whose pieces end more than `exact` apart: the end of its first curved piece, else the middle
+/// of its ends. The regions around a vertex then share it (each closed by itself, two that touch there would miss each other
+/// by the gap, and the solids made of them could not be joined).
+fn joints(curves: &[Curve], pcs: &[Piece], verts: usize, exact: f64) -> Vec<Option<P>> {
+    let mut ends: Vec<Vec<(bool, P)>> = vec![Vec::new(); verts];
+    for p in pcs.iter().filter(|p| p.alive) {
+        let c = &curves[p.curve];
+        let line = matches!(c.geom, Geom::Line { .. });
+        ends[p.v0].push((line, c.geom.eval(p.t0)));
+        ends[p.v1].push((line, c.geom.eval(p.t1)));
+    }
+    ends.iter()
+        .map(|e| {
+            if e.iter().all(|x| dist(x.1, e[0].1) <= exact) {
+                return None;
+            }
+            let sum = e.iter().fold([0.0; 2], |s, x| [s[0] + x.1[0], s[1] + x.1[1]]);
+            let mid = [sum[0] / e.len() as f64, sum[1] / e.len() as f64];
+            Some(e.iter().find(|x| !x.0).map_or(mid, |x| x.1))
+        })
+        .collect()
 }
 
 /// Largest gap between two curve ends (mm) that still counts as closed: the ends are snapped together.
@@ -1499,6 +1629,25 @@ fn move_line_end(s: &mut Seg, end: bool, to: P) {
         s.a = to;
     }
     s.curve = SegGeom { geom: Geom::Line { p: s.a, d: sub(s.b, s.a) }, ta: 0.0, tb: 1.0 };
+}
+
+/// Re-draw an arc through `a` and `b`, a hair from its own ends: the circle about the point nearest the old centre that is as
+/// far from the one as from the other.
+fn move_arc_ends(s: &mut Seg, a: P, b: P) {
+    let Geom::Circle { c, .. } = s.curve.geom else { return };
+    let d = sub(b, a);
+    let dd = dot(d, d);
+    if (a == s.a && b == s.b) || !(dd > 0.0) {
+        return;
+    }
+    let off = dot(sub(c, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]), d) / dd;
+    let c = [c[0] - off * d[0], c[1] - off * d[1]];
+    let turn = |q: P, t: f64| {
+        let x = (q[1] - c[1]).atan2(q[0] - c[0]);
+        x + 2.0 * PI * ((t - x) / (2.0 * PI)).round()
+    };
+    s.curve = SegGeom { geom: Geom::Circle { c, r: dist(a, c) }, ta: turn(a, s.curve.ta), tb: turn(b, s.curve.tb) };
+    (s.a, s.b) = (a, b);
 }
 
 /// The non-construction curves of `sk` as ONE open chain (surface-loft

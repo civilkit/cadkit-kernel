@@ -40,6 +40,8 @@ struct V {
 
 fn vertex(s: &Surface, sense: bool, uv: Vec2) -> V {
     let d = s.derivs2(uv.x, uv.y);
+    // (Su x Sv, which the curvatures and this normal are taken from, is against the surface's normal past a torus's axis)
+    let sense = sense != s.past_axis(uv.y);
     let c = surface_curvature(&d, !sense);
     let n = if sense { d.normal() } else { -d.normal() };
     V { p: d.p, n, k: if c.singular { [0.0, 0.0] } else { [c.k1, c.k2] } }
@@ -143,7 +145,8 @@ pub fn curvature_map_checked(body: &Body, tess: &Tess) -> (CurvMap, Vec<(usize, 
             let uv = wrap(uv);
             let (u, mut v) = (uv.x, uv.y);
             let mut d = s.derivs2(u, v);
-            let mut c = surface_curvature(&d, !face.sense);
+            let sense = face.sense != s.past_axis(v);
+            let mut c = surface_curvature(&d, !sense);
             if c.singular {
                 // as `curvatureAt`: a hair inside the v range at a pole
                 let (_, (v0, v1)) = s.domain();
@@ -153,7 +156,7 @@ pub fn curvature_map_checked(body: &Body, tess: &Tess) -> (CurvMap, Vec<(usize, 
                     if nv != v {
                         v = nv;
                         d = s.derivs2(u, v);
-                        c = surface_curvature(&d, !face.sense);
+                        c = surface_curvature(&d, !sense);
                     }
                 }
             }
@@ -163,12 +166,12 @@ pub fn curvature_map_checked(body: &Body, tess: &Tess) -> (CurvMap, Vec<(usize, 
                 if c.singular {
                     *why.borrow_mut() = Some(format!("singular point of the surface at (u, v) = ({u:.6}, {v:.6}) (a pole, apex or collapsed edge): the curvature is not defined there"));
                 } else if i.is_multiple_of(stride) || i + 1 == nverts {
-                    if let Err(e) = ck_geom::curvature_check::confirm(s, !face.sense, u, v, &c, d.p) {
+                    if let Err(e) = ck_geom::curvature_check::confirm(s, !sense, u, v, &c, d.p) {
                         *why.borrow_mut() = Some(format!("curvature not confirmed at {:?}: {e}", [d.p.x, d.p.y, d.p.z]));
                     }
                 }
             }
-            let n = if face.sense { d.normal() } else { -d.normal() };
+            let n = if sense { d.normal() } else { -d.normal() };
             V { p: d.p, n, k: [c.k1, c.k2] }
         };
         let fi = out.faces.len() as i32;

@@ -284,6 +284,14 @@ impl Surface {
         }
     }
 
+    /// Whether `v` lies past the axis of a torus (a tube wider than its ring, the part of it across the axis: an arc turned
+    /// about an axis that lies between it and its centre). [`Self::normal`] points away from the tube's centre there as
+    /// elsewhere, but u runs the other way round: `Su x Sv` is against it, and what turns one way in (u, v) turns the
+    /// other way in space.
+    pub fn past_axis(&self, v: f64) -> bool {
+        matches!(self, Surface::Torus { major, minor, .. } if major + minor * v.cos() < 0.0)
+    }
+
     /// Is `(u, v)` a pole of a u-periodic surface (sphere pole, cone apex): the
     /// whole iso-v circle collapses to a point within `1e-5` relative (sketch
     /// noise leaves seam parameters a few 1e-6 rad short of the exact pole).

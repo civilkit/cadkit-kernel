@@ -167,18 +167,23 @@ pub fn ders_basis_funs(span: usize, u: f64, p: usize, nd: usize, knots: &[f64]) 
 #[inline]
 pub fn basis_funs2(span: usize, u: f64, p: usize, knots: &[f64]) -> [f64; 12] {
     if p == 3 {
-        basis_funs2_n::<4>(span, u, 3, knots)
+        basis_funs2_n::<4, 12>(span, u, 3, knots)
     } else if p == 2 {
-        basis_funs2_n::<3>(span, u, 2, knots)
+        basis_funs2_n::<3, 12>(span, u, 2, knots)
     } else if p < 6 {
-        basis_funs2_n::<6>(span, u, p, knots)
+        basis_funs2_n::<6, 12>(span, u, p, knots)
     } else {
-        basis_funs2_n::<12>(span, u, p, knots)
+        basis_funs2_n::<12, 12>(span, u, p, knots)
     }
 }
 
+/// [`basis_funs2`] for p < 26.
+pub fn basis_funs2_wide(span: usize, u: f64, p: usize, knots: &[f64]) -> [f64; WIDE] {
+    basis_funs2_n::<WIDE, WIDE>(span, u, p, knots)
+}
+
 #[inline(always)]
-fn basis_funs2_n<const N: usize>(span: usize, u: f64, p: usize, knots: &[f64]) -> [f64; 12] {
+fn basis_funs2_n<const N: usize, const W: usize>(span: usize, u: f64, p: usize, knots: &[f64]) -> [f64; W] {
     // ndu column p is what the derivative-free path reads; keep the same
     // (right + left) divisions as the A2.3 table so the values match bit for bit
     let mut n = [0.0f64; N];
@@ -196,7 +201,7 @@ fn basis_funs2_n<const N: usize>(span: usize, u: f64, p: usize, knots: &[f64]) -
         }
         n[j] = saved;
     }
-    let mut out = [0.0f64; 12];
+    let mut out = [0.0f64; W];
     out[..=p].copy_from_slice(&n[..=p]);
     out
 }
@@ -279,6 +284,14 @@ pub fn ders_basis_funs2(span: usize, u: f64, p: usize, nd: usize, knots: &[f64])
     } else {
         ders_basis_funs2_n::<12, 12>(span, u, p, nd, knots)
     }
+}
+
+/// The row width of the tables for the degrees 12 to 25 (approximated surfaces of other systems have them).
+pub const WIDE: usize = 26;
+
+/// [`ders_basis_funs2`] for p < 26: the same numbers as [`ders_basis_funs`], bit for bit, without allocating.
+pub fn ders_basis_funs2_wide(span: usize, u: f64, p: usize, nd: usize, knots: &[f64]) -> [[f64; WIDE]; 3] {
+    ders_basis_funs2_n::<WIDE, WIDE>(span, u, p, nd, knots)
 }
 
 /// [`ders_basis_funs2`] for a cubic, in rows of the 4 values that matter (a third of the zero-fill and copy).

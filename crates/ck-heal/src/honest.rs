@@ -146,18 +146,30 @@ fn whole_surface(s: &Surface, area: f64) -> bool {
 /// The tolerances are fractions of the part's area, so an error smaller than that is not seen: a few per cent of the
 /// volume of a part of 0.1 mm3 can pass.
 pub fn volume_unverified(b: &Body) -> Option<Reason> {
-    // The coarse integral costs a small part of the full one on spline faces. It may only accept, and only with half the
-    // margin to spare; whatever it does not accept is judged by the full integral.
-    closure_fault(b, ck_topo::mass::face_area_vector_coarse, 0.5)?;
-    closure_fault(b, ck_topo::mass::face_area_vector, 1.0)
+    unverified(b, &area_vectors(b, ck_topo::mass::face_area_vector_coarse))
 }
 
-fn closure_fault(b: &Body, area_vector: fn(&Body, FaceId) -> [f64; 4], margin: f64) -> Option<Reason> {
+/// The area vector and signed area of one face, `[x, y, z, area]`.
+type FaceVector = (FaceId, [f64; 4]);
+
+fn area_vectors(b: &Body, area_vector: fn(&Body, FaceId) -> [f64; 4]) -> Vec<FaceVector> {
+    b.face_ids().map(|f| (f, area_vector(b, f))).collect()
+}
+
+/// [`volume_unverified`] with the coarse integrals of `b`'s faces already taken (the integral does not read a face's
+/// sense, and it is the dear part of the check on a large spline part: taken once).
+fn unverified(b: &Body, coarse: &[FaceVector]) -> Option<Reason> {
+    // The coarse integral costs a part of the full one on spline faces. It may only accept, and only with half the
+    // margin to spare; whatever it does not accept is judged by the full integral.
+    closure_fault(b, coarse, 0.5)?;
+    closure_fault(b, &area_vectors(b, ck_topo::mass::face_area_vector), 1.0)
+}
+
+fn closure_fault(b: &Body, vectors: &[FaceVector], margin: f64) -> Option<Reason> {
     let mut sum = [0.0; 3];
     let mut total = 0.0;
     let mut areas = vec![];
-    for f in b.face_ids() {
-        let v = area_vector(b, f);
+    for &(f, v) in vectors {
         for k in 0..3 {
             sum[k] += v[k];
         }
@@ -207,10 +219,9 @@ fn loops_close_in_uv(b: &Body, f: FaceId, s: &ck_geom::nurbs::bsurf::BSplineSurf
 /// face stays in doubt). The bounds agree with the neighbours' (the validator's orientation check) and give the volume;
 /// the flag alone turns the face's triangles and normals inwards. `Some` only when turning those flags over leaves
 /// nothing for the closure check to find, by the coarse integral with half its margin to spare and by the full one.
-fn turned_flags(b: &Body, cap: f64) -> Option<Vec<FaceId>> {
-    let areas: Vec<(FaceId, f64)> = b.face_ids().map(|f| (f, ck_topo::mass::face_area_vector_coarse(b, f)[3])).collect();
-    let total: f64 = areas.iter().map(|a| a.1.abs()).sum();
-    let wrong: Vec<FaceId> = areas.iter().filter(|&&(f, a)| (if b.face(f).sense { a } else { -a }) < -AGAINST_TOL * total).map(|a| a.0).collect();
+fn turned_flags(b: &Body, coarse: &[FaceVector], cap: f64) -> Option<Vec<FaceId>> {
+    let total: f64 = coarse.iter().map(|a| a.1[3].abs()).sum();
+    let wrong: Vec<FaceId> = coarse.iter().filter(|&&(f, v)| (if b.face(f).sense { v[3] } else { -v[3] }) < -AGAINST_TOL * total).map(|a| a.0).collect();
     let open_patch = |f: &FaceId| match &b.face(*f).surface {
         surf @ Surface::BSpline(s) => surf.periods() == (None, None) && !closes_within(s, cap) && loops_close_in_uv(b, *f, s),
         _ => false,
@@ -222,7 +233,7 @@ fn turned_flags(b: &Body, cap: f64) -> Option<Vec<FaceId>> {
     for f in &wrong {
         t.faces[f.idx()].sense = !t.faces[f.idx()].sense;
     }
-    let sound = closure_fault(&t, ck_topo::mass::face_area_vector_coarse, 0.5).is_none() && closure_fault(&t, ck_topo::mass::face_area_vector, 1.0).is_none();
+    let sound = closure_fault(&t, coarse, 0.5).is_none() && closure_fault(&t, &area_vectors(&t, ck_topo::mass::face_area_vector), 1.0).is_none();
     sound.then_some(wrong)
 }
 
@@ -303,26 +314,27 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
         let mut sub = extract_faces(body, &alive);
         let issues = ck_check::validate_cap(&sub, 1e-6, caps[k]);
         // (only a part that would otherwise count as a solid: a volume that does not add up is not one)
-        let mut unverified = None;
+        let mut fault = None;
         if issues.is_empty() && reasons.iter().all(|r| r.code == SURFACE_MODEL) {
             // (asked first: it needs only the coarse integral, where refusing a part takes the full one)
-            if let Some(wrong) = turned_flags(&sub, caps[k]) {
+            let coarse = area_vectors(&sub, ck_topo::mass::face_area_vector_coarse);
+            if let Some(wrong) = turned_flags(&sub, &coarse, caps[k]) {
                 // (`sub` holds the faces in the order of `alive`)
                 for f in wrong {
                     sub.faces[f.idx()].sense = !sub.faces[f.idx()].sense;
                     turned.push(alive[f.idx()]);
                 }
             } else {
-                unverified = volume_unverified(&sub);
+                fault = unverified(&sub, &coarse);
             }
         }
         // `surfaceModel` (the file gives the part as surfaces) only explains: a closed, valid surface model is a solid
         let blocking = reasons.iter().any(|r| r.code != SURFACE_MODEL);
-        let outcome = if issues.is_empty() && !blocking && unverified.is_none() { Outcome::Solid } else { Outcome::Surface };
+        let outcome = if issues.is_empty() && !blocking && fault.is_none() { Outcome::Solid } else { Outcome::Surface };
         if outcome == Outcome::Solid {
             reasons.clear();
         }
-        reasons.extend(unverified);
+        reasons.extend(fault);
         reasons.extend(reasons_of(&issues));
         out.parts.push(Part { label: p.label.clone(), outcome, faces: alive.len(), faces_total: p.faces_total, reasons });
         match outcome {

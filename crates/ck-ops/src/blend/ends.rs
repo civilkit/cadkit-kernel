@@ -771,6 +771,10 @@ fn end_cylinder(b: &Body, v: ck_topo::body::VertexId, od: Vec3, faces: &[FaceId]
     extrude("clip", &prof, ExtrudeOpts { s0: t - big, s1: t + big, dir: None, draft: 0.0 }).ok()
 }
 
+/// Two edges whose directions at their shared vertex differ by less than this (radians) continue each other: an outline from
+/// another system, or from a sketch solved to a tolerance, has its arcs start a little off its lines.
+const SMOOTH_JOINT: f64 = 3e-3;
+
 /// Vertices where two of the selected edges continue each other tangentially (see [`TANGENT_FLUSH`]).
 pub(super) fn tangent_flush_vertices(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
     let mut flush: Vec<Vec3> = vec![];
@@ -791,7 +795,7 @@ pub(super) fn tangent_flush_vertices(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
                         return false;
                     }
                     let dx = ex.curve.tangent(if ex.v0 == v { ex.t0 } else { ex.t1 });
-                    dx.len() > 1e-12 && d.normalize().cross(dx.normalize()).len() < 1e-6
+                    dx.len() > 1e-12 && d.normalize().cross(dx.normalize()).len() < SMOOTH_JOINT
                 });
                 let p = b.vertex(v).p;
                 if tangent_mate && !flush.iter().any(|q| q.dist(p) < 1e-9) {
@@ -831,7 +835,7 @@ pub(super) fn open_tangent_ends(b: &Body, sel: &[EdgeId]) -> Vec<Vec3> {
                     return false;
                 }
                 let dx = ex.curve.tangent(if ex.v0 == v { ex.t0 } else { ex.t1 });
-                dx.len() > 1e-12 && d.normalize().cross(dx.normalize()).len() < 1e-6
+                dx.len() > 1e-12 && d.normalize().cross(dx.normalize()).len() < SMOOTH_JOINT
             });
             let p = b.vertex(v).p;
             if open && !out.iter().any(|q| q.dist(p) < 1e-9) {

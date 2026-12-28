@@ -425,7 +425,7 @@ impl Curve {
         ck_core::budget::count_eval();
         match self {
             Curve::Line { o, d } => [*o + *d * t, *d, Vec3::ZERO],
-            Curve::BSpline(c) if c.degree < 12 => c.derivs_arr(t, 2),
+            Curve::BSpline(c) if c.degree < crate::nurbs::basis::WIDE => c.derivs_arr(t, 2),
             Curve::Circle { frame, r } => conic_derivs_arr(frame, *r, *r, t),
             Curve::Ellipse { frame, a, b } => conic_derivs_arr(frame, *a, *b, t),
             Curve::Composite(_) | Curve::Offset { .. } | Curve::Projected { .. } | Curve::OnSurface { .. } | Curve::Iso { .. } => {
@@ -444,7 +444,7 @@ impl Curve {
         ck_core::budget::count_eval();
         match self {
             Curve::Line { o, d } => [*o + *d * t, *d],
-            Curve::BSpline(c) if c.degree < 12 => {
+            Curve::BSpline(c) if c.degree < crate::nurbs::basis::WIDE => {
                 let a = c.derivs_arr(t, 1);
                 [a[0], a[1]]
             }

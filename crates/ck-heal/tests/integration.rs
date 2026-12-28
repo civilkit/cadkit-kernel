@@ -295,3 +295,88 @@ fn a_band_on_a_nearly_closed_patch_keeps_its_flag() {
         assert_eq!(s.parts[0].outcome, ck_heal::honest::Outcome::Surface, "eps {eps}: a solid of volume {}", mass_props(&s.solid).volume);
     }
 }
+
+/// The box with its first face replaced by a bulged bicubic x quartic patch whose parameters are sheared,
+/// S(u, v) = P(u + 24 v, v): still a valid solid, but its area element is far from even in the parameters.
+fn box_with_a_sheared_patch() -> (ck_topo::body::Body, ck_topo::body::FaceId) {
+    use ck_geom::{nurbs::bsurf::BSplineSurface, surface::Surface, Vec3};
+    let mut b = ck_io::step::read::read_step(include_str!("../../ck-io/tests/golden/box.step")).unwrap().body;
+    let f = b.face_ids().next().unwrap();
+    let Surface::Plane { frame } = b.face(f).surface.clone() else { panic!("a box face is a plane") };
+    let (ex, ey) = (frame.x, frame.y);
+    let n = ex.cross(ey).normalize();
+    // the face's extent in its plane
+    let (mut a, mut c) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+    for &l in &b.face(f).loops {
+        for &co in &b.lp(l).coedges {
+            let e = b.edge(b.coedge(co).edge);
+            for v in [e.v0, e.v1] {
+                let p = b.vertex(v).p - frame.o;
+                let (x, y) = (p.dot(ex), p.dot(ey));
+                (a, c) = ((a.0.min(x), a.1.max(x)), (c.0.min(y), c.1.max(y)));
+            }
+        }
+    }
+    let (shear, bulge, ridge) = (24.0, 0.5, 0.1);
+    let at = |u: f64, w: f64| {
+        let ph = u + shear * w;
+        let x = 0.5 + (1.0 - ridge) * 4.0 * (ph - 0.5f64).powi(3) + ridge * (ph - 0.5);
+        frame.o + ex * (a.0 + (a.1 - a.0) * x) + ey * (c.0 + (c.1 - c.0) * w) + n * (bulge * 4.0 * ph * (1.0 - ph) * 4.0 * w * (1.0 - w))
+    };
+    // the Bezier patch that interpolates that polynomial (so it is that polynomial): Gauss-Jordan on the tensor system
+    let (p, q, u0, u1) = (3usize, 4usize, -shear, 1.0);
+    let bern = |n: usize, i: usize, t: f64| (0..i).fold(1.0, |c, k| c * (n - k) as f64 / (k + 1) as f64) * t.powi(i as i32) * (1.0 - t).powi((n - i) as i32);
+    let size = (p + 1) * (q + 1);
+    let mut m = vec![vec![0.0; size]; size];
+    let mut rhs = vec![Vec3::ZERO; size];
+    for i in 0..=p {
+        for j in 0..=q {
+            let (tu, tv) = (i as f64 / p as f64, j as f64 / q as f64);
+            let r = i * (q + 1) + j;
+            rhs[r] = at(u0 + (u1 - u0) * tu, tv);
+            for k in 0..size {
+                m[r][k] = bern(p, k / (q + 1), tu) * bern(q, k % (q + 1), tv);
+            }
+        }
+    }
+    for col in 0..size {
+        let piv = (col..size).max_by(|&i, &j| m[i][col].abs().total_cmp(&m[j][col].abs())).unwrap();
+        m.swap(col, piv);
+        rhs.swap(col, piv);
+        for r in 0..size {
+            if r != col {
+                let k = m[r][col] / m[col][col];
+                for j in 0..size {
+                    m[r][j] -= k * m[col][j];
+                }
+                rhs[r] = rhs[r] - rhs[col] * k;
+            }
+        }
+    }
+    let ctrl: Vec<Vec3> = (0..size).map(|i| rhs[i] * (1.0 / m[i][i])).collect();
+    let knots = |lo: f64, hi: f64, deg: usize| [vec![lo; deg + 1], vec![hi; deg + 1]].concat();
+    let s = BSplineSurface::new(p, q, knots(u0, u1, p), knots(0.0, 1.0, q), p + 1, q + 1, ctrl, None).unwrap();
+    b.faces[f.idx()].surface = Surface::BSpline(Box::new(s));
+    for l in b.face(f).loops.clone() {
+        for c in b.lp(l).coedges.clone() {
+            b.coedges[c.idx()].pcurve = None;
+        }
+    }
+    (b, f)
+}
+
+/// The sign of a face's area is all that shows a wrong sense flag on a patch that bulges little, so a cheaper screening
+/// integral must not get it wrong: on this patch one with fewer points read the turned face as sound.
+#[test]
+fn a_wrong_sense_flag_on_a_sheared_patch_is_seen() {
+    let (good, f) = box_with_a_sheared_patch();
+    assert!(ck_check::validate(&good, 1e-6).is_empty(), "{:?}", ck_check::validate(&good, 1e-6));
+    assert!(ck_heal::honest::volume_unverified(&good).is_none());
+    let mut bad = good.clone();
+    bad.faces[f.idx()].sense = !bad.faces[f.idx()].sense;
+    assert!(ck_heal::honest::volume_unverified(&bad).is_some());
+    // (an open patch: the import turns the flag back)
+    let s = sorted(&bad);
+    assert_eq!(s.parts[0].outcome, ck_heal::honest::Outcome::Solid, "{:?}", s.parts[0].reasons);
+    assert_eq!(s.solid.face(f).sense, good.face(f).sense);
+}

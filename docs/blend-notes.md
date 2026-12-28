@@ -30,7 +30,9 @@ Anything else is built as it always was:
 * a fillet with options (a type other than constant radius, a profile, offsets, setback, smooth corners), and any feature
   between the fillets that changes the body (it ends the run, even one that fails or changes nothing);
 * picks that are not edges of the base body (an edge of an earlier round, a propagated chain through one), or an edge
-  the run rounded already;
+  the run rounded already; a pick on a piece of a face that a fillet of the run split or trimmed (`F3.S.e2~1`, as the app
+  picks on the body as it is) is the base edge between the same two faces that its point lies on, when there is exactly
+  one such edge (never another edge);
 * a corner of concave edges only, and a convex and a concave edge rounded with the corner's third edge sharp, in either
   order (see "Every split of a corner" below; both with `filletCornerStep`);
 * with `propagate`, a fillet whose tangent chain runs on along the rounds of earlier convex edges
@@ -90,6 +92,34 @@ edges needs all of them rounded. Two concave edges with a concave third (a pocke
 `filletCornerStep`: one fillet of two concave edges matches on a square pocket, but at a drafted pocket's corner rounds
 the run left part of a tool standing (`concave_floor_edge_ends_on_drafted_corner_rounds`). `convex_top_edge_ends_on_leaning_spring_lines` now has a hole between the corner rounds
 and the top edge, so it still pins the open tangent end of a fillet built on its own.
+
+Picks made the way the app makes them (2026-12-27, `blend_fillet_app_picks`): each fillet's edges picked on the body
+as it is before that fillet, with the app's tangent chain on and off, at four corners (a box, a step, a block flush on a
+plate's corner, a boss on a plate), every ordered split, equal and unequal radii. A pick on a trimmed piece of a face is
+traced back to its base edge (above), and the end arc of an earlier round that the app's tangent chain stored with a
+fillet's picks is left out where one fillet of the run's edges builds that end itself: an edge of a round of the run that
+tangent propagation from the fillet's other picks reaches, touching one of them of the same radius (as the same edge found
+by `propagate` is left out). Both are used only where the fillet then completes a corner the run rounds as one fillet,
+with fillets in no group yet and no pick on a round from before the run; otherwise the fillet is built as it was. On the
+step this gives the one-fillet part for `h v c` (before, three faces of the rim's tool stood: 17 faces against 15) and,
+with the chain on, `h vc` and `v hc` (before, a tool cap standing, or `blendOverflow`).
+
+A corner that does not finish cleanly says so (2026-12-27): after a fillet, `filletCornerStep` (with the parameter
+`toolFaces`) when a face of a fillet's tool (its cap `G3.C1`, or a straight side of its section `G3.S.l1`) stands in the
+part that did not stand before it, where the fillet meets another fillet (their faces share an edge). Not checked: a
+fillet that meets no other fillet (one feature's own result, as before), the caps of a fillet with `startOffset` or
+`endOffset`, a fillet whose selection stops part of the way along a tangent chain of plain edges (its round ends there
+with its cap, as the user chose), a concave fillet whose `propagate` chain runs on along earlier rounds, a member of a run
+that meets the others only at corners rolled as the reference engine rolls them, and a body the run builds again later
+(its fillets built on their own meanwhile; the run's last fillet is checked once the run is built). A warning whose tool
+faces a later fillet removed is taken back. With no tool face standing, a round of a later fillet whose edges carry on
+along the end of an earlier round (an edge on that round among its picks: the app's tangent chain) and that meets that
+round with a jump in normal of more than half a degree gets `filletCornerStep` too: a later round larger than the earlier
+one meets it in a crease where OCCT and SMLib roll a smooth corner patch. A warning only: the part is unchanged. Checked
+on `blend_fillet_app_picks` (no row with a tool face standing and another part than one fillet says nothing), every
+fillet test and the gate's parts and blend corpus (no new warning there). The daisy and L bracket `rim-then-wall` cases of
+`blend_table` warn: their wall round's cap `F90.C1` stands where the reference engine rolls the corner (15 of the 27 are
+off its volume, the rest within tolerance with the same sign).
 
 A spline rim rounded before the vertical edges of its corners (refused by name before, `blend_spline_corner`) now gives
 the corner the two in one feature give.

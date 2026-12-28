@@ -121,6 +121,9 @@ pub fn revolve(feature: &str, profile: &Profile, axis_o: Vec3, axis: Vec3, a0: f
     Ok(build_sweep(feature, profile, regions, if closed { None } else { Some(&caps) }, sigma_pos, closed))
 }
 
+/// The `tan(semi-angle)` above which a revolved cone's pcurves carry v scaled to the radius (below it the rounding is under 1e-13).
+const NEARLY_FLAT_TAN: f64 = 1e3;
+
 /// A profile line that is almost, but not exactly, perpendicular to the axis revolves into a cone whose semi-angle is
 /// within rounding of 90 degrees. The cone is held as (semi-angle, axial v), so its radius `r + v tan(semi-angle)` carries
 /// an error of about `ulp(pi/2) * (1 + tan^2) * |v|` = `2.2e-16 * dr^2 / dz` for a line rising `dz` along the axis over `dr`
@@ -329,11 +332,17 @@ fn side_geom(ax: &Axis, c: &Curve, t0: f64, t1: f64, sweep: f64, v_t0: &VertGeom
                 let fr = ax.frame_at(ax.o, xr);
                 (Surface::Cylinder { frame: fr, r: rha }, Kind::Ang { f0: ax.z(*o), f1: d.dot(ax.a) })
             } else {
-                let fr = ax.frame_at(ax.foot(pa), xr);
                 let tan = (rhb - rha) / (zb - za);
+                let fr = ax.frame_at(ax.foot(pa), xr);
+                let semi_angle = tan.atan();
+                // A nearly flat cone: the semi-angle is within rounding of 90 degrees, so `tan(semi_angle)` differs from
+                // `tan` by about `2e-16 tan` of itself and the cone's radius at the far end of the line misses the rim
+                // circle (seen as the faces not closing, 1e-10 of their area). The pcurves' v is scaled so that the radius
+                // is the line's at both ends; the axial coordinate moves by that same tiny fraction of the cone's height.
+                let s = if tan.abs() > NEARLY_FLAT_TAN { tan / semi_angle.tan() } else { 1.0 };
                 (
-                    Surface::Cone { frame: fr, r: rha, semi_angle: tan.atan() },
-                    Kind::Ang { f0: ax.z(*o) - za, f1: d.dot(ax.a) },
+                    Surface::Cone { frame: fr, r: rha, semi_angle },
+                    Kind::Ang { f0: (ax.z(*o) - za) * s, f1: d.dot(ax.a) * s },
                 )
             }
         }

@@ -28,7 +28,9 @@ pub fn probe(body: &Body, entry: &Json) -> Json {
     let (Some(f), Some(p)) = (face, p) else { return not_found() };
     let face = body.face(f);
     let (u, v, pt) = face.surface.closest_point(Vec3::from_array(p));
-    let mut k = surface_curvature(&face.surface.derivs2(u, v), !face.sense);
+    // (Su x Sv is against the surface's normal past a torus's axis)
+    let flip = face.sense == face.surface.past_axis(v);
+    let mut k = surface_curvature(&face.surface.derivs2(u, v), flip);
     if k.singular {
         // oracle (sphere poles): evaluate the frame a hair inside the
         // domain, 1e-7 of its extent, while `p` stays the projected point
@@ -43,7 +45,7 @@ pub fn probe(body: &Body, entry: &Json) -> Json {
                 v
             };
             if nv != v {
-                k = surface_curvature(&face.surface.derivs2(u, nv), !face.sense);
+                k = surface_curvature(&face.surface.derivs2(u, nv), flip);
             }
         }
     }
@@ -94,7 +96,8 @@ pub fn probe_sheet(body: &Body, f: ck_topo::body::FaceId, p: Vec3, body_id: &str
         );
     }
     let mut nv = v;
-    let mut k = surface_curvature(&s.derivs2(u, v), !face.sense);
+    let flip = face.sense == s.past_axis(v);
+    let mut k = surface_curvature(&s.derivs2(u, v), flip);
     if k.singular {
         let (_, (v0, v1)) = s.domain();
         if v0.is_finite() && v1.is_finite() {
@@ -107,7 +110,7 @@ pub fn probe_sheet(body: &Body, f: ck_topo::body::FaceId, p: Vec3, body_id: &str
                 v
             };
             if nv != v {
-                k = surface_curvature(&s.derivs2(u, nv), !face.sense);
+                k = surface_curvature(&s.derivs2(u, nv), flip);
             }
         }
         if k.singular {
@@ -119,7 +122,7 @@ pub fn probe_sheet(body: &Body, f: ck_topo::body::FaceId, p: Vec3, body_id: &str
         }
     }
     let at = s.eval(u, nv);
-    if let Err(e) = ck_geom::curvature_check::confirm(s, !face.sense, u, nv, &k, at) {
+    if let Err(e) = ck_geom::curvature_check::confirm(s, flip, u, nv, &k, at) {
         return refused("curvatureUnconfirmed", format!("the curvature at {:?} could not be confirmed: {e}", [pt.x, pt.y, pt.z]), body_id);
     }
     let mut o = Obj::new().put("p", arr(pt));

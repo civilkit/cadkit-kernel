@@ -249,6 +249,8 @@ pub struct VolumeBounds {
     pub remove: f64,
     pub all_convex: bool,
     pub all_concave: bool,
+    /// What the sections at the edges' own angles come to along them, corners left out: the order of the change to expect.
+    pub usual: f64,
 }
 
 pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> Option<VolumeBounds> {
@@ -261,7 +263,7 @@ pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> 
         Spec::Chamfer(a, ChamferLeg::Dist(c)) => (a, c),
         Spec::Chamfer(..) => return None,
     };
-    let (mut total, mut add, mut remove) = (0.0, 0.0, 0.0);
+    let (mut total, mut add, mut remove, mut usual) = (0.0, 0.0, 0.0, 0.0);
     let (mut all_convex, mut all_concave) = (true, true);
     let sel = affected(b, picks);
     for e in sel.iter().copied() {
@@ -294,6 +296,8 @@ pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> 
         let k = if info.bend.is_infinite() { 1.0 } else if info.bend.is_finite() { 1.0 + 0.5 * d1.max(d2) * info.far.max(0.0) / info.bend } else { 3.0 };
         let part = info.len * area * k;
         total += part;
+        let half = 0.5 * info.alpha.min(std::f64::consts::PI - 0.05);
+        usual += info.len * if matches!(spec, Spec::Fillet(..)) { r * r * (half.tan() - half) } else { 0.5 * d1 * d2 * (2.0 * half).sin() };
         if info.alpha > 1e-3 {
             all_convex &= info.convex;
             all_concave &= !info.convex;
@@ -313,7 +317,7 @@ pub fn volume_bounds(b: &Body, picks: &[(String, String, Vec3)], spec: Spec) -> 
     let m = d1.max(d2).max(super::rounds::corner_setback().unwrap_or(0.0));
     let corners = chain_ends(b, &sel) as f64 * m * m * m;
     total += corners;
-    Some(VolumeBounds { total, add: add + corners, remove: remove + corners, all_convex, all_concave })
+    Some(VolumeBounds { total, add: add + corners, remove: remove + corners, all_convex, all_concave, usual })
 }
 
 /// The exact volume change of a circular fillet of radius `r` on a selection whose every edge is a straight line between two
@@ -1030,6 +1034,14 @@ pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Sp
             }
             if concave && dv < -slack {
                 return Err(fail(format!("concave edges were blended but the volume shrank by {:.6}", -dv)));
+            }
+            // a body that came back all but unchanged (the boolean kept a sliver of the tool's face and lost the rest)
+            if (convex || concave) && dv.abs() < 1e-3 * vb.usual && vb.usual > 1e-9 * vi {
+                let v = |b: &Body| b.lump_ids().map(|l| ck_topo::mass::signed_volume(b, &lump_faces(b, l))).sum::<f64>();
+                let dv2 = v(&out) - v(input);
+                if dv2.abs() < 1e-3 * vb.usual {
+                    return Err(fail(format!("the blend left the body as it was: its volume changed by {dv2:.6} where about {:.6} is expected", vb.usual)));
+                }
             }
         }
     }

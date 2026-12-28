@@ -864,20 +864,41 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     // as seams: a dropped junction at a chain end is where the chain on the other side of the slit attaches. Remember
     // those junctions, and connect the new chain ends over them once the points are dropped (the chord the neighbouring
     // faces, which drop the same junction, have too).
+    //
+    // A periodic face opened somewhere else than at its seam (a ball with a round hole at every side: the hole on the seam is
+    // two half rings, the seam runs through the middle of the strip) is the same case, but the two ends lie a period apart: they
+    // are known by the junction's point in space. Where the seam is the cut line itself the chord would straddle the window's
+    // edge: there the junction stays a point of the boundary, on both sides of the window.
     let flat = pu.is_none() && pv.is_none();
+    let on_cut = |x: f64, c: Option<f64>, p: Option<f64>| match (c, p) {
+        (Some(c), Some(p)) => ((x - c) / p - ((x - c) / p).round()).abs() <= 1e-9,
+        _ => false,
+    };
     let mut junctions: HashMap<(u64, u64), Vec<(usize, bool)>> = HashMap::default();
-    if flat {
-        for (ci, (ch, closed)) in chains.iter().enumerate() {
-            if !*closed && ch.len() >= 2 {
-                if ch[0].virt {
-                    junctions.entry((ch[0].uv.x.to_bits(), ch[0].uv.y.to_bits())).or_default().push((ci, true));
-                }
-                if ch[ch.len() - 1].virt {
-                    junctions.entry((ch[ch.len() - 1].uv.x.to_bits(), ch[ch.len() - 1].uv.y.to_bits())).or_default().push((ci, false));
-                }
+    for (ci, (ch, closed)) in chains.iter().enumerate() {
+        if *closed || ch.len() < 2 {
+            continue;
+        }
+        for (q, at_start) in [(&ch[0], true), (&ch[ch.len() - 1], false)] {
+            if !q.virt {
+                continue;
             }
+            let key = if flat { (q.uv.x.to_bits(), q.uv.y.to_bits()) } else { (q.p.x.to_bits(), q.p.y.to_bits().rotate_left(21) ^ q.p.z.to_bits()) };
+            junctions.entry(key).or_default().push((ci, at_start));
         }
     }
+    junctions.retain(|_, group| {
+        let [(ci, si), (cj, sj)] = group[..] else { return false };
+        let at = |c: &(Vec<BPt>, bool), at_start: bool| if at_start { 0 } else { c.0.len() - 1 };
+        let (i, j) = (at(&chains[ci], si), at(&chains[cj], sj));
+        let q = chains[ci].0[i].uv;
+        if ci != cj && (on_cut(q.x, cu, pu) || on_cut(q.y, cv, pv)) {
+            chains[ci].0[i].virt = false;
+            chains[cj].0[j].virt = false;
+            return false;
+        }
+        ci != cj
+    });
     for (ch, closed) in chains.iter_mut() {
         if ch.iter().any(|q| q.virt) {
             // (both ends are the same junction: the same point in space. A chain between two different junctions
@@ -885,10 +906,6 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             let ends = !*closed && ch.len() >= 2 && ch[0].virt && ch[ch.len() - 1].virt && ch[0].p.dist(ch[ch.len() - 1].p) <= 1e-9 * (1.0 + ch[0].p.len());
             // a ring over a junction that sits on the cut line keeps the junction: the chord that would replace it
             // straddles the window edge and cannot be mapped into the strip
-            let on_cut = |x: f64, c: Option<f64>, p: Option<f64>| match (c, p) {
-                (Some(c), Some(p)) => ((x - c) / p - ((x - c) / p).round()).abs() <= 1e-9,
-                _ => false,
-            };
             let keep = if ends && (on_cut(ch[0].uv.x, cu, pu) || on_cut(ch[0].uv.y, cv, pv)) { Some(ch[0]) } else { None };
             // Drop a junction only where the boundary continues smoothly along one carrier arc (the
             // pieces of an arc split at the seam). A seam that is itself part of the trim loop turns at
@@ -936,9 +953,15 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     }
     for (_, group) in junctions {
         if let [(ci, si), (cj, sj)] = group[..] {
-            if ci != cj && !chains[ci].1 && !chains[cj].1 && !chains[ci].0.is_empty() && !chains[cj].0.is_empty() {
+            if !chains[ci].1 && !chains[cj].1 && !chains[ci].0.is_empty() && !chains[cj].0.is_empty() {
                 let end = |c: &(Vec<BPt>, bool), at_start: bool| if at_start { c.0[0] } else { c.0[c.0.len() - 1] };
-                let (p, q) = (end(&chains[ci], si), end(&chains[cj], sj));
+                let (p, mut q) = (end(&chains[ci], si), end(&chains[cj], sj));
+                if let Some(per) = pu {
+                    q.uv.x = ck_geom::pcurve::unwrap_near(q.uv.x, p.uv.x, per);
+                }
+                if let Some(per) = pv {
+                    q.uv.y = ck_geom::pcurve::unwrap_near(q.uv.y, p.uv.y, per);
+                }
                 if !same_uv(p.uv, q.uv) {
                     chains.push((vec![p, q], false));
                 }
@@ -1346,6 +1369,8 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     let mut inserted = 0usize;
     let mut front: Vec<usize> = vec![];
     let sense = face.sense;
+    // whether a triangle that turns counter-clockwise in (u, v) does so about the outward normal
+    let out_first = |m: &FaceMesh, ids: [u32; 3]| sense != surf.past_axis(ids.iter().map(|&i| m.uv[i as usize].y).sum::<f64>() / 3.0);
     let is_spline = matches!(surf, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Sweep(_) | Surface::Blend(_));
     // Triangles that passed keep their vertices (and so their verdict) across
     // passes: remember them instead of re-evaluating the surface 4x each pass.
@@ -1629,7 +1654,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             dropped_slivers.push((u, m, v));
             continue;
         }
-        out.tris.push(if sense { ids } else { [ids[0], ids[2], ids[1]] });
+        out.tris.push(if out_first(&out, ids) { ids } else { [ids[0], ids[2], ids[1]] });
     }
     // Dropping a collinear cone-apex sliver (u, m, v) removes the bridge between the long edge (u, v)
     // and the two short edges (u, m) + (m, v); split the adjacent triangle's edge (u, v) at m so the
@@ -1686,7 +1711,7 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
                             out.nrm.push(FaceMesh::outward(surf, sense, q.uv));
                             ids[k] = (out.pts.len() - 1) as u32;
                         }
-                        out.tris.push(if sense { ids } else { [ids[0], ids[2], ids[1]] });
+                        out.tris.push(if out_first(&out, ids) { ids } else { [ids[0], ids[2], ids[1]] });
                     }
                 }
             }

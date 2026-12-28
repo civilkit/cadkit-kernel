@@ -88,7 +88,7 @@ fn boolean_untoleranced(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut,
     // clamp of a zero-depth extrude, is exactly that): the weld merges the two ends, the side faces collapse and the result is not a solid
     // (open or non-manifold shell, no mesh triangles, material dropped). Refuse it instead of returning that.
     if a.num_faces() > 0 && b.num_faces() > 0 {
-        if let Some(len) = [a, b].iter().find_map(|x| thin_edge(x, tol)) {
+        if let Some(len) = [a, b].iter().find_map(|x| thin_edge(x, tol).or_else(|| thin_band(x, tol))) {
             return Err(format!("booleanFailed;thinFeature={len:.3e}"));
         }
     }
@@ -211,6 +211,35 @@ pub(crate) fn thin_edge(b: &Body, tol: f64) -> Option<f64> {
         }
     }
     worst
+}
+
+/// The height of a cylinder face no taller than the welding tolerance. The faces of a thin washer (a zero-depth surface
+/// thickened) have no straight edge for [`thin_edge`] to see: the weld merges the two rim circles, the end faces vanish and
+/// the result is two bare cylinders with material added or dropped.
+pub(crate) fn thin_band(b: &Body, tol: f64) -> Option<f64> {
+    let lim = tol * (1.0 + 1e-3);
+    let mut worst: Option<f64> = None;
+    for f in b.face_ids() {
+        let ck_geom::surface::Surface::Cylinder { frame, .. } = &b.face(f).surface else { continue };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for e in b.face_edges(f) {
+            let ed = b.edge(e);
+            for k in 0..=8 {
+                let z = (ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k as f64 / 8.0) - frame.o).dot(frame.z);
+                (lo, hi) = (lo.min(z), hi.max(z));
+            }
+        }
+        if hi - lo <= lim && worst.is_none_or(|w| hi - lo < w) {
+            worst = Some(hi - lo);
+        }
+    }
+    worst
+}
+
+/// A looser welding tolerance of a retry that is as tall as a cylinder face of an operand: [`thin_band`] was asked at the
+/// base tolerance only, and at 10x or 100x the weld merges that washer's rims and "succeeds" with two bare cylinders.
+fn swallows_band(a: &Body, b: &Body, tol: f64) -> bool {
+    [a, b].iter().any(|x| thin_band(x, tol).is_some())
 }
 
 /// `a` and `b` are the same solid in the same place: equal element counts, and every face of `a` pairs with a
@@ -389,6 +418,9 @@ fn boolean_inner(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String
             super::bool_dbg!("robust retries skipped: {spent} effort units > {limit}");
             return r;
         }
+        if t > tol && swallows_band(a, b, t) {
+            continue;
+        }
         super::bool_dbg!("robust retry at tolerance {:e}", t);
         if let Ok(out) = boolean_at(a, b, op, t) {
             return Ok(if out.no_effect { out } else { sanity(a, b, op, out) });
@@ -406,7 +438,7 @@ fn boolean_plain(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String
     // tolerance: callers that pass a larger one, the shell and the lip, chose it already.)
     let free_form = |b: &Body| b.face_ids().any(|f| matches!(b.face(f).surface, ck_geom::surface::Surface::BSpline(_) | ck_geom::surface::Surface::Offset { .. }));
     let mut failed = vec![];
-    if tol <= 1.5e-6 && (free_form(a) || free_form(b)) {
+    if tol <= 1.5e-6 && (free_form(a) || free_form(b)) && !swallows_band(a, b, tol * 10.0) {
         let r = boolean_ladder(a, b, op, tol * 10.0, &mut failed);
         if r.is_ok() || ck_core::budget::expired() {
             return r;
@@ -452,6 +484,9 @@ fn boolean_ladder(a: &Body, b: &Body, op: Op, tol: f64, failed: &mut FailedAttem
     match &first {
         Err(e) if e == "booleanFailed" => {
             for k in [10.0, 100.0] {
+                if swallows_band(a, b, tol * k) {
+                    break;
+                }
                 super::bool_dbg!("retrying with tolerance {:e}", tol * k);
                 let r = boolean_at_once(a, b, op, tol * k, failed);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -470,6 +505,9 @@ fn boolean_ladder(a: &Body, b: &Body, op: Op, tol: f64, failed: &mut FailedAttem
             // wrong but valid: a coincident rim can classify differently at a
             // looser welding tolerance; keep the first plausible result
             for k in [10.0, 100.0] {
+                if swallows_band(a, b, tol * k) {
+                    break;
+                }
                 if let Ok(r) = boolean_at(a, b, op, tol * k) {
                     let r = sanity(a, b, op, r);
                     if r.mismatch.is_none() {

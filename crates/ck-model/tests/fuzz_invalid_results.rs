@@ -152,3 +152,75 @@ fn slab_above_the_weld_distance_is_not_refused() {
         }
     }
 }
+
+/// Partial revolves of a profile a few microns high over tens to thousands of millimetres: nearly flat cones, whose radius
+/// was exact only at the line's first point, missed the rim circle at the other end by 1e-10 of the radius and the faces of
+/// the solid did not close (`VECTOR_AREA_OPEN`, cases 1786 and 2112 of seed 7). The pcurves' v is now scaled so that the radius is the line's at both ends.
+#[test]
+fn thin_partial_revolves_close() {
+    for (name, json) in [("case_1786", include_str!("fixtures/fuzz_case_1786.json")), ("case_2112", include_str!("fixtures/fuzz_case_2112.json"))] {
+        let part = Part::parse(json).unwrap();
+        let mut ex = Exec(Brep::new());
+        let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
+        assert!(res.errors.iter().all(|e| e.feature != "F2"), "{name}: revolve refused");
+        let body = ex.0.body.clone().unwrap_or_else(|| panic!("{name}: no body"));
+        let issues = ck_check::validate_strict(&body, 1e-6);
+        assert!(issues.is_empty(), "{name}: {issues:?}");
+    }
+}
+
+/// A zero-depth surface extrude thickened is a washer 1e-6 high with no straight edge. A cut of it merged its two rim
+/// circles and answered with two bare cylinders, more material than before the cut and no error (cases 1237 and 3495 of
+/// seed 7, found as timeouts of the validation of that body). The cut is refused and the washer stays as it was.
+#[test]
+fn cut_of_a_washer_thinner_than_the_weld_distance_is_refused() {
+    for (name, cut, json) in [("case_1237", "F7", include_str!("fixtures/fuzz_case_1237.json")), ("case_3495", "F9", include_str!("fixtures/fuzz_case_3495.json"))] {
+        let part = Part::parse(json).unwrap();
+        let mut ex = Exec(Brep::new());
+        let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
+        let e = res.errors.iter().find(|e| e.feature == cut).unwrap_or_else(|| panic!("{name}: the cut is not refused"));
+        assert_eq!(e.error.code, "booleanFailed", "{name}");
+        assert!(e.error.params.iter().any(|(k, _)| k == "thickness"), "{name}: {:?}", e.error.params);
+        let body = ex.0.body.clone().unwrap_or_else(|| panic!("{name}: no body"));
+        assert_eq!(body.num_faces(), 4, "{name}: the washer lost faces");
+    }
+}
+
+/// A fillet of the rim of a nearly flat cone that reaches the axis needs the apex as exact as the rim. The line drawn
+/// from the apex is filleted; drawn towards the apex it is refused (`blendUnsupported`), and either way no invalid body.
+#[test]
+fn fillet_on_a_nearly_flat_cone_reaching_the_axis() {
+    for (tan, angle) in [(1e4, 90.0), (1e5, 90.0), (1e5, 270.0)] {
+        for (p1, p2) in [("p0", "p1"), ("p1", "p0")] {
+            let h = 30.0 / tan;
+            let radius = if angle > 90.0 { 0.5 } else { 0.2 };
+            let json = format!(
+                r#"{{"format":"ck-part","version":1,"features":[{{"type":"sketch","id":"S1","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"p0","x":0,"y":0}},{{"id":"p1","x":30,"y":{h}}},{{"id":"p2","x":30,"y":{}}},{{"id":"p3","x":0,"y":1}},{{"id":"a1","x":0,"y":0}},{{"id":"a2","x":0,"y":1}}],"entities":[{{"type":"line","id":"e1","p1":"{p1}","p2":"{p2}"}},{{"type":"line","id":"e2","p1":"p1","p2":"p2"}},{{"type":"line","id":"e3","p1":"p2","p2":"p3"}},{{"type":"line","id":"e4","p1":"p3","p2":"p0"}},{{"type":"line","id":"ax","p1":"a1","p2":"a2","construction":true}}],"constraints":[]}},{{"type":"revolve","id":"F2","op":"add","sketch":"S1","axis":"ax","angle":{angle}}},{{"type":"fillet","id":"F3","edges":[{{"faces":["F2.S.e1","F2.C0"],"at":[15,{},0]}}],"radius":{radius}}}]}}"#,
+                h + 1.0,
+                0.5 * h
+            );
+            let (errors, issues) = outcome(&json);
+            assert!(issues.is_empty(), "{tan} {angle} {p1}{p2}: {issues:?}");
+            // at 270 degrees and tan 1e5 the blend is refused as `blendFailed` in either direction
+            if p1 == "p0" && angle == 90.0 {
+                assert!(errors.is_empty(), "{tan} {angle}: {errors:?}");
+            }
+        }
+    }
+}
+
+/// A washer twice or two and a half times the weld distance high, cut by a box: the retry at ten times the weld merged
+/// its rims and returned two bare cylinders with the whole disk's volume. It is refused and the washer stays.
+#[test]
+fn cut_that_only_a_looser_weld_would_answer_keeps_the_thin_washer() {
+    for depth in [2e-6, 2.5e-6] {
+        let json = format!(
+            r#"{{"format":"ck-part","version":1,"features":[{{"type":"sketch","id":"S1","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"c","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"c","r":10}}],"constraints":[]}},{{"type":"surfaceExtrude","id":"F2","sketch":"S1","end":"blind","depth":{depth}}},{{"type":"thicken","id":"F3","surface":"F2","thickness":5,"side":"back"}},{{"type":"box","id":"F4","op":"cut","center":[14,0,0],"size":[12,40,10]}}]}}"#
+        );
+        let part = Part::parse(&json).unwrap();
+        let mut ex = Exec(Brep::new());
+        let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
+        assert!(res.errors.iter().any(|e| e.feature == "F4" && e.error.code == "booleanFailed"), "{depth}: {:?}", res.errors.iter().map(|e| &e.error.code).collect::<Vec<_>>());
+        assert_eq!(ex.0.body.unwrap().num_faces(), 4, "{depth}: the washer lost faces");
+    }
+}

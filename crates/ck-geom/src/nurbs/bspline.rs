@@ -6,7 +6,7 @@
 //! `Sp`/`wp`/`xp` port of Piegl & Tiller so spans agree at knot values.
 //! STEP writer: B_SPLINE_CURVE_WITH_KNOTS / RATIONAL_B_SPLINE_CURVE.
 
-use super::basis::{self, ders_basis_funs, find_span};
+use super::basis::{self, ders_basis_funs, find_span, WIDE};
 use super::rational::{from_hom, rat_curve_derivs, to_hom, validate_weights, Hom};
 use crate::{Pt, Vec3};
 
@@ -157,7 +157,7 @@ impl<P: Pt> BSplineCurve<P> {
     /// Point at `u` (clamped to the domain).
     pub fn eval(&self, u: f64) -> P {
         let p = self.degree;
-        if p >= 12 {
+        if p >= WIDE {
             return self.derivs(u, 0)[0];
         }
         // allocation-free path (A2.2 + dot; rational: homogeneous sum, then the quotient)
@@ -180,6 +180,10 @@ impl<P: Pt> BSplineCurve<P> {
             // (cubic: 4-wide table and literal degree)
             let n = self.basis_a22::<4>(span, u, 3);
             return self.dot_basis(span, 3, &n);
+        }
+        if p >= 12 {
+            let n = self.basis_a22::<WIDE>(span, u, p);
+            return self.dot_basis(span, p, &n);
         }
         let n = self.basis_a22::<12>(span, u, p);
         self.dot_basis(span, p, &n)
@@ -306,6 +310,34 @@ impl<P: Pt> BSplineCurve<P> {
             }
             return ck;
         }
+        if p < WIDE {
+            // (degrees 12 to 25: the same sums on wider tables)
+            let (a, b) = self.domain();
+            let u = u.clamp(a, b);
+            let span = find_span(self.n(), p, u, &self.knots);
+            let nd = basis::ders_basis_funs2_wide(span, u, p, d, &self.knots);
+            let (mut ad, mut wd) = ([P::default(); 3], [0.0f64; 3]);
+            for k in 0..=d {
+                for j in 0..=p {
+                    let i = span - p + j;
+                    let w = self.weight(i);
+                    ad[k] = ad[k] + self.ctrl[i] * (nd[k][j] * w);
+                    wd[k] += nd[k][j] * w;
+                }
+            }
+            if self.weights.is_none() {
+                return ad;
+            }
+            let mut ck = [P::default(); 3];
+            for k in 0..=d {
+                let mut v = ad[k];
+                for i in 1..=k {
+                    v = v - ck[k - i] * (basis::binomial(k, i) * wd[i]);
+                }
+                ck[k] = v / wd[0];
+            }
+            return ck;
+        }
         let v = self.derivs(u, d);
         let mut out = [P::default(); 3];
         for (o, x) in out.iter_mut().zip(v) {
@@ -330,6 +362,9 @@ impl<P: Pt> BSplineCurve<P> {
                 }
             }
             return ad;
+        }
+        if (12..WIDE).contains(&p) && d <= 2 {
+            return self.derivs_arr(u, d)[..=d].to_vec();
         }
         let nd = ders_basis_funs(span, u, p, d, &self.knots);
         let mut ad = vec![P::default(); d + 1];
@@ -1051,6 +1086,40 @@ mod tests {
         let mut c = sample_curve();
         c.weights = Some(vec![1.0, 0.5, 2.0, 1.0, 0.7, 1.3, 1.0]);
         c
+    }
+
+    /// Degrees 12 to 25 (and 26): the evaluators on the stack give the general path's numbers, bit for bit.
+    #[test]
+    fn wide_degrees_are_bit_identical() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let bits = |v: Vec3| (v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
+        for p in [11usize, 12, 13, 17, 24, 25, 26] {
+            for rational in [false, true] {
+                let n = p + 4;
+                let ctrl: Vec<Vec3> = (0..n).map(|_| Vec3::new(rnd() - 0.5, rnd() * 40.0, rnd())).collect();
+                let w: Vec<f64> = (0..n).map(|_| 0.4 + rnd()).collect();
+                let k = basis::clamped_uniform(n, p);
+                let c = if rational { BSplineCurve::new_rational(p, k, ctrl, w) } else { BSplineCurve::new(p, k, ctrl) }.unwrap();
+                for i in 0..60 {
+                    let u = [-0.1, 0.0, 0.25, 0.5, 1.0, 1.1].get(i).copied().unwrap_or_else(&mut rnd);
+                    // (the third order is always asked of the general path: its first three rows are the oracle)
+                    let want = c.derivs(u, 3);
+                    assert_eq!(bits(c.eval(u)), bits(want[0]), "{p} {rational} {u}");
+                    for d in 0..=2 {
+                        let (a, v) = (c.derivs_arr(u, d), c.derivs(u, d));
+                        for k in 0..=d {
+                            assert_eq!((bits(a[k]), bits(v[k])), (bits(want[k]), bits(want[k])), "{p} {rational} {u} {k}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

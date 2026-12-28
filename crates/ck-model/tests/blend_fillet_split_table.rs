@@ -155,14 +155,15 @@ fn box_corner_splits() {
 /// edges in the split's order. The `W` rows without `propagate`: the rim and one inside edge, the other inside edge
 /// sharp, in either order. The part they should give is well defined, but our one fillet of that pair is not: it depends
 /// on the order of its picks (`ch` 15 faces, `hc` 14) and leaves part of a tool standing (a bug of that build), so the
-/// run does not round them together and the split is no sound reference to match either. With `propagate`, a
-/// later pick that an earlier fillet's tangent chain took already is missing (`missingEdge`).
+/// run does not round them together and the split is no sound reference to match either. With `propagate`, a later
+/// pick that an earlier fillet's tangent chain took already is found rounded and left out, so every split of the three
+/// edges gives the one-feature corner (`blend_fillet_split_propagate.rs`).
 const STEP: [(&str, &str); 36] = [
     ("c h v", "S"), ("c v h", "S"), ("c hv", "S"), ("h c v", "S"), ("h v c", "S"), ("h cv", "S"), ("ch v", "S"), ("v c h", "S"),
     ("v h c", "S"), ("v ch", "S"), ("cv h", "S"), ("hv c", "S"), ("c h", "W"), ("h c", "W"), ("c v", "W"), ("v c", "W"),
     ("h v", "S"), ("v h", "S"),
-    ("c h v", "W"), ("c v h", "W"), ("c hv", "S"), ("h c v", "W"), ("h v c", "W"), ("h cv", "S"), ("ch v", "S"), ("v c h", "W"),
-    ("v h c", "W"), ("v ch", "S"), ("cv h", "S"), ("hv c", "S"), ("c h", "F"), ("h c", "F"), ("c v", "F"), ("v c", "F"),
+    ("c h v", "S"), ("c v h", "S"), ("c hv", "S"), ("h c v", "S"), ("h v c", "S"), ("h cv", "S"), ("ch v", "S"), ("v c h", "S"),
+    ("v h c", "S"), ("v ch", "S"), ("cv h", "S"), ("hv c", "S"), ("c h", "F"), ("h c", "F"), ("c v", "F"), ("v c", "F"),
     ("h v", "F"), ("v h", "F"),
 ];
 
