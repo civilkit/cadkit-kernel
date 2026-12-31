@@ -71,42 +71,42 @@ fn cup_faces() {
     }
 }
 
-/// Each groove edge of the upper arc's wall (F5.S.e1) rounded alone, radius 0.5 and 1: the result per edge
-/// (volume change, or the refusal).
-#[test]
-fn groove_edges_one_by_one() {
-    // (which builds: the ceiling and the standing ring, each ending obliquely on curved faces; the others are listed
-    // with their refusals: the wall against the outer wall, the corner round and the pushed-up cone are free-form
-    // edges whose tool does not assemble at its ends, and the sharp tip ends on a cone, where a concave free-form
-    // blend cannot end)
-    let must: [&str; 2] = ["ceiling", "standing ring"];
-    let cases: [(&str, &str, &str, [f64; 3]); 6] = [
-        ("ceiling (plane x cone, concave)", "F5.S.e1", "F5.C1", [23.5, 5.38, 11.0]),
-        ("standing ring (cone x plane)", "F5.S.e1", "F2.S.e3", [18.0, 6.4, 0.0]),
-        ("outer wall (cone x cylinder)", "F5.S.e1", "F2.S.e5", [32.9, 2.5, 10.0]),
-        ("corner round (cone x torus)", "F5.S.e1", "F2.S.e4", [28.0, 5.5, 2.0]),
-        ("pushed-up cone (cone x cone)", "F5.S.e1", "F2.S.e2", [12.0, 2.5, 2.5]),
-        ("tip (cone x cone, concave)", "F5.S.e1", "F5.S.e2", [11.0, 0.0, 8.0]),
-    ];
-    let mut rows = vec![];
-    // CK_LENS_ONLY=<text>: only the cases whose description contains it (for a debug run)
-    let only = std::env::var("CK_LENS_ONLY").ok();
-    for (what, fa, fb, at) in cases {
-        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
-            continue;
-        }
-        for r in [0.5, 1.0] {
-            let t = std::time::Instant::now();
-            let res = round(fa, fb, at, r);
-            if must.iter().any(|m| what.starts_with(m)) {
-                let dv = res.clone().unwrap_or_else(|e| panic!("{what} r {r}: {e}"));
-                // the round adds (ceiling, concave) or removes (ring, convex) a sliver of about its section along the
-                // arc: between a quarter and twice that of a square corner (0.215 r^2) along 10 to 30 mm
-                let (lo, hi) = (0.25 * 0.215 * r * r * 10.0, 2.0 * 0.215 * r * r * 30.0);
-                assert!(dv.abs() > lo && dv.abs() < hi && (dv > 0.0) == what.starts_with("ceiling"), "{what} r {r}: volume change {dv}");
-            }
-            rows.push(format!("{what:34} r {r}: {} ({:.1} s)", match &res { Ok(dv) => format!("ok, volume change {dv:.4}"), Err(e) => e.clone() }, t.elapsed().as_secs_f64()));
-        }
+/// Each groove edge of the upper arc's wall (F5.S.e1) rounded alone, one test per edge and radius (0.5 and 1); each prints
+/// its result (volume change, or the refusal). The ceiling and the standing ring, each ending obliquely on curved faces,
+/// must build. The others are listed with their refusals: the wall against the outer wall, the corner round and the
+/// pushed-up cone are free-form edges whose tool does not assemble at its ends, and the sharp tip ends on a cone, where a
+/// concave free-form blend cannot end.
+fn groove_edge(what: &str, fa: &str, fb: &str, at: [f64; 3], r: f64, must: bool) {
+    let t = std::time::Instant::now();
+    let res = round(fa, fb, at, r);
+    if must {
+        let dv = res.clone().unwrap_or_else(|e| panic!("{what} r {r}: {e}"));
+        // the round adds (ceiling, concave) or removes (ring, convex) a sliver of about its section along the
+        // arc: between a quarter and twice that of a square corner (0.215 r^2) along 10 to 30 mm
+        let (lo, hi) = (0.25 * 0.215 * r * r * 10.0, 2.0 * 0.215 * r * r * 30.0);
+        assert!(dv.abs() > lo && dv.abs() < hi && (dv > 0.0) == what.starts_with("ceiling"), "{what} r {r}: volume change {dv}");
     }
-    eprintln!("{}", rows.join("\n"));
+    eprintln!("{what:34} r {r}: {} ({:.1} s)", match &res { Ok(dv) => format!("ok, volume change {dv:.4}"), Err(e) => e.clone() }, t.elapsed().as_secs_f64());
+}
+
+macro_rules! groove_edges {
+    ($($half:ident $one:ident: $what:literal, $fa:literal, $fb:literal, $at:expr, $must:literal;)*) => {$(
+        #[test]
+        fn $half() {
+            groove_edge($what, $fa, $fb, $at, 0.5, $must);
+        }
+        #[test]
+        fn $one() {
+            groove_edge($what, $fa, $fb, $at, 1.0, $must);
+        }
+    )*};
+}
+
+groove_edges! {
+    groove_ceiling_r05 groove_ceiling_r1: "ceiling (plane x cone, concave)", "F5.S.e1", "F5.C1", [23.5, 5.38, 11.0], true;
+    groove_standing_ring_r05 groove_standing_ring_r1: "standing ring (cone x plane)", "F5.S.e1", "F2.S.e3", [18.0, 6.4, 0.0], true;
+    groove_outer_wall_r05 groove_outer_wall_r1: "outer wall (cone x cylinder)", "F5.S.e1", "F2.S.e5", [32.9, 2.5, 10.0], false;
+    groove_corner_round_r05 groove_corner_round_r1: "corner round (cone x torus)", "F5.S.e1", "F2.S.e4", [28.0, 5.5, 2.0], false;
+    groove_pushed_up_cone_r05 groove_pushed_up_cone_r1: "pushed-up cone (cone x cone)", "F5.S.e1", "F2.S.e2", [12.0, 2.5, 2.5], false;
+    groove_tip_r05 groove_tip_r1: "tip (cone x cone, concave)", "F5.S.e1", "F5.S.e2", [11.0, 0.0, 8.0], false;
 }

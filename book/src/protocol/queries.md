@@ -645,6 +645,12 @@ Two 20 x 20 x 10 blocks inserted by `insertPart`, `F1` fixed and `F2` free at x 
 
 The regen of this assembly with `"opts": { "dofReport": true }` reports `components` `[ { "id": "F1", "dof": 0, ... }, { "id": "F2", "dof": 6, ... } ]` and `assembly.dof` `{ "total": 6, "translational": 3, "rotational": 3 }`. Faces of an inserted part are named `<face>@<insert id>.<n>`. On the plate (no components) `drag` answers `{ "error": "dragNoComponent" }`.
 
+### mbdRun
+
+Mechanism simulation: bodies, joints (`ball`, `hinge`, `link`, `drive`, `slider`, `universal`, `gear`, `rack`), loads, wheel probes and a sweep go in; frames
+of poses, wheel angles and forces come out. Stateless (no `tag`, no regen). The whole request and reply, the limits
+and the error codes `unsolved` and `badInput` are in `docs/mbd.md`.
+
 ### solvePoses
 
 Drives an assembly through poses without editing the model: each pose is `{ <mate id>: value }`, degrees for an angle driver, mm for a distance driver. A driver a pose does not list stays where the pose before left it.

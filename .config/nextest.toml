@@ -38,7 +38,7 @@ priority = 100
 
 # The long poles: start them right after the tests above, not wherever they fall in the list (the full tier's wall clock is
 # about the start of the slowest test plus its own time; blend_table took 834 s beside the others and started about 117 s in).
-# Beside the full tier: blend_table 700-880 s, loft_square_circle_thicken 270-490 s, thin_pipe_top_rims 280-370 s,
+# Beside the full tier: blend_table 700-880 s, loft_square_circle_thicken 270-490 s (before it was split per case), the lens groove edges, thin_pipe_top_rims 280-370 s,
 # blend_closed_spline_families 285-325 s, stepped_disc_blend rolling-ball corners 205-270 s, bottle chain 185-250 s,
 # thread_feature fallback 229 s (it took 32 minutes while the thread feature ran the hole's perturbation retry),
 # blend_spline_corner_families 175-265 s, plane_cone_fillet 120-215 s, hole_many_points 50 x 50 130-195 s.
@@ -46,10 +46,16 @@ priority = 100
 filter = 'package(ck-model) & binary(=blend_table) & test(=blend_regression_table)'
 priority = 90
 
+# one refusal of the lens groove corner round takes about 11 minutes by itself
+[[profile.default.overrides]]
+filter = 'package(ck-model) & binary(=blend_lens_groove) & test(/^groove_corner_round_/)'
+priority = 90
+
 [[profile.default.overrides]]
 filter = '''
 package(ck-model) & (
     binary(=loft_square_circle_thicken)
+  | (binary(=blend_lens_groove) & test(/^groove_/))
   | (binary(=blend_thin_angled_pipe) & test(=thin_pipe_top_rims))
   | binary(=blend_closed_spline_families)
   | (binary(=stepped_disc_blend) & test(=fillets_of_the_three_edges_at_the_curved_corner_are_rolling_ball_corners))

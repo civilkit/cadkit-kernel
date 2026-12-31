@@ -66,6 +66,11 @@ pub fn sweep_driver(cx: &mut Cx) -> Result<Json, String> {
     cx.query("sweepDriver")
 }
 
+/// `{type:"mbdRun", bodies, joints, loads, probes, sweep, steps}` -> `{frames, error}` (stateless: no tag is read; docs/mbd.md).
+pub fn mbd_run(cx: &mut Cx) -> Result<Json, String> {
+    cx.query("mbdRun")
+}
+
 /// A sketch frame is an object with `o`,`x`,`y`,`z` numeric triples.
 /// Degenerate axes (all zero, non-unit z) are accepted (oracle).
 pub fn valid_frame(f: Option<&Json>) -> bool {

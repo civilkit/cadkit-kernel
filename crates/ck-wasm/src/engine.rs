@@ -1467,6 +1467,7 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             let s = snapshot(cx)?;
             Ok(ck_model::features::motion::sweep_reply(&s.body, &s.asm, cx.msg))
         }
+        "mbdRun" => Ok(crate::mbd_q::reply_to(cx.msg)),
         "solvePoses" => {
             let s = snapshot(cx)?;
             Ok(ck_model::features::motion::reply(&s.body, &s.asm, cx.msg))

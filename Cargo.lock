@@ -133,6 +133,10 @@ name = "ck-json"
 version = "0.1.0"
 
 [[package]]
+name = "ck-mbd"
+version = "0.1.0"
+
+[[package]]
 name = "ck-mesh"
 version = "0.1.0"
 dependencies = [
@@ -286,6 +290,7 @@ dependencies = [
  "ck-heal",
  "ck-io",
  "ck-json",
+ "ck-mbd",
  "ck-mesh",
  "ck-model",
  "ck-ops",

@@ -70,11 +70,12 @@ if (isMainThread) {
     sketchAnalyze: { featureId: 'F1' },
     sketchFreedoms: { featureId: 'F1' },
     faceRun: { faces: ['F2.C1'] },
+    mbdRun: { bodies: [{ origin: [0, 0, -100] }], joints: [{ type: 'link', a: 0, pa: [0, 0, -100], b: null, pb: [0, 0, 0] }], steps: 1 },
     blendOptions: { kind: 'fillet', picks: [{ faces: ['F2.C1', 'F2.C2'], at: [0, 0, 0] }] },
     dfmMinWall: { threshold: 1 }, dfmMinInternalRadius: { toolRadius: 1 }, dfmPocketRatio: { maxRatio: 4 },
     dfmOverhang: { direction: [0, 1, 0], angle: 45 }, dfmConstantSection: { axis: [0, 0, 1] },
   };
-  const MUST_OK = new Set(['ping', 'regen', 'massProps', 'validate', 'interference', 'step', 'check', 'resolve', 'describe', 'refDiff', 'section', 'sections', 'probe', 'distance', 'maxDistance', 'thickness', 'closestPoint', 'angles', 'clearance', 'symmetry', 'extrema', 'checkIntersection', 'textMetrics', 'textOutline', 'equationCurve', 'loadFont', 'unloadFont', 'listFonts', 'subsetFont']); // minimal body must succeed once a body exists
+  const MUST_OK = new Set(['ping', 'regen', 'massProps', 'validate', 'interference', 'step', 'check', 'resolve', 'describe', 'refDiff', 'section', 'sections', 'probe', 'distance', 'maxDistance', 'thickness', 'closestPoint', 'angles', 'clearance', 'symmetry', 'extrema', 'checkIntersection', 'mbdRun', 'textMetrics', 'textOutline', 'equationCurve', 'loadFont', 'unloadFont', 'listFonts', 'subsetFont']); // minimal body must succeed once a body exists
   const FIELDS = ['part', 'tag', 'opts', 'ref', 'refs', 'ids', 'sketch', 'distance', 'name', 'upTo', 'densities', 'bodies', 'dir', 'tol', 'a', 'b', 'u', 'at', 'expect', 'descriptions', 'description', 'names', 'base', 'plane', 'axis', 'n', 'positions', 'points', 'rays', 'min', 'on', 'edges', 'faces', 'pull', 'tagB', 'planes', 'draft', 'point', 'k', 'dir', 'of', 'string', 'font', 'height', 'spacing', 'angle', 'arc', 'anchor', 'mirror', 'data', 'text', 'replace', 'fontHash', 'body', 'op'];
   const VALUES = [null, 'x', 'NaN', '-1e999', 1e308, -1e308, -1, 0, [], {}, [[]], [null], true, { kind: 'face', id: 'nope' }, { kind: 5 }, [1, 2, 3], { body: 'nope' }, 'newBody'];
 

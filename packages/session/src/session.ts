@@ -12,7 +12,7 @@ import {
   angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importXt, importStep, massProps, sldasmTree, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
   type BlendOptionsReport, type BrepImportReport, type CheckReport, type DescribeItem, type ExportMeshOpts, type ExportMeshReport, type HealReport, type ImportReport, type MeshDecimateOpts, type MeshDecimateResult, type MeshInput, type MeshToSolidOpts, type SkpUp, type MassReport, type ProbeReport,
   type AnglesReport, type ClearanceReport, type ClosestPointReport, type DistanceReport, type HausdorffReport, type MaxDistanceReport, type MeasureEntity,
-  type SolvePosesReport, type SweepReport,
+  type SolvePosesReport, type SweepReport, mbdRun, type MbdRequest, type MbdReport,
   type SldasmTreeOpts, type SldasmTreeResult,
   type ExtremaReport, type SymmetryReport, type ThicknessAtReport, type ThicknessReport,
   type ResolveMatch, type SectionReport, type SectionsReport, type ValidateIssue,
@@ -1200,6 +1200,11 @@ export class Session {
 
   massProps(opts?: { bodies?: boolean; densities?: number[] }): Promise<MassReport> {
     return massProps(this.kernel, { tag: this.tag, ...opts });
+  }
+
+  /** Mechanism simulation (docs/mbd.md): stateless, the part is not read. */
+  mbdRun(req: MbdRequest): Promise<MbdReport> {
+    return mbdRun(this.kernel, req);
   }
 
   /** Motion studies: solve poses of the assembly (`[{mateId: value}]`, degrees / mm), contact checked by default. Read only. */

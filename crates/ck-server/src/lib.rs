@@ -58,6 +58,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("solvePoses", model::solve_poses),
     // Extension: motion studies, walk a driver and find where it stops (limit, contact, solver, range).
     ("sweepDriver", model::sweep_driver),
+    // Extension: mechanism simulation (ck-mbd), a whole mechanism in and frames out (stateless, docs/mbd.md).
+    ("mbdRun", model::mbd_run),
     ("convert", model::convert),
     ("sketchOffset", model::sketch_offset),
     ("refCurve", model::ref_curve),

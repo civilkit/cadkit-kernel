@@ -8,6 +8,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ck-json = { path = "../ck-json" }
+ck-mbd = { path = "../ck-mbd" }
 ck-server = { path = "../ck-server" }
 ck-model = { path = "../ck-model" }
 ck-core = { path = "../ck-core" }

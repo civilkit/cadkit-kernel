@@ -432,6 +432,90 @@ export async function sweepDriver(
   return r;
 }
 
+type Vec3 = [number, number, number];
+
+export type MbdJoint =
+  | { type: 'ball'; a: number | null; b: number | null; at: Vec3 }
+  | { type: 'hinge'; a: number | null; b: number | null; at: Vec3; axis: Vec3 }
+  | { type: 'link'; a: number | null; pa: Vec3; b: number | null; pb: Vec3 }
+  | { type: 'drive'; body: number; at: Vec3; dir: Vec3 }
+  /** A drive on a hinge angle, in degrees; `joint` is a hinge listed earlier. */
+  | { type: 'drive'; joint: number }
+  | { type: 'slider'; a: number | null; b: number | null; at: Vec3; axis: Vec3 }
+  | { type: 'universal'; a: number | null; b: number | null; at: Vec3; pinA: Vec3; pinB: Vec3 }
+  /** Couples two earlier hinges with the same `b`: by the pitch point `at`, or by `ratio` (second angle per first). */
+  | { type: 'gear'; jointA: number; jointB: number; at: Vec3 }
+  | { type: 'gear'; jointA: number; jointB: number; ratio: number }
+  | { type: 'rack'; pinion: number; slider: number; at: Vec3 };
+
+/** A mechanism and its sweep (docs/mbd.md): mm, N, degrees; points are world coordinates as assembled; `null` is the ground. */
+export interface MbdRequest {
+  /** `mass` kg; with `dynamics`: `centre` (world, default `origin`), `inertia` kg mm^2 about it [xx, yy, zz, xy, xz, yz] (tensor entries, default 0), start `velocity` mm/s and `angularVelocity` deg/s. */
+  bodies?: Array<{ name?: string; origin: Vec3; mass?: number; centre?: Vec3; inertia?: [number, number, number, number, number, number]; velocity?: Vec3; angularVelocity?: Vec3 }>;
+  joints?: MbdJoint[];
+  loads?: Array<{ body: number | null; at: Vec3; force: Vec3 }>;
+  springs?: Array<{ a: number | null; pa: Vec3; b: number | null; pb: Vec3; rate: number; preload?: number; bumpStop?: { gap: number; rate: number }; droopStop?: { gap: number; rate: number } }>;
+  dampers?: Array<{ a: number | null; pa: Vec3; b: number | null; pb: Vec3; damping?: number }>;
+  /** `rate` in N mm per degree. */
+  antiRollBars?: Array<{ a: number | null; b: number | null; axis: Vec3; rate: number; preload?: number }>;
+  rollCentres?: Array<{ left: number; right: number }>;
+  probes?: Array<{ type: 'wheel'; body: number; centre: Vec3; axis: Vec3; lower: Vec3; upper: Vec3; contact?: Vec3; drive?: number }>;
+  sweep?: Array<{ joint: number; from: number; to: number } | { joint: number; groundFrom: Vec3; groundTo: Vec3 } | { load: number; from: Vec3; to: Vec3 }>;
+  steps?: number;
+  /** With `dynamics`: a drive (mm, or degrees on a hinge angle) follows these samples over time (s). */
+  /** `startRate` / `endRate`: the rate at the first and last sample (per s), default 0; kept up outside the samples. */
+  road?: Array<{ joint: number; times: number[]; values: number[]; startRate?: number; endRate?: number }>;
+  /** A motion over time (docs/mbd.md): no `sweep` or `steps`; frames every `output` s; `gravity` mm/s^2. */
+  dynamics?: { duration: number; output?: number; maxStep?: number; tolerance?: number; gravity?: Vec3; start?: 'assembled' | 'rest' };
+}
+
+export interface MbdFrame {
+  t: number;
+  /** With `dynamics`: `centre`, `velocity` mm/s, `acceleration` mm/s^2 (of the centre), `angularVelocity` deg/s, `angularAcceleration` deg/s^2. */
+  bodies: Array<{ pos: Vec3; rot: [number, number, number, number]; determined?: boolean; sprung?: boolean;
+    centre?: Vec3; velocity?: Vec3; acceleration?: Vec3; angularVelocity?: Vec3; angularAcceleration?: Vec3 }>;
+  /** `determined` false: the joints leave this pose free, so the values are one of many. */
+  probes: Array<{ camber: number; toe: number; caster: number; centre: Vec3; determined?: boolean; sprung?: boolean; contact?: Vec3;
+    motionRatio?: number[] | null; damperMotionRatio?: number[] | null; wheelRate?: number | null; barRate?: number | null }>;
+  springs?: Array<{ length: number; force: number }>;
+  /** With `dynamics` also the closing `speed` (mm/s) and `force` (N, pushing apart). */
+  dampers?: Array<{ length: number; speed?: number; force?: number }>;
+  antiRollBars?: Array<{ twist: number; torque: number }>;
+  rollCentres?: Array<{ at: Vec3 | null }>;
+  /** By joint type (docs/mbd.md): `angle` of a hinge in degrees, `travel` of a slider or rack in mm. */
+  joints: Array<{ tension?: number; reaction?: Vec3; effort?: number; moment?: Vec3; angle?: number; travel?: number; force?: number; torque?: number; ratio?: number }>;
+  /** With `dynamics` also `damper`, `gravity` and `inertia` (by body): with inertia every body's entries add to zero. */
+  forces?: Array<{ body: number; at: Vec3; force: Vec3; moment: Vec3; from: { joint?: number; load?: number; spring?: number; antiRollBar?: number; damper?: number; gravity?: number; inertia?: number } }>;
+  /** With `dynamics`, N mm: the total `kinetic + potential + dissipated - input` stays put but for the integration's error. */
+  energy?: { kinetic: number; potential: number; dissipated: number; input: number };
+  /** With `dynamics`: the worst joint equation at the frame, mm. */
+  residual?: number;
+  /** At, or since the last frame through, a singular position: branch and forces there are not reliable. With
+   * `dynamics`: some time step since the last frame passed or came near one (the joints' conditioning below 0.03), or
+   * the frame is near one. */
+  singular?: boolean;
+  /** The resting position broke (snap-through) between the last frame and this one. */
+  jumped?: boolean | null;
+  /** `balanced` and `determined`. */
+  held: boolean;
+  /** The joints carry the loads; the forces are given. */
+  balanced?: boolean;
+  /** The joints fix every body. */
+  determined?: boolean;
+}
+
+export interface MbdReport {
+  frames: MbdFrame[];
+  /** With `dynamics`: how the integration went; `drift` mm, `energyError` N mm. */
+  dynamics?: { method: string; steps: number; rejected: number; evaluations: number; shortestStep: number; longestStep: number; drift: number; energyError: number };
+  error: { code: 'unsolved' | 'badInput'; frame: number; message: string } | null;
+}
+
+/** Run a mechanism simulation (stateless). A sweep that cannot be solved is not thrown: see `MbdReport.error`. */
+export async function mbdRun(kernel: KernelTransport, req: MbdRequest): Promise<MbdReport> {
+  return call<MbdReport>(kernel, { ...req, type: 'mbdRun' });
+}
+
 export interface SectionsReport {
   axis: number[];
   range: [number, number];
