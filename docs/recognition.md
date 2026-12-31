@@ -13,7 +13,7 @@ Reply `result`:
 
 - `features`: ordered feature JSON (the shapes the app and scripts use): `plane` (offset), `sketch`, `extrude`, `revolve`,
   `hole`, `fillet`, `chamfer`, `lpattern`, `cpattern`.
-- `report`: `strategy` (`prism` | `revolve` | `none`), per feature `{id, type, kind, confidence, faces, params}`, the
+- `report`: `strategy` (`layers` | `turned` | `layers and sides` | `bodies` | `prism` | `revolve` | `none`), per feature `{id, type, kind, confidence, faces, params}`, the
   `unexplained` faces (`face`, surface `kind`, `area`) and `explainedFraction`.
 - `verify`: rebuilt volume, `symDiffVolume` ((A-B)+(B-A) by our booleans), `relativeError`, `bboxDeviation`,
   `exact` (< 1e-6) and `close` (< 1e-3).
@@ -21,7 +21,40 @@ Reply `result`:
 
 `apply: true` stores the rebuilt body under the tag `<tag>.rebuilt`.
 
-## Algorithm
+## Readings, in the order they are tried
+
+`request::search` rebuilds each reading and compares it with the body; the first exact one that explains every face wins, else
+the nearest one is reported. Nothing is taken on the strength of the reading alone.
+
+1. **Layers** (`layers.rs`). Along any direction with two or more plane faces across it (tilted ones get a `frame` plane), the
+   body between two neighbouring levels is one section. The section is taken half way up: each wall gives directed pieces
+   (material on the left) between the points where its boundary crosses the height, and the pieces join at those points into
+   loops. Lines, arcs, circles and non-rational extruded splines (`cvspline`). A wall may meet any number of others and may be
+   kept in several faces. A loop that stays the same over several layers is one extrusion; loops of one height range share one
+   sketch, so a plate with its windows is one sketch and pockets of one depth are one cut. Where one outline holds those of all
+   layers and it is less to draw, the body is that outline through the whole height and the pockets cut from it (`filled`). Fillets and equal chamfers between
+   a level and a wall become blend features. Holes are native `hole` features (simple, `cbore`, `countersink`), one per size and
+   entry level, `through` only when no other material lies on the hole's line.
+2. **Prism and revolve**, the older readings, described below.
+3. **Turned** (`turned.rs`): one half section about an axis, from faces that need not be full rings.
+4. **A base shape with side pockets and bosses**: the body is read along a direction, or about an axis, past the faces that do
+   not fit; the gaps they leave in a section are closed along the walls they interrupt. The base is built, and the difference
+   from the body (both ways) is read lump by lump as layers in a direction of its own, or as a turned cut. At most 250 faces.
+
+A body of several solids is read solid by solid (`bodies`): the later ones start with `newBody` and what acts on them names them
+in `target`. Every solid must read exactly.
+
+Each trial has a time and work limit (`request.rs`: `TRIAL_MS`, `BASE_MS`, `TRIAL_WORK`), and no new one starts after `SEARCH_MS`:
+some booleans of two nearly equal bodies run for minutes. A body that only a trial past the limit would read stays one import, so
+on a much slower machine a few parts can come in plain that come in with features elsewhere.
+
+A blend that does not build on the base shape is left out of it, and what it adds or takes is read as a side piece. When all that
+a base shape leaves are round bores, they are read from their own faces, without the difference (`bores`). A bore along the axis
+of a turned body is a hole when the outline closes without it, else a line of the outline.
+
+`LAYERS_DEBUG=1` prints the base shapes and the rounds that were not taken for blends.
+
+## The older readings
 
 1. Faces are classified (plane, cylinder, cone, sphere, torus, other) with their outward sense.
 2. Holes: concave cylinders are grown into coaxial groups (concave cylinders and cones, plus planar floors / steps that
@@ -49,9 +82,9 @@ prismatic subset (samples made only of sketch/extrude/revolve/plane/hole/fillet/
 
 ## Not recognised yet
 
-Obliquely oriented bases or holes, holes whose mouth is on a curved wall, B-spline / extruded-spline walls, lofts, sweeps,
-shells, variable and asymmetric blends, mirrored halves. Pockets, bosses and islands are recovered from the height
-intervals of the wall cycles (each cycle becomes an add or cut extrude; nesting level orders them).
+Rational spline walls, lofts, sweeps, shells, drafted walls, variable and asymmetric blends, blends between two walls of a side
+pocket, bodies that are the common part of two shapes (a hexagon turned to a cone at both ends reads only as a prism with turned
+cuts), mirrored halves and patterns in the layer reading (its holes are points of one sketch).
 
 ## Results (first run, kit corpus + SolidWorks samples)
 

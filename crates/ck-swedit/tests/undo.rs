@@ -245,13 +245,75 @@ fn imported_block_and_an_unlisted_feature() {
         rect("F1", TOP, -30.0, -20.0, 30.0, 20.0),
         circle("F3", TOP, -15.0, 0.0, 8.0),
     );
+    let was = ck_swedit::imported::recognise(false);
     let o = run_without(&src, &[(2, "Imported", "Imported1")], &[3, 4]);
+    ck_swedit::imported::recognise(was);
     assert!(o.exact(), "{:?}\n{:#?}", o.fallback, steps(&o));
     assert_eq!(o.features.len(), 1);
     assert_eq!(o.features[0].get_str("type"), Some("importBody"));
+    // (as the import does it: the solid's shape is read into features of its own, the block and the boss)
+    let o = run_without(&src, &[(2, "Imported", "Imported1")], &[3, 4]);
+    assert!(o.exact() && o.fallback.is_none(), "{:?}\n{:#?}", o.fallback, steps(&o));
+    let types: Vec<&str> = o.features.iter().filter_map(|f| f.get_str("type")).filter(|t| *t != "plane").collect();
+    assert_eq!(types, ["sketch", "extrude", "sketch", "extrude"]);
+    assert_eq!(o.steps[0].status, ck_swedit::Status::Rebuilt);
+    assert!(o.steps[0].note.contains("recognised from its shape"), "{}", o.steps[0].note);
     // (with the feature listed, its faces are its own: not the imported body's)
     let o = run(&src, &[(2, "Imported", "Imported1")]);
     assert!(!(o.features.len() == 1 && o.features[0].get_str("type") == Some("importBody")), "{:#?}", steps(&o));
+}
+
+/// A body that none of the listed features made (the file kept the body of another configuration): nothing of the history
+/// can be read, so the features come from the solid's shape, and the notes say so. With recognition off it stays plain.
+#[test]
+fn a_body_of_another_configuration_is_read_from_its_shape() {
+    let src = format!(
+        r#"[{},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}},
+{},{{"type":"extrude","id":"F4","op":"add","sketch":"F3","end":"blind","depth":25}}]"#,
+        rect("F1", TOP, -30.0, -20.0, 30.0, 20.0),
+        circle("F3", TOP, -15.0, 0.0, 8.0),
+    );
+    let was = ck_swedit::imported::recognise(false);
+    let o = run_without(&src, &[], &[2, 4]);
+    ck_swedit::imported::recognise(was);
+    assert!(!o.editable() && o.fallback.as_ref().is_some_and(|f| f.contains("no feature rebuilt")), "{:?}", o.fallback);
+    let o = run_without(&src, &[], &[2, 4]);
+    assert!(o.exact(), "{:?}", o.fallback);
+    let types: Vec<&str> = o.features.iter().filter_map(|f| f.get_str("type")).filter(|t| *t != "plane").collect();
+    assert_eq!(types, ["sketch", "extrude", "sketch", "extrude"]);
+    assert!(o.steps.iter().all(|s| s.status == Status::Skipped) && o.ranges.len() == o.steps.len());
+    assert!(o.notes[0].contains("no feature rebuilt") && o.notes[0].contains("recognised from the solid's shape"), "{:?}", o.notes);
+}
+
+/// An imported plate whose bore the file keeps in two half walls: the rebuild has the bore in one face, and that is the
+/// same solid. Recognised, not left as one import for the face count.
+#[test]
+fn imported_plate_with_a_bore_in_halves() {
+    use ck_geom::{curve::Curve, surface::Surface};
+    let src = format!(
+        r#"[{},{{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}},
+{},{{"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"blind","depth":10,"flip":true}}]"#,
+        rect("F1", TOP, -30.0, -20.0, 30.0, 20.0),
+        circle("F3", TOP, -15.0, 0.0, 8.0),
+    );
+    let Json::Arr(fs) = ck_json::parse(&src).unwrap() else { panic!("array expected") };
+    let mut body = rebuild::rebuild(&fs).unwrap().0.expect("body");
+    let wall = body.face_ids().find(|&f| matches!(body.face(f).surface, Surface::Cylinder { .. })).expect("a bore");
+    let rings: Vec<_> = body.face_edges(wall).into_iter().filter(|&e| matches!(body.edge(e).curve, Curve::Circle { .. })).collect();
+    let mut vs = vec![];
+    for e in rings {
+        let t = (body.edge(e).t0 + body.edge(e).t1) / 2.0;
+        vs.push(ck_topo::edit::split_edge(&mut body, e, t).0);
+    }
+    let (p, q) = (body.vertex(vs[0]).p, body.vertex(vs[1]).p);
+    let name = body.face(wall).name.clone();
+    ck_topo::edit::split_face(&mut body, wall, vs[0], vs[1], Curve::Line { o: p, d: (q - p).normalize() }, 0.0, (q - p).len(), None, name).unwrap();
+    assert_eq!(body.num_faces(), 8);
+    let sw = [SwFeature { id: 2, name: "Imported1".into(), kind: "Imported".into(), dims: vec![] }];
+    let o = rebuild_history(&Tagged { body: &body, tags: vec![vec![(2, 0)]; body.faces.len()], features: &sw, unit_mm: 1.0, start: None });
+    assert!(o.exact() && o.fallback.is_none(), "{:?}\n{:#?}", o.fallback, steps(&o));
+    let types: Vec<&str> = o.features.iter().filter_map(|f| f.get_str("type")).filter(|t| *t != "plane").collect();
+    assert_eq!(types, ["sketch", "extrude", "sketch", "hole"], "{:#?}", steps(&o));
 }
 
 /// Two imported blocks apart (a part of two bodies), then a boss on one of them: the boss joins that body only (its

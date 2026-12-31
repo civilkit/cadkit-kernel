@@ -197,7 +197,7 @@ fn dz(p: &Xf, p0: &Xf, o: Vec3, d: Vec3) -> f64 {
 }
 
 /// Current axis of a face axis recorded at creation.
-fn cur_axis(p: &Xf, p0: &Xf, ax: (Vec3, Vec3)) -> (Vec3, Vec3) {
+pub(super) fn cur_axis(p: &Xf, p0: &Xf, ax: (Vec3, Vec3)) -> (Vec3, Vec3) {
     let dd = p.compose(&inv(p0));
     (dd.point(ax.0), dd.vec(ax.1).normalize())
 }
@@ -1315,7 +1315,7 @@ fn geo_dir(br: &Brep, moving: &str, e: &Ext) -> Option<Vec3> {
     g.dir().filter(|_| g.is_axis())
 }
 
-fn measure(b: &Body, m: &MateRec, e: &Ext) -> Option<(f64, Vec3, Vec3, Vec3)> {
+pub(super) fn measure(b: &Body, m: &MateRec, e: &Ext) -> Option<(f64, Vec3, Vec3, Vec3)> {
     let gm = geo(b, &m.moving)?;
     let gt = geo(b, &m.target)?;
     if e.of_angle {
@@ -1348,7 +1348,7 @@ const SWING_DEAD: f64 = 1e-5;
 /// One exception keeps older documents, whose angle was unsigned, where they were: when the pose the limit was made in, brought
 /// into the range as an unsigned angle, lies outside the signed range but its mirror image lies inside, the other side counts as
 /// positive. A range with a negative `max` is never mirrored: it names its side.
-fn swing_axis(asm: &super::mate::Assembly, b: &Body, m: &MateRec, e: &Ext) -> Option<Vec3> {
+pub(super) fn swing_axis(asm: &super::mate::Assembly, b: &Body, m: &MateRec, e: &Ext) -> Option<Vec3> {
     let (j, way) = asm.mates.iter().find_map(|j| {
         if !matches!(j.kind, K::Hinge | K::Revolute) {
             return None;
@@ -1399,7 +1399,7 @@ fn swing_axis(asm: &super::mate::Assembly, b: &Body, m: &MateRec, e: &Ext) -> Op
 
 /// The bounds (radians) of a signed angle limit. A missing `min` is 0 (with a negative `max`, the half turn); a missing `max` is
 /// the half turn.
-fn angle_window(e: &Ext) -> (f64, f64) {
+pub(super) fn angle_window(e: &Ext) -> (f64, f64) {
     use std::f64::consts::PI;
     let (lo, hi) = (e.min.map(f64::to_radians), e.max.map(f64::to_radians));
     let l = lo.unwrap_or_else(|| if hi.is_some_and(|h| h < 0.0) { -PI } else { 0.0 });
@@ -1410,7 +1410,7 @@ fn angle_window(e: &Ext) -> (f64, f64) {
 /// `v` (radians, in (-180, 180] degrees) as `lo..hi` reads it: turned by a whole turn when that puts it inside the range (a range
 /// may pass the half turn). Outside either way it stays as it is, so that it is clamped from its own side; only for a range that
 /// reaches past +-180 is it read as whichever turn is nearer a bound (0..270 at 280 is past the 270, not below the 0).
-fn in_window(v: f64, lo: f64, hi: f64) -> f64 {
+pub(super) fn in_window(v: f64, lo: f64, hi: f64) -> f64 {
     use std::f64::consts::{PI, TAU};
     let inside = |x: f64| x >= lo - 1e-6 && x <= hi + 1e-6;
     if inside(v) {
@@ -1430,7 +1430,7 @@ fn in_window(v: f64, lo: f64, hi: f64) -> f64 {
 
 /// The signed angle, in (-180, 180] degrees as radians, for the unsigned angle `ang` between the directions `a` and `t` about
 /// `axis`; exactly 0 or 180 within [`SWING_DEAD`] of them.
-fn swing_signed(axis: Vec3, a: Vec3, t: Vec3, ang: f64) -> f64 {
+pub(super) fn swing_signed(axis: Vec3, a: Vec3, t: Vec3, ang: f64) -> f64 {
     let side = axis.dot(t.cross(a));
     if side.abs() < SWING_DEAD {
         if ang < std::f64::consts::FRAC_PI_2 {
@@ -1663,7 +1663,7 @@ fn residual(asm: &super::mate::Assembly, b: &Body, m: &MateRec, tm: &Tm, dm: &Xf
     }
 }
 
-fn geo_dir_body(b: &Body, moving: &str, e: &Ext) -> Option<Vec3> {
+pub(super) fn geo_dir_body(b: &Body, moving: &str, e: &Ext) -> Option<Vec3> {
     if let Some(d) = e.dir {
         return Some(d);
     }
@@ -1673,7 +1673,7 @@ fn geo_dir_body(b: &Body, moving: &str, e: &Ext) -> Option<Vec3> {
 
 /// Symmetric eigen decomposition (cyclic Jacobi): eigenvalues and the
 /// eigenvectors as columns of the returned matrix.
-fn jacobi(a: &mut Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+pub(super) fn jacobi(a: &mut Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
     let n = a.len();
     let mut v = vec![vec![0.0; n]; n];
     for i in 0..n {

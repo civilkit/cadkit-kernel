@@ -8,9 +8,9 @@
 //! solid before it and the one after.
 
 use crate::later_draft::Later;
-use crate::{classify, full_regen_in, hoist, keep_prefix_by, later_draft, moveface, oracle, read_class, session, Class, Cx, Outcome, Status, Step, Tagged};
+use crate::{classify, full_regen_in, hoist, keep_prefix_by, kept, later_draft, moveface, oracle, read_class, session, Class, Cx, Outcome, Status, Step, Tagged};
 use ck_geom::Vec3;
-use ck_json::Obj;
+use ck_json::{Json, Obj};
 use ck_recog::emit::Tree;
 use ck_recog::model::{Kind, Model};
 use ck_sldprt::meta::SwFeature;
@@ -20,6 +20,7 @@ use std::collections::HashMap;
 type Key = (i64, i64);
 
 /// A face the rebuilt document names: the name, and the surface and feature tags it had in the last state read.
+#[derive(Clone)]
 struct Named {
     name: String,
     kind: Kind,
@@ -36,22 +37,42 @@ struct Drafted {
     before: Kind,
 }
 
+/// The reading as it was when its features were last shown to make a solid of the file (`kept::stands`), and how many
+/// changes back that solid lies.
+#[derive(Default)]
+struct Stand {
+    feats: Vec<Json>,
+    ids: usize,
+    steps: usize,
+    notes: usize,
+    fits: usize,
+    drafted: usize,
+    named: HashMap<Key, Named>,
+    made: HashMap<i64, (usize, usize)>,
+    ranges: Vec<(usize, usize)>,
+    back: Option<usize>,
+}
+
+/// Whether [`read`] is for `t`: the file keeps solids after its features, and it is no sheet metal part and does not start
+/// with imported bodies.
+pub(crate) fn covers(t: &Tagged) -> bool {
+    let sheet = |f: &SwFeature| matches!(classify(f), Class::SheetRules | Class::BaseFlange | Class::EdgeFlange | Class::SweptFlange);
+    t.start.is_none() && !t.features.iter().any(sheet) && t.features.iter().filter(|f| oracle::back_after(t.body, f.id).is_some()).count() >= 2
+}
+
 /// The history of `t` read from the file's states; `None` when the file keeps none (or the part is one this reading does
 /// not cover: imported starting bodies, sheet metal). With the outcome: whether every step that emitted features was
 /// compared with a sound state of the file.
-pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
-    if t.start.is_some() {
+///
+/// With `keep`, a step that cannot be read does not end the reading: it is kept as the file's own solids (`kept.rs`).
+pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
+    let keep = how.on;
+    if !covers(t) {
         return None;
     }
     let feats: Vec<SwFeature> = oracle::regen_order(t.body, t.features).unwrap_or_else(|| t.features.to_vec());
     let classes: Vec<Class> = feats.iter().map(classify).collect();
-    if classes.iter().any(|c| matches!(c, Class::SheetRules | Class::BaseFlange | Class::EdgeFlange | Class::SweptFlange)) {
-        return None;
-    }
     let backs: Vec<Option<usize>> = feats.iter().map(|f| oracle::back_after(t.body, f.id)).collect();
-    if backs.iter().flatten().count() < 2 {
-        return None;
-    }
     let mut tree = Tree::default();
     let mut sess: std::cell::RefCell<session::Session> = Default::default();
     let mut notes: Vec<String> = vec![];
@@ -66,6 +87,11 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
     let mut unchecked = false;
     // the steps whose body is the file's solid after them only within the file's fit of its free-form faces (close)
     let mut fit_only: Vec<String> = vec![];
+    // (`keep`: the steps not read since the last state put in place, the last kept step)
+    let began = ck_core::budget::mark();
+    let mut held: Vec<usize> = vec![];
+    let mut stand = Stand::default();
+    let mut last_kept: Option<kept::Last> = None;
     for (k, f) in feats.iter().enumerate() {
         let class = &classes[k];
         if *class == Class::Skip {
@@ -73,8 +99,36 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
         }
         // (a feature the file keeps no state for is read from the next state it keeps)
         let back = backs[k].or_else(|| backs[k + 1..].iter().flatten().next().copied()).unwrap_or(0);
-        let sb = oracle::state(t.body, back).filter(|s| s.faults == 0)?;
+        if keep && ck_core::budget::since(began) > kept::GAIN_MS && kept::made(&steps) < how.beat + 2 {
+            return kept::give_up("too slow for what it reads");
+        }
+        // (past the time limit the file's solids are not built either: a large part has seconds of them)
+        let late = keep && ck_core::budget::since(began) > kept::TIME_MS;
+        let sb = if late { None } else { oracle::state(t.body, back).filter(|s| s.faults == 0) };
+        if keep {
+            // a step after one that is not in place yet is held with it, up to the next state of the file; past the time
+            // limit all of them are, up to the final solid
+            if late || sb.is_none() || !held.is_empty() {
+                held.push(steps.len());
+                let note = if late { "not read: the time limit of the reading" } else if sb.is_none() { "the file keeps no sound solid after it" } else { "the file keeps no solid before it" };
+                steps.push(Step { sw_id: f.id, name: f.name.clone(), kind: f.kind.clone(), faces: 0, status: Status::Kept, note: note.into() });
+                ranges.push((tree.feats.len(), tree.feats.len()));
+                step_backs.push(backs[k]);
+                if let Some(sb) = sb.as_ref().filter(|_| backs[k].is_some()) {
+                    put(t, sb, back, &mut stand, &mut tree, &sess, &mut named, &mut drafted, &mut made, &mut notes, &mut fit_only, &mut last_kept, &mut held, &mut steps, &mut ranges);
+                }
+                continue;
+            }
+        }
+        let sb = sb?;
         step_backs.push(backs[k]);
+        // (the file's solids the step is read from are built first: built past the limit they would be taken for missing)
+        if keep {
+            let _ = oracle::before(t.body, f.id);
+        }
+        // (a move-face step can rewrite the features before it)
+        let was = keep.then(|| (tree.feats.clone(), ranges.clone(), made.clone()));
+        let limit = keep.then(|| ck_core::budget::RegenScope::start(Some(kept::STEP_MS), 0.0));
         let m = Model::new(&sb.body);
         let ids = |g: FaceId| -> Vec<i64> {
             let mut v: Vec<i64> = sb.tags.get(g.idx()).map(|v| v.iter().map(|t| t.0).collect()).unwrap_or_default();
@@ -325,7 +379,7 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
                             let mp = ck_topo::mass::mass_props(&b);
                             let v = oracle::mass_match(&b, &sb);
                             fit = v == oracle::MassMatch::Close;
-                            (Some((mp.volume, mp.com)), v != oracle::MassMatch::Differs)
+                            (Some((mp.volume, mp.com)), if keep { kept::same_solid(&b, &sb) } else { v != oracle::MassMatch::Differs })
                         }
                         other => {
                             if std::env::var("SW_STAGED_DEBUG").is_ok() {
@@ -356,19 +410,58 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
                 break;
             }
         }
+        drop(limit);
         let pick = tries.iter().position(|x| x.good).or_else(|| tries.iter().position(|x| x.r.is_ok())).unwrap_or(0);
-        let Try { feats: tf, ids: ti, names: read_names, step, r, notes: ns, fit, .. } = tries.swap_remove(pick);
+        let Try { feats: tf, ids: ti, names: read_names, step, r, notes: ns, fit, good } = tries.swap_remove(pick);
         if fit {
             fit_only.push(f.name.clone());
         }
         let mut step = step;
+        // (`keep`: a step that does not give the file's solid after it, or changes it with nothing to show for it, is not read)
+        // `shown`: the body is now the file's solid after the step
+        let mut shown = false;
+        let r = if keep && r.is_ok() && own_state {
+            let untouched = tf.is_empty() && was.as_ref().is_some_and(|w| tree.feats[..first.min(tree.feats.len())] == w.0[..]);
+            let before = if untouched { oracle::before(t.body, f.id).filter(|b| b.faults == 0) } else { None };
+            if !tf.is_empty() {
+                shown = sb.sound();
+                if good && !(fit && how.exact) { r } else { Err("read back, but it does not give the file's solid after it".to_string()) }
+            } else if before.as_ref().is_some_and(|b| kept::changed(b, &sb)) {
+                Err(format!("it changes the solid, and what it did was not read ({})", step.note))
+            } else {
+                shown = (before.is_some() && stand.steps == steps.len()) || kept::stands(&mut sess.borrow_mut(), &tree.feats[..first.min(tree.feats.len())], &sb);
+                if shown || before.is_some() { r } else { Err(format!("what it did was not read ({})", step.note)) }
+            }
+        } else {
+            r
+        };
         if pick > 0 {
             step.note.push_str("; ends from the faces of the file's solid after the feature (the listed depth does not give that solid)");
         }
         tree.feats.truncate(first);
         tree.feats.extend(tf);
         tree.ids.0 = ti;
+        let noted = notes.len();
         notes.extend(ns);
+        if let (true, Err(why)) = (keep, &r) {
+            if let Some(w) = was {
+                (tree.feats, ranges, made) = w;
+            }
+            tree.ids.0 = ids0;
+            notes.truncate(noted);
+            if fit {
+                fit_only.pop();
+            }
+            ranges.push((first, first));
+            step.status = Status::Kept;
+            step.note = why.clone();
+            held.push(steps.len());
+            steps.push(step);
+            if own_state {
+                put(t, &sb, back, &mut stand, &mut tree, &sess, &mut named, &mut drafted, &mut made, &mut notes, &mut fit_only, &mut last_kept, &mut held, &mut steps, &mut ranges);
+            }
+            continue;
+        }
         // the names the step gave, by the faces' ids
         for &g in &m.faces {
             let name = read_names.get(&g).cloned().or_else(|| piece_of(g, &named));
@@ -397,6 +490,9 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
                     }
                 }
                 steps.push(step);
+                if shown {
+                    stand = Stand { feats: tree.feats.clone(), ids: tree.ids.0, steps: steps.len(), notes: notes.len(), fits: fit_only.len(), drafted: drafted.len(), named: named.clone(), made: made.clone(), ranges: ranges.clone(), back: Some(back) };
+                }
             }
             Err(why) => {
                 tree.feats.truncate(first);
@@ -409,6 +505,12 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
             }
         }
     }
+    if !held.is_empty() {
+        let sb = oracle::state(t.body, 0).filter(|s| s.faults == 0)?;
+        if !put(t, &sb, 0, &mut stand, &mut tree, &sess, &mut named, &mut drafted, &mut made, &mut notes, &mut fit_only, &mut last_kept, &mut held, &mut steps, &mut ranges) {
+            return kept::give_up("the steps left cannot be kept");
+        }
+    }
     // (`SW_STAGED_WRITE=<file>`: every feature read, also those of the steps after the first that misses, as a part document)
     if let Ok(path) = std::env::var("SW_STAGED_WRITE") {
         let doc = Obj::new().put("format", "ck-part").put("version", 1.0).put("bodyRules", ck_model::BODY_RULES as f64).put("name", "staged read").put("features", ck_json::Json::Arr(tree.feats.clone())).build();
@@ -419,6 +521,9 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
     notes.push("each feature read from the file's own solid after that feature (its saved states), in the order the file rebuilt them".to_string());
     let mut out = Outcome { features: hfeats, steps, body: None, verify: None, errors: vec![], fallback, notes, prefix: 0, remainder: None, checks: vec![], ranges };
     let t2 = Tagged { body: t.body, tags: t.tags.clone(), features: &feats, unit_mm: t.unit_mm, start: None };
+    if keep && out.fallback.is_some() {
+        return kept::give_up(out.fallback.as_deref().unwrap_or_default());
+    }
     if out.fallback.is_some() {
         keep_prefix_by(&t2, &mut out, &sess, Some(&step_backs));
         return Some((out, !unchecked));
@@ -426,7 +531,17 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
     if out.features.is_empty() {
         return None;
     }
-    full_regen_in(&t2, &mut out, &sess);
+    let own = if keep { sess.borrow_mut().rebuild(&out.features).ok().and_then(|(b, e)| b.filter(|_| e.is_empty())) } else { None };
+    if let Some((v, b)) = own.and_then(|b| Some((kept::identical(t.body, &b, &out.features)?, b))) {
+        (out.verify, out.body) = (Some(v), Some(b));
+    } else {
+        let _limit = keep.then(|| ck_core::budget::RegenScope::start(Some(kept::CHECK_MS), 0.0));
+        full_regen_in(&t2, &mut out, &sess);
+        // (a comparison cut short leaves volume and area alone to say it is the same solid)
+        if keep && ck_core::budget::ran_out() {
+            return kept::give_up("no time to compare the whole with the file's solid");
+        }
+    }
     // the whole likewise: where a step was close only within the file's fit, the final solid keeps those fitted faces, and
     // the whole may differ from it by as much (`oracle::whole_fit_verdict`; the usual check failed on the volume alone)
     let mut whole_fit = None;
@@ -457,10 +572,61 @@ pub(crate) fn read(t: &Tagged) -> Option<(Outcome, bool)> {
         }
         out.notes.push(format!("close, not exact: {} give(s) the file's solid after the feature only within the file's fit of its free-form faces (B-spline faces up to {} mm off the exact surface)", fit_only.join(", "), oracle::STATE_FIT));
     }
+    if keep && out.fallback.is_some() {
+        return kept::give_up(out.fallback.as_deref().unwrap_or_default());
+    }
     if out.fallback.is_some() {
         keep_prefix_by(&t2, &mut out, &sess, Some(&step_backs));
     }
     Some((out, !unchecked))
+}
+
+/// Put the file's solid `back` changes before its final one in place for the steps `held` (`kept::push`); false when that
+/// state is not solid (they stay held). The body it goes on has to be a solid of the file: where neither the last
+/// comparison nor the file's solid before those steps shows that, the steps read since `stand` are kept with them.
+#[allow(clippy::too_many_arguments)]
+fn put(t: &Tagged, sb: &oracle::StateBody, back: usize, stand: &mut Stand, tree: &mut Tree, sess: &std::cell::RefCell<session::Session>, named: &mut HashMap<Key, Named>, drafted: &mut Vec<Drafted>, made: &mut HashMap<i64, (usize, usize)>, notes: &mut Vec<String>, fit_only: &mut Vec<String>, last: &mut Option<kept::Last>, held: &mut Vec<usize>, steps: &mut [Step], ranges: &mut Vec<(usize, usize)>) -> bool {
+    let mut base = stand.back;
+    // (steps that made no feature leave the body that was compared)
+    if tree.feats != stand.feats {
+        base = oracle::back_before(t.body, steps[held[0]].sw_id).filter(|&m| m > back);
+        if !base.and_then(|m| oracle::state(t.body, m)).is_some_and(|s| kept::stands(&mut sess.borrow_mut(), &tree.feats, &s)) {
+            for s in steps[stand.steps..held[0]].iter_mut() {
+                s.status = Status::Kept;
+                s.note = "read back, but the file keeps no solid that shows it was read right".into();
+            }
+            *held = (stand.steps..steps.len()).collect();
+            (tree.feats, tree.ids.0, *named, *made) = (stand.feats.clone(), stand.ids, stand.named.clone(), stand.made.clone());
+            ranges[..stand.steps].copy_from_slice(&stand.ranges);
+            drafted.truncate(stand.drafted);
+            notes.truncate(stand.notes);
+            fit_only.truncate(stand.fits);
+            base = stand.back;
+        }
+    }
+    let of: Vec<kept::Of> = held.iter().map(|&i| (steps[i].sw_id, steps[i].name.clone(), steps[i].kind.clone())).collect();
+    let known: HashMap<Key, String> = named.iter().map(|(k, n)| (*k, n.name.clone())).collect();
+    let before = tree.feats.len();
+    let Some(names) = kept::push(t.body, sb, back, base, tree, &mut sess.borrow_mut(), &known, last, of, &steps[held[0]].note) else { return false };
+    // (a step that joins the last kept one takes its id, and its faces lie elsewhere now)
+    if let Some(own) = last.as_ref().map(|l| format!("{}.", l.id)) {
+        named.retain(|_, n| !n.name.starts_with(&own));
+    }
+    let m = Model::new(&sb.body);
+    let at: HashMap<Key, FaceId> = kept::faces_by_key(sb).collect();
+    for (key, name) in names {
+        let Some(&g) = at.get(&key) else { continue };
+        let tags = sb.tags.get(g.idx()).map(|v| v.iter().map(|t| t.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect()).unwrap_or_default();
+        named.insert(key, Named { name, kind: m.kind(g).clone(), tags });
+    }
+    // the feature belongs to the first step it stands for
+    let n = tree.feats.len();
+    for (j, &i) in held.iter().enumerate() {
+        ranges[i] = if n > before && j == 0 { (n - 1, n) } else { (n, n) };
+    }
+    held.clear();
+    *stand = Stand { feats: tree.feats.clone(), ids: tree.ids.0, steps: steps.len(), notes: notes.len(), fits: fit_only.len(), drafted: drafted.len(), named: named.clone(), made: made.clone(), ranges: ranges.clone(), back: Some(back) };
+    true
 }
 
 /// The faces draft `f` tilted: the planar faces of the solid after it (`m`) that lay on another plane in the solid before
@@ -899,4 +1065,52 @@ pub fn one_step(t: &Tagged, name: &str) -> Result<OneStep, String> {
         }
     }
     Ok(OneStep { note, feats: feats[1..].to_vec(), before: (b0.volume(), b0.com()), file: (b1.volume(), b1.com()), ours, errors, same })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The small cube with a hole (`ck-sldprt` tests/fixtures), its cube read `h` high (10 is right) by a feature the file
+    /// is taken to keep no solid after, and its hole not read.
+    fn kept_after_a_cube(h: f64) -> (Vec<Json>, Vec<Step>, Vec<(usize, usize)>) {
+        let data = std::fs::read(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ck-sldprt/tests/fixtures/sw2022_cube_hole_5mm.sldprt")).unwrap();
+        let imp = ck_sldprt::import_sldprt(&data).unwrap();
+        let t = Tagged::from_import(&imp);
+        let (lo, hi) = oracle::state(t.body, 1).unwrap().body.bbox();
+        let p = |id: &str, x: f64, y: f64| Obj::new().put("id", id).put("x", x).put("y", y).build();
+        let l = |id: &str, a: &str, b: &str| Obj::new().put("id", id).put("type", "line").put("p1", a).put("p2", b).build();
+        let std = |kind: &str, id: &str| Obj::new().put("kind", kind).put("id", id).build();
+        let mut tree = Tree::default();
+        tree.ids.0 = 3;
+        tree.push(Obj::new().put("type", "plane").put("id", "F1").put("base", std("std", "front")).put("offset", lo.z).build());
+        let sketch = Obj::new().put("type", "sketch").put("id", "F2").put("plane", std("feature", "F1")).put("points", Json::Arr(vec![p("a", lo.x, lo.y), p("b", hi.x, lo.y), p("c", hi.x, hi.y), p("d", lo.x, hi.y)]));
+        tree.push(sketch.put("entities", Json::Arr(vec![l("e1", "a", "b"), l("e2", "b", "c"), l("e3", "c", "d"), l("e4", "d", "a")])).put("constraints", Json::Arr(vec![])).build());
+        tree.push(Obj::new().put("type", "extrude").put("id", "F3").put("op", "add").put("sketch", "F2").put("end", "blind").put("depth", h).build());
+        let cut = t.features.iter().find(|f| f.name == "Cut-Extrude1").unwrap();
+        let step = |id: i64, name: &str, status: Status| Step { sw_id: id, name: name.into(), kind: String::new(), faces: 0, status, note: String::new() };
+        let mut steps = vec![step(999, "Cube", Status::Rebuilt), step(cut.id, "Hole", Status::Kept)];
+        let mut ranges = vec![(0, 3), (3, 3)];
+        let sb = oracle::state(t.body, 0).unwrap();
+        let done = put(&t, &sb, 0, &mut Stand::default(), &mut tree, &Default::default(), &mut HashMap::new(), &mut vec![], &mut HashMap::new(), &mut vec![], &mut vec![], &mut None, &mut vec![1], &mut steps, &mut ranges);
+        assert!(done);
+        (tree.feats, steps, ranges)
+    }
+
+    #[test]
+    fn a_kept_step_goes_on_features_that_make_the_files_solid_before_it() {
+        let (feats, steps, ranges) = kept_after_a_cube(10.0);
+        assert_eq!((feats.len(), ranges), (4, vec![(0, 3), (3, 4)]));
+        assert_eq!(feats[3].get("base").and_then(|x| x.as_f64()), Some(1.0));
+        assert_eq!((steps[0].status.clone(), steps[1].status.clone()), (Status::Rebuilt, Status::Kept));
+    }
+
+    /// A feature read wrong that the file keeps no solid after is not hidden under the next kept step.
+    #[test]
+    fn features_that_do_not_make_it_are_kept_with_the_step() {
+        let (feats, steps, ranges) = kept_after_a_cube(9.0);
+        assert_eq!((feats.len(), ranges), (1, vec![(0, 1), (1, 1)]));
+        assert_eq!((feats[0].get("replace").and_then(|x| x.as_bool()), feats[0].get("steps").and_then(|x| x.as_arr()).map(|x| x.len())), (Some(true), Some(2)));
+        assert!(steps.iter().all(|s| s.status == Status::Kept));
+    }
 }

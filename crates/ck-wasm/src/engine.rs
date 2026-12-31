@@ -606,8 +606,9 @@ fn built_export_hook(cx: &mut Cx) -> Result<Json, String> {
 }
 
 /// `sldprtHistory`: base64 of a SolidWorks part file -> `{ok, part, complete, outcome}` when the feature history rebuilds
-/// (`part`: a `ck-part` document; `complete`: every feature is ours, else the document ends in an `importBody` feature
-/// that stands for the rest of the file and holds the file in `blobs`), else `{ok:false, reason, detail, outcome?}` (`reason`:
+/// (`part`: a `ck-part` document; `complete`: it covers the whole history, else the document ends in an `importBody`
+/// feature that stands for the rest of the file; `kept`: how many of the file's steps are in it as the file's own solids,
+/// `importBody` features with `state`; the file is in `blobs` for both), else `{ok:false, reason, detail, outcome?}` (`reason`:
 /// `import` the file cannot be read, `noHistory` nothing could be read back, `notEditable`). Never an error reply for a
 /// file that does not rebuild: the caller keeps `importSldprt`. Read only. Every answer for a file that could be read
 /// also holds `read`: `{bodies, solids, sheets, faces, bodyNames, features, sketches, stream, notes}`, what the file gave
@@ -649,7 +650,8 @@ fn sldprt_history_hook(cx: &mut Cx) -> Result<Json, String> {
         return Ok(with_read(no(if out.features.is_empty() { "noHistory" } else { "notEditable" }, why, Some(summary))));
     }
     let complete = out.prefix == 0;
-    Ok(with_read(Obj::new().put("ok", true).put("complete", complete).put("part", out.part_json(Some(&bytes))).put("outcome", summary).build()))
+    let kept = out.steps.iter().filter(|s| s.status == ck_swedit::Status::Kept).count();
+    Ok(with_read(Obj::new().put("ok", true).put("complete", complete).put("kept", kept as f64).put("part", out.part_json(Some(&bytes))).put("outcome", summary).build()))
 }
 
 /// The mass properties SolidWorks stored in the file (mm^3, mm^2, kg, mm), an independent check of the body.
@@ -1468,6 +1470,10 @@ fn query_hook(ty: &str, cx: &mut Cx) -> Result<Json, String> {
             Ok(ck_model::features::motion::sweep_reply(&s.body, &s.asm, cx.msg))
         }
         "mbdRun" => Ok(crate::mbd_q::reply_to(cx.msg)),
+        "mbdFromMates" => {
+            let s = snapshot(cx)?;
+            Ok(ck_model::features::mbd_mates::reply(&s.body, &s.asm, cx.msg))
+        }
         "solvePoses" => {
             let s = snapshot(cx)?;
             Ok(ck_model::features::motion::reply(&s.body, &s.asm, cx.msg))

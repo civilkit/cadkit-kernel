@@ -22,7 +22,14 @@ fn walk(d: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The app's clock, so that the time limits hold here as they do there.
+fn clock() -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+}
+
 fn main() {
+    ck_core::budget::set_clock(clock);
     let mut files = vec![];
     for a in std::env::args().skip(1) {
         let p = PathBuf::from(a);
@@ -92,6 +99,8 @@ fn main() {
         };
         let width = std::env::var("SCORE_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(110usize);
         let stop: String = stop.chars().take(width).collect();
+        let held = out.steps.iter().filter(|s| s.status == Status::Kept).count();
+        let stop = if held > 0 { format!("{held} steps kept as the file's solids") } else { stop };
         println!("{name} | {class} | {kept}/{total} | {valid} | {dvol} | {secs:.2} | {stop}");
         // (SCORE_STEPS=1: every step of the read, for a survey of where files stop)
         if std::env::var_os("SCORE_STEPS").is_some() {

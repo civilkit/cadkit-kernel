@@ -107,6 +107,42 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
     Verify { vol_orig: vo, vol_new: vn, sym_diff: sym, rel, bbox_dev, area_rel, exact: ok(1e-6) && area_rel < 1e-6, close: ok(1e-3) }
 }
 
+/// `compare` for a body of several solids: each solid with the one of the rebuild at its place, by itself (solids of one
+/// part may touch or overlap, which the boolean of the two whole bodies would have to work through). Exact when every pair
+/// is; without a partner for each, the two bodies are compared whole.
+pub fn verify_bodies(orig: &Body, new: &Body, compare: crate::request::Compare) -> Verify {
+    let solids = |b: &Body| -> Vec<(Body, f64, ck_geom::Vec3)> {
+        b.lump_ids()
+            .map(|l| {
+                let one = ck_ops::interference::extract_lump(b, l);
+                let (v, (lo, hi)) = (vol(&one), one.bbox());
+                (one, v, (lo + hi) * 0.5)
+            })
+            .collect()
+    };
+    if orig.num_lumps() < 2 || orig.num_lumps() != new.num_lumps() {
+        return compare(orig, new);
+    }
+    let (a, mut b) = (solids(orig), solids(new));
+    let size = { let (lo, hi) = orig.bbox(); (hi - lo).len() };
+    let mut all = Verify { vol_orig: 0.0, vol_new: 0.0, sym_diff: Some(0.0), rel: 0.0, bbox_dev: 0.0, area_rel: 0.0, exact: true, close: true };
+    for (x, v, c) in &a {
+        let Some(k) = (0..b.len()).filter(|&k| (b[k].1 - v).abs() < 1e-3 * v.abs() && (b[k].2 - *c).len() < 1e-3 * size).min_by(|&i, &j| (b[i].2 - *c).len().total_cmp(&(b[j].2 - *c).len())) else {
+            return compare(orig, new);
+        };
+        let one = compare(x, &b.swap_remove(k).0);
+        all.vol_orig += one.vol_orig;
+        all.vol_new += one.vol_new;
+        all.sym_diff = all.sym_diff.zip(one.sym_diff).map(|(p, q)| p + q);
+        all.rel = all.rel.max(one.rel);
+        all.bbox_dev = all.bbox_dev.max(one.bbox_dev);
+        all.area_rel = all.area_rel.max(one.area_rel);
+        all.exact &= one.exact;
+        all.close &= one.close;
+    }
+    all
+}
+
 impl Verify {
     pub fn json(&self) -> Json {
         Obj::new()

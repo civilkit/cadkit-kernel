@@ -113,7 +113,7 @@ strings from kernel.strings, and dispatch to ck-ops/ck-topo.
 - fill: fillNotClosed, fillInvalid, fillFailed, fillCrosses, fillContinuity, fillContinuityNotReached (the measured join is below the request)
 - thicken: thickenFailed, thickenPointedPole, thickenReach
 - importStep: importStepInvalid {detail, hint, reason?, entity?}
-- importBody: importBodyInvalid {detail, hint?, reason?}; warning importBodyParts
+- importBody: importBodyInvalid {detail, hint?, reason?}, keptStepFollowed (warning) {detail}, keptStepNotFollowed {detail, reason, hint} (a step kept as the file's solids, after an edit before it); warning importBodyParts
 - meshToSolid: the refusal codes of meshToSolid (meshNotWatertight, meshNonManifold, meshHoleTooLarge, meshHoleSelfIntersects, meshGapAmbiguous, meshTooLarge, meshDegenerate, meshBadInput) with params {detail, message, hint, positions?, holes?, ..}; meshToSolidInvalid {detail, hint}; warnings meshToSolidReport {detail, report} (every successful run) and meshToSolidPreview {detail, report} (`preview: true`)
 - wrap: wrapCurveTooLong (projectCurve method wrap), wrapNoInput, wrapFaceUnsupported, wrapPlane, wrapProfileTooWide, wrapProfileOffFace, wrapProfilesOverlap, wrapDepthTooLarge, wrapTaperTooLarge, wrapToolInvalid, invalidValue {field, detail}, missingSketch, missingReference, nothingToCut, cutNoEffect, booleanFailed (warnings wrapApproximated, wrapCutThrough)
 - knurlBand: invalidValue {field, detail} (a cone: radius2 not positive, near the apex, half angle above 45 degrees), knurlBandTooLarge, knurlBandInvalid {detail}, nothingToCut, cutNoEffect, booleanFailed

@@ -14,6 +14,9 @@ pub(crate) enum Element {
     Strut { a: Anchor, b: Anchor, start: f64, rate: f64, preload: f64, bump: Option<Stop>, droop: Option<Stop> },
     /// Torsion spring between two bodies about `axis` (in the axes of `b`); `rate` per radian.
     Torsion { a: Option<usize>, b: Option<usize>, axis: V3, rate: f64, preload: f64 },
+    /// A point pushed along the world direction `normal` with `rate` times how far it is below `level` (measured
+    /// along `normal`), pulling above it: a tyre on a road while the resting position is found.
+    Support { at: Anchor, normal: V3, level: f64, rate: f64 },
 }
 
 /// Most corrections of one search for the resting position.
@@ -38,6 +41,13 @@ impl Mechanism {
             None => n,
         };
         self.elements.push(Element::Torsion { a, b, axis, rate, preload });
+        self.elements.len() - 1
+    }
+
+    /// A support (see `Element::Support`) at the point `at` of `body`.
+    pub(crate) fn support(&mut self, body: usize, at: V3, normal: V3, level: f64, rate: f64) -> usize {
+        let e = Element::Support { at: self.anchor(Some(body), at), normal: unit(normal), level, rate };
+        self.elements.push(e);
         self.elements.len() - 1
     }
 
@@ -88,6 +98,7 @@ impl Mechanism {
                 preload + rate * c + over(bump, c) - over(droop, -c)
             }
             Some(&Element::Torsion { rate, preload, .. }) => preload + rate * self.twist(element),
+            Some(&Element::Support { at, normal, level, rate }) => rate * (level - dot(normal, self.point(at))),
             None => 0.0,
         }
     }
@@ -104,6 +115,7 @@ impl Mechanism {
                 let t = self.twist(element);
                 preload * t + 0.5 * rate * t * t
             }
+            Some(&Element::Support { at, normal, level, rate }) => 0.5 * rate * (level - dot(normal, self.point(at))).powi(2),
             None => 0.0,
         }
     }
@@ -128,6 +140,11 @@ impl Mechanism {
                         if let Some((body, p)) = end.and_then(|i| Some((i, self.bodies.get(i)?))) {
                             out.push(Wrench { joint: n, body, at: p.pos, force: [0.0; 3], moment: scale(moment, sign) });
                         }
+                    }
+                }
+                Element::Support { at, normal, .. } => {
+                    if let Some(body) = at.body {
+                        out.push(Wrench { joint: n, body, at: self.point(at), force: scale(normal, f), moment: [0.0; 3] });
                     }
                 }
             }
@@ -166,6 +183,7 @@ impl Mechanism {
             let soft = match *e {
                 Element::Strut { rate, .. } => rate * m.length,
                 Element::Torsion { rate, .. } => rate / m.length,
+                Element::Support { rate, .. } => rate * m.length,
             };
             size = size.max(1e-4 * soft);
         }
@@ -373,6 +391,7 @@ impl Mechanism {
                 let w = |i: Option<usize>| i.and_then(|i| v.get(i)).map_or([0.0; 3], |v| [v[3], v[4], v[5]]);
                 dot(sub(w(a), w(b)), self.winding(a, b, axis))
             }
+            Some(&Element::Support { at, normal, .. }) => -dot(normal, self.point_velocity(v, at)),
             None => 0.0,
         }
     }

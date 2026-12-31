@@ -446,7 +446,9 @@ export type MbdJoint =
   /** Couples two earlier hinges with the same `b`: by the pitch point `at`, or by `ratio` (second angle per first). */
   | { type: 'gear'; jointA: number; jointB: number; at: Vec3 }
   | { type: 'gear'; jointA: number; jointB: number; ratio: number }
-  | { type: 'rack'; pinion: number; slider: number; at: Vec3 };
+  | { type: 'rack'; pinion: number; slider: number; at: Vec3 }
+  /** One cable through point pulleys (docs/mbd.md): only pulls; `length` mm, default the path as assembled (taut). */
+  | { type: 'cable'; points: Array<{ body: number | null; at: Vec3 }>; length?: number };
 
 /** A mechanism and its sweep (docs/mbd.md): mm, N, degrees; points are world coordinates as assembled; `null` is the ground. */
 export interface MbdRequest {
@@ -467,6 +469,20 @@ export interface MbdRequest {
   road?: Array<{ joint: number; times: number[]; values: number[]; startRate?: number; endRate?: number }>;
   /** A motion over time (docs/mbd.md): no `sweep` or `steps`; frames every `output` s; `gravity` mm/s^2. */
   dynamics?: { duration: number; output?: number; maxStep?: number; tolerance?: number; gravity?: Vec3; start?: 'assembled' | 'rest' };
+  /** With `dynamics` (docs/mbd.md): Magic Formula tyres, every field required. `axis` to the left of the heading,
+   * `valid.slipAngle` in degrees. */
+  tyres?: Array<{ body: number; centre: Vec3; axis?: Vec3; radius: number; stiffness: number; damping: number; lowSpeed: number;
+    /** N s/mm at a standstill, fading out by `lowSpeed`. */
+    lowSpeedDamping: number;
+    /** Relaxation lengths of the transient slips, mm. */
+    relaxation: { longitudinal: number; lateral: number };
+    longitudinal: MbdTyreCurve; lateral: MbdTyreCurve; valid: { load: [number, number]; slipAngle: number; slipRatio: number } }>;
+  /** Road height `z` at stations `x` (the same across y), or a level road at `height`; default level at 0. */
+  surface?: { x: number[]; z: number[] } | { height: number };
+  /** Hold a body centre's speed (mm/s) along `dir` (turning with the body) to a time history. */
+  speeds?: Array<{ body: number; dir: Vec3; times: number[]; values: number[]; startRate?: number; endRate?: number }>;
+  /** A torque (N mm) about a hinge's axis on its end `a`, minus it on `b`, over time. */
+  torques?: Array<{ joint: number; times: number[]; values: number[]; startRate?: number; endRate?: number }>;
 }
 
 export interface MbdFrame {
@@ -483,11 +499,23 @@ export interface MbdFrame {
   antiRollBars?: Array<{ twist: number; torque: number }>;
   rollCentres?: Array<{ at: Vec3 | null }>;
   /** By joint type (docs/mbd.md): `angle` of a hinge in degrees, `travel` of a slider or rack in mm. */
-  joints: Array<{ tension?: number; reaction?: Vec3; effort?: number; moment?: Vec3; angle?: number; travel?: number; force?: number; torque?: number; ratio?: number }>;
+  /** A cable: `tension` N, `slack` (null: not balanced, undecided), `path` the length along its points now, `length` its own. */
+  joints: Array<{ tension?: number; reaction?: Vec3; effort?: number; moment?: Vec3; angle?: number; travel?: number; force?: number; torque?: number; ratio?: number;
+    slack?: boolean | null; path?: number; length?: number }>;
   /** With `dynamics` also `damper`, `gravity` and `inertia` (by body): with inertia every body's entries add to zero. */
-  forces?: Array<{ body: number; at: Vec3; force: Vec3; moment: Vec3; from: { joint?: number; load?: number; spring?: number; antiRollBar?: number; damper?: number; gravity?: number; inertia?: number } }>;
-  /** With `dynamics`, N mm: the total `kinetic + potential + dissipated - input` stays put but for the integration's error. */
-  energy?: { kinetic: number; potential: number; dissipated: number; input: number };
+  forces?: Array<{ body: number; at: Vec3; force: Vec3; moment: Vec3; from: { joint?: number; load?: number; spring?: number; antiRollBar?: number; damper?: number; gravity?: number; inertia?: number; tyre?: number; speed?: number; torque?: number } }>;
+  /** With `tyres`: `force` is [along `forward`, across to the left, `load` along `normal`]; `slipRatio` and
+   * `slipAngle` (degrees) the wheel's own slips from its motion, `transientSlipRatio` and `transientSlipAngle` those
+   * the curves read (from the contact's deflections, at most 1 and 45); `outside` the limits of the tyre's fit passed
+   * now. */
+  tyres?: Array<{ inContact: boolean; contact: Vec3; normal: Vec3; forward: Vec3; deflection: number; load: number; force: Vec3; slipRatio: number; slipAngle: number;
+    transientSlipRatio: number; transientSlipAngle: number; outside: MbdTyreLimit[] }>;
+  /** Per speed held: the force (N) along its `dir` that holds it. */
+  speeds?: Array<{ force: number }>;
+  torques?: Array<{ torque: number }>;
+  /** With `dynamics`, N mm: the total `kinetic + potential + dissipated + contact - input` stays put but for the
+   * integration's error; `contact` is what went into the tyres' contact deflections (it may come back). */
+  energy?: { kinetic: number; potential: number; dissipated: number; contact: number; input: number };
   /** With `dynamics`: the worst joint equation at the frame, mm. */
   residual?: number;
   /** At, or since the last frame through, a singular position: branch and forces there are not reliable. With
@@ -504,16 +532,59 @@ export interface MbdFrame {
   determined?: boolean;
 }
 
+/** A Magic Formula curve: `D sin(C atan(B x - E (B x - atan(B x))))`, `D = mu * load`. */
+export interface MbdTyreCurve { B: number; C: number; E: number; mu: number }
+export type MbdTyreLimit = 'load' | 'slipAngle' | 'slipRatio' | 'speed' | 'twoPoints';
+
 export interface MbdReport {
   frames: MbdFrame[];
   /** With `dynamics`: how the integration went; `drift` mm, `energyError` N mm. */
-  dynamics?: { method: string; steps: number; rejected: number; evaluations: number; shortestStep: number; longestStep: number; drift: number; energyError: number };
+  dynamics?: { method: string; steps: number; rejected: number; evaluations: number; shortestStep: number; longestStep: number; drift: number; energyError: number;
+    /** The largest change (mm/s) the starting velocities needed to meet the joints and held speeds. */
+    startChange: number;
+    /** Per tyre over the whole run, after every time step: `load` [least, most] while on the road. */
+    tyres: Array<{ load: [number, number]; slipAngle: number; slipRatio: number; leftRoad: boolean; outside: MbdTyreLimit[] }>;
+    /** Per cable: how often it went slack and was taken taut again, and what its snaps took (N mm). */
+    cables?: Array<{ joint: number; slackened: number; tightened: number; snapLoss: number }> };
   error: { code: 'unsolved' | 'badInput'; frame: number; message: string } | null;
 }
 
 /** Run a mechanism simulation (stateless). A sweep that cannot be solved is not thrown: see `MbdReport.error`. */
 export async function mbdRun(kernel: KernelTransport, req: MbdRequest): Promise<MbdReport> {
   return call<MbdReport>(kernel, { ...req, type: 'mbdRun' });
+}
+
+/** A joint of `mbdFromMates`: an `MbdJoint` (passed to `mbdRun` as it is; the other fields are ignored there) and the mates it stands for. */
+export type MbdMateJoint = MbdJoint & {
+  /** The driver of the joint, else its first mate. */
+  mate: string;
+  mates: string[];
+  /** The document's drivers of this joint: joint coordinate (hinge angle deg, slider travel mm, 0 as assembled) = `scale * (value - zero)`. */
+  drivers?: Array<{ mate: string; zero: number; scale: number }>;
+  /** Range in the joint's coordinate (the drivers' own ranges and `limits` mates); for a sweep, not read by mbdRun. */
+  min?: number;
+  max?: number;
+  /** What the export holds that the pose solver leaves to a closed loop. */
+  note?: string;
+};
+
+/** The open assembly's mates as mbdRun bodies and joints (docs/mbd-mates.md). */
+export interface MbdFromMatesReport {
+  /** Fixed components and those rigid with them; `null` ends of joints. */
+  ground: string[];
+  groundMates: string[];
+  /** `mass` kg, `centre`, `inertia` kg mm^2 [xx, yy, zz, xy, xz, yz] only when every component has a density. */
+  bodies: Array<{ name: string; components: string[]; mates: string[]; origin: Vec3; mass?: number; centre?: Vec3; inertia?: [number, number, number, number, number, number] }>;
+  joints: MbdMateJoint[];
+  unmapped: Array<{ mate: string; reason: string }>;
+  notes: string[];
+}
+
+/** Export the assembly's mates for `mbdRun`. `densities`: kg/m^3 by component id. */
+export async function mbdFromMates(kernel: KernelTransport, req: { densities?: Record<string, number> } = {}, opts: QueryOpts = {}): Promise<MbdFromMatesReport> {
+  const r = await call<MbdFromMatesReport & { error?: string }>(kernel, { type: 'mbdFromMates', tag: opts.tag ?? 'main', ...req });
+  if (r.error) throw new Error(r.error);
+  return r;
 }
 
 export interface SectionsReport {

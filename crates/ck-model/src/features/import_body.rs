@@ -13,7 +13,11 @@
 //!   (the ASM history blob, `.smbh`, of a Fusion 360 design, read with `ck-asm` at the history state `state`: the design's
 //!   stored bodies right after that operation, which a Fusion import puts in place of a timeline item it cannot rebuild,
 //!   so the items after it build on the file's own geometry). A missing or other value is `importBodyInvalid`.
-//! * `state` (`f3d` only): the number of the history state (a timeline item's result number), a positive integer.
+//! * `state`: `f3d` (required): the number of the history state (a timeline item's result number), a positive integer.
+//!   `sldprt` (optional): one of the solids the file keeps for the features of its last rebuild, as the number of changes
+//!   back from its final solid (0 = that solid, the same as without `state`).
+//! * `base` (`sldprt` with `state`): the state before the step: the feature is then that one step of the history, applied
+//!   to the body so far, see `import_state.rs` (`basis`, `names`; error `keptStepNotFollowed`, warning `keptStepFollowed`).
 //! * `blob`: a key into the part's top-level `blobs` table, as for `importStep`. The entry is the file as base64 text and
 //!   the key the SHA-256 of that text (`import_step::blob_key`); the key is checked against the text on every run, so a
 //!   cached state can never belong to other data than its key says. The regen cache keys the feature by its JSON, so the
@@ -244,6 +248,27 @@ fn only_regions(s: Sorted, regions: &Json, id: &str) -> Result<Sorted, FeatureEr
     Ok(Sorted { solid, surfaces: vec![], parts, note: s.note })
 }
 
+/// The solid a SolidWorks part file keeps `back` changes before its final one, sorted as the final one is; faces are named
+/// `<id>.I<k>F<n>` as there.
+pub fn sort_sldprt_state(bytes: &[u8], back: usize, id: &str) -> Result<Sorted, FeatureError> {
+    let refused = |e: ck_sldprt::SldprtError| invalid(e.message.clone()).with("reason", Json::Str(e.code.to_string()));
+    let limits = ck_sldprt::Limits::default();
+    let (built, faults) = ck_sldprt::states::States::open(bytes, &limits).and_then(|s| s.built_at(back, &limits)).map_err(refused)?;
+    if faults.total() > 0 {
+        return Err(invalid(format!("the file's solid {back} changes before its final one cannot be read whole")));
+    }
+    Ok(sort_sldprt_named(built.body, &built.parts, &[], id, Some(id)))
+}
+
+/// `key` of an `importBody` of a SolidWorks file: a whole number of changes back from the file's final solid.
+fn changes_back(f: &Feature, key: &str) -> Result<Option<usize>, FeatureError> {
+    match f.raw.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Num(n)) if n.fract() == 0.0 && (0.0..1e9).contains(n) => Ok(Some(*n as usize)),
+        Some(_) => Err(invalid(format!("`{key}` is a whole number from 0: how many changes before the file's final solid"))),
+    }
+}
+
 pub fn exec_import_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let xt = matches!(f.raw.get("format"), Some(Json::Str(s)) if s == "xt");
     let f3d = match f.raw.get("format") {
@@ -265,13 +290,32 @@ pub fn exec_import_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
     };
     let name = super::bodies::body_name(&f.raw)?;
     let text = data(state, f)?;
+    // one of the solids a SolidWorks file keeps for its features, alone or as a step on the body so far
+    let sldprt = !f3d && !xt;
+    let (at, base) = if sldprt { (changes_back(f, "state")?, changes_back(f, "base")?) } else { (None, None) };
     // `data` checked that the feature's `blob` is the SHA-256 of `text`
     let blob_key = f.raw.get("blob").and_then(|k| k.as_str()).unwrap_or_default().to_ascii_lowercase();
     let cache_key = match at_state {
         Some(n) => format!("{blob_key}@{n}"),
         None => blob_key.clone(),
     };
-    let sorted = super::built_cache::through(&state.part.raw, "importBody", &cache_key, &f.id, || {
+    let of_state = |back: usize| {
+        super::built_cache::through(&state.part.raw, "importBody", &format!("{blob_key}@s{back}"), &f.id, || {
+            let bytes = ck_text::base64_decode(text).map_err(|e| invalid(format!("the blob is not base64 text: {e}")))?;
+            sort_sldprt_state(&bytes, back, &f.id)
+        })
+    };
+    if base.is_some() || (sldprt && f.raw.get("basis").is_some()) {
+        let n = at.filter(|&n| base.is_none_or(|m| n < m)).ok_or_else(|| invalid("`base` and `basis` need a `state` after `base` (a smaller number of changes back)"))?;
+        // (a state with a region that is not a solid is no step to apply)
+        let solid = |s: Sorted| if s.surfaces.is_empty() && s.solid.num_faces() > 0 { Ok(s.solid) } else { Err(invalid("the file's solid at that state is not a valid solid")) };
+        let before = || base.map_or_else(|| Err(super::import_state::no_base()), |m| solid(of_state(m)?));
+        if super::import_state::step(br, f, &solid(of_state(n)?)?, before)? {
+            state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: super::import_state::followed() });
+        }
+        return Ok(());
+    }
+    let sorted = if let Some(n) = at { of_state(n)? } else { super::built_cache::through(&state.part.raw, "importBody", &cache_key, &f.id, || {
         let bytes = ck_text::base64_decode(text).map_err(|e| invalid(format!("the blob is not base64 text: {e}")))?;
         if let Some(n) = at_state {
             return sort_f3d_state(bytes, n, &f.id);
@@ -283,7 +327,7 @@ pub fn exec_import_body(br: &mut Brep, state: &mut RegenState, f: &Feature) -> R
         }
         let imp = ck_sldprt::import_sldprt(&bytes).map_err(refused)?;
         Ok(sort_sldprt_named(imp.body, &imp.parts, &imp.part_names, &f.id, Some(&f.id)))
-    })?;
+    })? };
     // `regions`: only these regions of the file (their places in it, from 1), each of which must be a solid
     let sorted = match f.raw.get("regions") {
         None => sorted,

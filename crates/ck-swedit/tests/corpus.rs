@@ -89,7 +89,7 @@ fn corpus() {
             let k = per_kind.entry(s.kind.clone()).or_default();
             match s.status {
                 Status::Rebuilt => k[0] += 1,
-                Status::Unsupported => k[1] += 1,
+                Status::Unsupported | Status::Kept => k[1] += 1,
                 Status::Skipped => k[2] += 1,
             }
         }

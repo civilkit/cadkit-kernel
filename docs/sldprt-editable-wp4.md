@@ -81,6 +81,9 @@ reported on its step (`check: {regen, settled, volume}` with the first offending
 localised instead of surfacing as a final-volume mismatch. With A the composed body is the import, so no final
 verify is needed; the existing final verify still decides `exact` for files that rebuild completely.
 
+Mode B is in use for files that keep their solid after each feature, per step instead of for the whole remainder: see "Steps
+kept as the file's own solids" in `sldprt-editable.md`. For the remainder of other files it is still open:
+
 For B (later): the delta solids are computed under a work budget (`ck_core::budget` with a clock installed in
 `ck-swedit`; expiry or boolean error means "stay A"), the composed body is verified against `F` with
 `fastverify`, and on failure the delta is retried at a bisected smaller `k` (at most `log2 k` tries, same budget);

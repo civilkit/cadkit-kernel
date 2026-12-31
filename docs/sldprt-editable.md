@@ -203,12 +203,24 @@ that splits a torus face at its seam, or whose booleans cut the edges of a torus
 own tolerance (a few 1e-6 of an area). A face of the file on a stored surface of revolution pairs with the cylinder,
 sphere or torus it is. The boolean difference of two such bodies, all faces coincident, ran for minutes.
 
+The boolean difference itself has a time limit (20 s, `fastverify::COMPARE_MS`). A comparison cut short has shown nothing: the
+rebuild is not close, whatever its volume and area.
+
+A fillet or chamfer the kernel refuses is not tried again on the same body in the same reading (`refused.rs`): the reads that
+part before it can meet in the very same solid, and refusing a round on a few hundred edges takes up to a minute.
+
 Diagnostics: `SW_STEP_DIFF=1` prints, surface by surface, where a step's body misses the file's solid after it and where
 the whole rebuild misses the file's body; `dump_steps` with `DUMP_TAGS=1` lists the stored faces with their feature tags.
 
 ## Imported bodies (`imported.rs`, `undo.rs`, `late.rs`) and swept wires (`sweep.rs`)
 
-* **Nothing but imported bodies** (`imported.rs`): the history is one `importBody` of the file's solid. The body is taken
+* **Nothing but imported bodies** (`imported.rs`): the file says nothing of how the solid was made. It is read from
+  its shape (`ck_recog::request::search`, `recognition.md`): when sketches, extrusions, holes and blends rebuild it exactly, with
+  every face accounted for, they are the history, and the step's note says that they were recognised and are not the steps the
+  part was designed with. At most 400 faces; `imported::recognise(false)` switches it off. The same is tried for a valid
+  solid whose own history gives nothing editable (`or_by_shape`: the body of another configuration, a first feature that
+  cannot be read). Otherwise the history is one
+  `importBody` of the file's solid. The body is taken
   as that feature takes it: an edge that follows its faces only to the file's accuracy gets a tolerance (the plain
   import's sorting), so a body with such edges is a valid start body too; only a body that stays a surface body there
   has no history.
@@ -355,5 +367,34 @@ SolidWorks cuts through later with a feature that is not square to the plate (th
    `mirror` over the seed feature);
 4. fillets approximated as B-spline blends in the import (rolling-ball faces), variable fillets, threads, lofts,
    sweeps; cosmetic threads are no geometry and should be skipped rather than stop the rebuild;
-5. per-feature fallback: done (WP4, `sldprt-editable-wp4.md`) as prefix + replace-body remainder; a remainder that
-   follows edits of the prefix (the delta booleans, mode B) is the open part.
+5. per-feature fallback: done (WP4, `sldprt-editable-wp4.md`) as prefix + replace-body remainder, and for a file that keeps
+   its solids after each feature as single steps in the middle of the history (below).
+
+## Steps kept as the file's own solids (`kept.rs`)
+
+A file with saved states (`ck_sldprt::states`) holds its solid after every feature, so a feature that cannot be read back is
+still known by what it changed. When no other reading gives the whole history, `staged::read` runs once more with `Keep`:
+a step it cannot read, or one that reads but does not give the file's solid after it, becomes an `importBody` with
+`state` and `base`, and the next feature is read on the file's solid like any other. Such a step has status `kept`; the
+outcome is exact with `prefix` 0, and a note lists the steps that were kept.
+
+* Neighbouring steps that cannot be read make one feature. A step whose own solid is missing or unsound waits for the next
+  one that has a sound solid.
+* A kept step hides whatever is wrong with the body under it, so that body has to be one of the file's solids (volume,
+  centre of mass, area). The features read since the last body that was shown to be one (steps the file keeps no solid
+  after) are kept with the step when the file's solid before it does not bear them out.
+* The document's step (`ck_model::features::import_state`) gives the file's solid after it, exactly and with no boolean, as
+  long as the body before it is the one it was read on (`basis`, a digest of its edges and faces). After an edit it cuts
+  and adds the difference of the file's two solids instead, with the warning `keptStepFollowed`. Where that fails, where a
+  piece of the cut meets nothing, or where it leaves other bodies or cavities than in the file, the step is the error
+  `keptStepNotFollowed` and the edited body stays: it never puts the file's solid over an edit. With no sound solid of the
+  file before the step (`basis` and no `base`) it stands on the body it was read on alone.
+* The faces that were there before keep their names (`names`), matched by the file's face ids, and by where they lie for a
+  face the document has in several pieces; the features after the step refer to them as usual.
+* Taken only when it gives the file's solid and no fewer steps are editable than without it. Where nothing is editable
+  without it, features recognised from the solid's shape come first unless at least half of the steps are read back. A step may take 6 s and the
+  reading 20 s, after which the steps left are kept as one; a reading not two steps ahead after 8 s is given up, and so is one whose
+  comparison with the file's solid does not end in 15 s (volume and area alone are not proof).
+
+Not followed well yet: edits before a kept step on free-form faces (the two solids share nearly all their faces, the slow
+and fragile case of the booleans). Files without saved states still end in the remainder of WP4.

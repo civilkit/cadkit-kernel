@@ -24,6 +24,7 @@ pub mod draft;
 pub mod fastverify;
 pub mod hole;
 pub mod imported;
+pub mod kept;
 pub mod late;
 pub mod loft;
 mod reorder;
@@ -33,6 +34,7 @@ pub mod oracle;
 pub mod pattern;
 pub mod prefix;
 pub mod profile;
+pub mod refused;
 pub mod revolve;
 pub mod session;
 pub mod sheet;
@@ -135,6 +137,9 @@ pub enum Status {
     Skipped,
     /// The feature could not be read back; the file falls back to its plain solid from here on.
     Unsupported,
+    /// The feature could not be read back and is kept as the file's own solids before and after it (`kept.rs`); the steps
+    /// after it go on from there.
+    Kept,
 }
 
 #[derive(Debug, Clone)]
@@ -479,7 +484,22 @@ pub fn rebuild_history(t: &Tagged) -> Outcome {
     ck_model::features::max_size::set_blend_search(false);
     // (the reads below share their regenerations: `session::pooled`; the file's intermediate solids they build share the
     // reader's content memos: `ck_sldprt::build::keeping_memos`)
-    session::pooled(|| ck_sldprt::build::keeping_memos(|| rebuild_history_in(t)))
+    let (o, kept) = session::pooled(|| {
+        ck_sldprt::build::keeping_memos(|| {
+            let o = rebuild_history_in(t);
+            let k = kept::with_kept_steps(t, &o);
+            (o, k)
+        })
+    });
+    // (where nothing of the history is editable on its own, features read from the solid's shape are worth more than a
+    // history that is mostly kept steps)
+    match kept {
+        Some(k) if o.editable() || kept::mostly_read(&k) => k,
+        k => {
+            let s = imported::or_by_shape(t, o);
+            if s.editable() { s } else { k.unwrap_or(s) }
+        }
+    }
 }
 
 fn rebuild_history_in(t: &Tagged) -> Outcome {
@@ -535,7 +555,7 @@ fn rebuild_history_plain(t: &Tagged) -> Outcome {
     for sketches in [true, false] {
         let prev = sketch_profile::prefer(sketches && sketch_profile::preferred());
         let before = sketch_profile::WRITTEN.with(|w| w.borrow()[0]);
-        let o = staged::read(t);
+        let o = staged::read(t, kept::Keep::default());
         // (a reading that wrote none of the file's sketches is the reading without them)
         let used = sketch_profile::WRITTEN.with(|w| w.borrow()[0]) > before;
         sketch_profile::prefer(prev);

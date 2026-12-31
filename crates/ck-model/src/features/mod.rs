@@ -81,6 +81,7 @@ pub mod combine;
 pub mod curve_ref;
 pub mod delete_body;
 pub mod draft;
+mod dome;
 pub mod fillet_union;
 pub mod edit_curve;
 pub mod extrude;
@@ -92,6 +93,7 @@ pub mod hole_face;
 pub mod known_fields;
 pub mod built_cache;
 pub mod import_body;
+pub mod import_state;
 pub mod mesh_solid;
 pub mod import_step;
 pub mod repair_part;
@@ -106,6 +108,7 @@ pub mod loft;
 pub mod couple_table;
 pub mod mate;
 pub mod mate_kinds;
+pub mod mbd_mates;
 pub mod motion;
 pub mod motion_contact;
 pub mod motion_stretch;
@@ -2712,6 +2715,7 @@ impl Brep {
             _ if f.type_name == "pipe" => solids::exec_pipe(self, state, f)?,
             _ if f.type_name == "coil" => solids::exec_coil(state, f, self.body.is_some())?,
             _ if f.type_name == "boundingSolid" => solids::exec_bounding_solid(self, state, f)?,
+            _ if f.type_name == "dome" && dome::should_use_general_dome(self, f) => return dome::exec_dome(self, state, f),
             _ if f.type_name == "dome" => solids::exec_dome(self, state, f)?,
             FeatureKind::Mirror { .. } => return pattern::exec_mirror(self, state, f),
             FeatureKind::CPattern { seeds, bodies, .. } if seeds.is_empty() && !bodies.is_empty() && !self.asm.components.is_empty() => {

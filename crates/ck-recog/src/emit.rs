@@ -21,7 +21,7 @@ pub fn vec3(p: ck_geom::Vec3) -> Json {
 }
 
 /// Feature id allocator (`F1`, `F2`, ...).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Ids(pub usize);
 
 impl Ids {
@@ -32,7 +32,7 @@ impl Ids {
 }
 
 /// The feature list under construction.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Tree {
     pub ids: Ids,
     pub feats: Vec<Json>,

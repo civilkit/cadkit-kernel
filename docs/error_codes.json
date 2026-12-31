@@ -290,6 +290,12 @@
     "detachedReference": {"severity": "warning", "rows": [
       {"cause":"A sketch or plane lost its reference and stays where it was.","action":"Attach it to a face or plane again."}
     ]},
+    "domeSelfIntersects": {"severity": "error", "rows": [
+      {"cause":"The dome would cross through the part.","action":"Use a smaller height, or dome a different face."}
+    ]},
+    "domeUnsupported": {"severity": "error", "rows": [
+      {"cause":"A dome can't be built on this face with these settings.","action":"Pick a flat face with a single outline, or turn off the elliptical option."}
+    ]},
     "draftAxisNotParallel": {"severity": "error", "rows": [
       {"cause":"The pull direction isn't parallel to the draft axis.","action":"Pick a direction along the axis."}
     ]},
@@ -575,6 +581,12 @@
       {"when":"control net size","cause":"The degree and spans of a control net must be whole numbers of at least 1.","action":"Enter whole numbers of 1 or more."},
       {"cause":"The value for {field} is out of range.","action":"Enter a value the field accepts."},
       {"cause":"A value in this feature is out of range.","action":"Check the values in the feature's fields."}
+    ]},
+    "keptStepFollowed": {"severity": "warning", "rows": [
+      {"cause":"A step kept from the imported file was applied to a changed body.","action":"Check that it still sits where it should."}
+    ]},
+    "keptStepNotFollowed": {"severity": "error", "rows": [
+      {"cause":"A step kept from the imported file can't follow the change made before it.","action":"Undo the change, or suppress this step and model what it did."}
     ]},
     "knitInvalid": {"severity": "error", "rows": [
       {"cause":"The surfaces don't sew into a sound solid.","action":"Check that the surfaces meet edge to edge, or knit them as a surface."}

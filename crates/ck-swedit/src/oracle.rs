@@ -27,6 +27,8 @@ pub struct StateBody {
     pub tags: Vec<Vec<(i64, i64)>>,
     pub keys: Vec<Option<(i64, i64)>>,
     pub faces: usize,
+    /// The state's parts as the reader gives them (the regions of the `importBody` that puts the state in place).
+    pub parts: Vec<ck_sldprt::build::PartRead>,
     /// Rule breaks met while rolling back to the mark (0 for a sound state).
     pub faults: usize,
     /// The mass figures below, measured on first use: most states are asked only for their faces (a draft's planes before
@@ -155,7 +157,7 @@ fn built(o: &mut Oracle, st: &States, back: usize) -> Option<Rc<StateBody>> {
                 }
             }
         }
-        Rc::new(StateBody { faces: b.body.num_faces(), body: b.body, kinds, tags, keys, faults: faults.total(), mass: Default::default() })
+        Rc::new(StateBody { faces: b.body.num_faces(), body: b.body, parts: b.parts, kinds, tags, keys, faults: faults.total(), mass: Default::default() })
     });
     o.built.insert(back, b.clone());
     b
@@ -178,6 +180,12 @@ pub fn after(body: &Body, id: i64) -> Option<Rc<StateBody>> {
 pub fn back_after(body: &Body, id: i64) -> Option<usize> {
     let id = u16::try_from(id).ok()?;
     with(body, |_, st| st.after(id)?.back)
+}
+
+/// How many changes back from the file's solid the state before feature `id` lies.
+pub fn back_before(body: &Body, id: i64) -> Option<usize> {
+    let id = u16::try_from(id).ok()?;
+    with(body, |_, st| st.before(id))
 }
 
 /// The file's solid `back` changes before the final one.

@@ -60,6 +60,8 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("sweepDriver", model::sweep_driver),
     // Extension: mechanism simulation (ck-mbd), a whole mechanism in and frames out (stateless, docs/mbd.md).
     ("mbdRun", model::mbd_run),
+    // Extension: the tag's assembly mates as mbdRun bodies and joints (docs/mbd-mates.md).
+    ("mbdFromMates", model::mbd_from_mates),
     ("convert", model::convert),
     ("sketchOffset", model::sketch_offset),
     ("refCurve", model::ref_curve),

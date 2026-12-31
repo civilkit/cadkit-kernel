@@ -580,9 +580,13 @@ fn sphere_pole_fold(pc: &Curve2, ta: f64, tb: f64, prev: Option<Vec2>, next_star
 }
 
 /// Whether the segment `a`..`b` of the parameter plane lies on a pole line of `surf`: its ends and its middle are one point in space.
+/// (One point to the accuracy of a fitted surface where the segment goes a good part of the way across the domain: a round
+/// fitted through its sections, that runs out to a point, is 1e-5 mm wide there.)
 fn on_pole_line(surf: &Surface, a: Vec2, b: Vec2) -> bool {
     let p = surf.eval(a.x, a.y);
-    let tol = 1e-9 * (1.0 + p.len());
+    let ((u0, u1), (v0, v1)) = surf.domain();
+    let across = (b.x - a.x).abs() > 0.05 * (u1 - u0) || (b.y - a.y).abs() > 0.05 * (v1 - v0);
+    let tol = if across { 1e-6 } else { 1e-9 } * (1.0 + p.len());
     [b, a.lerp(b, 0.5), a.lerp(b, 0.25)].iter().all(|q| surf.eval(q.x, q.y).dist(p) <= tol)
 }
 
@@ -2585,6 +2589,56 @@ mod tests {
             eprintln!("circle ({cx}, {cy}, {r}): {got:.12} want {finer:.12} rel {:.2e}", got / finer - 1.0);
             assert!((got - finer).abs() <= 1e-10 * finer.abs(), "circle ({cx}, {cy}, {r}): {got} want {finer}");
         }
+    }
+
+    /// A face of three edges on a surface fitted through its sections, whose first section should be a point and is 1e-5 mm
+    /// wide: the loop's jump across that section is part of its outline. (Without it the outline was open, and the area 0.)
+    #[test]
+    fn a_face_that_runs_out_to_a_point_that_is_a_hair_wide_has_its_area() {
+        let k = vec![0.0, 0.0, 1.0, 1.0];
+        // the point at each of the four sides of the domain, the loop starting at each of its edges
+        let area = |w: f64, side: usize, first: usize| {
+            // (along: 0 at the point, 1 at the far side; across: from one long edge to the other)
+            let uv = |along: f64, across: f64| match side {
+                0 => Vec2::new(along, across),
+                1 => Vec2::new(1.0 - across, along),
+                2 => Vec2::new(1.0 - along, 1.0 - across),
+                _ => Vec2::new(across, 1.0 - along),
+            };
+            let p = |along: f64, across: f64| Vec3::new(100.0 + 10.0 * along, across * (w + (10.0 - w) * along), 0.0);
+            let mut ctrl = vec![Vec3::ZERO; 4];
+            for (a, c) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+                let q = uv(a, c);
+                ctrl[2 * q.x as usize + q.y as usize] = p(a, c);
+            }
+            let surf = ck_geom::nurbs::bsurf::BSplineSurface::new(1, 1, k.clone(), k.clone(), 2, 2, ctrl, None).unwrap();
+            let mut b = Body::new();
+            let lump = b.add_lump();
+            let shell = b.add_shell(lump);
+            let face = b.add_face(shell, Surface::BSpline(Box::new(surf)), true, FaceName::other("F1", "top"));
+            let lp = b.add_loop(face);
+            let at = [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)];
+            let v = at.map(|p| b.add_vertex(p));
+            let ends = [uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1.0), uv(0.0, 1.0)];
+            for i in (0..3).map(|i| (i + first) % 3) {
+                let j = (i + 1) % 3;
+                let e = b.add_edge(Curve::Line { o: at[i], d: at[j] - at[i] }, 0.0, 1.0, v[i], v[j]);
+                b.add_coedge(lp, e, false, Some(Curve2::Line { o: ends[i], d: ends[i + 1] - ends[i] }));
+            }
+            face_area(&b, face)
+        };
+        let mut wrong = vec![];
+        for w in [0.0, 1e-5] {
+            for side in 0..4 {
+                for first in 0..3 {
+                    let a = area(w, side, first);
+                    if (a - 50.0).abs() > 1e-3 {
+                        wrong.push((w, side, first, a));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "(width, side, first edge, area): {wrong:?}");
     }
 
     /// A sheet (a box with one face deleted) has no volume: `volume` 0, the area centroid for `com`, no nulls.

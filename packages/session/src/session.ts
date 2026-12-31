@@ -12,13 +12,14 @@ import {
   angles, blendOptions, check, checkProfile, clearance, closestPoint, describe, distance, exportMesh, extrema, maxDistance, symmetry, thickness, thicknessAt, heal, f3dFeatures, importBrep, importF3dLazy, importSat, importSkp, importSldprt, importXt, importStep, massProps, sldasmTree, meshDecimate, meshToSolid, probe, profiles, resolveDescriptions, section, sections, solvePoses, sweepDriver, step, textMetrics, textOutline, loadFont, unloadFont, listFonts, subsetFont, threadData, validate,
   type BlendOptionsReport, type BrepImportReport, type CheckReport, type DescribeItem, type ExportMeshOpts, type ExportMeshReport, type HealReport, type ImportReport, type MeshDecimateOpts, type MeshDecimateResult, type MeshInput, type MeshToSolidOpts, type SkpUp, type MassReport, type ProbeReport,
   type AnglesReport, type ClearanceReport, type ClosestPointReport, type DistanceReport, type HausdorffReport, type MaxDistanceReport, type MeasureEntity,
-  type SolvePosesReport, type SweepReport, mbdRun, type MbdRequest, type MbdReport,
+  type SolvePosesReport, type SweepReport, mbdRun, type MbdRequest, type MbdReport, mbdFromMates, type MbdFromMatesReport,
   type SldasmTreeOpts, type SldasmTreeResult,
   type ExtremaReport, type SymmetryReport, type ThicknessAtReport, type ThicknessReport,
   type ResolveMatch, type SectionReport, type SectionsReport, type ValidateIssue,
 } from './queries.js';
 export type { ExportMeshOpts, ExportMeshReport, MeshDecimateOpts, MeshDecimateResult, MeshInput, MeshToSolidOpts, SldasmTreeOpts, SldasmTreeResult };
 export type { SldasmComponent, SldasmJoint, SldasmMate, SldasmMateOutcome, SldasmTreeFailed, SldasmTreeOk } from './queries.js';
+export type { MbdFromMatesReport, MbdMateJoint } from './queries.js';
 export type EditOp =
   | { op: 'add'; feature: Record<string, unknown>; index?: number }
   | { op: 'set'; id: string; path: string; value: unknown }
@@ -1205,6 +1206,11 @@ export class Session {
   /** Mechanism simulation (docs/mbd.md): stateless, the part is not read. */
   mbdRun(req: MbdRequest): Promise<MbdReport> {
     return mbdRun(this.kernel, req);
+  }
+
+  /** The assembly's mates as mbdRun bodies and joints (docs/mbd-mates.md). Read only. */
+  mbdFromMates(opts?: { densities?: Record<string, number> }): Promise<MbdFromMatesReport> {
+    return mbdFromMates(this.kernel, opts ?? {}, { tag: this.tag });
   }
 
   /** Motion studies: solve poses of the assembly (`[{mateId: value}]`, degrees / mm), contact checked by default. Read only. */

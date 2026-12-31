@@ -9,11 +9,13 @@ pub mod blends;
 pub mod defillet;
 pub mod emit;
 pub mod holes;
+pub mod layers;
 pub mod model;
 pub mod prism;
 pub mod rebuild;
 pub mod request;
 pub mod revolve;
+pub mod turned;
 
 use emit::*;
 use ck_geom::Vec3;
@@ -24,6 +26,7 @@ use model::*;
 use prism::{BlendKind, Cycle, Geom, Prism};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone)]
 pub struct Item {
     pub id: String,
     pub ty: &'static str,

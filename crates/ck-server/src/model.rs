@@ -71,6 +71,15 @@ pub fn mbd_run(cx: &mut Cx) -> Result<Json, String> {
     cx.query("mbdRun")
 }
 
+/// `{type:"mbdFromMates", tag, densities?}` -> `{ground, groundMates, bodies, joints, unmapped, notes}` (read-only; docs/mbd-mates.md).
+/// On an empty state the reply is `{"error":"noBody"}`.
+pub fn mbd_from_mates(cx: &mut Cx) -> Result<Json, String> {
+    if !cx.state()?.has_body {
+        return Ok(Obj::new().put("error", "noBody").build());
+    }
+    cx.query("mbdFromMates")
+}
+
 /// A sketch frame is an object with `o`,`x`,`y`,`z` numeric triples.
 /// Degenerate axes (all zero, non-unit z) are accepted (oracle).
 pub fn valid_frame(f: Option<&Json>) -> bool {

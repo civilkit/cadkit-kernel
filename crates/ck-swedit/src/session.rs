@@ -41,6 +41,17 @@ struct Exec {
     ran: Rc<RefCell<Option<String>>>,
 }
 
+impl Exec {
+    /// Run a feature on the body as it is; inside [`pooled`], a blend refused there before is refused at once.
+    fn build(&mut self, s: &mut regen::RegenState, f: &ck_model::Feature) -> Result<(), regen::FeatureError> {
+        if POOLING.with(std::cell::Cell::get) {
+            crate::refused::exec(&mut self.brep, s, f, |br, s, f| br.exec(s, f))
+        } else {
+            self.brep.exec(s, f)
+        }
+    }
+}
+
 impl FeatureExec for Exec {
     fn tracer(&mut self) -> Option<&mut dyn Tracer> {
         Some(&mut self.labels)
@@ -64,7 +75,10 @@ impl FeatureExec for Exec {
         self.brep.face_surf(s, face)
     }
     fn exec(&mut self, s: &mut regen::RegenState, f: &ck_model::Feature) -> Result<(), regen::FeatureError> {
+        let kept = f.raw.get("state").and_then(|n| n.as_f64()).filter(|_| f.type_name == "importBody");
         let r = match &self.start {
+            // (a step kept as the file's solids, `kept.rs`)
+            _ if kept.is_some() => crate::kept::exec(&mut self.brep, f, kept.unwrap_or(0.0) as usize),
             // (what `importBody` with `replace` does with the file's solid, which the start body already is)
             Some(b) if f.type_name == "importBody" => {
                 self.brep.body = None;
@@ -93,11 +107,11 @@ impl FeatureExec for Exec {
                         fp.3 ^ (fp.0 as u64) << 40 ^ (fp.2 as u64) << 20
                     });
                     let t0 = std::time::Instant::now();
-                    let r = self.brep.exec(s, f);
+                    let r = self.build(s, f);
                     eprintln!("SW_EXEC {} {} {:.4}s {} feature {fk:016x} body {bk:016x}", f.type_name, f.id, t0.elapsed().as_secs_f64(), if r.is_ok() { "ok" } else { "err" });
                     r
                 } else {
-                    self.brep.exec(s, f)
+                    self.build(s, f)
                 }
             }
         };
@@ -156,6 +170,7 @@ pub fn pooled<T>(f: impl FnOnce() -> T) -> T {
             let _ = POOLING.try_with(|x| x.set(self.0));
             if !self.0 {
                 let _ = POOL.try_with(|x| x.borrow_mut().clear());
+                crate::refused::clear();
             }
         }
     }

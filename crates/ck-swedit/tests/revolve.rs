@@ -189,6 +189,7 @@ fn cosmetic_thread_is_skipped() {
 
 #[test]
 fn thread_with_geometry_falls_back() {
+    ck_swedit::imported::recognise(false); // (what the history alone gives: the shape is not read instead)
     // a thread that made faces of its own is not cosmetic
     let fs = feats(&format!("[{DOME}]"));
     let (body, _) = rebuild::rebuild(&fs).unwrap();
@@ -246,6 +247,7 @@ const DISC: &str = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"fro
 
 #[test]
 fn revolve_corner_taken_by_a_later_cut() {
+    ck_swedit::imported::recognise(false); // (what the history alone gives: the shape is not read instead)
     // a bore through the disc, then a later revolved cut that steps the top rim: the disc's profile has four open
     // ends (the bore and the step); the rim corner is read back where the cylinder and the top meet
     let src = format!(

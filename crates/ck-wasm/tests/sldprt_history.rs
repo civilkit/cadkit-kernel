@@ -30,6 +30,7 @@ fn a_rebuildable_part_answers_its_history_and_regenerates_to_the_plain_import() 
     let h = history(&file);
     assert_eq!(h.get("ok").and_then(|v| v.as_bool()), Some(true), "{}", ck_json::to_string(&h));
     assert_eq!(h.get("complete").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(h.get("kept").and_then(|v| v.as_f64()), Some(0.0), "no step is kept as the file's own solid");
     let part = h.get("part").unwrap().clone();
     let feats = part.get("features").and_then(|f| f.as_arr()).unwrap();
     assert!(feats.len() > 1, "{} features", feats.len());

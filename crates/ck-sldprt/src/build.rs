@@ -21,6 +21,7 @@ use ck_geom::pcurve::pcurve_of_dense;
 use ck_geom::surface::Surface;
 use ck_geom::{frame_from, Vec2, Vec3};
 use ck_topo::body::{Body, EdgeId, FaceId, FaceName, ShellId, VertexId};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
@@ -205,16 +206,20 @@ enum GKey {
     Surface(usize),
     /// [`B::support`]
     Support(usize),
-    /// [`B::blend_surface`] (widen's bits)
-    Blend(usize, u64),
+    /// [`B::blend_surface`] ([`Arcs::key`])
+    Blend(usize, [u64; 2]),
+    /// [`B::tube`]
+    Tube(usize),
     /// [`B::intersection_curve`] (ext, relaxed)
     Inter(usize, bool, bool),
+    /// [`B::intersection_held`]
+    Held(usize),
 }
 
 impl GKey {
     /// A pass keeps the answer of the first call that succeeds (the others are built again on every call).
     fn kept(&self) -> bool {
-        matches!(self, GKey::Curve(..) | GKey::Surface(..) | GKey::Support(..))
+        matches!(self, GKey::Curve(..) | GKey::Surface(..) | GKey::Support(..) | GKey::Tube(..))
     }
 }
 
@@ -249,7 +254,7 @@ thread_local! {
     /// The start grid of [`B::far_foot`] per (support, offset): the offset points do not depend on the point the foot is
     /// sought for. Emptied at the start of every build.
     static FAR_GRID: std::cell::RefCell<HashMap<(u64, u64), Rc<Vec<(f64, f64, Vec3)>>>> = std::cell::RefCell::new(HashMap::new());
-    /// Ball feet already found ([`B::blend_foot`]): the cross-sections of a blend built again for another widening (as a
+    /// Ball feet already found ([`B::blend_foot`]): the cross-sections of a blend built again for other arcs (as a
     /// support, as a wider face surface) stand at the same centres. Emptied at the start of every build.
     static FOOT_MEMO: std::cell::RefCell<HashMap<FootKey, (f64, f64, Vec3)>> = std::cell::RefCell::new(HashMap::new());
 }
@@ -642,6 +647,11 @@ impl<'a> B<'a> {
                         }
                     }
                 }
+                if r.is_err() {
+                    if let Ok(c) = self.intersection_held_m(ci) {
+                        r = Ok(c);
+                    }
+                }
                 r?
             }
             IrCurve::Sp { surface, uv } => {
@@ -799,9 +809,219 @@ impl<'a> B<'a> {
         }
     }
 
+    /// [`Self::intersection_held`], memoised.
+    fn intersection_held_m(&mut self, ci: usize) -> R<FwCurve> {
+        match self.memo(GKey::Held(ci), |b| b.intersection_held(ci).map(|c| GVal::Curve(Rc::new(c))))? {
+            GVal::Curve(c) => Ok((*c).clone()),
+            GVal::Surface(_) => unreachable!(),
+        }
+    }
+
+    /// The intersection curve `ci` from those of its chart points that are on its supports: a chart can run on far past the
+    /// end of a bounded support (its last point is then nowhere near the curve), or along a blend past the arcs it is built
+    /// with. The curve between them is followed on the supports, and on towards the points left out for as long as it is on
+    /// both. Where one of the two is the boundary of a blend, the curve is where the blend's ball touches the support: the
+    /// end of the blend's own sections.
+    fn intersection_held(&mut self, ci: usize) -> R<FwCurve> {
+        let node = &self.ir.curves[ci];
+        let nid = node.id;
+        let IrCurve::Intersection { pts, surfaces, bounds, chordal } = &node.geom else { return Err(gerr("not an intersection curve")) };
+        let chart: Vec<Vec3> = pts.iter().map(|q| pt(*q)).collect();
+        let off_both = || gerr(format!("intersection curve #{nid}: its chart is not on its supports"));
+        // a curve through `at(0)..at(1)`, sampled until its fit is on them
+        let fitted = |b: &Self, at: &dyn Fn(f64) -> Option<Vec3>| -> R<BSplineCurve> {
+            let mut p: Vec<(f64, Vec3)> = (0..=32).map(|k| k as f64 / 32.0).filter_map(|t| at(t).map(|q| (t, q))).collect();
+            p.dedup_by(|a, b| a.1.dist(b.1) <= 1e-9);
+            for round in 0.. {
+                let bs = b.fit_points(&p.iter().map(|x| x.1).collect::<Vec<_>>())?;
+                let ins: Vec<(usize, (f64, Vec3))> = (0..p.len() - 1).filter(|&i| p[i].1.dist(p[i + 1].1) > 1e-6).filter_map(|i| {
+                    let t = 0.5 * (p[i].0 + p[i + 1].0);
+                    at(t).filter(|q| bs.closest_point(*q).1.dist(*q) > 1e-6 * (1.0 + q.len())).map(|q| (i, (t, q)))
+                }).collect();
+                if ins.is_empty() || round >= 6 || p.len() > 1500 {
+                    return Ok(bs);
+                }
+                for (i, e) in ins.into_iter().rev() {
+                    p.insert(i + 1, e);
+                }
+            }
+            unreachable!()
+        };
+        let bound = match (*surfaces, *bounds) {
+            ([Some(a), None], [None, Some((b, _))]) | ([None, Some(a)], [Some((b, _)), None]) => Some((a, b)),
+            _ => None,
+        };
+        let (bs, on) = if let Some((a, b)) = bound {
+            let (sa, sb) = (self.support(a)?, self.surface(b)?);
+            let Surface::BSpline(bb) = &*sb else { return Err(off_both()) };
+            let ((u0, u1), (v0, v1)) = bb.domain();
+            // the side of the blend the chart is on, and where along it
+            let mut sides = [vec![], vec![]];
+            for q in &chart {
+                let (u, _) = bb.closest_param(*q);
+                for (k, v) in [v0, v1].into_iter().enumerate() {
+                    if bb.eval(u, v).dist(*q) <= MAX_APPROX_MM {
+                        sides[k].push((u, *q));
+                    }
+                }
+            }
+            let k = if sides[0].len() >= sides[1].len() { 0 } else { 1 };
+            let (v, seen) = ([v0, v1][k], &sides[k]);
+            let Some(&(u_seen, q_seen)) = seen.first() else { return Err(off_both()) };
+            let foot = |u: f64| {
+                let e = bb.eval(u, v);
+                let f = sa.closest_point(e).2;
+                (f.dist(e) <= MAX_APPROX_MM).then_some(f)
+            };
+            // as far both ways as the blend's boundary is on the support
+            let reach = |end: f64| {
+                let (mut good, mut bad) = (u_seen, None);
+                for k in 1..=64 {
+                    let u = u_seen + (end - u_seen) * k as f64 / 64.0;
+                    if foot(u).is_none() {
+                        bad = Some(u);
+                        break;
+                    }
+                    good = u;
+                }
+                if let Some(mut bad) = bad {
+                    for _ in 0..40 {
+                        let m = 0.5 * (good + bad);
+                        if foot(m).is_some() { good = m } else { bad = m }
+                    }
+                }
+                good
+            };
+            let (lo, hi) = (reach(u0), reach(u1));
+            if !(hi - lo > 1e-9 * (u1 - u0)) {
+                return Err(off_both());
+            }
+            // the way the chart runs
+            let forward = match seen.last() {
+                Some(l) if (l.0 - u_seen).abs() > 1e-9 * (u1 - u0) && sides[k].len() > 1 => l.0 > u_seen,
+                _ => {
+                    let h = 1e-3 * (hi - lo);
+                    let t = bb.eval((u_seen + h).min(u1), v) - bb.eval((u_seen - h).max(u0), v);
+                    let i = chart.iter().position(|q| *q == q_seen).unwrap_or(0);
+                    let way = if i + 1 < chart.len() { chart[i + 1] - q_seen } else { q_seen - chart[i.max(1) - 1] };
+                    t.dot(way) >= 0.0
+                }
+            };
+            let (from, to) = if forward { (lo, hi) } else { (hi, lo) };
+            (fitted(self, &|t| foot(from + (to - from) * t))?, vec![sa])
+        } else {
+            let [Some(a), Some(b)] = *surfaces else { return Err(off_both()) };
+            let mut sup = [self.meeting_support(a, true)?, self.meeting_support(b, true)?];
+            let near = |s: &Surface| chart.iter().filter(|q| s.distance(**q) <= MAX_APPROX_MM).count();
+            for (k, si) in [a, b].into_iter().enumerate() {
+                if matches!(self.ir.surfaces[si].geom, IrSurface::Blend { range, .. } if range != [0.0, 0.0]) && near(&sup[k]) < chart.len() {
+                    if let Ok(t) = self.tube(si) {
+                        if near(&t) > near(&sup[k]) {
+                            sup[k] = t;
+                        }
+                    }
+                }
+            }
+            let on_both = |c: Vec3| sup.iter().all(|s| s.distance(c) <= 1e-6 * (1.0 + c.len()));
+            let meet = |q: Vec3, within: f64| Self::project_meet(&sup, [0.0, 0.0], q).filter(|c| c.dist(q) <= within && on_both(*c));
+            // the longest run of chart points on both
+            let good: Vec<Option<Vec3>> = chart.iter().map(|q| meet(*q, MAX_APPROX_MM)).collect();
+            let (mut i0, mut i1, mut i) = (0, 0, 0);
+            while i < good.len() {
+                let j = good[i..].iter().position(|g| g.is_none()).map_or(good.len(), |n| i + n);
+                if j - i > i1 - i0 {
+                    (i0, i1) = (i, j);
+                }
+                i = j.max(i + 1);
+            }
+            if i1 - i0 < 2 {
+                return Err(off_both());
+            }
+            let mut p: Vec<Vec3> = good[i0..i1].iter().map(|g| g.unwrap()).collect();
+            p.dedup_by(|a, b| a.dist(*b) <= 1e-9);
+            if p.len() < 2 {
+                return Err(off_both());
+            }
+            // on towards the chart points left out
+            for front in [true, false] {
+                let total = if front { if i0 > 0 { chart[i0].dist(chart[i0 - 1]) } else { 0.0 } } else if i1 < chart.len() { chart[i1].dist(chart[i1 - 1]) } else { 0.0 };
+                let (mut last, prev) = if front { (p[0], p[1]) } else { (p[p.len() - 1], p[p.len() - 2]) };
+                let mut d = (last - prev).normalize();
+                let (mut step, mut gone, mut more) = (total / 24.0, 0.0, vec![]);
+                while gone < total && more.len() < 48 && step > 1e-4 * total {
+                    match meet(last + d * step, 0.5 * step).filter(|c| (*c - last).dot(d) > 0.1 * step) {
+                        Some(c) => {
+                            gone += last.dist(c);
+                            d = (c - last).normalize();
+                            last = c;
+                            more.push(c);
+                        }
+                        None => step *= 0.5,
+                    }
+                }
+                if front {
+                    more.reverse();
+                    p.splice(0..0, more);
+                } else {
+                    p.extend(more);
+                }
+            }
+            // between two of them, the point of the curve nearest the middle of the fit so far, or where nothing is found
+            // near that the curve walked from the one to the other
+            let most = 4.0 * chordal * SCALE;
+            let way = if p.windows(2).map(|w| (Self::across(&sup, w[0]) + Self::across(&sup, w[1])).dot(w[1] - w[0])).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+            let mut lost: Vec<Vec3> = vec![];
+            let mut bs = self.fit_points(&p)?;
+            for _ in 0..12 {
+                let params = fit::params(&p, Param::ChordLength);
+                let (d0, d1) = bs.domain();
+                let mut ins: Vec<(usize, Vec<Vec3>)> = vec![];
+                for i in 0..p.len() - 1 {
+                    let (a, b) = (p[i], p[i + 1]);
+                    let gap = a.dist(b);
+                    let m = bs.eval(d0 + (d1 - d0) * 0.5 * (params[i] + params[i + 1]));
+                    // (between them, and where the curve runs from the one to the other)
+                    let between = |q: &Vec3| q.dist(a).max(q.dist(b)) <= gap && Self::across(&sup, *q).dot(b - a) * way >= 0.0;
+                    match meet(m, 0.5 * gap).filter(between) {
+                        Some(q) if q.dist(m) > 0.5e-6 * (1.0 + m.len()) && q.dist(a) > 1e-6 && q.dist(b) > 1e-6 => ins.push((i, vec![q])),
+                        Some(_) => {}
+                        None if gap > 1e-3 && !lost.contains(&a) => match Self::walk(&sup, a, way, b, most.max(4.0 * gap)) {
+                            Some(w) if !w.is_empty() => ins.push((i, w)),
+                            _ => lost.push(a),
+                        },
+                        None => {}
+                    }
+                }
+                if ins.is_empty() || p.len() > 1500 {
+                    break;
+                }
+                for (i, q) in ins.into_iter().rev() {
+                    p.splice(i + 1..i + 1, q);
+                }
+                bs = self.fit_points(&p)?;
+            }
+            (bs, sup.to_vec())
+        };
+        let closed = Self::is_closed(&bs);
+        let curve = Curve::BSpline(bs);
+        let (d0, d1) = curve.range();
+        // (between every two of the points it goes through, and evenly along it)
+        let knots: Vec<f64> = match &curve {
+            Curve::BSpline(b) => b.knots.windows(2).filter(|k| k[1] > k[0]).map(|k| 0.5 * (k[0] + k[1])).collect(),
+            _ => vec![],
+        };
+        let even = (0..96).map(|k| d0 + (d1 - d0) * (k as f64 + 0.37) / 96.0);
+        let worst = knots.into_iter().chain(even).map(|t| curve.eval(t)).map(|q| on.iter().map(|s| s.distance(q)).fold(0.0, f64::max)).fold(0.0, f64::max);
+        if worst > MAX_APPROX_MM {
+            return Err(gerr(format!("intersection curve #{nid}: the fit through its chart points on its supports stays {worst:.3e} mm from them")));
+        }
+        self.push_approx(Approx { what: format!("intersection curve #{nid} (followed on its supports from {} chart points)", chart.len()), max_err_mm: worst });
+        Ok(FwCurve { curve, period: None, dir_inc: true, closed_spline: closed })
+    }
+
     /// [`Self::blend_surface`], memoised.
-    fn blend_surface_m(&mut self, si: usize, widen: f64) -> R<Surface> {
-        match self.memo(GKey::Blend(si, widen.to_bits()), |b| b.blend_surface(si, widen).map(|s| GVal::Surface(Rc::new(s))))? {
+    fn blend_surface_m(&mut self, si: usize, arcs: Arcs) -> R<Surface> {
+        match self.memo(GKey::Blend(si, arcs.key()), |b| b.blend_surface(si, arcs).map(|s| GVal::Surface(Rc::new(s))))? {
             GVal::Surface(s) => Ok((*s).clone()),
             GVal::Curve(_) => unreachable!(),
         }
@@ -1050,7 +1270,7 @@ impl<'a> B<'a> {
                 let b = self.surface(bi)?;
                 Surface::Offset { base: Box::new((*b).clone()), dist: dist * SCALE }
             }
-            IrSurface::Blend { .. } => self.blend_surface(si, 0.0)?,
+            IrSurface::Blend { .. } => self.blend_surface(si, Arcs::Past(0.0))?,
             IrSurface::Unsupported(m) => return Err(uerr(format!("surface #{}: {m}", node.id))),
         };
         Ok(Rc::new(s))
@@ -1084,7 +1304,7 @@ impl<'a> B<'a> {
         }
         let s = if matches!(self.ir.surfaces[si].geom, IrSurface::Blend { .. }) {
             // and continued a little past the ends of its spine (the other ball can touch it just past them)
-            let b = self.blend_surface_m(si, 0.5)?;
+            let b = self.blend_surface_m(si, Arcs::Past(0.5))?;
             let e = match &b {
                 Surface::BSpline(bs) => extend_surface_u(bs, SUPPORT_EXTENSION).map(|e| Surface::BSpline(Box::new(e))),
                 _ => None,
@@ -1095,6 +1315,44 @@ impl<'a> B<'a> {
             extended_support(&s).map_or(s, Rc::new)
         };
         Ok(s)
+    }
+
+    /// The blend `si` as a support by its whole tube, not only its arcs and a little more: the ball of another blend can
+    /// touch it anywhere round it.
+    fn tube(&mut self, si: usize) -> R<Rc<Surface>> {
+        match self.memo(GKey::Tube(si), |b| {
+            let s = b.blend_surface(si, Arcs::Window(-0.5 * TUBE_ARC, 0.5 * TUBE_ARC))?;
+            let e = match &s {
+                Surface::BSpline(bs) => extend_surface_u(bs, SUPPORT_EXTENSION).map(|e| Surface::BSpline(Box::new(e))),
+                _ => None,
+            };
+            Ok(GVal::Surface(Rc::new(e.unwrap_or(s))))
+        })? {
+            GVal::Surface(s) => Ok(s),
+            GVal::Curve(_) => unreachable!(),
+        }
+    }
+
+    /// The support `si` of a blend; a blend by its whole tube, where the ball at more of the chart points `at` touches that
+    /// at its radius.
+    fn support_at(&mut self, si: usize, off: f64, at: &[Vec3]) -> R<Rc<Surface>> {
+        let first = self.support(si)?;
+        if !matches!(self.ir.surfaces[si].geom, IrSurface::Blend { range, .. } if range != [0.0, 0.0]) {
+            return Ok(first);
+        }
+        let touches = |s: &Surface| {
+            let fp = Self::fp_of(s);
+            at.iter().filter(|&&q| Self::ball_contact(s, off, q, None, fp, 1e-3 * off.abs()).is_some()).count()
+        };
+        let k = touches(&first);
+        if k < at.len() {
+            if let Ok(t) = self.tube(si) {
+                if touches(&t) > k {
+                    return Ok(t);
+                }
+            }
+        }
+        Ok(first)
     }
 
     /// Whether `q`, off the patch `sf`, has its nearest point on an edge of the patch's parameter domain: `q` is past the
@@ -1337,6 +1595,81 @@ impl<'a> B<'a> {
         r
     }
 
+    /// Whether the search for the ball's centres leaves the points of the spine's chart, which are on the locus, by more
+    /// than the reader accepts: the blend it gives is another one of the same two supports.
+    fn off_chart(&mut self, si: usize) -> bool {
+        let IrSurface::Blend { supports: [Some(a), Some(b)], support_plus, spine: Some(sc), range, .. } = self.ir.surfaces[si].geom else { return false };
+        let IrCurve::Intersection { pts, .. } = &self.ir.curves[sc].geom else { return false };
+        let (Ok(sa), Ok(sb)) = (self.support(a), self.support(b)) else { return false };
+        let sup = [sa, sb];
+        let keys = Self::supports_keys(&sup);
+        let off = [0, 1].map(|k| range[k] * SCALE * if support_plus[k] { 1.0 } else { -1.0 });
+        off.iter().all(|o| *o != 0.0) && pts.iter().any(|q| {
+            let q = pt(*q);
+            Self::project_offsets_keyed(&sup, keys, off, q).is_none_or(|c| c.dist(q) > MAX_APPROX_MM)
+        })
+    }
+
+    /// Where a ball about `q` touches `sup`, its centre `off` along the normal there, or comes nearest to touching it, by
+    /// `miss` at most: from `hint` when that leads to such a point, or else the nearest point of `sup`, or the best of the
+    /// starts all over it ([`Self::far_foot`]).
+    fn ball_contact(sup: &Surface, off: f64, q: Vec3, hint: Option<(f64, f64)>, fp: Option<u64>, miss: f64) -> Option<(f64, f64)> {
+        if !matches!(sup, Surface::BSpline(_)) {
+            let (u, v, _) = Self::blend_foot_near(sup, off, q, None, fp);
+            return ((sup.eval(u, v) + sup.normal(u, v).normalize() * off).dist(q) <= miss).then_some((u, v));
+        }
+        let from = |h: (f64, f64)| Self::nearest_on_offset(sup, off, q, h.0, h.1).filter(|c| c.2 <= miss).map(|c| (c.0, c.1));
+        hint.and_then(from).or_else(|| Self::far_foot(sup, off, q, None).map(|f| (f.0, f.1))).or_else(|| {
+            let (u, v, _) = Self::blend_foot_near(sup, off, q, None, fp);
+            from((u, v))
+        })
+    }
+
+    /// The ball's centre on the locus of the two supports nearest `p`, `within` that of it, and its contacts: Newton steps
+    /// from `p` straight across the locus, on the contacts found first (from each of `hints` in turn, those of balls nearby,
+    /// until one leads there) and followed from there.
+    fn ball_near(sup: &[Rc<Surface>; 2], fps: [Option<u64>; 2], off: [f64; 2], p: Vec3, hints: &[[(f64, f64); 2]], within: f64) -> Option<(Vec3, [(f64, f64); 2])> {
+        let from = |hint: Option<[(f64, f64); 2]>| -> Option<(Vec3, [(f64, f64); 2])> {
+            let mut at = [(0.0, 0.0); 2];
+            for k in 0..2 {
+                at[k] = Self::ball_contact(&sup[k], off[k], p, hint.map(|h| h[k]), fps[k], within)?;
+            }
+            let mut c = p;
+            for _ in 0..30 {
+                let mut n = [Vec3::new(0.0, 0.0, 0.0); 2];
+                let mut d = [0.0; 2];
+                for k in 0..2 {
+                    let (u, v) = at[k];
+                    n[k] = sup[k].normal(u, v).normalize();
+                    d[k] = (c - sup[k].eval(u, v)).dot(n[k]) - off[k];
+                }
+                // the shortest step onto both offset tangent planes
+                let g = n[0].dot(n[1]);
+                let det = 1.0 - g * g;
+                if !(det > 1e-8) {
+                    return None;
+                }
+                let step = n[0] * (-(d[0] - g * d[1]) / det) + n[1] * (-(d[1] - g * d[0]) / det);
+                c = c + step;
+                if !(c.dist(p) <= within) {
+                    return None;
+                }
+                for k in 0..2 {
+                    at[k] = Self::ball_contact(&sup[k], off[k], c, Some(at[k]), fps[k], within)?;
+                }
+                if step.len() < 1e-9 * (1.0 + c.len()) {
+                    let on = (0..2).all(|k| {
+                        let (u, v) = at[k];
+                        (sup[k].eval(u, v) + sup[k].normal(u, v).normalize() * off[k]).dist(c) <= 1e-5 * (1.0 + off[k].abs())
+                    });
+                    return on.then_some((c, at));
+                }
+            }
+            None
+        };
+        hints.iter().find_map(|h| from(Some(*h))).or_else(|| from(None))
+    }
+
     /// Content key of a support for [`Self::project_offsets`]'s memo: the fingerprint of a B-spline, a hash of the
     /// parameters of a plane, cylinder, cone, sphere or torus; `None` for any other surface.
     fn support_key(s: &Surface) -> Option<u64> {
@@ -1511,6 +1844,48 @@ impl<'a> B<'a> {
         Some(c)
     }
 
+    /// The direction of the intersection of two surfaces at the point `c` of it: across both normals, so the same way all
+    /// along one curve, and the other way on the far side of a groove it runs along and back. (Not a unit vector: it
+    /// vanishes where the surfaces touch.)
+    fn across(sup: &[Rc<Surface>; 2], c: Vec3) -> Vec3 {
+        let n = [0, 1].map(|k| {
+            let (u, v, _) = sup[k].closest_point(c);
+            sup[k].normal(u, v).normalize()
+        });
+        n[0].cross(n[1])
+    }
+
+    /// The intersection of two surfaces walked from the point `a` of it to the point `b`, `way` (1 or -1) times
+    /// [`Self::across`]: the points between them, or `None` when the walk does not come to `b` within `most` mm.
+    fn walk(sup: &[Rc<Surface>; 2], a: Vec3, way: f64, b: Vec3, most: f64) -> Option<Vec<Vec3>> {
+        let tangent = |c: Vec3| Some(Self::across(sup, c)).filter(|t| t.len() > 1e-7).map(|t| t.normalize() * way);
+        let top = 0.25 * a.dist(b).max(0.02 * most);
+        let (mut c, mut d, mut step, mut gone, mut out) = (a, tangent(a)?, top, 0.0, vec![]);
+        while gone < most && out.len() < 3000 {
+            let to = b - c;
+            if to.len() <= 1.5 * step && to.dot(d) > 0.8 * to.len() {
+                return Some(out);
+            }
+            let next = Self::project_meet(sup, [0.0, 0.0], c + d * step).filter(|q| q.dist(c + d * step) <= 0.2 * step && sup.iter().all(|s| s.distance(*q) <= 1e-6 * (1.0 + q.len())));
+            // (a turn of the curve is followed in steps short enough for its direction to change by a little at each)
+            match next.and_then(|q| tangent(q).map(|t| (q, t))).filter(|(_, t)| t.dot(d) > 0.9) {
+                Some((q, t)) => {
+                    gone += c.dist(q);
+                    (c, d) = (q, t);
+                    out.push(q);
+                    step = (1.5 * step).min(top);
+                }
+                None => {
+                    step *= 0.5;
+                    if step < 1e-5 {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// The point of the ball-centre locus midway between the two centres `ca` and `cb` of it: in the plane through the
     /// middle of their chord square to it, by Newton on the two offset tangent planes and that plane. The feet on a
     /// spline support are followed from those at `ca`: where the ball touches it on the far side (a radius past the
@@ -1551,9 +1926,8 @@ impl<'a> B<'a> {
         None
     }
 
-    /// Cross-section arc points from `f0` to `f1` about `c` (n points, equal angle steps); `widen` > 0 continues the arc
-    /// past both feet by that fraction of its angle (the canal surface beyond its contact lines).
-    fn blend_row(c: Vec3, f0: Vec3, f1: Vec3, n: usize, widen: f64) -> Vec<Vec3> {
+    /// Cross-section arc points about `c` (n points, equal angle steps): `arcs` of the circle from `f0` to `f1`.
+    fn blend_row(c: Vec3, f0: Vec3, f1: Vec3, n: usize, arcs: Arcs) -> Vec<Vec3> {
         let r = 0.5 * (c.dist(f0) + c.dist(f1));
         let xv = (f0 - c).normalize();
         let d1 = f1 - c;
@@ -1566,9 +1940,15 @@ impl<'a> B<'a> {
         if ang <= 1e-9 {
             return vec![c + xv * r; n];
         }
-        let w = widen.min(0.5 * (5.0 - ang / PI)).max(0.0); // the whole arc stays under 300 degrees
+        let (from, to) = match arcs {
+            Arcs::Past(w) => {
+                let w = w.min(0.5 * (5.0 - ang / PI)).max(0.0); // the whole arc stays under 300 degrees
+                (-w * ang, (1.0 + w) * ang)
+            }
+            Arcs::Window(a, b) => (0.5 * ang + a, 0.5 * ang + b),
+        };
         (0..n).map(|k| {
-            let a = ang * (-w + (1.0 + 2.0 * w) * k as f64 / (n - 1) as f64);
+            let a = from + (to - from) * k as f64 / (n - 1) as f64;
             c + xv * (r * a.cos()) + yv * (r * a.sin())
         }).collect()
     }
@@ -1691,35 +2071,54 @@ impl<'a> B<'a> {
     /// The maximum deviation from the exact cross-sections between the sections is recorded.
     /// A blend on a chart spine that cannot be reproduced from the chart's own centres is tried again with the
     /// locus followed between them ([`Self::march_locus`]); the blends that read without it are built as before.
-    fn blend_surface(&mut self, si: usize, widen: f64) -> R<Surface> {
+    fn blend_surface(&mut self, si: usize, arcs: Arcs) -> R<Surface> {
         let charted = match &self.ir.surfaces[si].geom {
             IrSurface::Blend { spine: Some(sc), .. } => matches!(self.ir.curves[*sc].geom, IrCurve::Intersection { .. }),
             _ => false,
         };
         // as before first; the blends that cannot be reproduced so are tried again with their sections measured where the
-        // surface comes nearest them, and then (on a chart spine) with the locus followed between the chart points
-        let first = match self.blend_surface_from(si, widen, BlendTry { nearest: false, march: false }) {
-            Err(e) if e.code == "geometry.invalid" => e,
-            r => return r,
-        };
-        let again = [BlendTry { nearest: true, march: false }, BlendTry { nearest: true, march: true }];
-        for t in again.into_iter().filter(|t| charted || !t.march) {
-            if let Ok(s) = self.blend_surface_from(si, widen, t) {
+        // surface comes nearest them, then (on a chart spine) with the locus followed between the chart points, and then
+        // with the centres held to the chart: that also where the surface found before runs off the chart
+        let mut first = None;
+        let mut found = None;
+        for (nearest, march) in [(false, false), (true, false), (true, true)] {
+            if march && !charted {
+                break;
+            }
+            match self.blend_surface_from(si, arcs, BlendTry { nearest, march, chart: false }) {
+                Ok(s) => {
+                    found = Some(s);
+                    break;
+                }
+                Err(e) if first.is_none() && e.code != "geometry.invalid" => return Err(e),
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        if charted && (found.is_none() || self.off_chart(si)) {
+            if let Ok(s) = self.blend_surface_from(si, arcs, BlendTry { nearest: true, march: false, chart: true }) {
                 return Ok(s);
             }
         }
+        if let Some(s) = found {
+            return Ok(s);
+        }
+        let first = first.unwrap_or_else(|| gerr("no way to build a blend"));
         Err(first)
     }
 
-    fn blend_surface_from(&mut self, si: usize, widen: f64, how: BlendTry) -> R<Surface> {
-        let BlendTry { nearest, march } = how;
-        let narc: usize = if widen > 0.0 { 21 } else { 13 };
+    fn blend_surface_from(&mut self, si: usize, arcs: Arcs, how: BlendTry) -> R<Surface> {
+        let BlendTry { nearest, march, chart } = how;
+        let narc: usize = match arcs {
+            Arcs::Past(w) => if w > 0.0 { 21 } else { 13 },
+            Arcs::Window(a, b) => ((48.0 * (b - a) / TUBE_ARC).ceil() as usize).clamp(12, 48) + 1,
+        };
         let node = &self.ir.surfaces[si];
         let IrSurface::Blend { supports, support_plus, spine, spine_plus, range, limits } = &node.geom else { unreachable!() };
         let nid = node.id;
         let (Some(a), Some(b)) = (supports[0], supports[1]) else { return Err(uerr(format!("blend #{nid}: a support is a blend boundary or a cliff edge"))) };
-        let sup = [self.support(a)?, self.support(b)?];
-        let keys = Self::supports_keys(&sup);
+        let mut sup = [self.support(a)?, self.support(b)?];
         let sg = |p: bool| if p { 1.0 } else { -1.0 };
         let mut off = [range[0] * SCALE * sg(support_plus[0]), range[1] * SCALE * sg(support_plus[1])];
         let expect = range[0].abs().max(range[1].abs()) * SCALE;
@@ -1729,18 +2128,53 @@ impl<'a> B<'a> {
             }
         }
         let sci = spine.ok_or_else(|| gerr(format!("blend #{nid} without spine")))?;
+        // a chart point is on the locus to the chart's chordal error
+        let mut held = 0.0;
+        if let (true, IrCurve::Intersection { pts, chordal, .. }) = (chart, &self.ir.curves[sci].geom) {
+            held = (2.0 * chordal * SCALE).max(MAX_APPROX_MM);
+            let at: Vec<Vec3> = pts.iter().map(|q| pt(*q)).collect();
+            sup = [self.support_at(a, off[0], &at)?, self.support_at(b, off[1], &at)?];
+        }
+        let keys = Self::supports_keys(&sup);
+        let fps = [0, 1].map(|k| if matches!(*sup[k], Surface::BSpline(_)) { keys[k] } else { None });
+        // held to the chart, every ball starts from the contacts of the nearest ones found before it (more than one: across
+        // the seam of a closed support only the ones on the far side lead to it)
+        let balls: RefCell<Vec<(Vec3, [(f64, f64); 2])>> = RefCell::new(vec![]);
+        let centre = |p: Vec3, within: f64| -> Option<Vec3> {
+            if !chart {
+                return Self::project_offsets_keyed(&sup, keys, off, p);
+            }
+            let mut near: Vec<(f64, [(f64, f64); 2])> = balls.borrow().iter().map(|b| (b.0.dist(p), b.1)).collect();
+            if near.len() > 4 {
+                near.select_nth_unstable_by(3, |a, b| a.0.total_cmp(&b.0));
+                near.truncate(4);
+            }
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let hints: Vec<_> = near.into_iter().map(|b| b.1).collect();
+            let b = Self::ball_near(&sup, fps, off, p, &hints, within)?;
+            balls.borrow_mut().push(b);
+            Some(b.0)
+        };
         let swap = !*spine_plus;
         // spine centres
         let mut centres: Vec<Vec3> = vec![];
         let mut analytic: Option<(Curve, f64, f64)> = None;
+        // how far the chart runs on, at either end, to its next point past the end of a support
+        let mut beyond = [0.0; 2];
         match &self.ir.curves[sci].geom {
             IrCurve::Intersection { pts, .. } => {
-                for q in pts {
-                    if let Some(c) = Self::project_offsets_keyed(&sup, keys, off, pt(*q)) {
+                let mut kept: Vec<usize> = vec![];
+                for (i, q) in pts.iter().enumerate() {
+                    if let Some(c) = centre(pt(*q), held) {
+                        kept.push(i);
                         if centres.last().is_none_or(|l| l.dist(c) > 1e-9) {
                             centres.push(c);
                         }
                     }
+                }
+                if let (Some(&i), Some(&j)) = (kept.first(), kept.last()) {
+                    let gap = |a: usize, b: usize| pt(pts[a]).dist(pt(pts[b]));
+                    beyond = [if i > 0 { gap(i - 1, i) } else { 0.0 }, if j + 1 < pts.len() { gap(j, j + 1) } else { 0.0 }];
                 }
                 if march && expect > 0.0 {
                     centres = Self::march_locus(&sup, keys, off, &centres, expect).ok_or_else(|| gerr(format!("blend #{nid}: its spine is too long for its radius to be followed in at most {MAX_MARCH} sections")))?;
@@ -1777,9 +2211,13 @@ impl<'a> B<'a> {
         if centres.len() < 2 {
             return Err(gerr(format!("blend #{nid}: spine too short")));
         }
-        let fps = [0, 1].map(|k| if matches!(*sup[k], Surface::BSpline(_)) { keys[k] } else { None });
         let feet_of = |c: Vec3| -> Option<(Vec3, Vec3)> {
-            let f = [Self::blend_foot(&sup[0], off[0], c, None, fps[0], true).2, Self::blend_foot(&sup[1], off[1], c, None, fps[1], true).2];
+            let f = if chart {
+                let known = balls.borrow().iter().rev().find(|b| b.0 == c).map(|b| b.1)?;
+                [0, 1].map(|k| sup[k].eval(known[k].0, known[k].1))
+            } else {
+                [0, 1].map(|k| Self::blend_foot(&sup[k], off[k], c, None, fps[k], true).2)
+            };
             let (f0, f1) = if swap { (f[1], f[0]) } else { (f[0], f[1]) };
             let (r0, r1) = (c.dist(f0), c.dist(f1));
             let ok = (r0 - r1).abs() <= 0.02 * r0.max(r1) + 1e-9 && (expect == 0.0 || ((r0 - expect).abs() <= 0.02 * expect && (r1 - expect).abs() <= 0.02 * expect));
@@ -1807,10 +2245,11 @@ impl<'a> B<'a> {
             return Err(gerr(format!("blend #{nid}: support feet are not at the blend radius along the spine ({nvalid} of {} cross-sections valid)", flags.len())));
         }
         // entries: (centre, row, spine fraction)
+        type Entry = (Vec3, Vec<Vec3>, f64);
         let nsamp = flags.len();
         let mut entries: Vec<(Vec3, Vec<Vec3>, f64)> = (best.0..best.1).map(|i| {
             let (f0, f1) = flags[i].unwrap();
-            (centres[i], Self::blend_row(centres[i], f0, f1, narc, widen), i as f64 / (nsamp - 1) as f64)
+            (centres[i], Self::blend_row(centres[i], f0, f1, narc, arcs), i as f64 / (nsamp - 1) as f64)
         }).collect();
         entries.dedup_by(|b, a| a.0.dist(b.0) <= 1e-10);
         // the chart of an intersection spine is within its chordal error of the curve, and its end points are put back
@@ -1831,15 +2270,51 @@ impl<'a> B<'a> {
                 let inward: Vec<Vec3> = if front { entries.iter().skip(1).map(|e| e.0).collect() } else { entries.iter().rev().skip(1).map(|e| e.0).collect() };
                 let prev = inward.iter().copied().find(|p| p.dist(last) > 0.05 * step).unwrap_or(inward[0]);
                 let mut last = last;
-                let d = (last - prev).normalize();
-                let mut more = vec![];
-                for _ in 0..4 {
-                    let Some(c) = Self::project_offsets_keyed(&sup, keys, off, last + d * step) else { break };
+                let mut d = (last - prev).normalize();
+                let mut more: Vec<Entry> = vec![];
+                // the spine can be part of a small closed curve (a round about a post): the sections stop short of the ones
+                // that are there already, all but those within `step` of the end that is continued
+                let there: Vec<Vec3> = if front { entries.iter().map(|e| e.0).collect() } else { entries.iter().rev().map(|e| e.0).collect() };
+                let laps = |more: &[Entry], c: Vec3, step: f64| {
+                    let path: Vec<Vec3> = more.iter().rev().map(|e| e.0).chain(there.iter().copied()).collect();
+                    let mut gone = 0.0;
+                    path.windows(2).any(|w| {
+                        let len = w[0].dist(w[1]);
+                        let t = ((c - w[0]).dot(w[1] - w[0]) / (len * len)).clamp(0.0, 1.0);
+                        let back = gone + t * len;
+                        gone += len;
+                        back > 2.0 * step && w[0].lerp(w[1], t).dist(c) < step
+                    })
+                };
+                if chart {
+                    // held to the chart: on towards its next point, where that is past the end of a support, for as long as
+                    // the ball touches both, and one radius more. (Past the end of a support the ball can be found
+                    // elsewhere on it: a section is taken only near where it is expected, and with one halfway to it.)
+                    let total = beyond[if front { 0 } else { 1 }] + expect;
+                    let mut step = (0.25 * expect).max(total / 24.0);
+                    let mut gone = 0.0;
+                    while gone < total && more.len() < 48 && step >= 0.02 * expect {
+                        let next = centre(last + d * step, 0.5 * step).filter(|c| (*c - last).dot(d) >= 0.1 * step && centre(last.lerp(*c, 0.5), 0.5 * last.dist(*c)).is_some());
+                        if next.is_some_and(|c| laps(&more, c, step)) {
+                            break;
+                        }
+                        let Some((c, (f0, f1))) = next.and_then(|c| feet_of(c).map(|f| (c, f))) else {
+                            step *= 0.5;
+                            continue;
+                        };
+                        more.push((c, Self::blend_row(c, f0, f1, narc, arcs), if front { 0.0 } else { 1.0 }));
+                        gone += last.dist(c);
+                        d = (c - last).normalize();
+                        last = c;
+                    }
+                }
+                for _ in 0..if chart { 0 } else { 4 } {
+                    let Some(c) = centre(last + d * step, step) else { break };
                     let Some((f0, f1)) = feet_of(c) else { break };
-                    if (c - last).dot(d) < 0.1 * step {
+                    if (c - last).dot(d) < 0.1 * step || laps(&more, c, step) {
                         break;
                     }
-                    more.push((c, Self::blend_row(c, f0, f1, narc, widen), if front { 0.0 } else { 1.0 }));
+                    more.push((c, Self::blend_row(c, f0, f1, narc, arcs), if front { 0.0 } else { 1.0 }));
                     last = c;
                 }
                 if front {
@@ -1883,7 +2358,6 @@ impl<'a> B<'a> {
         // largest), and the sections to insert there. An interval whose middle section cannot be found (no centre on the
         // locus near its middle, or no feet at the radius) is not measured: it counts as infinitely far off, so a blend is
         // never taken on intervals no one has looked at. (Coincident sections have no interval between them.)
-        type Entry = (Vec3, Vec<Vec3>, f64);
         let measure = |surf: &BSplineSurface, params: &[f64], entries: &[Entry]| -> (f64, Vec<(usize, f64, Entry)>) {
             let mut inserts: Vec<(usize, f64, Entry)> = vec![];
             let mut round_worst = 0.0f64;
@@ -1896,10 +2370,10 @@ impl<'a> B<'a> {
                 let tm = 0.5 * (entries[i].2 + entries[i + 1].2);
                 let q = match &analytic {
                     Some((c, t0, t1)) => Some(c.eval(t0 + (t1 - t0) * tm)),
-                    None => Self::project_offsets_keyed(&sup, keys, off, m),
+                    None => centre(m, 0.5 * ca.dist(cb)),
                 };
                 let between = |q: &Vec3| !(q.dist(m) > 0.5 * ca.dist(cb) || q.dist(ca) < 1e-9 || q.dist(cb) < 1e-9);
-                let q = q.filter(between).or_else(|| if analytic.is_none() { Self::locus_across(&sup, off, ca, cb).filter(between) } else { None });
+                let q = q.filter(between).or_else(|| if analytic.is_none() && !chart { Self::locus_across(&sup, off, ca, cb).filter(between) } else { None });
                 let Some(q) = q else {
                     round_worst = f64::INFINITY;
                     continue;
@@ -1908,7 +2382,7 @@ impl<'a> B<'a> {
                     round_worst = f64::INFINITY;
                     continue;
                 };
-                let mut row = Self::blend_row(q, f0, f1, narc, widen);
+                let mut row = Self::blend_row(q, f0, f1, narc, arcs);
                 if flip_v {
                     row.reverse();
                 }
@@ -1979,11 +2453,15 @@ impl<'a> B<'a> {
         }
         // and, checked apart from the sections: between every two of them, the surface's contact lines (the ends of the
         // ball's arc, inside the widened arc) are on the supports
-        let contact = Self::blend_contact_off(&surf, &params, &sup, widen, swap != flip_v);
+        // (a window need not have them; it is built to the sections of the blend itself, and those are checked when it is)
+        let contact = match arcs {
+            Arcs::Past(w) => Self::blend_contact_off(&surf, &params, &sup, w, swap != flip_v),
+            Arcs::Window(..) => 0.0,
+        };
         if !(contact <= MAX_APPROX_MM) {
             return Err(gerr(format!("blend #{nid}: the rolling-ball surface's contact lines are {contact:.3e} mm off its supports")));
         }
-        self.push_approx(Approx { what: format!("rolling-ball blend #{nid}{} ({} sections x {narc} arc points, cubic interpolation)", if widen > 0.0 { " as a support" } else { "" }, entries.len()), max_err_mm: worst_final });
+        self.push_approx(Approx { what: format!("rolling-ball blend #{nid}{} ({} sections x {narc} arc points, cubic interpolation)", if arcs == Arcs::Past(0.0) { "" } else { " as a support" }, entries.len()), max_err_mm: worst_final });
         Ok(Surface::BSpline(Box::new(surf)))
     }
 
@@ -2002,7 +2480,9 @@ impl<'a> B<'a> {
     /// Where a vertex is put, and its tolerance (mm, 0 = exact). A tolerant vertex (one with a stored tolerance) can be off
     /// the curves that meet there by up to its tolerance. When those curves come together at one point (their nearest
     /// points to the stored position agree to within [`on_curve`]), the vertex goes to that point and is exact; otherwise
-    /// it stays where the file puts it and keeps the file's tolerance, as long as every curve passes within it.
+    /// it stays where the file puts it and keeps the file's tolerance, as long as every curve passes within it. A tolerance
+    /// larger than a valid body may have ([`MAX_APPROX_MM`]) is not needed where the curves come nearer to each other than
+    /// that somewhere else within it: the vertex goes to the point nearest them all.
     fn vertex_position(&mut self, vi: usize) -> (Vec3, f64) {
         let v = &self.ir.vertices[vi];
         let p = pt(v.p);
@@ -2021,12 +2501,18 @@ impl<'a> B<'a> {
         }
         let es = self.vedges.as_ref().and_then(|m| m.get(&vi)).cloned().unwrap_or_default();
         let mut feet: Vec<Vec3> = vec![];
+        let mut on: Vec<Curve> = vec![];
         for ei in es {
             let e = &self.ir.edges[ei];
             let Some(ci) = e.curve.or(e.fin_curve) else { return (p, 0.0) };
+            // (an SP-curve on a blend is placed by its vertices, not they by it)
+            if self.sp_on_blend(ci) {
+                continue;
+            }
             let Ok(fc) = self.curve(ci) else { return (p, 0.0) };
             let t = fc.curve.closest_param(p);
             feet.push(fc.curve.eval(t));
+            on.push(fc.curve.clone());
         }
         let worst = feet.iter().map(|f| f.dist(p)).fold(0.0, f64::max);
         // on its curves to well within what the validator accepts at model tolerance 1e-6 (1e-5 (1 + |p|) mm): exact;
@@ -2036,10 +2522,51 @@ impl<'a> B<'a> {
         }
         let m = feet.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, f| a + *f) * (1.0 / feet.len() as f64);
         if feet.iter().all(|f| f.dist(m) <= on_curve(m)) {
-            (m, 0.0)
-        } else {
-            (p, tol.max(worst * (1.0 + 1e-9)))
+            return (m, 0.0);
         }
+        if tol > MAX_APPROX_MM {
+            let (q, d) = Self::nearest_all(&on, m);
+            if q.dist(p) <= tol && d <= MAX_APPROX_MM {
+                return (q, if d <= on_curve(q) { 0.0 } else { d * (1.0 + 1e-6) });
+            }
+        }
+        (p, tol.max(worst * (1.0 + 1e-9)))
+    }
+
+    /// The point nearest all of `curves` (least squares, from `x` on), and how far the furthest of them is from it.
+    fn nearest_all(curves: &[Curve], mut x: Vec3) -> (Vec3, f64) {
+        let furthest = |x: Vec3| curves.iter().map(|c| c.eval(c.closest_param(x)).dist(x)).fold(0.0, f64::max);
+        let mut best = (x, furthest(x));
+        for _ in 0..30 {
+            // each curve is its tangent line near its nearest point, or that point where it ends there
+            let ax = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+            let (mut m, mut g) = (ax.map(|a| a * 1e-9), Vec3::new(0.0, 0.0, 0.0));
+            for c in curves {
+                let t = c.closest_param(x);
+                let (f, d) = (c.eval(t), c.deriv(t).normalize());
+                let (t0, t1) = c.range();
+                let ends = !matches!(c, Curve::Line { .. }) && (t - t0).min(t1 - t) <= 1e-9 * (t1 - t0);
+                let across = |v: Vec3| if ends { v } else { v - d * v.dot(d) };
+                for k in 0..3 {
+                    m[k] = m[k] + across(ax[k]);
+                }
+                g = g + across(f - x);
+            }
+            let det = m[0].dot(m[1].cross(m[2]));
+            if !(det.abs() > 1e-24) {
+                break;
+            }
+            let step = Vec3::new(g.dot(m[1].cross(m[2])), m[0].dot(g.cross(m[2])), m[0].dot(m[1].cross(g))) * (1.0 / det);
+            x = x + step;
+            let d = furthest(x);
+            if d < best.1 {
+                best = (x, d);
+            }
+            if !(step.len() > 1e-9) {
+                break;
+            }
+        }
+        best
     }
 
     /// How far a carrier fitted through the chart points of IR curve `ci` may stay from what it is meant to lie on: the
@@ -2093,28 +2620,103 @@ impl<'a> B<'a> {
         }
     }
 
-    /// The straight line in the parameters of a rolling-ball blend between the points `a` and `b` on it, as a carrier, for
-    /// the SP-curve `ci` (or the trimmed curve on one) of the file that is such a line (two control points) on a blend:
-    /// the file's parameters along the spine are not the built surface's (see [`Self::edge`]), the line through the
-    /// vertices' own parameters is the same curve for a section (constant along the spine) or a boundary (constant across).
-    fn sp_on_blend_between(&mut self, ci: usize, a: Vec3, b: Vec3) -> Option<FwCurve> {
+    /// Whether the curve `ci` (or the curve a trimmed curve `ci` is on) is an SP-curve on a rolling-ball blend: its
+    /// parameters are the file's (along the spine, round the section), not the built surface's.
+    fn sp_on_blend(&self, ci: usize) -> bool {
+        match &self.ir.curves[ci].geom {
+            IrCurve::Trimmed { basis: Some(b), .. } => self.sp_on_blend(*b),
+            IrCurve::Sp { surface: Some(s), .. } => matches!(self.ir.surfaces[*s].geom, IrSurface::Blend { .. }),
+            _ => false,
+        }
+    }
+
+    /// The SP-curve `ci` (or the trimmed curve on one) of the file on a rolling-ball blend, between the points `a` and `b`
+    /// it joins, as a carrier: the file's parameters along the spine are not the built surface's (see [`Self::edge`]), but
+    /// both run with the length along it, and both across it with the angle of the section. So the parameters of `a` and `b`
+    /// on the built surface (the narrowest that has them both) are joined the way the file's are: a straight line for a
+    /// section or a boundary, or the file's parameter curve moved onto those ends. (`tol`: how far they may be off it.)
+    fn sp_on_blend_between(&mut self, ci: usize, a: Vec3, b: Vec3, tol: f64) -> Option<FwCurve> {
         let mut cj = ci;
-        if let IrCurve::Trimmed { basis: Some(bi), .. } = &self.ir.curves[cj].geom {
+        let mut ends = None;
+        if let IrCurve::Trimmed { basis: Some(bi), p1, p2, t1, t2 } = &self.ir.curves[cj].geom {
+            let (p1, p2) = (pt(*p1), pt(*p2));
+            ends = Some(if p1.dist(a) + p2.dist(b) <= p1.dist(b) + p2.dist(a) { (*t1, *t2) } else { (*t2, *t1) });
             cj = *bi;
         }
         let IrCurve::Sp { surface: Some(si), uv: Some(uv) } = &self.ir.curves[cj].geom else { return None };
         let (si, straight) = (*si, uv.ctrl.len() == 2 && uv.degree == 1);
-        if !straight || !matches!(self.ir.surfaces[si].geom, IrSurface::Blend { .. }) {
+        let IrSurface::Blend { spine, .. } = &self.ir.surfaces[si].geom else { return None };
+        // how the file's parameter grows along the spine, in mm
+        let along = spine.and_then(|sc| match &self.ir.curves[sc].geom {
+            IrCurve::Intersection { .. } | IrCurve::Line { .. } => Some(SCALE),
+            IrCurve::Circle { r, .. } => Some(r * SCALE),
+            _ => None,
+        });
+        let bent = if straight {
+            None
+        } else {
+            if uv.dim != 2 {
+                return None;
+            }
+            let ctrl: Vec<Vec2> = uv.ctrl.iter().map(|c| Vec2::new(c[0], c[1])).collect();
+            let c = match &uv.weights {
+                Some(w) => BSplineCurve::<Vec2>::new_rational(uv.degree, uv.knots.clone(), ctrl, w.clone()),
+                None => BSplineCurve::<Vec2>::new(uv.degree, uv.knots.clone(), ctrl),
+            }
+            .ok()?;
+            Some((c, ends?, along?))
+        };
+        let on = |sf: Rc<Surface>| {
+            let ((ua, va, pa), (ub, vb, pb)) = (sf.closest_point(a), sf.closest_point(b));
+            (pa.dist(a) <= tol && pb.dist(b) <= tol).then_some((sf, (ua, va), (ub, vb)))
+        };
+        let near = [0.0].into_iter().chain(WIDTHS).find_map(|w| {
+            on(if w == 0.0 { self.surface(si).ok()? } else { Rc::new(self.blend_surface_m(si, Arcs::Past(w)).ok()?) })
+        });
+        let (sf, (ua, va), (ub, vb)) = match near {
+            Some(n) => n,
+            // further round the ball, one of its sections only (the angle the file's parameter counts in differs along it)
+            None => {
+                let (sf, (ua, mut va), (ub, mut vb)) = on(self.tube(si).ok()?)?;
+                if (ua - ub).abs() > MAX_APPROX_MM || !straight {
+                    return None;
+                }
+                // the tube covers a little of the ball twice: the shorter way
+                let (_, (v0, v1)) = sf.domain();
+                let turn = 2.0 * PI / TUBE_ARC * (v1 - v0);
+                if (va - vb).abs() > 0.5 * turn {
+                    let (lo, hi) = if va < vb { (&mut va, &mut vb) } else { (&mut vb, &mut va) };
+                    if *lo + turn <= v1 { *lo += turn } else if *hi - turn >= v0 { *hi -= turn } else { return None }
+                }
+                (sf, (ua, va), (ub, vb))
+            }
+        };
+        if (ua - ub).abs() + (va - vb).abs() < 1e-9 {
             return None;
         }
-        let sf = self.surface(si).ok()?;
-        let ((ua, va, pa), (ub, vb, pb)) = (sf.closest_point(a), sf.closest_point(b));
-        if pa.dist(a) > MAX_APPROX_MM || pb.dist(b) > MAX_APPROX_MM || (ua - ub).abs() + (va - vb).abs() < 1e-9 {
-            return None;
-        }
-        let pts: Vec<Vec3> = (0..=32).map(|k| {
-            let t = k as f64 / 32.0;
-            sf.eval(ua + (ub - ua) * t, va + (vb - va) * t)
+        let mut n = 32;
+        // the parameters on the built surface at the fraction `s` of the way
+        let at: Box<dyn Fn(f64) -> (f64, f64)> = match bent {
+            None => Box::new(move |s| (ua + (ub - ua) * s, va + (vb - va) * s)),
+            Some((c, (ta, tb), along)) => {
+                n = (8 * c.ctrl.len()).clamp(32, 200);
+                let (qa, qb) = (c.eval(ta), c.eval(tb));
+                // the ends the file's curve has and the ones it is moved to: the same along the spine but for where each
+                // counts from
+                let (du, dv) = ((ub - ua) - along * (qb.x - qa.x), qb.y - qa.y);
+                if du.abs() > 0.05 * (ub - ua).abs() + 10.0 * MAX_APPROX_MM {
+                    return None;
+                }
+                Box::new(move |s| {
+                    let q = c.eval(ta + (tb - ta) * s);
+                    let v = if dv.abs() > 1e-6 { va + (vb - va) * (q.y - qa.y) / dv } else { va + (vb - va) * s };
+                    (ua + along * (q.x - qa.x) + du * s, v)
+                })
+            }
+        };
+        let pts: Vec<Vec3> = (0..=n).map(|k| {
+            let (u, v) = at(k as f64 / n as f64);
+            sf.eval(u, v)
         }).collect();
         let bs = self.fit_points(&pts).ok()?;
         let closed = Self::is_closed(&bs);
@@ -2132,10 +2734,7 @@ impl<'a> B<'a> {
     /// past the domain of a bounded spline ([`Self::intersection_curve`] with `ext`), with `ci`'s direction; `None` when
     /// `ci` is no such curve, no support can be continued, or the curve cannot be built so.
     fn intersection_on_extended(&mut self, ci: usize) -> Option<FwCurve> {
-        let (cj, dir_inc) = match &self.ir.curves[ci].geom {
-            IrCurve::Trimmed { basis: Some(b), t1, t2, .. } => (*b, self.ir.curves[ci].sense_plus == (t2 > t1)),
-            _ => (ci, true),
-        };
+        let (cj, dir_inc) = self.basis_of(ci);
         let IrCurve::Intersection { surfaces, .. } = &self.ir.curves[cj].geom else { return None };
         let surfaces = *surfaces;
         if !surfaces.iter().flatten().any(|&si| self.surface(si).is_ok_and(|sf| extended_support(&sf).is_some())) {
@@ -2143,6 +2742,14 @@ impl<'a> B<'a> {
         }
         let c = self.intersection_curve_m(cj, true, false).ok()?;
         Some(FwCurve { dir_inc, ..c })
+    }
+
+    /// The curve a trimmed curve `ci` is on, and whether `ci` runs the way it does (another curve: itself).
+    fn basis_of(&self, ci: usize) -> (usize, bool) {
+        match &self.ir.curves[ci].geom {
+            IrCurve::Trimmed { basis: Some(b), t1, t2, .. } => (*b, self.ir.curves[ci].sense_plus == (t2 > t1)),
+            _ => (ci, true),
+        }
     }
 
     /// Build an IR edge (split where the previous pass asked for it).
@@ -2162,7 +2769,7 @@ impl<'a> B<'a> {
             let vtol = self.body.vertex(vs).tol.max(self.body.vertex(ve).tol);
             let miss = fc.curve.eval(fc.curve.closest_param(ps)).dist(ps).max(fc.curve.eval(fc.curve.closest_param(pe)).dist(pe));
             if miss > geo_tol(ps).max(geo_tol(pe)).max(vtol) {
-                if let Some(alt) = self.sp_on_blend_between(ci, ps, pe) {
+                if let Some(alt) = self.sp_on_blend_between(ci, ps, pe, vtol.max(MAX_APPROX_MM)) {
                     fc = Rc::new(alt);
                 } else if let Some(alt) = (miss > MAX_APPROX_MM || !self.is_fitted(ci)).then(|| self.intersection_on_extended(ci)).flatten() {
                     // a chart that runs past the end of a bounded spline support could not be refined onto it there, and
@@ -2171,6 +2778,19 @@ impl<'a> B<'a> {
                     let m = alt.curve.eval(alt.curve.closest_param(ps)).dist(ps).max(alt.curve.eval(alt.curve.closest_param(pe)).dist(pe));
                     if m < miss {
                         fc = Rc::new(alt);
+                    }
+                }
+                // a fit that is off the vertices by less can still cross the next edge of a sharp corner: the curve
+                // followed on its supports, when it comes much nearer them
+                let miss = |c: &Curve| c.eval(c.closest_param(ps)).dist(ps).max(c.eval(c.closest_param(pe)).dist(pe));
+                if miss(&fc.curve) > geo_tol(ps).max(geo_tol(pe)).max(vtol) {
+                    let (cj, dir_inc) = self.basis_of(ci);
+                    if matches!(self.ir.curves[cj].geom, IrCurve::Intersection { .. }) {
+                        if let Ok(alt) = self.intersection_held_m(cj) {
+                            if miss(&alt.curve) < 0.5 * miss(&fc.curve) {
+                                fc = Rc::new(FwCurve { dir_inc, ..alt });
+                            }
+                        }
                     }
                 }
             }
@@ -2361,6 +2981,43 @@ impl<'a> B<'a> {
         self.body.add_vertex(p)
     }
 
+    /// The blend `si` by the part of its ball's circle that the edges of `loops` run over: a face can go far round the ball
+    /// on one side. `None` when that is all but a whole turn (such a surface would lap itself), or they are not on the ball.
+    fn blend_window(&mut self, si: usize, loops: &[Vec<Ce>]) -> Option<Surface> {
+        let tube = self.tube(si).ok()?;
+        let (_, (v0, v1)) = tube.domain();
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for lp in loops {
+            let mut last: Option<f64> = lo.is_finite().then(|| 0.5 * (lo + hi));
+            for p in lp.iter().flat_map(|c| self.ce_points(c, 32)) {
+                let (u, v) = tube.closest_param(p);
+                if tube.eval(u, v).dist(p) > MAX_APPROX_MM {
+                    return None;
+                }
+                let a = TUBE_ARC * ((v - v0) / (v1 - v0) - 0.5);
+                let a = last.map_or(a, |l| a + 2.0 * PI * ((l - a) / (2.0 * PI)).round());
+                last = Some(a);
+                (lo, hi) = (lo.min(a), hi.max(a));
+            }
+        }
+        let spare = 1.96 * PI - (hi - lo);
+        if !(spare > 0.0) {
+            return None;
+        }
+        let m = (0.1 * (hi - lo)).min(0.5 * spare);
+        // (the built surface may run across the section the other way about)
+        let along: Vec<Vec3> = loops.iter().flatten().flat_map(|c| self.ce_points(c, 8)).collect();
+        let on = |s: &Surface| along.iter().all(|p| s.distance(*p) <= MAX_APPROX_MM);
+        for w in [Arcs::Window(lo - m, hi + m), Arcs::Window(-hi - m, -lo + m)] {
+            if let Ok(s) = self.blend_surface(si, w) {
+                if on(&s) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
     /// Build one face; returns the vertex positions seen (shell extent).
     fn face(&mut self, shell: ShellId, f: &IrFace) -> R<Vec<Vec3>> {
         let fid = f.id;
@@ -2411,15 +3068,25 @@ impl<'a> B<'a> {
         checked.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z)));
         checked.dedup_by(|a, b| a.x == b.x && a.y == b.y && a.z == b.z);
         if matches!(self.ir.surfaces[si].geom, IrSurface::Blend { .. }) {
+            // (the edges between them can run further out over the ball than they do)
+            let along: Vec<Vec3> = loops.iter().flatten().flat_map(|c| self.ce_points(c, 8)).collect();
             let off = |s: &Surface| checked.iter().any(|p| s.distance(*p) > 20.0 * geo_tol(*p));
-            if off(&surface) {
-                for w in [0.25, 0.5] {
-                    if let Ok(wider) = self.blend_surface_m(si, w) {
-                        if !off(&wider) {
-                            surface = wider;
+            let away = |s: &Surface| along.iter().any(|p| s.distance(*p) > MAX_APPROX_MM);
+            if off(&surface) || away(&surface) {
+                let mut taken = None;
+                for w in WIDTHS {
+                    if let Ok(wider) = self.blend_surface_m(si, Arcs::Past(w)) {
+                        if !off(&wider) && !away(&wider) {
+                            taken = Some(wider);
                             break;
                         }
                     }
+                }
+                if taken.is_none() {
+                    taken = self.blend_window(si, &loops).filter(|s| !off(s) && !away(s));
+                }
+                if let Some(s) = taken {
+                    surface = s;
                 }
             }
         }
@@ -2447,7 +3114,12 @@ impl<'a> B<'a> {
         }
         for p in &checked {
             let d = surface.distance(*p);
-            let tol = if is_spline { 20.0 * geo_tol(*p) } else { 5.0 * geo_tol(*p) };
+            let mut tol = if is_spline { 20.0 * geo_tol(*p) } else { 5.0 * geo_tol(*p) };
+            if d > tol {
+                // a tolerant vertex may be off the faces that meet at it by its tolerance
+                let own = self.verts.values().filter(|v| v.1.dist(*p) == 0.0).map(|v| self.body.vertex(v.0).tol).fold(0.0, f64::max);
+                tol = tol.max(own * (1.0 + 1e-6));
+            }
             if d > tol {
                 return Err(gerr(format!("face #{fid}: vertex ({:.4}, {:.4}, {:.4}) is {d:.3e} mm off its {} surface", p.x, p.y, p.z, surface.kind())));
             }
@@ -3965,12 +4637,39 @@ fn spline_pipe(c: &Curve) -> Option<Surface> {
 const MAX_MARCH: usize = 2000;
 
 /// How a rolling-ball blend is built: `nearest`, its refined sections measured also where the surface comes nearest
-/// them; `march`, its chart spine followed between the chart points.
-#[derive(Clone, Copy)]
+/// them; `march`, its chart spine followed between the chart points; `chart`, its centres held to the chart points: of the
+/// near and the far side of a support the one the chart is on, a blend as a support by its whole tube, and no centre at a
+/// chart point past the end of a support.
+#[derive(Clone, Copy, Default)]
 struct BlendTry {
     nearest: bool,
     march: bool,
+    chart: bool,
 }
+
+/// The part of the ball's circle the cross-sections of a blend's surface are.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Arcs {
+    /// From contact to contact, and on past both by this fraction of the angle between them.
+    Past(f64),
+    /// From one angle to another, both measured from the middle between the contacts: any part of the circle.
+    Window(f64, f64),
+}
+
+impl Arcs {
+    fn key(self) -> [u64; 2] {
+        match self {
+            Arcs::Past(w) => [w.to_bits(), u64::MAX],
+            Arcs::Window(a, b) => [a.to_bits(), b.to_bits()],
+        }
+    }
+}
+
+/// The angle a blend's arcs have when it is the support of another as a tube ([`B::tube`]): a whole turn and a little
+/// more, so that no contact is at the end of the arcs.
+const TUBE_ARC: f64 = 2.25 * PI;
+/// How far a blend is taken past its contacts for a face or an edge, narrowest first, until its vertices are on it.
+const WIDTHS: [f64; 2] = [0.25, 0.5];
 
 /// Fraction of a B-spline's parameter range added at each end when it is extended as a blend support.
 const SUPPORT_EXTENSION: f64 = 0.5;
@@ -4592,13 +5291,102 @@ mod tests {
     }
 
     #[test]
+    fn a_round_with_a_small_spine_stops_short_of_itself() {
+        // a 9 mm ball rolling round inside a 10.4 mm hole on the plane z = 0: its centre runs on a circle of radius 1.4 mm,
+        // charted over half a turn. The sections are continued past both ends of the chart by up to a ball's radius, which is
+        // more than the whole circle: they must not go round it a second time
+        let (rc, r) = (0.0104, 0.009);
+        let mut ir = boss_round_ir(rc, r, vec![]);
+        if let IrSurface::Blend { support_plus, .. } = &mut ir.surfaces[2].geom {
+            *support_plus = [true, false];
+        }
+        let pts: Vec<V3> = (0..9).map(|k| PI * k as f64 / 8.0).map(|a| [(rc - r) * a.cos(), (rc - r) * a.sin(), r]).collect();
+        for chordal in [0.0, 1e-6] {
+            if let IrCurve::Intersection { pts: q, chordal: c, .. } = &mut ir.curves[0].geom {
+                (*q, *c) = (pts.clone(), chordal);
+            }
+            for how in [BlendTry::default(), BlendTry { nearest: true, march: false, chart: true }] {
+                let s = builder(&ir).blend_surface_from(2, Arcs::Past(0.0), how).expect("the round");
+                let ((u0, u1), (v0, v1)) = s.domain();
+                let mid = |u: f64| s.eval(u, 0.5 * (v0 + v1));
+                let turned: f64 = (0..200).map(|k| {
+                    let at = |k: usize| { let q = mid(u0 + (u1 - u0) * k as f64 / 200.0); q.y.atan2(q.x) };
+                    let d = at(k + 1) - at(k);
+                    d - TAU * (d / TAU).round()
+                }).sum::<f64>().abs();
+                assert!(turned > PI && turned < TAU, "{:.0} degrees", turned.to_degrees());
+            }
+        }
+    }
+
+    /// The 1 mm round of [`round_ir`] as a surface, and a second ball of 2 mm that rolls along the far side of its tube and
+    /// under the plane z = 5: its centre is 3 mm from the round's own centre line (x = z = 1) at z = 3.
+    fn far_side_ir() -> (Ir, f64) {
+        let mut ir = round_ir(IrSurface::Plane { o: [0.0; 3], n: [1.0, 0.0, 0.0], x: [0.0, 1.0, 0.0] });
+        let x = 1.0 + 5f64.sqrt();
+        ir.surfaces.push(sn(6, IrSurface::Plane { o: [0.0, 0.0, 0.005], n: [0.0, 0.0, -1.0], x: [1.0, 0.0, 0.0] }));
+        ir.surfaces.push(sn(7, IrSurface::Blend { supports: [Some(2), Some(3)], support_plus: [true, true], spine: Some(2), spine_plus: true, range: [0.002, 0.002], limits: [None, None] }));
+        let pts = (0..5).map(|k| [x * 1e-3, -0.004 + 0.002 * k as f64, 0.003]).collect();
+        ir.curves.push(cn(8, IrCurve::Intersection { pts, surfaces: [None, None], bounds: [None, None], chordal: 0.0 }));
+        (ir, x)
+    }
+
+    #[test]
+    fn a_ball_that_touches_a_round_on_the_far_side_of_its_tube_is_found_there() {
+        let (ir, x) = far_side_ir();
+        let mut b = builder(&ir);
+        // (the round's own arc and what it is widened by do not reach there)
+        let foot = Vec3::new(1.0 + 5f64.sqrt() / 3.0, 0.0, 1.0 + 2.0 / 3.0);
+        assert!(b.support(2).unwrap().distance(foot) > 0.5 && b.tube(2).unwrap().distance(foot) < 1e-4);
+        let s = b.surface(4).unwrap_or_else(|e| panic!("{e:?}"));
+        let ((u0, u1), (v0, v1)) = s.domain();
+        for (fu, fv) in [(0.3, 0.0), (0.5, 0.5), (0.7, 1.0)] {
+            let p = s.eval(u0 + (u1 - u0) * fu, v0 + (v1 - v0) * fv);
+            assert!((p.dist(Vec3::new(x, p.y, 3.0)) - 2.0).abs() < 1e-4, "{p:?} on the ball");
+        }
+        let ends = [v0, v1].map(|v| s.eval(0.5 * (u0 + u1), v));
+        assert!(ends.iter().any(|p| (p.z - 5.0).abs() < 1e-3) && ends.iter().any(|p| ((p.x - 1.0).hypot(p.z - 1.0) - 1.0).abs() < 1e-3), "{ends:?}");
+    }
+
+    #[test]
+    fn a_face_far_round_the_ball_on_one_side_gets_a_surface_of_that_side() {
+        // on the 1 mm round's tube, a face of 240 degrees that starts in the middle of the round's own quarter: no arc
+        // widened alike on both sides of the quarter has it all without lapping itself
+        let mut ir = round_ir(IrSurface::Plane { o: [0.0; 3], n: [1.0, 0.0, 0.0], x: [0.0, 1.0, 0.0] });
+        let at = |a: f64, y: f64| [0.001 * (1.0 + a.cos()), y, 0.001 * (1.0 + a.sin())];
+        for (from, way) in [(1.25 * PI, 1.0), (1.25 * PI, -1.0)] {
+            let to = from + way * 4.0 / 3.0 * PI;
+            ir.vertices = vec![vtx(1, at(from, -0.004)), vtx(2, at(to, -0.004)), vtx(3, at(to, 0.004)), vtx(4, at(from, 0.004))];
+            ir.curves.truncate(2);
+            for y in [-0.004, 0.004] {
+                // (from x towards -z for a circle about +y)
+                ir.curves.push(cn(20, IrCurve::Circle { c: [0.001, y, 0.001], n: [0.0, -way, 0.0], x: [1.0, 0.0, 0.0], r: 0.001 }));
+            }
+            for a in [from, to] {
+                ir.curves.push(cn(21, IrCurve::Line { o: at(a, 0.0), d: [0.0, 1.0, 0.0] }));
+            }
+            let edge = |id, curve, start, end| IrEdge { id, curve: Some(curve), start: Some(start), end: Some(end), fin_curve: None, tol: None };
+            ir.edges = vec![edge(30, 2, 0, 1), edge(31, 5, 1, 2), edge(32, 3, 3, 2), edge(33, 4, 0, 3)];
+            let fins = [(0, true), (1, true), (2, false), (3, false)].map(|(edge, forward)| IrFin { edge, forward }).to_vec();
+            let face = IrFace { id: 1, surface: Some(2), same_sense: way > 0.0, loops: vec![IrLoop { id: 2, fins, vertex: None }], back: false, colour: None, sw_id: None, sw_ids: vec![] };
+            let mut b = builder(&ir);
+            let l = b.body.add_lump();
+            let sh = b.body.add_shell(l);
+            b.face(sh, &face).unwrap_or_else(|e| panic!("{e:?}"));
+            let f = b.body.face_ids().next().expect("a face");
+            let area = ck_topo::mass::face_area(&b.body, f);
+            assert!((area - 4.0 / 3.0 * PI * 8.0).abs() < 1e-3 * area, "way {way}: area {area}");
+        }
+    }
+
+    #[test]
     fn a_spine_that_would_take_too_many_sections_to_follow_is_refused() {
         // a 1 um ball round a 1000 m boss, its spine charted by 100 points over half a turn: following the locus a
         // radius at a time would take millions of sections. The march is refused, not taken on sections no one measured
         let (rc, r) = (1000.0, 1e-6);
         let ir = boss_round_ir(rc, r, boss_chart(rc, r, 100, PI));
         let mut b = builder(&ir);
-        assert!(b.blend_surface_from(2, 0.0, BlendTry { nearest: true, march: true }).is_err());
+        assert!(b.blend_surface_from(2, Arcs::Past(0.0), BlendTry { nearest: true, march: true, chart: false }).is_err());
     }
 
     #[test]
@@ -4611,7 +5399,7 @@ mod tests {
         let pts = boss_chart(rc, r, 450, FRAC_PI_2);
         let ir = boss_round_ir(rc, r, pts.clone());
         let mut b = builder(&ir);
-        let s = b.blend_surface(2, 0.0).expect("the round");
+        let s = b.blend_surface(2, Arcs::Past(0.0)).expect("the round");
         let Surface::BSpline(bs) = &s else { panic!("blend as a spline") };
         let ((u0, u1), (v0, v1)) = bs.domain();
         for i in 0..=100 {
@@ -4624,8 +5412,8 @@ mod tests {
         crowded.push(*pts.last().unwrap());
         let ir = boss_round_ir(rc, r, crowded);
         let mut b = builder(&ir);
-        assert!(b.blend_surface_from(2, 0.0, BlendTry { nearest: false, march: false }).is_err(), "a blend measured off its ball is not taken");
-        let s = b.blend_surface(2, 0.0).expect("the round, followed");
+        assert!(b.blend_surface_from(2, Arcs::Past(0.0), BlendTry::default()).is_err(), "a blend measured off its ball is not taken");
+        let s = b.blend_surface(2, Arcs::Past(0.0)).expect("the round, followed");
         let Surface::BSpline(bs) = &s else { panic!("blend as a spline") };
         let ((u0, u1), (v0, v1)) = bs.domain();
         for i in 0..=100 {
@@ -4671,11 +5459,11 @@ mod tests {
         // measure the interval by. The surface is not taken (it is within 4 um of the floor, but no one measured it)
         let ir = floor_round_ir(&[(0.00012, 0.0), (0.00014, 4e-6), (0.00111, 4e-6), (0.00113, 0.0)]);
         let mut b = builder(&ir);
-        let e = b.blend_surface(2, 0.0).expect_err("an unmeasured interval");
+        let e = b.blend_surface(2, Arcs::Past(0.0)).expect_err("an unmeasured interval");
         assert!(e.message.contains("could not be measured"), "{}", e.message);
         // without the step it is the round
         let ir = floor_round_ir(&[]);
-        assert!(builder(&ir).blend_surface(2, 0.0).is_ok());
+        assert!(builder(&ir).blend_surface(2, Arcs::Past(0.0)).is_ok());
     }
 
     #[test]
@@ -4706,7 +5494,7 @@ mod tests {
         }).collect();
         let curves = vec![cn(4, IrCurve::Intersection { pts, surfaces: [None, None], bounds: [None, None], chordal: 0.0 })];
         let ir = Ir { schema: "test".into(), surfaces, curves, ..Default::default() };
-        let s = builder(&ir).blend_surface(2, 0.0).expect("the blend");
+        let s = builder(&ir).blend_surface(2, Arcs::Past(0.0)).expect("the blend");
         let ((u0, u1), (v0, v1)) = s.domain();
         for i in 0..=200 {
             let u = u0 + (u1 - u0) * i as f64 / 200.0;
@@ -4729,7 +5517,7 @@ mod tests {
         // straight round, but its contact line runs 0.19 mm under the ridge
         let ir = floor_round_ir(&[(0.00011, 0.0), (0.0003125, 5e-4), (0.00052, 0.0)]);
         let mut b = builder(&ir);
-        let e = b.blend_surface(2, 0.0).expect_err("off the floor");
+        let e = b.blend_surface(2, Arcs::Past(0.0)).expect_err("off the floor");
         assert!(e.message.contains("contact lines"), "{}", e.message);
     }
 
@@ -4762,8 +5550,8 @@ mod tests {
         let curves = vec![cn(4, IrCurve::Intersection { pts, surfaces: [None, None], bounds: [None, None], chordal: 0.0 })];
         let ir = Ir { schema: "test".into(), surfaces, curves, ..Default::default() };
         let mut b = builder(&ir);
-        assert!(b.blend_surface_from(2, 0.0, BlendTry { nearest: false, march: false }).is_err(), "stalls at chord fractions");
-        let s = b.blend_surface(2, 0.0).expect("read measured where nearest");
+        assert!(b.blend_surface_from(2, Arcs::Past(0.0), BlendTry::default()).is_err(), "stalls at chord fractions");
+        let s = b.blend_surface(2, Arcs::Past(0.0)).expect("read measured where nearest");
         let Surface::BSpline(bs) = &s else { panic!("blend as a spline") };
         let ((u0, u1), (v0, v1)) = bs.domain();
         // on the ball: r from the centre locus (the wall's profile offset by r, at z = r; the wall runs on straight past
@@ -4900,6 +5688,29 @@ mod tests {
     }
 
     #[test]
+    fn a_vertex_of_a_large_tolerance_goes_where_its_curves_come_nearest() {
+        // three lines that pass within 3 um of each other near (10, 0, 0) mm; the file puts their vertex 0.3 mm away with a
+        // tolerance of 0.8 mm. No valid body has a tolerance that size, and none is needed
+        let curves = vec![cn(1, IrCurve::Line { o: [0.0; 3], d: [1.0, 0.0, 0.0] }), cn(2, IrCurve::Line { o: [0.01, 0.0, 3e-6], d: [0.0, 1.0, 0.0] }), cn(3, IrCurve::Line { o: [0.01, 2e-6, 0.0], d: [0.0, 0.0, 1.0] })];
+        let vertices = vec![IrVertex { id: 10, p: [0.0; 3], tol: None }, IrVertex { id: 11, p: [0.0102, 1e-4, 2e-4], tol: Some(8e-4) }, IrVertex { id: 12, p: [0.01, 0.01, 3e-6], tol: None }, IrVertex { id: 13, p: [0.01, 2e-6, 0.01], tol: None }];
+        let edge = |id, curve, start, end| IrEdge { id, curve: Some(curve), start: Some(start), end: Some(end), fin_curve: None, tol: None };
+        let mut ir = Ir { schema: "test".into(), curves, vertices, edges: vec![edge(20, 0, 0, 1), edge(21, 1, 1, 2), edge(22, 2, 1, 3)], ..Default::default() };
+        let mut b = builder(&ir);
+        for i in 0..3 {
+            b.edge(i).unwrap_or_else(|e| panic!("{e:?}"));
+        }
+        let v = b.vertex(1).0;
+        assert!(b.body.vertex(v).p.dist(Vec3::new(10.0, 0.0, 0.0)) < 5e-3, "{:?}", b.body.vertex(v).p);
+        assert!(b.body.vertex(v).tol > 0.0 && b.body.vertex(v).tol < 5e-3, "{}", b.body.vertex(v).tol);
+        assert!(ck_check::validate_edges(&b.body, 1e-6, ck_check::DEFAULT_TOL_CAP).is_empty());
+        // curves that stay further apart than that: the vertex and its tolerance are the file's
+        ir.curves[2].geom = IrCurve::Line { o: [0.01, 4e-4, 0.0], d: [0.0, 0.0, 1.0] };
+        let mut b = builder(&ir);
+        let (v, p) = b.vertex(1);
+        assert!(p.dist(Vec3::new(10.2, 0.1, 0.2)) < 1e-9 && b.body.vertex(v).tol >= 0.8);
+    }
+
+    #[test]
     fn the_curve_of_a_tolerant_edge_may_miss_its_vertices_by_the_edges_tolerance() {
         // a 10 mm line edge whose end vertex (exact: the file gives it no tolerance of its own) is 20 um off the line. As an
         // exact edge it is refused; as a tolerant edge of 30 um it is read, its vertex taking the distance as its tolerance;
@@ -5003,6 +5814,54 @@ mod tests {
             on_plane.max(on_cyl) / (1.0 + p.len())
         }).fold(0.0, f64::max);
         assert!(worst < 2e-6, "the curve is {worst:.3e} (1 + |p|) mm off its supports");
+    }
+
+    #[test]
+    fn a_chart_that_runs_on_past_the_end_of_a_round_gives_the_curve_to_its_end() {
+        // the round's contact line on the plane z = 0, from y = -10 to 10 mm, charted by points of which the last is far past
+        // its end and nowhere near the plane: the curve is the contact line, the way the chart runs
+        let mut ir = round_ir(IrSurface::Plane { o: [0.0; 3], n: [1.0, 0.0, 0.0], x: [0.0, 1.0, 0.0] });
+        for turned in [false, true] {
+            let mut pts: Vec<V3> = [(-0.008, 0.0), (0.0, 0.0), (0.008, 0.0), (0.04, 0.02)].iter().map(|(y, z)| [0.001, *y, *z]).collect();
+            if turned {
+                pts.reverse();
+            }
+            ir.curves.truncate(2);
+            ir.curves.push(cn(6, IrCurve::Intersection { pts, surfaces: [Some(0), None], bounds: [None, Some((2, 0))], chordal: 0.0 }));
+            let mut b = builder(&ir);
+            let c = b.curve(2).unwrap_or_else(|e| panic!("{e:?}"));
+            let (t0, t1) = c.curve.range();
+            let (a, z) = (c.curve.eval(t0), c.curve.eval(t1));
+            let (lo, hi) = if turned { (z, a) } else { (a, z) };
+            assert!(lo.dist(Vec3::new(1.0, -10.0, 0.0)) < 0.01 && hi.dist(Vec3::new(1.0, 10.0, 0.0)) < 0.01, "{a:?} {z:?}");
+        }
+    }
+
+    #[test]
+    fn a_curve_along_a_groove_and_back_stays_on_the_side_its_chart_is_on() {
+        // a plane that dips under the top line of a 10 mm cylinder as it goes: they meet in a curve that comes back along
+        // the cylinder a millimetre or two from where it went out, round a tip at x = -10. The chart has few points on the
+        // way back, far apart: what is found between them must be the way back too, not the way out next to it
+        let surfaces = vec![
+            sn(1, IrSurface::Cylinder { o: [0.0; 3], axis: [1.0, 0.0, 0.0], r: 0.01, x: [0.0, 1.0, 0.0] }),
+            sn(2, IrSurface::Plane { o: [-0.01, 0.0, 0.01], n: [0.001 / (1.0f64 + 1e-6).sqrt(), 0.0, 1.0 / (1.0f64 + 1e-6).sqrt()], x: [0.0, 1.0, 0.0] }),
+        ];
+        let z = |x: f64| 10.0 - 0.001 * (x + 10.0);
+        let y = |x: f64| (100.0 - z(x) * z(x)).max(0.0).sqrt();
+        let pts: Vec<V3> = [(100.0, 1.0), (40.0, 1.0), (0.0, 1.0), (-8.0, 1.0), (-10.0, 0.0), (-8.0, -1.0), (90.0, -1.0), (190.0, -1.0)].iter().map(|(x, side)| [x * 1e-3, side * y(*x) * 1e-3, z(*x) * 1e-3]).collect();
+        let curves = vec![cn(3, IrCurve::Intersection { pts: pts.clone(), surfaces: [Some(0), Some(1)], bounds: [None, None], chordal: 0.002 })];
+        let ir = Ir { schema: "test".into(), surfaces, curves, ..Default::default() };
+        let c = builder(&ir).intersection_held(0).unwrap_or_else(|e| panic!("{e:?}"));
+        let (t0, t1) = c.curve.range();
+        let on: Vec<Vec3> = (0..=2000).map(|k| c.curve.eval(t0 + (t1 - t0) * k as f64 / 2000.0)).collect();
+        let tip = on.iter().position(|p| p.y < 0.0).expect("a way back");
+        for (k, p) in on.iter().enumerate() {
+            assert!((p.y.hypot(p.z) - 10.0).abs() < 2e-3 && (p.z - z(p.x)).abs() < 2e-3, "{p:?} on both");
+            assert!((k < tip) == (p.y >= 0.0), "{p:?} changes sides");
+        }
+        for w in on.windows(2) {
+            assert!(w[0].dist(w[1]) < 1.0, "no jumps");
+        }
     }
 
     /// An edge whose file tolerance covers its distance from a face (a tolerant edge: here a cap circle 0.3 um below the
@@ -5143,6 +6002,26 @@ mod tests {
             assert!((q.y - 2.0).abs() < 1e-3, "{q:?}");
             assert!((q.dist(Vec3::new(1.0, q.y, 1.0)) - 1.0).abs() < 1e-3, "{q:?}");
         }
+    }
+
+    #[test]
+    fn a_bent_sp_curve_on_a_blend_keeps_its_shape_between_its_vertices() {
+        // a curve of degree 2 across the round, in the file's parameters (metres along the spine, counted from 5 mm before
+        // y = 0, and the fraction of the quarter): halfway it is at 9.75 mm and 0.4 of the way across
+        let mut ir = round_ir(IrSurface::Plane { o: [0.0; 3], n: [1.0, 0.0, 0.0], x: [0.0, 1.0, 0.0] });
+        let ctrl = vec![vec![0.007, 0.0], vec![0.010, 0.3], vec![0.012, 1.0]];
+        let uv = NurbsCurveIr { degree: 2, dim: 2, ctrl, weights: None, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], periodic: false, closed: false };
+        ir.curves.push(cn(6, IrCurve::Sp { surface: Some(2), uv: Some(uv) }));
+        let (p1, p2) = ([0.001, 0.002, 0.0], [0.0, 0.007, 0.001]);
+        ir.curves.push(cn(7, IrCurve::Trimmed { basis: Some(2), p1, p2, t1: 0.0, t2: 1.0 }));
+        ir.vertices = vec![vtx(1, p1), vtx(2, p2)];
+        ir.edges = vec![fin_edge(3)];
+        let mut b = builder(&ir);
+        let info = b.edge(0).unwrap_or_else(|e| panic!("{e:?}"));
+        let c = &b.body.edge(info.segs[0]).curve;
+        let a = 0.4 * FRAC_PI_2;
+        let q = Vec3::new(1.0 - a.sin(), 4.75, 1.0 - a.cos());
+        assert!(c.eval(c.closest_param(q)).dist(q) < 2e-3, "{:?} for {q:?}", c.eval(c.closest_param(q)));
     }
 
     #[test]

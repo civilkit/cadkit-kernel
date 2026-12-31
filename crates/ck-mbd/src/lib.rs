@@ -1,12 +1,15 @@
 //! Rigid-body mechanisms with exact constraints: assemble bodies and joints at a known position, drive a
 //! coordinate to a new value and solve for the poses, then read the forces the joints carry under static loads.
 //! Lengths and forces are in whatever units the caller uses (CivilKit: mm and N). `Motion` moves the mechanism over
-//! time under its masses (see `dynamics`). No contact yet.
+//! time under its masses (see `dynamics`). No contact yet. A cable (`cable`) runs through points on bodies or the
+//! ground and only pulls: while taut it holds its length, while slack it holds nothing.
 
 mod dynamics;
+mod tyre;
 mod elastic;
 mod linear;
-pub use dynamics::{is_physical, principal_moments, Energy, Mass, Motion, Profile, Push, Snapshot, Source, Stats};
+pub use dynamics::{is_physical, principal_moments, CableLog, Energy, Mass, Motion, Profile, Push, Snapshot, Source, Stats, TyreRange};
+pub use tyre::{patch, Curve, Outside, Patch, Surface, Tyre};
 pub use elastic::Stop;
 use elastic::Element;
 use linear::Factor;
@@ -124,6 +127,9 @@ enum Joint {
     /// A pinion (a hinge's wheel) driving a rack (a slider's end `a`) on the same carrier; the teeth meet at `at`,
     /// held by the carrier, and `sense` is -1 when a forward turn drives the rack backwards.
     Rack { pinion: usize, slider: usize, at: Anchor, radius: f64, sense: f64, on_wheels: [Option<Anchor>; 2] },
+    /// A cable through the points `cables[cable]` (point pulleys, no wheel radius). While `taut` its length along the
+    /// points is held at `length` (one equation, the same tension all along); while slack it holds nothing.
+    Cable { cable: usize, length: f64, taut: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,7 +147,25 @@ pub enum Error {
     NoInertia { body: usize },
     /// In a motion over time: the error control asked for a step shorter than the run allows, at `time`.
     StepTooSmall { time: f64 },
+    /// In a motion over time: the starting velocities do not meet the joints, drives and held speeds; body `body`
+    /// (one with mass) would have to change by `change` (its centre's speed, or its spin times the size).
+    StartVelocity { body: usize, change: f64 },
+    /// At rest: tyre `tyre` would have to hold more than its grip (on too steep a slope).
+    Slides { tyre: usize },
+    /// Cable joint `joint` would have to stretch: what pulls it longer is held by drives or other joints.
+    Stretched { joint: usize },
+    /// Which cables are taut at rest under springs could not be settled (they kept changing).
+    CablesUndecided,
+    /// A point of cable joint `joint` reached the next point along it (a weight pulled into its pulley) or passed
+    /// through it: a point pulley cannot be followed there.
+    ThroughPulley { joint: usize },
 }
+
+/// A segment of a cable shorter than this part of the cable's length counts as one that has closed up.
+const CABLE_CLOSED: f64 = 1e-6;
+
+/// A cable this close to its length (relative) counts as at it.
+const CABLE_SLACK: f64 = 1e-9;
 
 /// A force at a world point and a pure moment (couple) that joint `joint` puts on body `body`.
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +194,7 @@ struct Metric {
 }
 
 /// One scalar equation: its value (a length) and its gradient for each body it touches.
+#[derive(Clone)]
 struct Row {
     value: f64,
     grad: Vec<(usize, [f64; 6])>,
@@ -184,6 +209,11 @@ pub struct Mechanism {
     elements: Vec<Element>,
     /// The conditioning at the last correction the latest `solve` made, if it made one.
     seen: Option<(usize, f64)>,
+    /// The points of each cable.
+    cables: Vec<Vec<Anchor>>,
+    /// Whether a solve leaves a slack cable alone when the bodies pull it longer than its length (a motion over time,
+    /// which takes it up itself); otherwise the cable is taken taut there.
+    pub(crate) loose_cables: bool,
 }
 
 impl Mechanism {
@@ -218,6 +248,7 @@ impl Mechanism {
             Joint::Gear { mesh: Mesh::Teeth { at, .. }, .. } => [Some(at), None],
             Joint::Gear { .. } => [None, None],
             Joint::Rack { at, .. } => [Some(at), None],
+            Joint::Cable { .. } => [None, None],
         })
         .chain(self.joints.iter().filter_map(|j| match j {
             Joint::Gear { on_wheels, .. } | Joint::Rack { on_wheels, .. } => Some(*on_wheels),
@@ -227,8 +258,10 @@ impl Mechanism {
         .chain(self.elements.iter().flat_map(|e| match *e {
             Element::Strut { a, b, .. } => [Some(a), Some(b)],
             Element::Torsion { .. } => [None, None],
+            Element::Support { at, .. } => [Some(at), None],
         })
         .flatten())
+        .chain(self.cables.iter().flatten().copied())
     }
 
     fn metric(&self) -> Metric {
@@ -536,6 +569,275 @@ impl Mechanism {
         }
     }
 
+    /// A cable through `points` in order (a body, or `None` for the ground, and the world point now), each a point
+    /// pulley: no wheel radius, no friction, the same tension all along. Its length is `length`, or the length along
+    /// the points now; it starts taut when it is that long (to a billionth), slack when longer. `None` with fewer than
+    /// two points, no point on a body, an unknown body, two points in a row at the same place, or a length shorter than
+    /// the path now.
+    pub fn cable(&mut self, points: &[(Option<usize>, V3)], length: Option<f64>) -> Option<usize> {
+        let n = self.bodies.len();
+        if points.len() < 2 || points.iter().all(|p| p.0.is_none()) || points.iter().any(|p| p.0.is_some_and(|i| i >= n)) {
+            return None;
+        }
+        let path: f64 = points.windows(2).map(|w| norm(sub(w[1].1, w[0].1))).sum();
+        if !path.is_finite() || points.windows(2).any(|w| norm(sub(w[1].1, w[0].1)) <= 1e-9 * path) {
+            return None;
+        }
+        let length = length.unwrap_or(path);
+        if !(length >= path * (1.0 - CABLE_SLACK)) || !length.is_finite() {
+            return None;
+        }
+        let length = length.max(path);
+        let anchors = points.iter().map(|&(b, w)| self.anchor(b, w)).collect();
+        self.cables.push(anchors);
+        let taut = length <= path * (1.0 + CABLE_SLACK);
+        Some(self.push(Joint::Cable { cable: self.cables.len() - 1, length, taut }))
+    }
+
+    /// A cable's length along its points now, and per point the direction in which moving that point lengthens the
+    /// cable at unit rate (the unit along the segment before it minus the unit along the one after): the cable pulls
+    /// each point the opposite way with its tension. The length is not a number where two points in a row meet.
+    fn cable_path(&self, cable: usize) -> Option<(f64, Vec<(Anchor, V3)>)> {
+        let points = self.cables.get(cable)?;
+        let at: Vec<V3> = points.iter().map(|&a| self.point(a)).collect();
+        let mut total = 0.0;
+        let mut units = Vec::with_capacity(at.len());
+        for w in at.windows(2) {
+            let d = sub(w[1], w[0]);
+            let l = norm(d);
+            total += if l > 0.0 { l } else { f64::NAN };
+            units.push(if l > 0.0 { scale(d, 1.0 / l) } else { [0.0; 3] });
+        }
+        let pulls = (0..points.len())
+            .map(|k| {
+                let before = if k > 0 { units[k - 1] } else { [0.0; 3] };
+                (points[k], sub(before, units.get(k).copied().unwrap_or([0.0; 3])))
+            })
+            .collect();
+        Some((total, pulls))
+    }
+
+    /// A cable's length along its points now, its own length, and whether it is taut; `None` for other joints.
+    pub fn cable_state(&self, joint: usize) -> Option<(f64, f64, bool)> {
+        let Some(&Joint::Cable { cable, length, taut }) = self.joints.get(joint) else { return None };
+        Some((self.cable_path(cable)?.0, length, taut))
+    }
+
+    /// How many points a cable joint runs through (0 for other joints).
+    pub fn cable_points(&self, joint: usize) -> usize {
+        match self.joints.get(joint) {
+            Some(&Joint::Cable { cable, .. }) => self.cables.get(cable).map_or(0, Vec::len),
+            _ => 0,
+        }
+    }
+
+    /// The cable joints.
+    pub fn cable_joints(&self) -> Vec<usize> {
+        (0..self.joints.len()).filter(|&j| matches!(self.joints[j], Joint::Cable { .. })).collect()
+    }
+
+    pub(crate) fn set_taut(&mut self, joint: usize, to: bool) {
+        if let Some(Joint::Cable { taut, .. }) = self.joints.get_mut(joint) {
+            *taut = to;
+        }
+    }
+
+    /// Which cables are taut, in joint order.
+    pub fn cables_taut(&self) -> Vec<bool> {
+        self.joints.iter().filter_map(|j| if let Joint::Cable { taut, .. } = *j { Some(taut) } else { None }).collect()
+    }
+
+    /// How far a cable may be from its length and still count as at it: a billionth of it (or of the mechanism),
+    /// and what rounding leaves of the coordinates.
+    fn cable_tolerance(&self, length: f64) -> f64 {
+        let m = self.metric();
+        CABLE_SLACK * length.max(m.length) + 64.0 * f64::EPSILON * m.far
+    }
+
+    /// Arithmetic for looking at every cable's path once.
+    fn spend_on_cables(&self) -> Result<(), Error> {
+        self.spend(100.0 * (self.cables.iter().map(Vec::len).sum::<usize>() + self.joints.len()) as f64)
+    }
+
+    /// Takes taut every slack cable that the bodies pull longer than its length; whether any was.
+    fn take_up(&mut self) -> Result<bool, Error> {
+        if self.cables.is_empty() {
+            return Ok(false);
+        }
+        self.spend_on_cables()?;
+        let mut any = false;
+        for j in self.cable_joints() {
+            if let Some((now, length, false)) = self.cable_state(j) {
+                if now - length > self.cable_tolerance(length) {
+                    self.set_taut(j, true);
+                    any = true;
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    /// Every cable as long as its length taut, every shorter one slack: what the geometry alone allows.
+    pub fn tighten(&mut self) -> Result<(), Error> {
+        if self.cables.is_empty() {
+            return Ok(());
+        }
+        self.spend_on_cables()?;
+        for j in self.cable_joints() {
+            if let Some((now, length, _)) = self.cable_state(j) {
+                let tol = self.cable_tolerance(length);
+                self.set_taut(j, now - length >= -tol);
+            }
+        }
+        Ok(())
+    }
+
+    /// Per cable, every segment (from a point to the next) now.
+    pub(crate) fn cable_segments(&self) -> Vec<(usize, f64, Vec<V3>)> {
+        self.cable_joints()
+            .into_iter()
+            .filter_map(|j| {
+                let Some(&Joint::Cable { cable, length, .. }) = self.joints.get(j) else { return None };
+                let at: Vec<V3> = self.cables.get(cable)?.iter().map(|&a| self.point(a)).collect();
+                Some((j, length, at.windows(2).map(|w| sub(w[1], w[0])).collect()))
+            })
+            .collect()
+    }
+
+    /// A cable one of whose points has reached the next one now (a segment closed up to a millionth of the cable), or
+    /// went through it since `before`: the segment turned back, and on the way straight from where it was to where
+    /// it is it passes within a tenth of its length of nothing (a segment that only swung round does not).
+    pub(crate) fn through_pulley(&self, before: &[(usize, f64, Vec<V3>)]) -> Option<usize> {
+        if before.is_empty() {
+            return None;
+        }
+        let now = self.cable_segments();
+        now.iter()
+            .zip(before)
+            .find(|((_, length, n), (_, _, b))| {
+                n.iter().zip(b).any(|(&d1, &d0)| {
+                    if norm(d1) <= CABLE_CLOSED * length {
+                        return true;
+                    }
+                    if dot(d1, d0) >= 0.0 {
+                        return false;
+                    }
+                    let e = sub(d1, d0);
+                    let s = (-dot(d0, e) / dot(e, e).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+                    norm(add(d0, scale(e, s))) < 0.1 * norm(d0).max(norm(d1))
+                })
+            })
+            .map(|((j, _, _), _)| *j)
+    }
+
+    /// Decides which cables pull under `loads` in this position. Every cable as long as its length may pull; the
+    /// tensions are the least squares (Lawson and Hanson's active set for unknowns that may not go below nothing):
+    /// starting from no cable, the cable that would take most off what is left over is added, and where that has a
+    /// cable push, the forces are moved back towards the last ones until it carries nothing and it is let go. A cable
+    /// can come back. The cables that end up carrying the loads are taut, the rest slack. Where the loads are not held
+    /// by any pulling set, the taut ones are those of the set that comes nearest (the mechanism moves).
+    pub fn slacken(&mut self, loads: &[(Anchor, V3)]) -> Result<(), Error> {
+        self.tighten()?;
+        let m = self.metric();
+        let (rows, first) = self.rows(&m);
+        let cables: Vec<(usize, usize)> = self.cable_joints().into_iter().filter(|&j| self.cable_state(j).is_some_and(|c| c.2)).filter_map(|j| Some((j, *first.get(j)?))).collect();
+        if cables.is_empty() {
+            return Ok(());
+        }
+        let (q, size) = self.applied(&m, loads);
+        let tol = 1e-9 * size;
+        let n = rows.len();
+        let is_cable = |k: usize| cables.iter().any(|c| c.1 == k);
+        let mut held: Vec<bool> = (0..n).map(|k| !is_cable(k)).collect();
+        // the least forces on the rows held, nothing on the others
+        let solve = |held: &[bool]| -> Result<Vec<f64>, Error> {
+            let idx: Vec<usize> = (0..n).filter(|&k| held[k]).collect();
+            let sub: Vec<Row> = idx.iter().map(|&k| rows[k].clone()).collect();
+            let l = self.factor(&sub)?.forces(&q);
+            let mut full = vec![0.0; n];
+            idx.iter().zip(l).for_each(|(&k, v)| full[k] = v);
+            Ok(full)
+        };
+        let left = |lambda: &[f64]| {
+            let mut r = q.clone();
+            for (row, &l) in rows.iter().zip(lambda) {
+                for (i, g) in &row.grad {
+                    (0..6).for_each(|c| r[i * 6 + c] += g[c] * l);
+                }
+            }
+            r
+        };
+        let along = |k: usize, r: &[f64]| rows[k].grad.iter().map(|(i, g)| (0..6).map(|c| g[c] * r[i * 6 + c]).sum::<f64>()).sum::<f64>();
+        let mut x = solve(&held)?;
+        let mut refused: Vec<usize> = Vec::new();
+        for _ in 0..4 * cables.len() + 4 {
+            let r = left(&x);
+            // a tension (minus the row's force) taking off what is left over: the row's gradient along it
+            let best = cables.iter().filter(|c| !held[c.1] && !refused.contains(&c.1)).map(|c| (c.1, along(c.1, &r))).filter(|c| c.1 > tol).max_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((added, _)) = best else { break };
+            held[added] = true;
+            for _ in 0..cables.len() + 1 {
+                let z = solve(&held)?;
+                // a cable row's force above nothing pushes
+                let pushing: Vec<usize> = cables.iter().map(|c| c.1).filter(|&k| held[k] && z[k] > tol).collect();
+                if pushing.is_empty() {
+                    x = z;
+                    break;
+                }
+                let step = pushing.iter().map(|&k| (-x[k]).max(0.0) / (z[k] - x[k])).fold(1.0, f64::min);
+                x.iter_mut().zip(&z).for_each(|(x, z)| *x += step * (z - *x));
+                for &(_, k) in &cables {
+                    if held[k] && x[k] > -tol {
+                        held[k] = false;
+                        x[k] = 0.0;
+                    }
+                }
+            }
+            if !held[added] {
+                // rounding would only add and drop it again
+                refused.push(added);
+            } else {
+                refused.clear();
+            }
+        }
+        for &(j, k) in &cables {
+            self.set_taut(j, held[k]);
+        }
+        Ok(())
+    }
+
+    /// `settle`, then `slacken`, again until the cables that pull no longer change (a spring that pushes a cable
+    /// slack moves on once it is let go; one that pulls a slack cable longer is held once it is taut).
+    pub fn settle_cables(&mut self, loads: &[(Anchor, V3)]) -> Result<(), Error> {
+        if self.cables.is_empty() {
+            return self.settle(loads);
+        }
+        for _ in 0..8 {
+            let before = self.cables_taut();
+            self.settle(loads)?;
+            self.spend_on_cables()?;
+            self.slacken(loads)?;
+            if self.cables_taut() == before {
+                return Ok(());
+            }
+        }
+        Err(Error::CablesUndecided)
+    }
+
+    /// After a solve that failed: a cable that would have to stretch for the joints and drives to be met (the
+    /// solve meets them with every cable let go, and this one is then longer than its length).
+    pub fn stretched_cable(&self) -> Option<usize> {
+        let cables = self.cable_joints();
+        if cables.is_empty() {
+            return None;
+        }
+        let mut free = self.clone();
+        free.loose_cables = true;
+        cables.iter().for_each(|&j| free.set_taut(j, false));
+        free.solve().ok()?;
+        cables.into_iter().find(|&j| free.cable_state(j).is_some_and(|(now, length, _)| now - length > free.cable_tolerance(length)))
+    }
+
     fn push(&mut self, j: Joint) -> usize {
         self.joints.push(j);
         self.joints.len() - 1
@@ -607,6 +909,14 @@ impl Mechanism {
                     rows.extend([(0, 1), (1, 2), (2, 0)].map(|(i, k)| self.square(s, a.body, on_a[i], b.body, on_b[k])));
                 }
                 Joint::Turn { .. } | Joint::Gear { .. } | Joint::Rack { .. } => {}
+                Joint::Cable { cable, length, taut } => {
+                    if taut {
+                        if let Some((now, pulls)) = self.cable_path(cable) {
+                            let grad = pulls.into_iter().filter_map(|(a, g)| self.along(s, a, g)).collect();
+                            rows.push(Row { value: now - length, grad });
+                        }
+                    }
+                }
                 Joint::Drive { at, dir, value } => {
                     let grad = self.along(s, at, dir).into_iter().collect();
                     rows.push(Row { value: dot(self.point(at), dir) - value, grad });
@@ -707,6 +1017,19 @@ impl Mechanism {
                 numbers.push(l(0));
                 continue;
             }
+            if let Joint::Cable { cable, taut, .. } = *j {
+                if let (true, Some((_, pulls))) = (taut, self.cable_path(cable)) {
+                    // the tension -l(0) pulls each point along both its segments
+                    for (a, g) in pulls {
+                        if let Some(body) = a.body {
+                            out.push(Wrench { joint, body, at: self.point(a), force: scale(g, l(0)), moment: [0.0; 3] });
+                        }
+                    }
+                }
+                on_a.push(([0.0; 3], [0.0; 3]));
+                numbers.push(if taut { -l(0) } else { 0.0 });
+                continue;
+            }
             // the force and moment on the first end; the second end gets the opposite, at the same point
             let (ends, force, moment) = match *j {
                 Joint::Ball { a, b } => ([Some(a), Some(b)], [l(0), l(1), l(2)], [0.0; 3]),
@@ -715,7 +1038,7 @@ impl Mechanism {
                     ([Some(a), Some(b)], [l(0), l(1), l(2)], moment)
                 }
                 Joint::Universal { a, b, pin_a, pin_b } => ([Some(a), Some(b)], [l(0), l(1), l(2)], couple(a.body, pin_a, b.body, pin_b, 3)),
-                Joint::Gear { .. } | Joint::Rack { .. } => ([None, None], [0.0; 3], [0.0; 3]),
+                Joint::Gear { .. } | Joint::Rack { .. } | Joint::Cable { .. } => ([None, None], [0.0; 3], [0.0; 3]),
                 Joint::Turn { hinge, .. } => match self.joints.get(hinge) {
                     Some(&Joint::Hinge { a, b, axis, .. }) => ([Some(a), Some(b)], [0.0; 3], scale(self.direction(b.body, axis), m.length * l(0))),
                     _ => ([None, None], [0.0; 3], [0.0; 3]),
@@ -782,8 +1105,29 @@ impl Mechanism {
         self.newton(true)
     }
 
+    /// Taut cables are held at their lengths first, so a weight hanging on one follows it; where the joints and drives
+    /// cannot be met that way (a drive pushes a point towards its pulley) every cable is let go and only those then
+    /// pulled past their lengths are taken taut: a cable only ever holds a length from above.
     fn newton(&mut self, chord: bool) -> Result<(), Error> {
+        let first = self.newton_once(chord);
+        if self.loose_cables || !matches!(first, Err(Error::Unsolved { .. })) || !self.cables_taut().contains(&true) {
+            return first;
+        }
+        let joints = self.joints.clone();
+        self.cable_joints().into_iter().for_each(|j| self.set_taut(j, false));
+        match self.newton_once(chord) {
+            Ok(()) => Ok(()),
+            Err(Error::TooMuchWork) => Err(Error::TooMuchWork),
+            Err(_) => {
+                self.joints = joints;
+                first
+            }
+        }
+    }
+
+    fn newton_once(&mut self, chord: bool) -> Result<(), Error> {
         let before = (self.bodies.clone(), self.joints.clone());
+        let segments = self.cable_segments();
         let mut worst = f64::INFINITY;
         let mut failed = None;
         let mut kept: Option<Factor> = None;
@@ -797,6 +1141,15 @@ impl Mechanism {
             // `max` skips NaN, so a value that is not finite is counted as an unbounded miss
             worst = rows.iter().fold(0.0, |w: f64, r| if r.value.is_finite() { w.max(r.value.abs()) } else { f64::INFINITY });
             if worst <= close || (worst <= 100.0 * close && worst >= 0.5 * last) {
+                // a slack cable the bodies were moved to pull longer than its length is taut: held at it from here
+                if !self.loose_cables && self.take_up()? {
+                    (worst, kept) = (f64::INFINITY, None);
+                    continue;
+                }
+                if let Some(joint) = self.through_pulley(&segments) {
+                    (self.bodies, self.joints) = before;
+                    return Err(Error::ThroughPulley { joint });
+                }
                 return Ok(());
             }
             if !worst.is_finite() {
@@ -886,11 +1239,19 @@ impl Forces {
     fn number(&self, joint: usize) -> f64 {
         self.numbers.get(joint).copied().unwrap_or(0.0)
     }
-    /// Tension in a link (compression is negative); zero for other joints.
+    /// Tension in a link (compression is negative) or a taut cable (the same all along it); zero for other joints
+    /// and a slack cable.
     pub fn tension(&self, joint: usize) -> f64 {
         match self.joints.get(joint) {
-            Some(Joint::Link { .. }) => self.number(joint),
+            Some(Joint::Link { .. } | Joint::Cable { .. }) => self.number(joint),
             _ => 0.0,
+        }
+    }
+    /// Whether a cable joint was taut when these forces were found (`None` for other joints).
+    pub fn taut(&self, joint: usize) -> Option<bool> {
+        match self.joints.get(joint) {
+            Some(&Joint::Cable { taut, .. }) => Some(taut),
+            _ => None,
         }
     }
     /// Force a ball, hinge, universal or slider puts on its first body.

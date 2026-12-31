@@ -62,6 +62,9 @@ pub fn rebuild(t: &Tagged) -> Option<Outcome> {
         return Some(not_solid(t, &ids, issues.len()));
     }
     let first = t.features.iter().find(|f| ids.contains(&f.id))?;
+    if let Some(o) = recognised(t, &ids, first.id) {
+        return Some(o);
+    }
     let mut steps = vec![];
     for f in t.features.iter().filter(|f| ids.contains(&f.id)) {
         let faces = t.tags.iter().filter(|v| v.iter().any(|x| x.0 == f.id)).count();
@@ -92,6 +95,110 @@ pub fn rebuild(t: &Tagged) -> Option<Outcome> {
         checks: vec![],
         ranges,
     })
+}
+
+/// The most faces a body is looked at for features of its own: beyond it a body is seldom a stack of plain features, and
+/// the reading, its rebuild and the comparison would hold up the opening of the file.
+const FACES: usize = 400;
+
+/// [`crate::fastverify::verify`] without its rule that bodies of another face count are close at most: a file keeps one
+/// cylinder in two halves, a rebuild in one face. The volume between the two boundaries, the volume and the area, each
+/// within 1e-6, are what `exact` means for the plain comparison too; that one decides where the first was not measured.
+pub fn same_solid(orig: &ck_topo::body::Body, new: &ck_topo::body::Body) -> Verify {
+    let v = crate::fastverify::verify(orig, new);
+    if v.exact || !v.close || v.rel >= 1e-6 || v.area_rel >= 1e-6 {
+        return v;
+    }
+    match v.sym_diff {
+        Some(d) => Verify { exact: d.abs() < 1e-6 * v.vol_orig.abs(), ..v },
+        None => ck_recog::rebuild::verify(orig, new),
+    }
+}
+
+/// The features of a solid read from its shape, when they rebuild it exactly, and what they are ("2 extrude, 1 hole").
+fn by_shape(body: &ck_topo::body::Body) -> Option<(ck_recog::request::Found, String)> {
+    if !RECOGNISE.with(|x| x.get()) || body.num_faces() > FACES {
+        return None;
+    }
+    let f = ck_recog::request::search_with(body, &same_solid);
+    if !f.exact() {
+        return None;
+    }
+    let count = |ty: &str| f.rec.features.iter().filter(|x| x.get_str("type") == Some(ty)).count();
+    let made: Vec<String> = ["extrude", "revolve", "hole", "fillet", "chamfer"].iter().filter_map(|&ty| Some(count(ty)).filter(|&k| k > 0).map(|k| format!("{k} {ty}"))).collect();
+    Some((f, made.join(", ")))
+}
+
+/// A file whose own history gives nothing editable (`o`; the body of another configuration, a first feature that cannot be
+/// read): its valid solid read from its shape, as an imported solid is, or `o` as it was.
+pub(crate) fn or_by_shape(t: &Tagged, o: Outcome) -> Outcome {
+    let Some(why) = o.fallback.clone().filter(|_| !o.editable()) else { return o };
+    if t.body.num_faces() == 0 || t.body.num_faces() > FACES || !ck_check::validate(t.body, 1e-6).is_empty() {
+        return o;
+    }
+    let Some((f, made)) = by_shape(t.body) else { return o };
+    let n = f.rec.features.len();
+    let mut steps = o.steps;
+    for s in steps.iter_mut() {
+        s.status = Status::Skipped;
+        s.note = "not read: the features are recognised from the solid's shape".into();
+    }
+    Outcome {
+        ranges: vec![(n, n); steps.len()],
+        features: f.rec.features,
+        steps,
+        body: f.body,
+        verify: f.verify,
+        errors: vec![],
+        fallback: None,
+        notes: vec![format!("the file's own history cannot be used ({why}): the features are recognised from the solid's shape ({made}) and rebuild it exactly; they are not the steps it was designed with")],
+        prefix: 0,
+        remainder: None,
+        checks: vec![],
+    }
+}
+
+/// The imported solid as sketches, extrusions, holes and blends of our own (`ck_recog`), when they rebuild it exactly:
+/// the file has no history of it, so what it is made of is read from its shape. Anything short of exact is not used.
+fn recognised(t: &Tagged, ids: &HashSet<i64>, first: i64) -> Option<Outcome> {
+    let (f, made) = by_shape(t.start.as_deref().unwrap_or(t.body))?;
+    let n = f.rec.features.len();
+    let steps: Vec<Step> = t
+        .features
+        .iter()
+        .filter(|x| ids.contains(&x.id))
+        .map(|x| Step {
+            sw_id: x.id,
+            name: x.name.clone(),
+            kind: x.kind.clone(),
+            faces: t.tags.iter().filter(|v| v.iter().any(|y| y.0 == x.id)).count(),
+            status: if x.id == first { Status::Rebuilt } else { Status::Skipped },
+            note: if x.id == first { format!("an imported solid without a history: features recognised from its shape ({made})") } else { "another imported body: part of the recognised features".into() },
+        })
+        .collect();
+    let ranges = steps.iter().map(|s| if s.status == Status::Rebuilt { (0, n) } else { (n, n) }).collect();
+    Some(Outcome {
+        features: f.rec.features,
+        steps,
+        body: f.body,
+        verify: f.verify,
+        errors: vec![],
+        fallback: None,
+        notes: vec!["the file holds an imported solid and no history of it: the features are recognised from the solid's shape and rebuild it exactly; they are not the steps it was designed with".into()],
+        prefix: 0,
+        remainder: None,
+        checks: vec![],
+        ranges,
+    })
+}
+
+thread_local! {
+    static RECOGNISE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Switch the recognition of imported solids (returns the previous setting): with it off such a solid is one `importBody`.
+pub fn recognise(on: bool) -> bool {
+    RECOGNISE.with(|x| x.replace(on))
 }
 
 /// A file of nothing but imported bodies whose bodies, as read, are not all valid solids: there is no feature to rebuild

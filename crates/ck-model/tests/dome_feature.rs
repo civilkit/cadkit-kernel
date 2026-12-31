@@ -28,10 +28,13 @@ fn a_spherical_dome_adds_the_cap_volume() {
 }
 
 #[test]
-fn an_elliptical_dome_is_not_built_yet() {
+fn an_elliptical_dome_adds_half_ellipsoid_volume() {
+    let base = PI * 100.0 * 20.0;
     let r = run(&format!("{CYL},{}", dome(r#""face":"F1.C1","height":4,"elliptical":true"#)));
-    assert_eq!(r.codes, ["notImplemented"], "{:?}", r.errors);
-    assert!(r.errors[0].contains("elliptical dome"), "{:?}", r.errors);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(r.valid.is_empty(), "{:?}", r.valid);
+    let exp = (2.0 / 3.0) * PI * 100.0 * 4.0;
+    assert!(near(r.vol, base + exp, 5e-3), "{} vs {}", r.vol, base + exp);
 }
 
 #[test]
@@ -59,7 +62,7 @@ fn bad_input_is_refused_with_stable_codes() {
     }
     let r = run(&format!("{CYL},{}", dome(r#""face":"F1.Nope","height":3"#)));
     assert_eq!(r.codes, ["missingReference"], "{:?}", r.errors);
-    // a rectangular face is not round
+    // a rectangular face now builds a smooth dome
     let r = run(&format!("{BLOCK},{}", dome(r#""face":"F1.C1","height":3"#)));
-    assert_eq!(r.codes, ["invalidValue"], "{:?}", r.errors);
+    assert!(r.errors.is_empty() && r.valid.is_empty(), "{:?} {:?}", r.errors, r.valid);
 }

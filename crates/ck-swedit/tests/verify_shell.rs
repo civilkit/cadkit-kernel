@@ -84,3 +84,24 @@ fn another_face_count_with_a_moved_hole_is_not_close() {
     let v = verify(&file, &ours);
     assert!(!v.exact && !v.close, "exact {} close {} rel {:e} gap {:?}", v.exact, v.close, v.rel, v.sym_diff);
 }
+
+#[test]
+fn a_comparison_out_of_time_is_no_match() {
+    // the hole 0.4 mm along: equal volume and area, every face of one a little off the other's. The boolean difference
+    // measures 80 mm3 between them, under a thousandth of the plate
+    let (file, ours) = (plate(100.0, 0.0, 30.0), plate(100.0, 0.0, 30.4));
+    let v = verify(&file, &ours);
+    assert!(v.close && !v.exact && v.sym_diff.is_some_and(|d| (d - 80.0).abs() < 1.0), "{:?} {}", v.sym_diff, v.close);
+    // with a clock on which the time for it is up at once, nothing is known of the difference: volume and area alone
+    // do not make the two the same (on its own thread: the clock is the thread's)
+    let late = std::thread::spawn(move || {
+        fn clock() -> f64 {
+            static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            T.fetch_add(60_000, std::sync::atomic::Ordering::Relaxed) as f64
+        }
+        ck_core::budget::set_clock(clock);
+        let v = verify(&file, &ours);
+        (v.close, v.exact, v.sym_diff)
+    });
+    assert_eq!(late.join().unwrap(), (false, false, None));
+}

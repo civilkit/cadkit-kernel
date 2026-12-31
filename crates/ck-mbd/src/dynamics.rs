@@ -11,16 +11,19 @@
 //! tolerance by the step size. After every accepted step the positions are put back onto the joints by the Newton
 //! solve of the position analysis and the velocities projected onto them with the least change of kinetic energy, so
 //! the joints never drift; how far a step had moved off them is recorded. Nothing damps the motion but the dampers:
-//! the energy account (kinetic plus potential plus what the dampers took minus what the drives put in) is kept and its
-//! largest change reported, which is the integration's error. A step that the error control would make shorter than
+//! the energy account (kinetic plus potential plus what the dampers and tyres took plus what went into the tyres' contact
+//! deflections minus what the drives put in) is kept and its largest change reported, which is the integration's error. A step that the error control would make shorter than
 //! a billionth of the longest step, a free motion with nothing to give it inertia, or the arithmetic limit ends the run
 //! with an error; the state up to there stands.
 
 use crate::linear::Factor;
-use crate::{add, cross, dot, norm, scale, sub, Anchor, Error, Forces, Joint, Mechanism, Metric, Row, V3};
+use crate::tyre::{meeting, patch, Outside, Patch, Surface, Tyre};
+use crate::{add, cross, dot, norm, scale, sub, unit, Anchor, Error, Forces, Joint, Mechanism, Metric, Row, V3};
 
 /// Numbers in the state per body: centre (3), rotation (4), velocity of the centre (3), angular velocity (3).
 const PER_BODY: usize = 13;
+/// Most passes of the search for a vehicle's resting position on its tyres.
+const REST_PASSES: usize = 8;
 /// Most step attempts in one run.
 const MOST_STEPS: usize = 2_000_000;
 
@@ -82,6 +85,9 @@ pub struct Profile {
     times: Vec<f64>,
     values: Vec<f64>,
     slopes: Vec<f64>,
+    /// The highest value over aligned blocks of samples: level `k` entry `m` over samples `m 2^k` to
+    /// `(m + 1) 2^k - 1` (level 0 the values themselves are not kept again).
+    peaks: Vec<Vec<f64>>,
 }
 
 impl Profile {
@@ -102,7 +108,16 @@ impl Profile {
             let cut = if a * a + b * b > 9.0 { 3.0 / a.hypot(b) } else { 1.0 };
             (slopes[k], slopes[k + 1]) = (cut * a * secant, cut * b * secant);
         }
-        Some(Profile { times, values, slopes })
+        let mut peaks: Vec<Vec<f64>> = Vec::new();
+        loop {
+            let below = peaks.last().unwrap_or(&values);
+            if below.len() <= 1 {
+                break;
+            }
+            let next: Vec<f64> = below.chunks(2).map(|c| c.iter().fold(f64::NEG_INFINITY, |w, &v| w.max(v))).collect();
+            peaks.push(next);
+        }
+        Some(Profile { times, values, slopes, peaks })
     }
 
     /// The same with the rates at the first and last samples set (and kept up outside the samples).
@@ -134,6 +149,45 @@ impl Profile {
         (value, rate, accel)
     }
 
+    /// The sample times and values.
+    pub(crate) fn stations(&self) -> (&[f64], &[f64]) {
+        (&self.times, &self.values)
+    }
+
+    /// The highest value of the samples `m 2^level` to `(m + 1) 2^level` (the next block's first included, so that
+    /// it bounds the monotone pieces between them), and how many levels there are.
+    pub(crate) fn peak(&self, level: usize, m: usize) -> f64 {
+        let n = self.values.len();
+        let own = if level == 0 { self.values.get(m).copied() } else { self.peaks.get(level - 1).and_then(|p| p.get(m).copied()) };
+        let next = self.values.get(((m + 1) << level).min(n.saturating_sub(1))).copied();
+        own.unwrap_or(f64::NEG_INFINITY).max(next.unwrap_or(f64::NEG_INFINITY))
+    }
+
+    pub(crate) fn levels(&self) -> usize {
+        self.peaks.len() + 1
+    }
+
+    /// The highest value from `from` to `to` (the samples there and the two either side: the cubic between two
+    /// samples is no higher than the higher of them), and how many blocks it took.
+    pub(crate) fn top(&self, from: f64, to: f64) -> (f64, usize) {
+        let n = self.values.len();
+        let mut i = self.times.partition_point(|&x| x <= from).saturating_sub(1);
+        let end = self.times.partition_point(|&x| x < to).min(n - 1);
+        let (mut most, mut blocks) = (f64::NEG_INFINITY, 0);
+        // aligned blocks from `i` to `end`, the largest that fit
+        while i <= end {
+            let mut level = 0;
+            while level + 1 < self.levels() && i % (1 << (level + 1)) == 0 && i + (1 << (level + 1)) - 1 <= end {
+                level += 1;
+            }
+            let own = if level == 0 { self.values[i] } else { self.peaks[level - 1][i >> level] };
+            most = most.max(own);
+            blocks += 1;
+            i += 1 << level;
+        }
+        (most, blocks)
+    }
+
     /// The first sample time after `t`.
     fn after(&self, t: f64) -> Option<f64> {
         self.times.get(self.times.partition_point(|&x| x <= t)).copied()
@@ -158,6 +212,12 @@ pub enum Source {
     Gravity,
     /// Minus mass times the acceleration of the centre, and minus the rate of change of the angular momentum about it.
     Inertia,
+    /// A tyre, at its contact point.
+    Tyre(usize),
+    /// What holds a body's speed, at its centre.
+    Speed(usize),
+    /// A torque about a hinge's axis.
+    Torque(usize),
 }
 
 /// A force at a world point and a couple on one body.
@@ -176,16 +236,32 @@ pub struct Energy {
     pub kinetic: f64,
     /// Springs, torsion bars, gravity and the loads.
     pub potential: f64,
-    /// Taken out by the dampers since the start.
+    /// Taken out by the dampers and the tyres since the start (never falls but for the integration's error).
     pub dissipated: f64,
-    /// Put in by the drives since the start.
+    /// Put into the tyres' contact deflections (along and across the road) since the start: it comes back as they
+    /// unwind (a parked vehicle rocking on its tyres) and so may fall.
+    pub contact: f64,
+    /// Put in by the drives, the speeds held and the torques since the start.
     pub input: f64,
 }
 
 impl Energy {
     pub fn total(&self) -> f64 {
-        self.kinetic + self.potential + self.dissipated - self.input
+        self.kinetic + self.potential + self.dissipated + self.contact - self.input
     }
+}
+
+/// Everything but the joints and inertia acting at one time, and the power it moves.
+struct Pushing {
+    pushes: Vec<Push>,
+    /// Taken out by the dampers and tyres, put into the tyres' contact deflections, put in by the torques.
+    lost: f64,
+    contact: f64,
+    input: f64,
+    /// Per tyre, the rates of its contact's deflections.
+    deflecting: Vec<[f64; 2]>,
+    /// Points of the road looked at to find the contacts.
+    searched: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -199,6 +275,9 @@ pub struct Stats {
     pub energy_error: f64,
     pub shortest: f64,
     pub longest: f64,
+    /// How much the starting velocities had to change to meet the joints, drives and held speeds: the most for any
+    /// body with mass (its centre's speed, or its spin times the mechanism's size), and that body.
+    pub start_change: (f64, usize),
 }
 
 /// The state at one time and everything acting.
@@ -224,6 +303,12 @@ pub struct Snapshot {
     /// Per body: whether the joints leave it a motion with no mass or inertia behind it (it is left where it is, so
     /// that part of its pose is one of many).
     pub loose: Vec<bool>,
+    /// Per tyre.
+    pub tyres: Vec<Patch>,
+    /// Per speed held: the force along its direction that holds it.
+    pub speeds: Vec<f64>,
+    /// Per torque: its value now.
+    pub torques: Vec<f64>,
 }
 
 /// The joints' conditioning (smallest pivot over the largest) after every step, for singular points passed between
@@ -276,6 +361,43 @@ impl Passing {
     }
 }
 
+/// What a cable went through over the run.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CableLog {
+    /// The cable's joint.
+    pub joint: usize,
+    /// How often it went slack (its tension fell to nothing).
+    pub slackened: usize,
+    /// How often it was pulled taut again.
+    pub tightened: usize,
+    /// What those snaps took (an inelastic snap: the cable stops lengthening at once), in the energy units.
+    pub snap_loss: f64,
+}
+
+/// What a tyre went through over the run, looked at after every step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TyreRange {
+    /// Least and most load while on the road (both 0 if it never was).
+    pub loads: [f64; 2],
+    pub slip_angle: f64,
+    pub slip_ratio: f64,
+    pub outside: Outside,
+    /// Whether it ever left the road after touching it.
+    pub left_road: bool,
+    touched: bool,
+}
+
+#[derive(Clone)]
+struct Wheel {
+    body: usize,
+    /// Centre and spin axis in the body's axes.
+    centre: V3,
+    axis: V3,
+    tyre: Tyre,
+    /// The contact's deflections along and across (the transient slips' state).
+    deflection: [f64; 2],
+}
+
 /// What one evaluation of the equations finds.
 struct Solved {
     accel: Vec<f64>,
@@ -295,10 +417,19 @@ pub struct Motion {
     gravity: V3,
     /// Drive joint, its history and the factor into the mechanism's units.
     drives: Vec<(usize, Profile, f64)>,
+    wheels: Vec<Wheel>,
+    surface: Surface,
+    /// Body, direction in its axes, and the history of its centre's speed along it.
+    holds: Vec<(usize, V3, Profile)>,
+    /// Hinge, history of the torque about its axis on its end `a` (and minus it on `b`), and the factor into the
+    /// mechanism's units.
+    torques: Vec<(usize, Profile, f64)>,
+    ranges: Vec<TyreRange>,
     velocities: Vec<[V3; 2]>,
     time: f64,
     input: f64,
     dissipated: f64,
+    contact: f64,
     tolerance: f64,
     longest: f64,
     step: f64,
@@ -307,10 +438,22 @@ pub struct Motion {
     size: f64,
     speed: f64,
     start_energy: f64,
-    k1: Option<Vec<f64>>,
+    /// The first stage's rates at the step's start, and each cable's value there (`cable_values`).
+    k1: Option<(Vec<f64>, Vec<f64>)>,
+    cables: Vec<CableLog>,
+    /// Per cable: let go since it was last clearly slack. A release found a little early (the tension is found to
+    /// within a tolerance) lets the cable creep back to its length; until it has been clearly slack it is taken up
+    /// again only a hundred times further past its length, so that it is not taken up and let go at one instant
+    /// over and over.
+    wary: Vec<bool>,
+    /// A typical size of the forces (what tensions are measured against).
+    force_size: f64,
     stats: Stats,
     passing: Passing,
 }
+
+/// The energy account's entries in the state after the bodies: input, dissipated, contact.
+const BOOKS: usize = 3;
 
 const C: [f64; 7] = [0.0, 0.2, 0.3, 0.8, 8.0 / 9.0, 1.0, 1.0];
 const A: [[f64; 6]; 7] = [
@@ -325,12 +468,95 @@ const A: [[f64; 6]; 7] = [
 /// Fifth order weights minus fourth.
 const E: [f64; 7] = [71.0 / 57600.0, 0.0, -71.0 / 16695.0, 71.0 / 1920.0, -17253.0 / 339200.0, 22.0 / 525.0, -1.0 / 40.0];
 
+/// Where on [0, 1] the cubic with values `g0`, `g1` and slopes (per whole interval) `m0`, `m1` at the ends first
+/// rises past `level`, if it does (from below at 0).
+fn hermite_past(g0: f64, m0: f64, g1: f64, m1: f64, level: f64) -> Option<f64> {
+    let at = |s: f64| (2.0 * s * s * s - 3.0 * s * s + 1.0) * g0 + (s * s * s - 2.0 * s * s + s) * m0 + (-2.0 * s * s * s + 3.0 * s * s) * g1 + (s * s * s - s * s) * m1;
+    if g0 > level || !(g0.is_finite() && g1.is_finite() && m0.is_finite() && m1.is_finite()) {
+        return None;
+    }
+    // where its slope is nothing: a s^2 + b s + c
+    let (a, b, c) = (6.0 * g0 + 3.0 * m0 - 6.0 * g1 + 3.0 * m1, -6.0 * g0 - 4.0 * m0 + 6.0 * g1 - 2.0 * m1, m0);
+    let mut turns = Vec::new();
+    if a.abs() > 1e-300 {
+        let d = b * b - 4.0 * a * c;
+        if d >= 0.0 {
+            turns.extend([(-b - d.sqrt()) / (2.0 * a), (-b + d.sqrt()) / (2.0 * a)]);
+        }
+    } else if b.abs() > 1e-300 {
+        turns.push(-c / b);
+    }
+    turns.retain(|s| *s > 0.0 && *s < 1.0);
+    turns.sort_by(f64::total_cmp);
+    turns.push(1.0);
+    let past = turns.into_iter().find(|&s| at(s) > level)?;
+    let (mut lo, mut hi) = (0.0, past);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if at(mid) > level {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
+}
+
 fn dot_all(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 fn v3(s: &[f64]) -> V3 {
     [s[0], s[1], s[2]]
+}
+
+/// The contact deflections at which a tyre at load `load` pushes `fx`, `fy` (along and across), on the rising part of
+/// its curves; `None` past its grip.
+fn holding(tyre: &Tyre, load: f64, fx: f64, fy: f64) -> Option<[f64; 2]> {
+    if fx == 0.0 && fy == 0.0 {
+        return Some([0.0; 2]);
+    }
+    let [sx, sy] = tyre.relaxation;
+    let (px, py) = (tyre.along.peak(), tyre.across.peak());
+    // at the peaks of both curves, in the direction asked for: the most the tyre holds that way
+    let at = |s: f64, dir: [f64; 2]| tyre.slip_forces(load, s * dir[0] * px, s * dir[1] * py);
+    // the direction in normalised slips that pushes along (fx, fy): by bisection on its angle
+    let want = fy.atan2(fx);
+    let angle = |th: f64| {
+        let (a, b) = at(0.5, [th.cos(), th.sin()]);
+        b.atan2(a)
+    };
+    let (mut lo, mut hi) = (want - 1.5, want + 1.5);
+    let turn = |x: f64| (x + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if turn(angle(mid) - want) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let th = 0.5 * (lo + hi);
+    let dir = [th.cos(), th.sin()];
+    let size = |s: f64| {
+        let (a, b) = at(s, dir);
+        a.hypot(b)
+    };
+    let need = fx.hypot(fy);
+    if size(1.0) < need {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if size(mid) < need {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = 0.5 * (lo + hi);
+    Some([s * dir[0] * px * sx, s * dir[1] * py * sy])
 }
 
 impl Motion {
@@ -352,17 +578,25 @@ impl Motion {
             })
             .collect();
         let n = mech.bodies.len();
+        let cables = mech.cable_joints().into_iter().map(|joint| CableLog { joint, ..CableLog::default() }).collect();
         Motion {
+            cables,
             mech,
             bodies,
             dampers: Vec::new(),
             loads: Vec::new(),
             gravity,
             drives: Vec::new(),
+            wheels: Vec::new(),
+            surface: Surface::Level(0.0),
+            holds: Vec::new(),
+            torques: Vec::new(),
+            ranges: Vec::new(),
             velocities: vec![[[0.0; 3]; 2]; n],
             time: 0.0,
             input: 0.0,
             dissipated: 0.0,
+            contact: 0.0,
             tolerance: 1e-6,
             longest: 1e-3,
             step: 1e-5,
@@ -370,6 +604,8 @@ impl Motion {
             speed: 0.0,
             start_energy: 0.0,
             k1: None,
+            force_size: 0.0,
+            wary: Vec::new(),
             stats: Stats::default(),
             passing: Passing::default(),
         }
@@ -394,6 +630,68 @@ impl Motion {
             self.drives.push((joint, profile, factor));
         }
         ok
+    }
+
+    /// A tyre on a wheel of `body` with centre `centre` and spin axis `axis` (world, as assembled; the axis to the
+    /// left of the wheel's heading). Returns its number, or `None` if there is no such body.
+    pub fn tyre(&mut self, body: usize, centre: V3, axis: V3, tyre: Tyre) -> Option<usize> {
+        let p = self.mech.bodies.get(body)?;
+        self.wheels.push(Wheel { body, centre: p.unrotate(sub(centre, p.pos)), axis: p.unrotate(unit(axis)), tyre, deflection: [0.0; 2] });
+        self.ranges.push(TyreRange::default());
+        Some(self.wheels.len() - 1)
+    }
+
+    /// The road the tyres run on (level at height 0 unless set).
+    pub fn surface(&mut self, surface: Surface) {
+        self.surface = surface;
+    }
+
+    /// Holds the speed of `body`'s centre along `direction` (world as assembled, turning with the body) to `profile`,
+    /// by a force at the centre along that direction. Returns its number, or `None` if there is no such body.
+    pub fn hold_speed(&mut self, body: usize, direction: V3, profile: Profile) -> Option<usize> {
+        let p = self.mech.bodies.get(body)?;
+        self.holds.push((body, p.unrotate(unit(direction)), profile));
+        Some(self.holds.len() - 1)
+    }
+
+    /// A torque about hinge `joint`'s axis on its end `a`, minus it on `b`, following `profile` times `factor`.
+    /// False if the joint is no hinge.
+    pub fn torque(&mut self, joint: usize, profile: Profile, factor: f64) -> bool {
+        let ok = matches!(self.mech.joints.get(joint), Some(Joint::Hinge { .. }));
+        if ok {
+            self.torques.push((joint, profile, factor));
+        }
+        ok
+    }
+
+    /// What each tyre went through so far.
+    pub fn tyre_ranges(&self) -> &[TyreRange] {
+        &self.ranges
+    }
+
+    /// The tyres now.
+    pub fn patches(&self) -> Vec<Patch> {
+        self.wheels
+            .iter()
+            .map(|w| {
+                let Some(p) = self.mech.bodies.get(w.body) else { return Patch::default() };
+                let c = add(p.pos, p.rotate(w.centre));
+                let [v, om] = self.velocities[w.body];
+                let v = add(v, cross(om, sub(c, self.centre(&self.mech, w.body))));
+                patch(&w.tyre, &self.surface, c, p.rotate(w.axis), v, om, w.deflection)
+            })
+            .collect()
+    }
+
+    /// Each torque now: its value, the body pair, and the world axis.
+    fn torques_now(&self, t: f64, inside: f64) -> Vec<(f64, Option<usize>, Option<usize>, V3)> {
+        self.torques
+            .iter()
+            .map(|(j, p, f)| match self.mech.joints.get(*j) {
+                Some(&Joint::Hinge { a, b, axis, .. }) => (f * p.at(t, inside).0, a.body, b.body, self.mech.direction(b.body, axis)),
+                _ => (0.0, None, None, [0.0; 3]),
+            })
+            .collect()
     }
 
     /// The velocity of a body's centre and its angular velocity (world, radians per unit time) at the start.
@@ -439,7 +737,7 @@ impl Motion {
     }
 
     fn state(&self) -> Vec<f64> {
-        let mut y = Vec::with_capacity(self.bodies.len() * PER_BODY + 2);
+        let mut y = Vec::with_capacity(self.bodies.len() * PER_BODY + BOOKS + 2 * self.wheels.len());
         for (i, p) in self.mech.bodies.iter().enumerate() {
             y.extend(self.centre(&self.mech, i));
             y.extend(p.rot);
@@ -447,7 +745,10 @@ impl Motion {
             y.extend(v);
             y.extend(w);
         }
-        y.extend([self.input, self.dissipated]);
+        y.extend([self.input, self.dissipated, self.contact]);
+        for w in &self.wheels {
+            y.extend(w.deflection);
+        }
         y
     }
 
@@ -464,8 +765,13 @@ impl Motion {
             self.velocities[i] = [v3(&s[7..]), v3(&s[10..])];
         }
         let k = self.bodies.len() * PER_BODY;
-        if let (Some(&input), Some(&lost)) = (y.get(k), y.get(k + 1)) {
-            (self.input, self.dissipated) = (input, lost);
+        if let (Some(&input), Some(&lost), Some(&contact)) = (y.get(k), y.get(k + 1), y.get(k + 2)) {
+            (self.input, self.dissipated, self.contact) = (input, lost, contact);
+        }
+        for (w, d) in self.wheels.iter_mut().zip(y.get(k + BOOKS..).unwrap_or(&[]).chunks(2)) {
+            if let [u, v] = *d {
+                w.deflection = [u, v];
+            }
         }
         self.mech.track();
         let values: Vec<(usize, f64)> = self.drives.iter().map(|(j, p, f)| (*j, f * p.at(t, inside).0)).collect();
@@ -485,6 +791,13 @@ impl Motion {
                 let e = p.rotate(sub(about, b.centre));
                 let extra = scale(cross(e, [g[0], g[1], g[2]]), 1.0 / m.length);
                 (0..3).for_each(|k| g[3 + k] += extra[k]);
+            }
+        }
+        // a speed held: the centre's velocity along the direction, which turns with the body
+        for &(i, d, _) in &self.holds {
+            if let Some(p) = mech.bodies.get(i) {
+                let d = p.rotate(d);
+                rows.push(Row { value: 0.0, grad: vec![(i, [d[0], d[1], d[2], 0.0, 0.0, 0.0])] });
             }
         }
         (rows, first)
@@ -511,6 +824,13 @@ impl Motion {
                 b[r] = per * f * rate;
                 bb[r] = per * f * accel;
             }
+        }
+        // the speeds held are the last rows
+        let from = rows - self.holds.len().min(rows);
+        for (k, (_, _, p)) in self.holds.iter().enumerate() {
+            let (speed, rate, _) = p.at(t, inside);
+            b[from + k] = speed;
+            bb[from + k] = rate;
         }
         (b, bb)
     }
@@ -617,8 +937,8 @@ impl Motion {
         [length, speed, rate * speed]
     }
 
-    /// Everything but the joints and inertia that acts on the bodies, and the power the dampers take.
-    fn pushes(&self) -> (Vec<Push>, f64) {
+    /// Everything but the joints and inertia that acts on the bodies, and the power it moves.
+    fn pushes(&self, t: f64, inside: f64) -> Pushing {
         let mech = &self.mech;
         let mut out = Vec::new();
         for (i, &(a, force)) in self.loads.iter().enumerate() {
@@ -645,7 +965,28 @@ impl Motion {
                 }
             }
         }
-        (out, lost)
+        let patches = self.patches();
+        let deflecting: Vec<[f64; 2]> = patches.iter().map(|p| p.rates).collect();
+        let (mut contact, mut searched) = (0.0, 0);
+        for (k, (w, p)) in self.wheels.iter().zip(patches).enumerate() {
+            searched += p.searched;
+            if p.in_contact {
+                lost += p.lost - p.deflecting;
+                contact += p.deflecting;
+                out.push(Push { body: w.body, at: p.at, force: p.force(), moment: [0.0; 3], from: Source::Tyre(k) });
+            }
+        }
+        let mut input = 0.0;
+        for (k, (torque, a, b, axis)) in self.torques_now(t, inside).into_iter().enumerate() {
+            let spin = |i: Option<usize>| i.map_or([0.0; 3], |i| self.velocities[i][1]);
+            input += torque * dot(sub(spin(a), spin(b)), axis);
+            for (end, sign) in [(a, 1.0), (b, -1.0)] {
+                if let Some(body) = end {
+                    out.push(Push { body, at: self.centre(mech, body), force: [0.0; 3], moment: scale(axis, sign * torque), from: Source::Torque(k) });
+                }
+            }
+        }
+        Pushing { pushes: out, lost, contact, input, deflecting, searched }
     }
 
     /// The rates of state `y` at time `t`.
@@ -664,9 +1005,12 @@ impl Motion {
         let g: Vec<f64> = wanted.iter().zip(&bend).map(|(a, b)| a - b).collect();
         let n = self.bodies.len();
         let inertias: Vec<M3> = (0..n).map(|i| self.inertia_world(i)).collect();
-        let (pushes, lost) = self.pushes();
+        let pushing = self.pushes(t, inside);
+        // each point of the road looked at: a few solves of the road's height there, three times over (the contact and
+        // the rate its depth grows)
+        self.mech.spend(300.0 * pushing.searched as f64)?;
         let mut f = vec![0.0; 6 * n];
-        for p in &pushes {
+        for p in &pushing.pushes {
             let arm = sub(p.at, self.centre(&self.mech, p.body));
             let turn = add(p.moment, cross(arm, p.force));
             for k in 0..3 {
@@ -694,8 +1038,13 @@ impl Motion {
             let alpha = scale(v3(&accel[i * 6 + 3..]), 1.0 / l);
             out.copy_from_slice(&[v[0], v[1], v[2], -0.5 * dot(w, qv), dq[0], dq[1], dq[2], a[0], a[1], a[2], alpha[0], alpha[1], alpha[2]]);
         }
-        rate[n * PER_BODY] = power;
-        rate[n * PER_BODY + 1] = lost;
+        rate[n * PER_BODY] = power + pushing.input;
+        rate[n * PER_BODY + 1] = pushing.lost;
+        rate[n * PER_BODY + 2] = pushing.contact;
+        for (k, r) in pushing.deflecting.iter().enumerate() {
+            rate[n * PER_BODY + BOOKS + 2 * k] = r[0];
+            rate[n * PER_BODY + BOOKS + 1 + 2 * k] = r[1];
+        }
         let conditioning = factor.conditioning();
         Ok((rate, Solved { accel, lambda, first, metric: m, conditioning, loose }))
     }
@@ -724,6 +1073,140 @@ impl Motion {
         Ok(factor.conditioning())
     }
 
+    /// What each cable went through so far, in joint order.
+    pub fn cable_logs(&self) -> &[CableLog] {
+        &self.cables
+    }
+
+    /// How fast a cable lengthens at the present velocities.
+    fn cable_rate(&self, joint: usize) -> f64 {
+        let Some(&Joint::Cable { cable, .. }) = self.mech.joints.get(joint) else { return 0.0 };
+        self.mech.cable_path(cable).map_or(0.0, |(_, pulls)| pulls.iter().map(|&(a, g)| dot(g, self.point_speed(a))).sum())
+    }
+
+    /// Per cable (joint order): a taut one's tension (from `s`, the equations solved at the present state), a slack
+    /// one's length past its own (negative: how slack it is).
+    fn cable_values(&self, s: Option<&Solved>) -> Vec<f64> {
+        self.cables
+            .iter()
+            .map(|c| match self.mech.cable_state(c.joint) {
+                Some((_, _, true)) => s.and_then(|s| s.lambda.get(*s.first.get(c.joint)?)).map_or(0.0, |l| -l),
+                Some((now, length, false)) => now - length,
+                None => 0.0,
+            })
+            .collect()
+    }
+
+    fn any_taut(&self) -> bool {
+        self.mech.cables_taut().contains(&true)
+    }
+
+    /// How far from its length a slack cable may be pulled before the step is cut to where it became taut.
+    fn gap_tolerance(&self) -> f64 {
+        1e-8 * self.size
+    }
+
+    /// How far below nothing a taut cable's tension may fall before the step is cut to where it went slack.
+    fn tension_tolerance(&self) -> f64 {
+        1e-7 * self.force_size
+    }
+
+    /// Per cable (joint order): how fast it lengthens at the present velocities.
+    fn cable_rates(&self) -> Vec<f64> {
+        self.cables.iter().map(|c| self.cable_rate(c.joint)).collect()
+    }
+
+    /// Takes the cable joints `which` taut now: the positions onto them, then the velocities with the least change of
+    /// kinetic energy (an inelastic snap: the cable stops lengthening at once). The snap's impulse may only pull, on
+    /// every cable: one it would have push (a cable already taut that the snap jerks slack, or one of `which` that the
+    /// others hold back) is let go and the velocities found again from those before, and one let go that would then
+    /// lengthen past its length is taken back (an active set). What the snap takes goes to `dissipated`, what the
+    /// drives and speeds held put in through it to `input`. `Stretched` when the joints, drives and speeds held do
+    /// not let the cables stop lengthening.
+    fn snap(&mut self, which: &[usize], t: f64, inside: f64) -> Result<(), Error> {
+        let stretched = Error::Stretched { joint: which[0] };
+        let was: Vec<bool> = self.mech.cables_taut();
+        // the positions are put onto the cables' lengths: what that changes of the potential energy (the cable is
+        // found up to its tolerance past its length) goes with the snap's loss, so the account still closes
+        let potential = self.energy().potential;
+        for &j in which {
+            self.mech.set_taut(j, true);
+        }
+        match self.mech.solve_near() {
+            Err(Error::TooMuchWork) => return Err(Error::TooMuchWork),
+            Err(_) => return Err(stretched),
+            Ok(()) => {}
+        }
+        let m = self.metric();
+        let l = m.length;
+        let x0 = self.coordinates(l);
+        let start = self.velocities.clone();
+        let before = self.energy().kinetic;
+        let inertias: Vec<M3> = (0..self.bodies.len()).map(|i| self.inertia_world(i)).collect();
+        let speed = self.speed.max(x0.iter().fold(0.0, |w: f64, v| w.max(v.abs())));
+        let rate = |r: &Row, x: &[f64]| r.grad.iter().map(|(i, g)| dot_all(g, &x[i * 6..i * 6 + 6])).sum::<f64>();
+        let joints: Vec<usize> = self.cables.iter().map(|c| c.joint).collect();
+        let (gaps, mut tried) = (self.gap_tolerance(), 0);
+        let (impulse, rows, first) = loop {
+            tried += 1;
+            self.velocities = start.clone();
+            self.project_velocities(t, inside)?;
+            let x1 = self.coordinates(l);
+            let (rows, first) = self.rows(&self.mech, &m);
+            let change: Vec<f64> = x1.iter().zip(&x0).map(|(a, b)| a - b).collect();
+            let pushed: Vec<f64> = self.mass_times(&inertias, l, &change).into_iter().map(|v| -v).collect();
+            let impulse = self.mech.factor(&rows)?.forces(&pushed);
+            let largest = impulse.iter().fold(0.0, |w: f64, v| w.max(v.abs()));
+            // a taut cable's impulse above nothing pushes
+            let pushing = joints
+                .iter()
+                .filter(|&&j| self.mech.cable_state(j).is_some_and(|c| c.2))
+                .filter_map(|&j| Some((j, impulse[*first.get(j)?])))
+                .filter(|c| c.1 > 1e-9 * largest)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            // a slack cable at its length that the velocities now lengthen
+            let lengthening = joints.iter().copied().find(|&j| self.mech.cable_state(j).is_some_and(|c| !c.2 && c.0 - c.1 >= -gaps) && self.cable_rate(j) > 1e-9 * speed);
+            if tried > 2 * joints.len() + 2 {
+                return Err(stretched);
+            }
+            match (pushing, lengthening) {
+                (Some((j, _)), _) => self.mech.set_taut(j, false),
+                (None, Some(j)) => self.mech.set_taut(j, true),
+                (None, None) => break (impulse, rows, first),
+            }
+        };
+        let x1 = self.coordinates(l);
+        let (b, _) = self.targets(&m, &first, rows.len(), t, inside);
+        if rows.iter().zip(&b).any(|(r, b)| (rate(r, &x1) - b).abs() > 1e-6 * speed) {
+            return Err(stretched);
+        }
+        let now = self.mech.cables_taut();
+        // the rows of cables taken taut here stopped lengthening: what their impulse did is the loss; the others
+        // moved at the same rate before and after (nothing, or a drive's or held speed's rate) and did work
+        let new: Vec<usize> = joints.iter().zip(&was).zip(&now).filter(|((_, w), n)| !**w && **n).filter_map(|((&j, _), _)| first.get(j).copied()).collect();
+        let input: f64 = rows.iter().enumerate().filter(|(k, _)| !new.contains(k)).map(|(k, r)| impulse[k] * 0.5 * (rate(r, &x0) + rate(r, &x1))).sum();
+        let after = self.energy();
+        let lost = before + input - after.kinetic + potential - after.potential;
+        self.input += input;
+        self.dissipated += lost;
+        let taken = new.len().max(1) as f64;
+        for (c, (w, n)) in self.cables.iter_mut().zip(was.iter().zip(&now)) {
+            if !w && *n {
+                c.tightened += 1;
+                c.snap_loss += lost / taken;
+            }
+            if *w && !n {
+                c.slackened += 1;
+            }
+        }
+        for (wary, (w, n)) in self.wary.iter_mut().zip(was.iter().zip(&now)) {
+            if *w && !n {
+                *wary = true;
+            }
+        }
+        Ok(())
+    }
+
     pub fn energy(&self) -> Energy {
         let mech = &self.mech;
         let mut kinetic = 0.0;
@@ -734,7 +1217,8 @@ impl Motion {
             potential -= b.mass * dot(self.gravity, self.centre(mech, i));
         }
         potential -= self.loads.iter().filter(|(a, _)| a.body.is_some()).map(|&(a, f)| dot(f, mech.point(a))).sum::<f64>();
-        Energy { kinetic, potential, dissipated: self.dissipated, input: self.input }
+        potential += self.wheels.iter().zip(self.patches()).map(|(w, p)| p.stored(&w.tyre)).sum::<f64>();
+        Energy { kinetic, potential, dissipated: self.dissipated, contact: self.contact, input: self.input }
     }
 
     /// Takes the drives to their values at time 0 (in small increments, as a sweep does), with `rest` lets the springs
@@ -765,18 +1249,210 @@ impl Motion {
                     loads.push((self.mech.anchor(Some(i), self.centre(&self.mech, i)), scale(self.gravity, b.mass)));
                 }
             }
-            self.mech.settle(&loads)?;
+            // each tyre as a spring along the road's normal where its rim meets the road, as stiff as the tyre, pushing
+            // with the depth there, and its contact held where it stands along and across the road by the tyre's grip
+            // at a standstill (the slip stiffness over the relaxation length, at the tyre's load); the wheels are held
+            // from turning on their hinges (let go at the start), the torques at the start act: the vehicle settles on
+            // gripping tyres, also on a slope, where it stands
+            let weight: f64 = self.bodies.iter().map(|b| b.mass).sum::<f64>() * norm(self.gravity);
+            let count = self.wheels.len();
+            let mut guess = vec![weight / count.max(1) as f64; count];
+            let joints = self.mech.joints.len();
+            let locks = self.wheel_locks()?;
+            let torques = self.torques_now(0.0, 0.0);
+            // each pass from where the last one rested, so the springs are the tyres' where the wheels stand then; done
+            // once the loads the springs carry are those the tyres push with there
+            let mut held = self.mech.clone();
+            let mut grips: Vec<Option<[usize; 3]>> = Vec::new();
+            // where each contact stands, the grips' stretch taken off: from the first pass on, the grips hold it there
+            // (the first pass takes the vehicle onto the road from where it was put; past it the grips are not let go)
+            let mut stood: Vec<Option<V3>> = vec![None; count];
+            let mut off = f64::INFINITY;
+            for _ in 0..REST_PASSES {
+                let last = held;
+                held = self.mech.clone();
+                held.bodies = last.bodies;
+                held.joints = last.joints[..joints].to_vec();
+                held.track();
+                for &h in &locks {
+                    held.turn(h);
+                }
+                for &(torque, a, b, axis) in &torques {
+                    if torque != 0.0 && (a.is_some() || b.is_some()) {
+                        held.torsion(a, b, axis, 0.0, -torque);
+                    }
+                }
+                grips.clear();
+                for (k, (w, &load)) in self.wheels.iter().zip(&guess).enumerate() {
+                    let Some(p) = held.bodies.get(w.body) else { continue };
+                    let (c, a) = (add(p.pos, p.rotate(w.centre)), p.rotate(w.axis));
+                    let Some(m) = meeting(&w.tyre, &self.surface, c, a) else {
+                        grips.push(None);
+                        continue;
+                    };
+                    let n = m.normal;
+                    let q = if m.depth > 0.0 { m.at } else { m.rim };
+                    let normal = held.support(w.body, q, n, dot(n, q) + m.depth, w.tyre.stiffness);
+                    let forward = unit(cross(a, n));
+                    let lateral = cross(n, forward);
+                    let grip = |curve: &crate::tyre::Curve, sigma: f64| curve.b * curve.c * curve.mu * load.max(0.0) / sigma;
+                    let at = stood[k].unwrap_or(q);
+                    let along = held.support(w.body, q, forward, dot(forward, at), grip(&w.tyre.along, w.tyre.relaxation[0]));
+                    let across = held.support(w.body, q, lateral, dot(lateral, at), grip(&w.tyre.across, w.tyre.relaxation[1]));
+                    grips.push(Some([normal, along, across]));
+                }
+                held.settle_cables(&loads)?;
+                if stood.iter().all(Option::is_none) {
+                    for (k, (w, g)) in self.wheels.iter().zip(&grips).enumerate() {
+                        let Some(g) = g else { continue };
+                        let p = &held.bodies[w.body];
+                        let (c, a) = (add(p.pos, p.rotate(w.centre)), p.rotate(w.axis));
+                        let Some(m) = meeting(&w.tyre, &self.surface, c, a) else { continue };
+                        let q = if m.depth > 0.0 { m.at } else { m.rim };
+                        let forward = unit(cross(a, m.normal));
+                        let lateral = cross(m.normal, forward);
+                        let stretch = |e: usize| match held.elements.get(e) {
+                            Some(&crate::elastic::Element::Support { rate, .. }) if rate > 0.0 => held.element_force(e) / rate,
+                            _ => 0.0,
+                        };
+                        stood[k] = Some(add(q, add(scale(forward, stretch(g[1])), scale(lateral, stretch(g[2])))));
+                    }
+                }
+                let carried: Vec<f64> = grips.iter().map(|g| g.map_or(0.0, |g| held.element_force(g[0]).max(0.0))).collect();
+                // what the tyres push with where the wheels now stand
+                let pushing: Vec<f64> = self
+                    .wheels
+                    .iter()
+                    .map(|w| {
+                        let p = &held.bodies[w.body];
+                        meeting(&w.tyre, &self.surface, add(p.pos, p.rotate(w.centre)), p.rotate(w.axis)).map_or(0.0, |m| w.tyre.stiffness * m.depth.max(0.0))
+                    })
+                    .collect();
+                off = (0..count).fold(0.0, |o: f64, k| o.max((carried[k] - guess[k]).abs()).max((carried[k] - pushing[k]).abs()));
+                guess = carried;
+                if off <= 1e-9 * weight.max(f64::MIN_POSITIVE) {
+                    break;
+                }
+            }
+            // the contacts' deflections that hold what the grips hold (a tyre that cannot is said first: then the
+            // passes need not settle)
+            for (k, g) in grips.iter().enumerate() {
+                let Some(g) = g else { continue };
+                let (fx, fy) = (held.element_force(g[1]), held.element_force(g[2]));
+                let w = &mut self.wheels[k];
+                w.deflection = holding(&w.tyre, guess[k], fx, fy).ok_or(Error::Slides { tyre: k })?;
+            }
+            // no resting position where the tyres meet the road as they were taken to: refused
+            if off > 1e-6 * weight {
+                return Err(Error::NoEquilibrium { unbalanced: off });
+            }
+            self.mech.bodies = held.bodies;
+            self.mech.joints = held.joints[..joints].to_vec();
+            self.mech.track();
         }
         self.time = 0.0;
         let m = self.mech.metric();
         let reach = self.bodies.iter().zip(&m.about).fold(0.0, |w: f64, (b, &about)| w.max(norm(sub(b.centre, about))));
         self.size = m.length.max(m.span).max(reach);
+        // from here the motion takes slack cables up itself; a cable as long as its length is taut unless the starting
+        // velocities shorten it
+        self.mech.loose_cables = true;
+        self.mech.tighten()?;
+        let quick = self.velocities.iter().fold(self.size / duration.max(f64::MIN_POSITIVE), |f, [v, w]| f.max(norm(*v)).max(self.size * norm(*w)));
+        for j in self.mech.cable_joints() {
+            if self.mech.cable_state(j).is_some_and(|c| c.2) && self.cable_rate(j) < -1e-9 * quick {
+                self.mech.set_taut(j, false);
+            }
+        }
+        let given = self.velocities.clone();
         let at_start = self.project_velocities(0.0, 0.0)?;
-        self.passing = Passing { rank: at_start.0, last: [at_start.1; 2], passed: false, low: false, step: 1.0 };
+        let size = self.size;
+        self.stats.start_change = given.iter().zip(&self.velocities).zip(&self.bodies).enumerate().fold((0.0, 0), |worst, (i, ((g, now), b))| {
+            let turns = b.inertia[0][0] + b.inertia[1][1] + b.inertia[2][2] > 0.0;
+            let spin = if turns { size * norm(sub(g[1], now[1])) } else { 0.0 };
+            let change = if b.mass > 0.0 { norm(sub(g[0], now[0])).max(spin) } else { spin };
+            if change > worst.0 { (change, i) } else { worst }
+        });
+        let fastest = given.iter().fold(size / duration.max(f64::MIN_POSITIVE), |f, [v, w]| f.max(norm(*v)).max(size * norm(*w)));
+        let (change, body) = self.stats.start_change;
+        // with nothing moving given and no speed held at the start, the drives' starting rates alone set the
+        // velocities (those of least kinetic energy): nothing given is contradicted
+        let still = given.iter().all(|[v, w]| norm(*v) == 0.0 && norm(*w) == 0.0) && self.holds.iter().all(|(_, _, p)| p.at(0.0, 0.0).0 == 0.0);
+        if change > 1e-3 * fastest && !still {
+            return Err(Error::StartVelocity { body, change });
+        }
         self.speed = self.size / duration.max(f64::MIN_POSITIVE);
         self.note_speed();
+        // a taut cable that would have to push at the start is slack (the one that would push most first)
+        let kinetic = self.energy().kinetic;
+        self.force_size = self.pushes(0.0, 0.0).pushes.iter().map(|p| norm(p.force)).sum::<f64>() + 2.0 * kinetic / self.size;
+        self.wary = vec![false; self.cables.len()];
+        let mut rank = at_start.0;
+        for _ in 0..self.cables.len() {
+            if !self.any_taut() {
+                break;
+            }
+            let y = self.state();
+            let (_, s) = self.derivative(0.0, &y, 0.0)?;
+            let values = self.cable_values(Some(&s));
+            self.force_size = values.iter().zip(&self.cables).filter(|(_, c)| self.mech.cable_state(c.joint).is_some_and(|c| c.2)).fold(self.force_size, |f, (v, _)| f.max(v.abs()));
+            let tol = self.tension_tolerance();
+            let pushing = values.iter().zip(&self.cables).filter(|(v, c)| self.mech.cable_state(c.joint).is_some_and(|c| c.2) && **v < -tol).min_by(|a, b| a.0.total_cmp(b.0)).map(|(_, c)| c.joint);
+            let Some(j) = pushing else { break };
+            self.mech.set_taut(j, false);
+            if let Some(i) = self.cables.iter().position(|c| c.joint == j) {
+                self.wary[i] = true;
+            }
+            rank = 0;
+        }
+        self.force_size = self.force_size.max(f64::MIN_POSITIVE);
+        self.passing = Passing { rank, last: [at_start.1; 2], passed: false, low: false, step: 1.0 };
+        self.note_tyres();
         self.start_energy = self.energy().total();
         Ok(())
+    }
+
+    /// The hinges to hold while a vehicle settles: each wheel's hinge (about its tyre's axis) that its joints still
+    /// leave free to turn once the hinges before it are held (a wheel geared to one already held is not held again, so
+    /// nothing is held twice).
+    fn wheel_locks(&self) -> Result<Vec<usize>, Error> {
+        let mut probe = self.mech.clone();
+        let mut locks = Vec::new();
+        for w in &self.wheels {
+            let Some(p) = self.mech.bodies.get(w.body) else { continue };
+            let axis = p.rotate(w.axis);
+            let Some(h) = self.mech.joints.iter().position(|j| match *j {
+                Joint::Hinge { a, b, axis: on_b, .. } => (a.body == Some(w.body) || b.body == Some(w.body)) && norm(cross(self.mech.direction(b.body, on_b), axis)) < 1e-6,
+                _ => false,
+            }) else {
+                continue;
+            };
+            let Some(&Joint::Hinge { a, b, .. }) = self.mech.joints.get(h) else { continue };
+            let (_, free, _) = probe.analyse(&[])?;
+            let spin = |v: &crate::Velocity, body: Option<usize>| body.and_then(|i| v.get(i)).map_or([0.0; 3], |u| [u[3], u[4], u[5]]);
+            let turns = free.iter().any(|v| dot(sub(spin(v, a.body), spin(v, b.body)), axis).abs() > 1e-12);
+            if turns {
+                probe.turn(h);
+                locks.push(h);
+            }
+        }
+        Ok(locks)
+    }
+
+    /// What the tyres go through now, into their ranges.
+    fn note_tyres(&mut self) {
+        let patches = self.patches();
+        for (r, p) in self.ranges.iter_mut().zip(patches) {
+            if p.in_contact {
+                r.loads = if r.touched { [r.loads[0].min(p.load), r.loads[1].max(p.load)] } else { [p.load; 2] };
+                r.touched = true;
+                r.slip_angle = r.slip_angle.max(p.slip_angle.abs());
+                r.slip_ratio = r.slip_ratio.max(p.slip_ratio.abs());
+                r.outside = r.outside.or(p.outside);
+            } else if r.touched {
+                r.left_road = true;
+            }
+        }
     }
 
     fn note_speed(&mut self) {
@@ -797,6 +1473,14 @@ impl Motion {
                 worst = if p.is_nan() { f64::INFINITY } else { worst.max(p) };
             }
         }
+        // the contacts' deflections, of their relaxation lengths
+        let o = self.bodies.len() * PER_BODY + BOOKS;
+        for (k, w) in self.wheels.iter().enumerate() {
+            for j in 0..2 {
+                let p = e(o + 2 * k + j).abs() / (tol * w.tyre.relaxation[j]);
+                worst = if p.is_nan() { f64::INFINITY } else { worst.max(p) };
+            }
+        }
         worst
     }
 
@@ -805,12 +1489,20 @@ impl Motion {
         let t = self.time;
         let inside = t + 0.5 * h;
         let y0 = self.state();
-        let k1 = match self.k1.take() {
+        let rates0 = if self.cables.is_empty() { Vec::new() } else { self.cable_rates() };
+        let segments = self.mech.cable_segments();
+        let (k1, at_start) = match self.k1.take() {
             Some(k) => k,
-            None => self.derivative(t, &y0, inside)?.0,
+            None => {
+                let (r, s) = self.derivative(t, &y0, inside)?;
+                let v = self.cable_values(Some(&s));
+                (r, v)
+            }
         };
         let mut k = vec![k1];
         let mut y = y0.clone();
+        // each cable's value at the stages: a cable taut or slack only between the step's ends is seen there
+        let mut stages: Vec<(f64, Vec<f64>)> = Vec::new();
         for s in 1..7 {
             y = y0.clone();
             for (j, kj) in k.iter().enumerate() {
@@ -819,13 +1511,16 @@ impl Motion {
                     y.iter_mut().zip(kj).for_each(|(y, k)| *y += a * k);
                 }
             }
-            let (r, _) = self.derivative(t + C[s] * h, &y, inside)?;
+            let (r, solved) = self.derivative(t + C[s] * h, &y, inside)?;
+            if !self.cables.is_empty() {
+                stages.push((C[s], self.cable_values(Some(&solved))));
+            }
             k.push(r);
         }
         let err = self.error(&k, h);
         let reject = |me: &mut Motion, k: Vec<Vec<f64>>, shrink: f64| {
             me.put(&y0, t, inside);
-            me.k1 = k.into_iter().next();
+            me.k1 = k.into_iter().next().map(|k| (k, at_start.clone()));
             me.step = h * shrink;
             me.stats.rejected += 1;
         };
@@ -839,13 +1534,132 @@ impl Motion {
         let drift = self.residual();
         match self.mech.solve_near() {
             Err(Error::TooMuchWork) => return Err(Error::TooMuchWork),
+            Err(Error::ThroughPulley { joint }) => {
+                self.put(&y0, t, inside);
+                return Err(Error::ThroughPulley { joint });
+            }
             Err(_) => {
+                if let Some(joint) = self.mech.through_pulley(&segments) {
+                    self.put(&y0, t, inside);
+                    return Err(Error::ThroughPulley { joint });
+                }
                 reject(self, k, 0.25);
                 return Ok(false);
             }
             Ok(()) => {}
         }
+        // a point of a cable that reached the next point, or went through it: shorter steps up to it, then refused
+        if let Some(joint) = self.mech.through_pulley(&segments) {
+            self.put(&y0, t, inside);
+            return Err(Error::ThroughPulley { joint });
+        }
         let conditioning = self.project_velocities(t + h, inside)?;
+        // a slack cable pulled past its length, or a taut one whose tension fell below nothing, inside the step: the
+        // step is cut to where that happened (by the secant), or, where it happened at the start, the cable is taken
+        // up or let go there and the step taken again
+        if !self.cables.is_empty() {
+            let solved = if self.any_taut() {
+                let y = self.state();
+                Some(self.derivative(t + h, &y, inside)?.1)
+            } else {
+                None
+            };
+            let at_end = self.cable_values(solved.as_ref());
+            let rates1 = self.cable_rates();
+            let (gaps, pulls) = (self.gap_tolerance(), self.tension_tolerance());
+            let (mut cut, mut release, mut take) = (1.0_f64, Vec::new(), Vec::new());
+            for (i, c) in self.cables.iter().enumerate() {
+                let (v0, v1) = (at_start[i], at_end[i]);
+                let taut = self.mech.cable_state(c.joint).is_some_and(|c| c.2);
+                if taut {
+                    self.force_size = self.force_size.max(v1.abs());
+                }
+                // the event's measure over the step, rising past `level` at the event: a slack cable's gap, a taut
+                // one's tension with its sign turned
+                let sign = if taut { -1.0 } else { 1.0 };
+                let past = if taut {
+                    pulls
+                } else if self.wary.get(i).copied().unwrap_or(false) {
+                    100.0 * gaps
+                } else {
+                    gaps
+                };
+                let mut series = vec![(0.0, sign * v0)];
+                series.extend(stages.iter().map(|(cs, v)| (*cs, sign * v[i])));
+                series.push((1.0, sign * v1));
+                // the earliest part of the step at which it happened: by the secant over the first span (between the
+                // start, the stages and the end) that rises past it, and for a slack cable where the cubic through its
+                // gap and its rate at the two ends first passes it
+                let mut at: Option<f64> = None;
+                let mut sooner = |f: f64| at = Some(at.map_or(f, |a: f64| a.min(f)));
+                let heading = if taut { series[1].1 >= series[0].1 } else { rates0[i] >= 0.0 };
+                // already past its tolerance at the start (a taut cable pushing, a slack one stretched): now,
+                // whichever way it heads
+                let beyond = sign * v0 > past;
+                if beyond {
+                    sooner(0.0);
+                }
+                // seen where it rises past the tolerance; placed where it rises past nothing (its length, no
+                // tension), or past where it started when it starts there heading back, so the step is cut to the
+                // event itself and not a tolerance beyond it
+                let aim = series[0].1.max(0.0);
+                if series.iter().any(|p| p.1 > past) {
+                    if let Some(k) = (1..series.len()).find(|&k| series[k - 1].1 <= aim && series[k].1 > aim) {
+                        let ((c0, s0), (c1, s1)) = (series[k - 1], series[k]);
+                        sooner(c0 + (c1 - c0) * (aim - s0) / (s1 - s0));
+                    }
+                }
+                if !taut && hermite_past(v0, rates0[i] * h, v1, rates1[i] * h, past).is_some() {
+                    if let Some(f) = hermite_past(v0, rates0[i] * h, v1, rates1[i] * h, aim) {
+                        sooner(f);
+                    }
+                }
+                let Some(f) = at else { continue };
+                // at the start already (within its tolerance) and heading past it there: switched now. Heading back
+                // at the start (a slack cable shortening, a taut one's tension rising), it goes past only later in
+                // the step: the step is cut to there, else a switch now is undone by the snap or the release at once
+                if beyond || (sign * v0 >= -past && heading) {
+                    if taut {
+                        release.push(c.joint);
+                    } else {
+                        take.push(c.joint);
+                    }
+                } else {
+                    cut = cut.min(f.min(0.95));
+                }
+            }
+            if !release.is_empty() || !take.is_empty() {
+                self.put(&y0, t, inside);
+                self.stats.rejected += 1;
+                self.k1 = None;
+                self.step = h;
+                for &j in &release {
+                    self.mech.set_taut(j, false);
+                    if let Some(i) = self.cables.iter().position(|c| c.joint == j) {
+                        self.cables[i].slackened += 1;
+                        if let Some(w) = self.wary.get_mut(i) {
+                            *w = true;
+                        }
+                    }
+                }
+                if !take.is_empty() {
+                    self.snap(&take, t, inside)?;
+                }
+                // an equation gained or lost here is no singular point
+                self.passing.rank = 0;
+                return Ok(false);
+            }
+            if cut < 1.0 {
+                reject(self, k, cut.clamp(1e-3, 0.95));
+                return Ok(false);
+            }
+            for (i, &v1) in at_end.iter().enumerate() {
+                let slack = self.cables.get(i).is_some_and(|c| self.mech.cable_state(c.joint).is_some_and(|c| !c.2));
+                if slack && v1 < -100.0 * gaps {
+                    self.wary[i] = false;
+                }
+            }
+        }
         self.passing.step(conditioning, h);
         self.time = t + h;
         self.k1 = None;
@@ -856,6 +1670,7 @@ impl Motion {
         s.longest = s.longest.max(h);
         self.step = h * if err > 0.0 { (0.9 * err.powf(-0.2)).clamp(0.2, 5.0) } else { 5.0 };
         self.note_speed();
+        self.note_tyres();
         let total = self.energy().total();
         self.stats.energy_error = self.stats.energy_error.max((total - self.start_energy).abs());
         Ok(true)
@@ -908,7 +1723,14 @@ impl Motion {
         let l = s.metric.length;
         let (wrenches, on_a, numbers) = self.mech.wrenches(&s.metric, &s.lambda, &s.first);
         let forces = Forces { joints: self.mech.joints.clone(), wrenches, on_a, numbers };
-        let (mut pushes, _) = self.pushes();
+        let mut pushes = self.pushes(t, t).pushes;
+        let from = s.lambda.len() - self.holds.len().min(s.lambda.len());
+        let speeds: Vec<f64> = (0..self.holds.len()).map(|k| s.lambda.get(from + k).copied().unwrap_or(0.0)).collect();
+        for (k, (&(i, d, _), &force)) in self.holds.iter().zip(&speeds).enumerate() {
+            if let Some(p) = self.mech.bodies.get(i) {
+                pushes.push(Push { body: i, at: self.centre(&self.mech, i), force: scale(p.rotate(d), force), moment: [0.0; 3], from: Source::Speed(k) });
+            }
+        }
         let n = self.bodies.len();
         let accelerations: Vec<[V3; 2]> = (0..n).map(|i| [v3(&s.accel[i * 6..]), scale(v3(&s.accel[i * 6 + 3..]), 1.0 / l)]).collect();
         let centres: Vec<V3> = (0..n).map(|i| self.centre(&self.mech, i)).collect();
@@ -934,6 +1756,10 @@ impl Motion {
             conditioning: s.conditioning,
             passed_singular: self.passing.take(),
             loose: s.loose,
+            tyres: self.patches(),
+            speeds,
+            torques: self.torques_now(t, t).into_iter().map(|x| x.0).collect(),
         })
     }
 }
+

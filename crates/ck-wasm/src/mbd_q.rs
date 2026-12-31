@@ -2,7 +2,7 @@
 //! Every size is bounded before any work, so a bad request is `badInput` and never a panic or a long run.
 
 use ck_json::{Json, Obj};
-use ck_mbd::{camber_toe, caster, is_physical, Anchor, Error, Forces, Mass, Mechanism, Motion, Profile, Snapshot, Source, Stop, Velocity, V3};
+use ck_mbd::{camber_toe, caster, cross, dot, is_physical, sub, Anchor, Curve, Error, Forces, Mass, Mechanism, Motion, Outside, Profile, Snapshot, Source, Stop, Surface, Tyre, TyreRange, Velocity, V3};
 
 const MAX_BODIES: usize = 64;
 /// Most entries of `joints`, `loads`, `probes` and `sweep`.
@@ -13,6 +13,9 @@ const MAX_STEPS: usize = 2001;
 const MAX_WORK: f64 = 2e9;
 /// Arithmetic the solving of one request may spend, iterations and retries included, before it is given up.
 const WORK_LIMIT: f64 = 2e10;
+/// The same for a motion over time: a vehicle at speed takes some 160 steps a second of 7.5e6 each, so this is about a
+/// minute of it (some 17 s native, a minute in wasm).
+const DYNAMIC_WORK_LIMIT: f64 = 6e10;
 /// Most numbers (roughly) in one reply.
 const MAX_OUTPUT: usize = 3_000_000;
 /// The same with springs, on `steps * (6 * bodies + rows)^3`: each frame is searched for its resting position.
@@ -45,6 +48,12 @@ const GRAVITY: V3 = [0.0, 0.0, -9806.65];
 const TOLERANCE: (f64, f64, f64) = (1e-6, 1e-12, 1e-2);
 /// Bound on an entry of an inertia, kg mm^2 (a whole vehicle's body is some 1e9).
 const MAX_INERTIA: f64 = 1e13;
+/// Most tyres, speeds held and torques, each.
+const MAX_TYRES: usize = 32;
+/// Most stations of the road surface.
+const MAX_STATIONS: usize = 200_000;
+/// Most points of one cable.
+const MAX_CABLE_POINTS: usize = 64;
 /// Masses in kg and inertias in kg mm^2 into tonnes, so that with mm and s a force comes out in N.
 const KG: f64 = 1e-3;
 
@@ -58,6 +67,7 @@ enum Kind {
     Turn,
     Gear { teeth: bool },
     Rack { slider: usize },
+    Cable,
 }
 
 enum Sweep {
@@ -121,6 +131,16 @@ struct Model {
     /// Drive, its history, and the factor into the mechanism's units.
     road: Vec<(usize, Profile, f64)>,
     dynamic: Option<Dynamic>,
+    /// Body, wheel centre and spin axis (world, as assembled), the tyre.
+    tyres: Vec<(usize, V3, V3, Tyre)>,
+    surface: Surface,
+    /// Body, direction (world, as assembled), history of the speed.
+    speeds: Vec<(usize, V3, Profile)>,
+    /// Hinge, history of the torque (N mm).
+    torques: Vec<(usize, Profile)>,
+    /// Which cables were taut when the conditioning was last looked at: one taken up or let go gains or loses an
+    /// equation, which is no singular point.
+    taut: Vec<bool>,
 }
 
 /// The conditioning seen along the way, for singular points passed between frames.
@@ -223,6 +243,79 @@ fn inertia(j: &Json, what: &str) -> Result<[f64; 6], String> {
     Ok(out)
 }
 
+/// A history in time: `times` rising, `values`, and `startRate` and `endRate`; `samples` counts all of them.
+fn history(r: &Json, what: &str, samples: &mut usize) -> Result<Profile, String> {
+    let mut numbers = |key: &str| -> Result<Vec<f64>, String> {
+        let a = r.get_arr(key).ok_or_else(|| format!("{what}.{key} must be a list of numbers"))?;
+        *samples += a.len();
+        if *samples > 2 * MAX_SAMPLES {
+            return Err(format!("the time histories have more than {MAX_SAMPLES} samples"));
+        }
+        a.iter().map(|v| number(Some(v), &format!("{what}.{key}"))).collect()
+    };
+    let (times, values) = (numbers("times")?, numbers("values")?);
+    let (start, end) = (optional(r, "startRate", 0.0, what)?, optional(r, "endRate", 0.0, what)?);
+    Profile::new(times, values)
+        .map(|p| p.with_end_rates(start, end))
+        .ok_or_else(|| format!("{what}: times and values must be as long as each other, not empty, the times rising"))
+}
+
+/// A Magic Formula curve `{ "B", "C", "E", "mu" }`.
+fn curve(j: &Json, key: &str, what: &str) -> Result<Curve, String> {
+    let what = format!("{what}.{key}");
+    let c = j.get(key).filter(|c| c.is_obj()).ok_or_else(|| format!("{what} must be an object {{ B, C, E, mu }}"))?;
+    let curve = Curve { b: number(c.get("B"), &format!("{what}.B"))?, c: number(c.get("C"), &format!("{what}.C"))?, e: number(c.get("E"), &format!("{what}.E"))?, mu: number(c.get("mu"), &format!("{what}.mu"))? };
+    if !curve.is_valid() {
+        return Err(format!("{what}: B and mu must be more than 0, C between 1 and 2, E less than 1 (one peak)"));
+    }
+    Ok(curve)
+}
+
+fn positive_in(j: &Json, key: &str, what: &str) -> Result<f64, String> {
+    let x = number(j.get(key), &format!("{what}.{key}"))?;
+    if x > 0.0 {
+        Ok(x)
+    } else {
+        Err(format!("{what}.{key} must be more than 0"))
+    }
+}
+
+fn tyre(t: &Json, what: &str) -> Result<Tyre, String> {
+    let positive = |key: &str| -> Result<f64, String> {
+        let x = number(t.get(key), &format!("{what}.{key}"))?;
+        if x > 0.0 {
+            Ok(x)
+        } else {
+            Err(format!("{what}.{key} must be more than 0"))
+        }
+    };
+    let (radius, stiffness, low_speed) = (positive("radius")?, positive("stiffness")?, positive("lowSpeed")?);
+    let damping = not_negative(number(t.get("damping"), &format!("{what}.damping"))?, &format!("{what}.damping"))?;
+    let low_speed_damping = not_negative(number(t.get("lowSpeedDamping"), &format!("{what}.lowSpeedDamping"))?, &format!("{what}.lowSpeedDamping"))?;
+    let relax = t.get("relaxation").filter(|v| v.is_obj()).ok_or_else(|| format!("{what}.relaxation must be an object {{ longitudinal, lateral }}: the relaxation lengths, mm"))?;
+    let relaxation = [positive_in(relax, "longitudinal", &format!("{what}.relaxation"))?, positive_in(relax, "lateral", &format!("{what}.relaxation"))?];
+    let valid = t.get("valid").filter(|v| v.is_obj()).ok_or_else(|| format!("{what}.valid must be an object {{ load, slipAngle, slipRatio }}: where the curves were fitted"))?;
+    let loads = valid.get_arr("load").filter(|a| a.len() == 2).ok_or_else(|| format!("{what}.valid.load must be [least, most]"))?;
+    let loads = [number(loads.first(), &format!("{what}.valid.load"))?, number(loads.get(1), &format!("{what}.valid.load"))?];
+    let tyre = Tyre {
+        radius,
+        stiffness,
+        damping,
+        along: curve(t, "longitudinal", what)?,
+        across: curve(t, "lateral", what)?,
+        low_speed,
+        low_speed_damping,
+        relaxation,
+        loads,
+        slip_angle: number(valid.get("slipAngle"), &format!("{what}.valid.slipAngle"))?.to_radians(),
+        slip_ratio: number(valid.get("slipRatio"), &format!("{what}.valid.slipRatio"))?,
+    };
+    if !tyre.is_valid() {
+        return Err(format!("{what}.valid: load from least to most (not negative, least below most), slipAngle more than 0 and below 90, slipRatio more than 0"));
+    }
+    Ok(tyre)
+}
+
 fn not_negative(x: f64, what: &str) -> Result<f64, String> {
     if x < 0.0 {
         return Err(format!("{what} must not be negative"));
@@ -293,6 +386,8 @@ fn parse(msg: &Json) -> Result<Model, String> {
 
     let mut joints = Vec::new();
     let (mut drives, mut grounds, mut rows) = (Vec::new(), Vec::new(), 0);
+    // joint, ends, point and axis of every hinge, as assembled
+    let mut hinges: Vec<(usize, [Option<usize>; 2], V3, V3)> = Vec::new();
     for (i, j) in list(msg, "joints", MAX_ITEMS)?.iter().enumerate() {
         let what = format!("joints[{i}]");
         let ends = || -> Result<(Option<usize>, Option<usize>), String> {
@@ -313,7 +408,9 @@ fn parse(msg: &Json) -> Result<Model, String> {
             }
             Some("hinge") => {
                 let (a, b) = ends()?;
-                mech.hinge(a, b, point(j, "at", &what)?, axis(j, "axis", &what)?);
+                let (at, along) = (point(j, "at", &what)?, axis(j, "axis", &what)?);
+                mech.hinge(a, b, at, along);
+                hinges.push((i, [a, b], at, along));
                 rows += 5;
                 Kind::Hinge
             }
@@ -385,6 +482,24 @@ fn parse(msg: &Json) -> Result<Model, String> {
                 rows += 1;
                 Kind::Gear { teeth }
             }
+            Some("cable") => {
+                let points = j.get_arr("points").filter(|p| (2..=MAX_CABLE_POINTS).contains(&p.len())).ok_or_else(|| format!("{what}.points must be a list of 2 to {MAX_CABLE_POINTS} objects {{ body, at }}"))?;
+                let mut through = Vec::new();
+                for (k, p) in points.iter().enumerate() {
+                    let at = format!("{what}.points[{k}]");
+                    if !p.is_obj() {
+                        return Err(format!("{at} must be an object {{ body, at }}"));
+                    }
+                    through.push((body_or_ground(p, "body", n, &at)?, point(p, "at", &at)?));
+                }
+                let length = match j.get("length") {
+                    None | Some(Json::Null) => None,
+                    v => Some(number(v, &format!("{what}.length"))?),
+                };
+                mech.cable(&through, length).ok_or_else(|| format!("{what}: a cable needs a point on a body, no two points in a row at the same place, and a length no shorter than the path through its points as assembled"))?;
+                rows += 1;
+                Kind::Cable
+            }
             Some("rack") => {
                 let pinion = index(j.get("pinion"), i, &format!("{what}.pinion"))?;
                 let slider = index(j.get("slider"), i, &format!("{what}.slider"))?;
@@ -392,7 +507,7 @@ fn parse(msg: &Json) -> Result<Model, String> {
                 rows += 1;
                 Kind::Rack { slider }
             }
-            _ => return Err(format!("{what}.type must be ball, hinge, link, drive, slider, universal, gear or rack")),
+            _ => return Err(format!("{what}.type must be ball, hinge, link, drive, slider, universal, gear, rack or cable")),
         };
         joints.push(kind);
         drives.push(drive);
@@ -562,10 +677,73 @@ fn parse(msg: &Json) -> Result<Model, String> {
         road.push((joint, profile, if turn { 1f64.to_radians() } else { 1.0 }));
     }
 
+    let mut tyres = Vec::new();
+    for (i, t) in list(msg, "tyres", MAX_TYRES)?.iter().enumerate() {
+        let what = format!("tyres[{i}]");
+        let body = index(t.get("body"), n, &format!("{what}.body"))?;
+        let centre = point(t, "centre", &what)?;
+        // the wheel turns on its hinges: the tyre's axis is theirs, and its centre on it
+        let on: Vec<&(usize, [Option<usize>; 2], V3, V3)> = hinges.iter().filter(|h| h.1.contains(&Some(body))).collect();
+        let spin = match t.get("axis") {
+            None | Some(Json::Null) => match on.as_slice() {
+                [h] => h.3,
+                _ => return Err(format!("{what}.axis: give it, or turn the wheel (body {body}) on one hinge, whose axis it then is")),
+            },
+            Some(_) => axis(t, "axis", &what)?,
+        };
+        let norm = |v: V3| dot(v, v).sqrt();
+        let spin = spin.map(|c| c / norm(spin));
+        if let Some(h) = on.iter().find(|h| norm(cross(h.3, spin)) > 1e-6 * norm(h.3)) {
+            return Err(format!("{what}.axis is not the axis of hinge joints[{}] the wheel turns on: leave it out to take the hinge's", h.0));
+        }
+        if let Some(h) = on.iter().find(|h| norm(cross(sub(centre, h.2), h.3)) > 1e-6 * norm(h.3) * (1.0 + norm(centre))) {
+            return Err(format!("{what}.centre is not on the axis of hinge joints[{}] the wheel turns on", h.0));
+        }
+        if spin[2].abs() > std::f64::consts::FRAC_1_SQRT_2 {
+            return Err(format!("{what}.axis leans more than 45 degrees from level: the wheel would lie on the road, not roll on it"));
+        }
+        tyres.push((body, centre, spin, tyre(t, &what)?));
+    }
+    let surface = match msg.get("surface") {
+        None | Some(Json::Null) => Surface::Level(0.0),
+        Some(sf) if sf.is_obj() => match sf.get("x") {
+            None | Some(Json::Null) => Surface::Level(optional(sf, "height", 0.0, "surface")?),
+            Some(_) => {
+                let numbers = |key: &str| -> Result<Vec<f64>, String> {
+                    let a = sf.get_arr(key).ok_or_else(|| format!("surface.{key} must be a list of numbers"))?;
+                    if a.len() > MAX_STATIONS {
+                        return Err(format!("surface has more than {MAX_STATIONS} stations"));
+                    }
+                    a.iter().map(|v| number(Some(v), &format!("surface.{key}"))).collect()
+                };
+                Surface::Profile(Profile::new(numbers("x")?, numbers("z")?).ok_or("surface: x and z must be as long as each other, not empty, x rising")?)
+            }
+        },
+        Some(_) => return Err("surface must be an object".to_string()),
+    };
+    let mut speeds = Vec::new();
+    for (i, h) in list(msg, "speeds", MAX_TYRES)?.iter().enumerate() {
+        let what = format!("speeds[{i}]");
+        let body = index(h.get("body"), n, &format!("{what}.body"))?;
+        speeds.push((body, axis(h, "dir", &what)?, history(h, &what, &mut samples)?));
+    }
+    let mut torques = Vec::new();
+    for (i, h) in list(msg, "torques", MAX_TYRES)?.iter().enumerate() {
+        let what = format!("torques[{i}]");
+        let joint = index(h.get("joint"), joints.len(), &format!("{what}.joint"))?;
+        if !matches!(joints[joint], Kind::Hinge) {
+            return Err(format!("{what}.joint must be a hinge"));
+        }
+        torques.push((joint, history(h, &what, &mut samples)?));
+    }
+
     let dynamic = match msg.get("dynamics") {
         None | Some(Json::Null) => {
             if !road.is_empty() {
                 return Err("road is for a motion over time: give dynamics".to_string());
+            }
+            if !tyres.is_empty() || !speeds.is_empty() || !torques.is_empty() || msg.get("surface").is_some_and(|s| !s.is_null()) {
+                return Err("tyres, surface, speeds and torques are for a motion over time: give dynamics".to_string());
             }
             None
         }
@@ -623,22 +801,23 @@ fn parse(msg: &Json) -> Result<Model, String> {
         + 4 * (springs + bars + dampers.len())
         + driven * (springs + dampers.len())
         + 8 * roll_centres.len()
-        + 14 * (2 * joints.len() + 2 * (springs + bars) + loads.len());
+        + 14 * (2 * joints.len() + 2 * (springs + bars) + loads.len() + mech.cable_joints().iter().map(|&j| mech.cable_points(j)).sum::<usize>());
     // a motion over time adds per body its centre, speeds and accelerations, and per frame the energy
     let (frames, per_frame) = match &dynamic {
-        Some(d) => (d.frames, per_frame + 26 * n + 3 * dampers.len() + 14 * (2 * n + 2 * dampers.len()) + 6),
+        Some(d) => (d.frames, per_frame + 26 * n + 3 * dampers.len() + 14 * (2 * n + 2 * dampers.len()) + 6 + 34 * tyres.len() + 15 * speeds.len() + 29 * torques.len()),
         None => (steps, per_frame),
     };
     if frames * per_frame > MAX_OUTPUT {
         return Err(format!("the reply would be too large: {steps} frames of this mechanism; use fewer steps or probes"));
     }
-    mech.limit_work(WORK_LIMIT);
+    mech.limit_work(if dynamic.is_some() { DYNAMIC_WORK_LIMIT } else { WORK_LIMIT });
     let mut spare = Mechanism::new();
     spare.limit_work(WORK_LIMIT / 4.0);
     let mut watch = Watch::default();
     let at_start = watch.value(mech.analyse(&[]).map_err(message)?.2);
     watch.last = [at_start; 2];
-    Ok(Model { mech, joints, loads, springs, bars, dampers, roll_centres, probes, sweep, start, steps, watch, spare, masses, moving, road, dynamic })
+    let taut = mech.cables_taut();
+    Ok(Model { mech, joints, loads, springs, bars, dampers, roll_centres, probes, sweep, start, steps, watch, spare, masses, moving, road, dynamic, tyres, surface, speeds, torques, taut })
 }
 
 fn mix(a: V3, b: V3, s: f64) -> V3 {
@@ -673,12 +852,25 @@ impl Model {
                     Sweep::Load { load, .. } => self.loads[load].1 = v,
                 }
             }
-            self.mech.solve()?;
+            match self.mech.solve() {
+                Err(Error::Unsolved { residual }) => return Err(self.mech.stretched_cable().map_or(Error::Unsolved { residual }, |joint| Error::Stretched { joint })),
+                r => r?,
+            }
+            self.cables_moved();
             if let Some(seen) = self.mech.seen() {
                 self.watch.step(seen);
             }
         }
         Ok(())
+    }
+
+    /// After a cable was taken up or let go the rank of the equations changes: that is not counted as a singular point.
+    fn cables_moved(&mut self) {
+        let now = self.mech.cables_taut();
+        if now != self.taut {
+            self.watch.rank = 0;
+            self.taut = now;
+        }
     }
 
     /// Whether the way from `before` (the mechanism and loads at the sweep values `from`) to here, at `to`, breaks:
@@ -696,7 +888,7 @@ impl Model {
         for _ in 0..HALVINGS {
             let middle: Vec<V3> = from.iter().zip(&to).map(|(&a, &b)| mix(a, b, 0.5)).collect();
             (self.mech, self.loads) = low.clone();
-            match self.advance(&from, &middle, 1).and_then(|()| self.mech.settle(&self.loads)) {
+            match self.advance(&from, &middle, 1).and_then(|()| self.mech.settle_cables(&self.loads)) {
                 Err(Error::TooMuchWork) => {
                     (self.mech, self.loads) = end;
                     return None;
@@ -826,6 +1018,17 @@ impl Model {
                     .put("ratio", m.gear_ratio(i))
                     .build(),
                 Kind::Rack { slider } => Obj::new().put("force", forces.map_or(0.0, |f| f.coupling(i))).put("travel", m.travel(*slider)).build(),
+                Kind::Cable => {
+                    let (path, length, taut) = m.cable_state(i).unwrap_or((0.0, 0.0, false));
+                    // slack: not pulling (shorter than its length, or it would have to push); undecided (null) where
+                    // the loads are not held with it taut
+                    let slack = match (taut, forces) {
+                        (false, _) => Json::Bool(true),
+                        (true, Some(_)) => Json::Bool(false),
+                        (true, None) => Json::Null,
+                    };
+                    Obj::new().put("tension", forces.map_or(0.0, |f| f.tension(i))).put("slack", slack).put("path", path).put("length", length).build()
+                }
                 Kind::Slider => Obj::new()
                     .put("reaction", vec(forces.map_or([0.0; 3], |f| f.reaction(i))))
                     .put("moment", vec(forces.map_or([0.0; 3], |f| f.moment(i))))
@@ -836,6 +1039,7 @@ impl Model {
     }
 
     fn frame(&mut self, t: f64, jumped: Option<bool>) -> Result<Json, Error> {
+        self.cables_moved();
         // `free` is what the joints leave loose; with springs or bars, `loose` is what those do not fix either
         let (forces, free, conditioning) = self.mech.analyse(&self.loads)?;
         let here = self.watch.value(conditioning);
@@ -958,6 +1162,9 @@ impl Model {
                 Source::Damper(k) => ("damper", k),
                 Source::Gravity => ("gravity", p.body),
                 Source::Inertia => ("inertia", p.body),
+                Source::Tyre(k) => ("tyre", k),
+                Source::Speed(k) => ("speed", k),
+                Source::Torque(k) => ("torque", k),
             };
             entry(p.body, p.at, p.force, p.moment, from)
         }));
@@ -965,6 +1172,28 @@ impl Model {
         let bars = (self.springs..self.springs + self.bars).map(|i| Obj::new().put("twist", m.twist(i).to_degrees()).put("torque", m.element_force(i)).build()).collect::<Vec<_>>();
         let dampers = s.dampers.iter().map(|&[length, speed, force]| Obj::new().put("length", length).put("speed", speed).put("force", force).build()).collect::<Vec<_>>();
         let roll_centres = self.roll_centres.iter().map(|_| Obj::new().put("at", Json::Null).build()).collect::<Vec<_>>();
+        let tyres = s
+            .tyres
+            .iter()
+            .map(|p| {
+                Obj::new()
+                    .put("inContact", p.in_contact)
+                    .put("contact", vec(p.at))
+                    .put("normal", vec(p.normal))
+                    .put("forward", vec(p.forward))
+                    .put("deflection", p.depth)
+                    .put("load", p.load)
+                    .put("force", vec([p.fx, p.fy, p.load]))
+                    .put("slipRatio", p.slip_ratio)
+                    .put("slipAngle", p.slip_angle.to_degrees())
+                    .put("transientSlipRatio", p.transient[0])
+                    .put("transientSlipAngle", p.transient[1].to_degrees())
+                    .put("outside", outside(p.outside))
+                    .build()
+            })
+            .collect::<Vec<_>>();
+        let speeds = s.speeds.iter().map(|&f| Obj::new().put("force", f).build()).collect::<Vec<_>>();
+        let torques = s.torques.iter().map(|&t| Obj::new().put("torque", t).build()).collect::<Vec<_>>();
         let e = s.energy;
         Obj::new()
             .put("t", t)
@@ -976,7 +1205,10 @@ impl Model {
             .put("dampers", Json::Arr(dampers))
             .put("antiRollBars", Json::Arr(bars))
             .put("rollCentres", Json::Arr(roll_centres))
-            .put("energy", Obj::new().put("kinetic", e.kinetic).put("potential", e.potential).put("dissipated", e.dissipated).put("input", e.input).build())
+            .put("tyres", Json::Arr(tyres))
+            .put("speeds", Json::Arr(speeds))
+            .put("torques", Json::Arr(torques))
+            .put("energy", Obj::new().put("kinetic", e.kinetic).put("potential", e.potential).put("dissipated", e.dissipated).put("contact", e.contact).put("input", e.input).build())
             .put("residual", s.residual)
             .put("held", !s.loose.contains(&true))
             .put("balanced", true)
@@ -1003,9 +1235,20 @@ fn run_dynamic(model: Model, d: Dynamic) -> Json {
     for (i, &[v, w]) in model.moving.iter().enumerate() {
         motion.set_velocity(i, v, w);
     }
+    for (body, centre, axis, tyre) in &model.tyres {
+        motion.tyre(*body, *centre, *axis, tyre.clone());
+    }
+    motion.surface(model.surface.clone());
+    for (body, dir, p) in &model.speeds {
+        motion.hold_speed(*body, *dir, p.clone());
+    }
+    for (joint, p) in &model.torques {
+        motion.torque(*joint, p.clone(), 1.0);
+    }
     let mut frames = Vec::with_capacity(d.frames);
     let mut error = None;
     match motion.start(d.rest, d.tolerance, d.longest, d.duration) {
+        Err(e @ Error::StartVelocity { .. }) => error = Some(("badInput", 0, message(e))),
         Err(e) => error = Some(("unsolved", 0, message(e))),
         Ok(()) => {
             for k in 0..d.frames {
@@ -1030,12 +1273,34 @@ fn run_dynamic(model: Model, d: Dynamic) -> Json {
         .put("longestStep", st.longest)
         .put("drift", st.drift)
         .put("energyError", st.energy_error)
+        .put("startChange", st.start_change.0)
+        .put("tyres", Json::Arr(motion.tyre_ranges().iter().map(range).collect()))
+        .put(
+            "cables",
+            Json::Arr(motion.cable_logs().iter().map(|c| Obj::new().put("joint", c.joint as f64).put("slackened", c.slackened as f64).put("tightened", c.tightened as f64).put("snapLoss", c.snap_loss).build()).collect()),
+        )
         .build();
     let mut out = reply(frames, error);
     if let Json::Obj(o) = &mut out {
         o.push(("dynamics".to_string(), summary));
     }
     out
+}
+
+fn outside(o: Outside) -> Json {
+    let names = [(o.load, "load"), (o.slip_angle, "slipAngle"), (o.slip_ratio, "slipRatio"), (o.speed, "speed"), (o.two_points, "twoPoints")];
+    Json::Arr(names.iter().filter(|(on, _)| *on).map(|(_, name)| Json::from(*name)).collect())
+}
+
+/// What a tyre went through over the whole run, looked at after every time step.
+fn range(r: &TyreRange) -> Json {
+    Obj::new()
+        .put("load", vec![r.loads[0], r.loads[1]])
+        .put("slipAngle", r.slip_angle.to_degrees())
+        .put("slipRatio", r.slip_ratio)
+        .put("leftRoad", r.left_road)
+        .put("outside", outside(r.outside))
+        .build()
 }
 
 fn vec(v: V3) -> Json {
@@ -1057,6 +1322,11 @@ fn message(e: Error) -> String {
         Error::TooMuchWork => "given up: this request asks for more arithmetic than the limit allows".to_string(),
         Error::NoEquilibrium { unbalanced } => format!("the springs and loads come to rest nowhere near here ({unbalanced:.2e} left over)"),
         Error::NoInertia { body } => format!("body {body} can move in a way that has no mass or inertia behind it, and something pushes it that way: give it mass and inertia, or hold it"),
+        Error::Slides { tyre } => format!("no resting position: tyre {tyre} would have to hold more than its grip (too steep a slope for the tyres)"),
+        Error::StartVelocity { body, change } => format!("the starting velocities do not meet the joints, drives and held speeds: body {body} would have to change by {change:.3e} mm/s; give each body the velocity the joints and held speeds allow (a body held at a speed starts at it)"),
+        Error::Stretched { joint } => format!("cable joints[{joint}] would have to stretch: the drives or joints pull it longer than its length"),
+        Error::ThroughPulley { joint } => format!("a point of cable joints[{joint}] reached the next point along it, or went through it (a weight pulled into its pulley): a point pulley cannot be followed there"),
+        Error::CablesUndecided => "which cables are taut at rest under the springs could not be settled".to_string(),
         Error::StepTooSmall { time } => format!("at {time:.6} s the motion is too sudden: the time step had to be cut below a billionth of the longest (a stop or damper too stiff for the masses?)"),
         e => format!("the joints cannot all be met here ({e:?})"),
     }
@@ -1116,7 +1386,7 @@ pub fn reply_to(msg: &Json) -> Json {
             }
             now = goal;
         }
-        if let Err(e) = model.mech.settle(&model.loads) {
+        if let Err(e) = model.mech.settle_cables(&model.loads) {
             return reply(frames, Some(("unsolved", n, message(e))));
         }
         let jumped = match before {

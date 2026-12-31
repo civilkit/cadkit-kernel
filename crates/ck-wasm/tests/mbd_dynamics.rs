@@ -250,7 +250,8 @@ fn refusals() {
 #[test]
 fn a_light_link_between_ball_joints_is_not_made_to_spin() {
     let l = 400.0;
-    for link in [r#""mass":0"#, r#""mass":0.5,"centre":[200,0,0]"#] {
+    // the link turns with the bob about the ground ball at 2 rad/s: its centre moves at 400 mm/s
+    for link in [r#""mass":0"#, r#""mass":0.5,"centre":[200,0,0],"velocity":[0,400,0],"angularVelocity":[0,0,114.59155902616465]"#] {
         let msg = format!(
             r#"{{"type":"mbdRun","bodies":[{{"origin":[0,0,0],{link}}},{{"origin":[{l},0,0],"mass":2,"velocity":[0,800,0]}}],
             "joints":[{{"type":"ball","a":0,"b":null,"at":[0,0,0]}},{{"type":"ball","a":1,"b":0,"at":[{l},0,0]}}],
@@ -336,10 +337,14 @@ fn a_spinning_parallelogram_flags_every_change_point_it_passes() {
 /// energy account closes as the swing grows.
 #[test]
 fn an_anti_roll_bar_between_tilted_hinges_keeps_the_energy() {
-    for tilt in [0.3, 1.0] {
+    for tilt in [0.3_f64, 1.0] {
+        // 300 degrees/s about the first hinge's axis, its centre moving with it
+        let w = 300.0 / tilt.hypot(1.0);
+        // the centre 300 below the hinge: it moves at omega x (0, 0, -300) = (0, 300 omega_x, 0)
+        let (spin, speed) = (format!("[{w},0,{}]", w * tilt), format!("[0,{},0]", 300.0 * w.to_radians()));
         let msg = format!(
             r#"{{"type":"mbdRun","bodies":[
-            {{"origin":[0,500,0],"mass":5,"centre":[0,500,-300],"inertia":[1e5,1e5,1e4,0,0,0],"angularVelocity":[300,0,0]}},
+            {{"origin":[0,500,0],"mass":5,"centre":[0,500,-300],"inertia":[1e5,1e5,1e4,0,0,0],"angularVelocity":{spin},"velocity":{speed}}},
             {{"origin":[0,-500,0],"mass":5,"centre":[0,-500,-300],"inertia":[1e5,1e5,1e4,0,0,0]}}],
             "joints":[{{"type":"hinge","a":0,"b":null,"at":[0,500,0],"axis":[1,0,{tilt}]}},
                       {{"type":"hinge","a":1,"b":null,"at":[0,-500,0],"axis":[1,0,-{tilt}]}}],
@@ -362,20 +367,32 @@ fn an_anti_roll_bar_between_tilted_hinges_keeps_the_energy() {
 }
 
 /// A road input with rates at its ends starts the drive moving and keeps it moving past the last sample; a whole
-/// vehicle body's inertia (over 1e7 kg mm^2) is taken.
+/// vehicle body's inertia (over 1e7 kg mm^2) is taken. With no starting velocity given at all the drive's starting
+/// rate sets it (and `startChange` says by how much); a velocity given against it is refused.
 #[test]
 fn a_road_input_can_start_and_end_moving() {
-    let msg = r#"{"type":"mbdRun","bodies":[{"origin":[0,0,0],"mass":1200,"inertia":[5e8,2e9,2.2e9,0,0,0]}],
-        "joints":[{"type":"slider","a":0,"b":null,"at":[0,0,0],"axis":[1,0,0]},{"type":"drive","body":0,"at":[0,0,0],"dir":[1,0,0]}],
-        "road":[{"joint":1,"times":[0,0.5,1],"values":[0,50,100],"startRate":100,"endRate":100}],
-        "dynamics":{"duration":1.5,"output":0.25,"gravity":[0,0,0]}}"#;
-    let (frames, _) = run(msg);
-    assert_eq!(frames.len(), 7);
-    for (k, f) in frames.iter().enumerate() {
-        let t = 0.25 * k as f64;
-        let b = item(f, "bodies", 0);
-        close(v(b, "pos")[0], 100.0 * t, 1e-6);
-        close(v(b, "velocity")[0], 100.0, 1e-6);
-        close(num(item(f, "joints", 1), "effort"), 0.0, 1e-6);
+    let msg = |velocity: &str| {
+        format!(
+            r#"{{"type":"mbdRun","bodies":[{{"origin":[0,0,0],"mass":1200,"inertia":[5e8,2e9,2.2e9,0,0,0]{velocity}}}],
+        "joints":[{{"type":"slider","a":0,"b":null,"at":[0,0,0],"axis":[1,0,0]}},{{"type":"drive","body":0,"at":[0,0,0],"dir":[1,0,0]}}],
+        "road":[{{"joint":1,"times":[0,0.5,1],"values":[0,50,100],"startRate":100,"endRate":100}}],
+        "dynamics":{{"duration":1.5,"output":0.25,"gravity":[0,0,0]}}}}"#
+        )
+    };
+    for (velocity, change) in [(r#","velocity":[100,0,0]"#, 0.0), ("", 100.0)] {
+        let r = call(&msg(velocity));
+        assert_eq!(r.get("error"), Some(&Json::Null), "{}", ck_json::to_string(&r));
+        let frames = r.get_arr("frames").unwrap();
+        close(num(r.get("dynamics").unwrap(), "startChange"), change, 1e-9);
+        assert_eq!(frames.len(), 7);
+        for (k, f) in frames.iter().enumerate() {
+            let t = 0.25 * k as f64;
+            let b = item(f, "bodies", 0);
+            close(v(b, "pos")[0], 100.0 * t, 1e-6);
+            close(v(b, "velocity")[0], 100.0, 1e-6);
+            close(num(item(f, "joints", 1), "effort"), 0.0, 1e-6);
+        }
     }
+    let r = call(&msg(r#","velocity":[-100,0,0]"#));
+    assert_eq!(r.get("error").and_then(|e| e.get_str("code")), Some("badInput"), "{}", ck_json::to_string(&r));
 }

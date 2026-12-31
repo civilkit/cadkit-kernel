@@ -115,6 +115,7 @@ fn unsupported_step_three_keeps_two_steps() {
 
 #[test]
 fn nothing_to_keep_stays_the_plain_solid() {
+    ck_swedit::imported::recognise(false); // (what the history alone gives: the shape is not read instead)
     let (body, tags, mut sw) = tagged(&four_steps());
     let base = sw.iter_mut().find(|f| f.id == 2).unwrap();
     base.kind = "Wrap".into();
@@ -213,7 +214,10 @@ fn fixture_prefix_regenerates_to_the_import() {
     let made: Vec<i64> = imp.face_tags.iter().flat_map(|t| t.sw_ids.iter().map(|i| i.feature)).collect();
     let last = imp.meta.features.iter_mut().rev().find(|f| ck_swedit::classify(f) != ck_swedit::Class::Skip && made.contains(&f.id)).unwrap();
     last.kind = "Wrap".into();
+    // (as for a file that keeps no solids after its features: with them the hole would be kept as a step, see tests/kept.rs)
+    let was = ck_swedit::kept::enable(false);
     let o = rebuild_history(&Tagged::from_import(&imp));
+    ck_swedit::kept::enable(was);
     // every step before the unsupported one (a leading no-geometry step included), the extrude among them
     let u = o.steps.iter().position(|s| s.status == Status::Unsupported).unwrap();
     assert_eq!(o.prefix, u, "{:#?} {:?}", steps(&o), o.checks);

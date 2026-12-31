@@ -227,6 +227,9 @@ fn spun_on_quadric(orig: &Body, f: FaceId, new: &Body, g: FaceId) -> bool {
     })
 }
 
+/// The longest the boolean difference of a rebuild and the file's solid may take, in ms.
+const COMPARE_MS: f64 = 20_000.0;
+
 pub fn verify(orig: &Body, new: &Body) -> Verify {
     let (mo, mn) = (measure(orig), measure(new));
     let (vo, vn, ao, an) = (mo.volume, mn.volume, mo.area, mn.area);
@@ -346,8 +349,16 @@ pub fn verify(orig: &Body, new: &Body) -> Verify {
             None => v(false, false),
         };
     }
-    
-    ck_recog::rebuild::verify(orig, new)
+    // (the boolean of two free-form bodies that nearly coincide can run for many minutes and then fail. A comparison cut
+    // short has shown nothing: it is no match, whatever volume and area say)
+    let limit = ck_core::budget::RegenScope::start(Some(COMPARE_MS), 0.0);
+    let r = ck_recog::rebuild::verify(orig, new);
+    let late = ck_core::budget::ran_out();
+    drop(limit);
+    if late {
+        return v(false, false);
+    }
+    r
 }
 
 /// [`verify`] lump by lump: the lumps of the two bodies paired by volume (to 1e-3) and centre of mass (to 1e-3 of the

@@ -150,6 +150,7 @@ fn oblique_extrusion() {
 
 #[test]
 fn unsupported_feature_falls_back() {
+    ck_swedit::imported::recognise(false); // (what the history alone gives: the shape is not read instead)
     // a wrap is not read back: the file keeps its plain solid and says why
     let src = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"p1","x":0,"y":0},{"id":"p2","x":10,"y":0},{"id":"p3","x":10,"y":5},{"id":"p4","x":0,"y":5}],"entities":[{"id":"e1","type":"line","p1":"p1","p2":"p2"},{"id":"e2","type":"line","p1":"p2","p2":"p3"},{"id":"e3","type":"line","p1":"p3","p2":"p4"},{"id":"e4","type":"line","p1":"p4","p2":"p1"},{"id":"e5","type":"line","p1":"p4","p2":"p1","construction":true}],"constraints":[]},
     {"type":"revolve","id":"F2","op":"add","sketch":"F1","axis":"e5","angle":360}]"#;

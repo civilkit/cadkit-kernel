@@ -261,6 +261,8 @@ fn classify(m: &Model, group: &[FaceId], inset: &HashSet<FaceId>, o: Vec3, a: Ve
         }
     }
     stages.sort_by(|x, y| x.s0.total_cmp(&y.s0).then(x.s1.total_cmp(&y.s1)));
+    // (a wall kept in several faces, as the two halves of a bore: one stage)
+    stages.dedup_by(|x, y| x.cyl == y.cyl && (x.s0 - y.s0).abs() < TOL && (x.s1 - y.s1).abs() < TOL && (x.r0 - y.r0).abs() < TOL && (x.r1 - y.r1).abs() < TOL);
     let through = mouths.len() == 2;
     let mut i = 0;
     let mut csk = None;
@@ -301,4 +303,32 @@ fn classify(m: &Model, group: &[FaceId], inset: &HashSet<FaceId>, o: Vec3, a: Ve
         cbore,
         csk,
     })
+}
+
+/// Whether a hole's line is clear of material outside the hole.
+pub struct Bores<'a> {
+    fc: ck_ops::contain::Containment<'a>,
+    reach: f64,
+}
+
+impl<'a> Bores<'a> {
+    pub fn new(m: &Model<'a>) -> Bores<'a> {
+        let (lo, hi) = m.b.bbox();
+        Bores { fc: ck_ops::contain::Containment::new(m.b, 1e-6), reach: 2.0 * lo.dist(hi) + 1.0 }
+    }
+
+    /// No face of the body lies in the bore along the hole's whole line, on either side: a through-all hole then cuts what
+    /// the hole cut. Looked along the axis and along a ring just inside the bore.
+    pub fn clear(&self, h: &Hole) -> bool {
+        let a = h.axis_in;
+        let u = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let (u, v) = (a.cross(u).normalize(), a.cross(a.cross(u)).normalize());
+        let r = 0.49 * h.d;
+        let start = h.centre - a * self.reach;
+        (0..=8).all(|k| {
+            let t = std::f64::consts::TAU * k as f64 / 8.0;
+            let off = if k == 8 { Vec3::ZERO } else { u * (r * t.cos()) + v * (r * t.sin()) };
+            self.fc.ray_hits(start + off, a, 2.0 * self.reach, 1e-6).is_empty()
+        })
+    }
 }

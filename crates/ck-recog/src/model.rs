@@ -90,6 +90,18 @@ impl<'a> Model<'a> {
         Model { b, faces, kinds }
     }
 
+    /// [`Model::new`], with the faces whose surface is written as a revolved curve classed as the cylinder, cone, sphere or
+    /// torus it is.
+    pub fn analytic(b: &'a Body) -> Model<'a> {
+        let m = Model::new(b);
+        let over: Vec<(FaceId, Kind)> = m.faces.iter().filter(|&&f| matches!(m.kind(f), Kind::Other("revolution"))).filter_map(|&f| revolved(b, f).map(|k| (f, k))).collect();
+        if over.is_empty() {
+            m
+        } else {
+            m.with_kinds(&over)
+        }
+    }
+
     pub fn kind(&self, f: FaceId) -> &Kind {
         self.kinds[f.idx()].as_ref().expect("live face")
     }
@@ -187,4 +199,64 @@ impl PlaneSpec {
     pub fn level(&self, p: Vec3) -> f64 {
         p.dot(self.zs)
     }
+}
+
+/// The plain surface a revolved line or arc is (whatever curve type writes the profile), by its points as (height along the
+/// axis, distance from it).
+fn revolved(b: &Body, f: FaceId) -> Option<Kind> {
+    let Surface::Revolution { profile, axis_o, axis } = &b.face(f).surface else { return None };
+    let (o, a) = (*axis_o, axis.normalize());
+    let (t0, t1) = match &**profile {
+        Curve::Line { .. } => (0.0, 1.0),
+        Curve::Circle { .. } => (0.0, 1.5),
+        c => c.range(),
+    };
+    let ps: Vec<Vec3> = (0..=12).map(|i| profile.eval(t0 + (t1 - t0) * i as f64 / 12.0)).collect();
+    // (signed distance from the axis when the profile lies in a plane with it: an arc may cross the axis)
+    let perp = |p: Vec3| (p - o) - a * (p - o).dot(a);
+    let far = ps.iter().map(|&p| perp(p)).max_by(|x, y| x.len().total_cmp(&y.len()))?;
+    let u = far.normalize();
+    let flat = ps.iter().all(|&p| (perp(p) - u * perp(p).dot(u)).len() < 1e-7 * (1.0 + far.len()));
+    let q: Vec<(f64, f64)> = ps.iter().map(|&p| ((p - o).dot(a), if flat { perp(p).dot(u) } else { perp(p).len() })).collect();
+    let tol = 1e-6 * (1.0 + far.len());
+    let (p, _) = ck_ops::draft::interior_point(b, f, 1e-6)?;
+    let (su, sv) = b.face(f).surface.closest_param(p);
+    let out = b.outward_normal(f, su, sv);
+    // a line
+    let (s, e) = (q[0], q[12]);
+    let d = (e.0 - s.0, e.1 - s.1);
+    let l = d.0.hypot(d.1);
+    if l > tol && q.iter().all(|x| ((x.0 - s.0) * d.1 - (x.1 - s.1) * d.0).abs() / l < tol) {
+        let convex = out.dot(perp(p)) > 0.0;
+        if d.1.abs() < 1e-9 * l {
+            return Some(Kind::Cyl { o, a, r: s.1.abs(), convex });
+        }
+        if d.0.abs() < 1e-9 * l {
+            return Some(Kind::Plane { n: a * out.dot(a).signum(), d: out.dot(a).signum() * a.dot(o + a * s.0) });
+        }
+        // (the axis turned so that the radius grows along it, as a cone's own frame has it)
+        let k = d.1 / d.0 * s.1.signum();
+        let (a, h) = if k > 0.0 { (a, s.0) } else { (-a, -s.0) };
+        return Some(Kind::Cone { o: o + a * h, a, r0: s.1.abs(), half: k.abs().atan(), convex });
+    }
+    // an arc: the circle through three of its points
+    let (x, y, z) = (q[0], q[5], q[10]);
+    let det = 2.0 * ((y.0 - x.0) * (z.1 - x.1) - (y.1 - x.1) * (z.0 - x.0));
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let (b2, c2) = ((y.0 - x.0).powi(2) + (y.1 - x.1).powi(2), (z.0 - x.0).powi(2) + (z.1 - x.1).powi(2));
+    let c = (x.0 + (b2 * (z.1 - x.1) - c2 * (y.1 - x.1)) / det, x.1 + (c2 * (y.0 - x.0) - b2 * (z.0 - x.0)) / det);
+    let r = (x.0 - c.0).hypot(x.1 - c.1);
+    if r > 1e4 * (1.0 + far.len()) || q.iter().any(|p| ((p.0 - c.0).hypot(p.1 - c.1) - r).abs() > tol) {
+        return None;
+    }
+    if c.1.abs() < tol {
+        let centre = o + a * c.0;
+        return Some(Kind::Sphere { c: centre, r, convex: out.dot(p - centre) > 0.0 });
+    }
+    // (the tube's centre on the side of the axis the profile is on)
+    let v = perp(p).normalize() * c.1.abs();
+    let tube = o + a * c.0 + v;
+    Some(Kind::Torus { c: o + a * c.0, a, major: c.1.abs(), minor: r, convex: out.dot(p - tube) > 0.0 })
 }
