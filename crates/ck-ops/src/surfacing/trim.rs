@@ -760,9 +760,16 @@ fn trim_curved(targets: &[Body], tool: &Body, flip: bool, mutual: bool, tol: f64
 /// each such vertex onto all of its faces by alternating closest-point
 /// projection (converges to the faces' common point/curve nearest the
 /// vertex); `snap_edge_ends` then re-fits the edges to the settled vertices.
+/// A vertex within its own tolerance (a loose corner of an imported solid) is
+/// where it belongs and stays.
 pub fn settle_vertices(out: &mut Body, tol: f64) {
+    settle_vertices_but(out, tol, &HashSet::new());
+}
+
+/// [`settle_vertices`], leaving the vertices in `keep` where they are.
+pub fn settle_vertices_but(out: &mut Body, tol: f64, keep: &HashSet<VertexId>) {
     let eps = tol.max(1e-7);
-    for v in out.vertex_ids().collect::<Vec<_>>() {
+    for v in out.vertex_ids().filter(|v| !keep.contains(v)).collect::<Vec<_>>() {
         if !out.vertex(v).alive {
             continue;
         }
@@ -784,7 +791,7 @@ pub fn settle_vertices(out: &mut Body, tol: f64) {
         let dev = |out: &Body, p: Vec3| faces.iter().map(|&f| out.face(f).surface.distance(p)).fold(0.0f64, f64::max);
         let p0 = out.vertex(v).p;
         let d0 = dev(out, p0);
-        if d0 <= eps || d0 > 0.1 {
+        if d0 <= eps.max(out.vertex(v).tol) || d0 > 0.1 {
             continue;
         }
         let mut p = p0;
@@ -849,16 +856,23 @@ fn shift_pcurve(pc: &ck_geom::curve2::Curve2, s: Vec2) -> ck_geom::curve2::Curve
 /// samples nearer than the gap to an end dropped, so no kink forms); a
 /// polynomial spline that this re-fit leaves more than 2.5e-3 off its faces (a
 /// 120 mm loft rim through 32 points: 7e-3) is instead the old curve shifted
-/// onto the vertices (`shifted_ends`), when that is ten times closer.
+/// onto the vertices (`shifted_ends`), when that is ten times closer. An end
+/// within its vertex's own tolerance is no gap: it stays where the curve has it.
 pub fn snap_edge_ends(out: &mut Body, tol: f64) {
+    snap_edge_ends_but(out, tol, &HashSet::new());
+}
+
+/// [`snap_edge_ends`], leaving the edges in `keep` as they are.
+pub fn snap_edge_ends_but(out: &mut Body, tol: f64, keep: &HashSet<EdgeId>) {
     let eps = tol.max(1e-7);
-    for e in out.edge_ids().collect::<Vec<_>>() {
+    for e in out.edge_ids().filter(|e| !keep.contains(e)).collect::<Vec<_>>() {
         let ed = out.edge(e).clone();
         if !ed.alive || ed.v0 == ed.v1 {
             continue;
         }
-        let (p0, p1) = (out.vertex(ed.v0).p, out.vertex(ed.v1).p);
         let (c0, c1) = (ed.curve.eval(ed.t0), ed.curve.eval(ed.t1));
+        let end = |v: VertexId, c: Vec3| if out.vertex(v).p.dist(c) <= out.vertex(v).tol { c } else { out.vertex(v).p };
+        let (p0, p1) = (end(ed.v0, c0), end(ed.v1, c1));
         let (d0, d1) = (c0.dist(p0), c1.dist(p1));
         if d0.max(d1) <= eps {
             continue;

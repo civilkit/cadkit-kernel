@@ -7,7 +7,10 @@ use ck_swedit::{rebuild_history, Tagged};
 /// budgets of a regeneration (a fillet's size search, the blend guard) apply in native runs too.
 fn native_ms() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+    // DUMP_SLOW=10: a clock ten times slower, for what the reading would do with ten times the time
+    static SLOW: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let slow = *SLOW.get_or_init(|| std::env::var("DUMP_SLOW").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0));
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0 / slow
 }
 
 fn main() {

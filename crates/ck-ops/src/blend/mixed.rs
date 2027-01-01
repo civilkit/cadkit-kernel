@@ -183,16 +183,25 @@ pub fn fillet_mixed(b: &Body, edges: &[(String, String, Vec3)], radii: &[f64], f
         let r = run_spec(b, edges, &wall, &tops, &tower_planes, specs, false, feature, tol);
         WHOLE_CHAIN.with(|c| c.set(prev));
         match r {
-            Ok(x) => res = Some(Ok(x)),
+            Ok(x) => res = Some(x),
             Err(e) => super::diag::dbg_fail(&format!("mixed: the tower feet's wall chain did not build whole: {} {:?}", e.code, e.detail)),
         }
     }
-    let res = res.unwrap_or_else(|| {
+    let staged = || {
         let prev = WHOLE_CHAIN.with(|c| c.replace(if tower { 0 } else { 1 }));
         let r = run_spec(b, edges, &wall, &tops, &end_planes, specs, !tower, feature, tol);
         WHOLE_CHAIN.with(|c| c.set(prev));
         r
-    });
+    };
+    let faults = |x: &Body| ck_check::validate(x, tol).len();
+    let res = match res {
+        None => staged(),
+        // (built whole with a fault the body did not have, an edge off its face: the staged build where that has fewer)
+        Some(x) => match faults(&x) {
+            n if n > faults(b) => Ok(staged().ok().filter(|y| faults(y) < n).unwrap_or(x)),
+            _ => Ok(x),
+        },
+    };
     let mut out = match res {
         Ok(x) => x,
         Err(e) => {

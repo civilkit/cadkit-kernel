@@ -547,18 +547,31 @@ pub fn pcurve_of(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Resul
 pub fn pcurve_of_dense(surf: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64, dev_tol: f64) -> Result<Curve2, String> {
     let mut best = pcurve_of(surf, c, t0, t1, tol)?;
     let scale = 1.0 + c.eval(t0).len();
+    // (measured off the samples of every step count: halfway between 64 steps lie the samples of 128, where the fit is exact, so
+    // it always stopped there, up to 0.05 mm off an edge between them on a face whose parameter runs unevenly)
     let dev = |pc: &Curve2| -> f64 {
         (0..64)
             .map(|k| {
-                let t = t0 + (t1 - t0) * (k as f64 + 0.5) / 64.0;
+                let t = t0 + (t1 - t0) * (k as f64 + 0.382) / 64.0;
                 let uv = pc.eval(t);
                 surf.eval(uv.x, uv.y).dist(c.eval(t))
             })
             .fold(0.0, f64::max)
     };
     let mut cur = dev(&best);
+    let mut goal = dev_tol * scale;
+    if cur > goal {
+        // (an edge of an imported solid lies up to its tolerance off the face: no pcurve is nearer the edge than the face itself,
+        // and asked for more every such edge went through all the sample counts, half a minute on a solid of 1900 faces)
+        let gap = |k: usize| {
+            let t = t0 + (t1 - t0) * (k as f64 + 0.382) / 64.0;
+            let (p, uv) = (c.eval(t), best.eval(t));
+            surf.closest_point_near(p, (uv.x, uv.y)).2.dist(p)
+        };
+        goal = goal.max(1.05 * (0..64).map(gap).fold(0.0, f64::max));
+    }
     let mut n = 64;
-    while cur > dev_tol * scale && n <= 1024 {
+    while cur > goal && n <= 1024 {
         if let Ok(pc) = pcurve_of_n(surf, c, t0, t1, tol, Some(n)) {
             let d = dev(&pc);
             if d < cur {

@@ -36,7 +36,7 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ("revolve", &["sketch", "op", "axis", "angle", "end", "flip", "regions", "regionAt", "thin", "body", "target"]),
     (
         "fillet",
-        &["radius", "edges", "profile", "propagate", "filletType", "radii", "radiusLaw", "points", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback", "cornerStyle", "distance", "distance2"],
+        &["radius", "edges", "profile", "propagate", "filletType", "radii", "radiusLaw", "points", "rho", "rhos", "shape", "side1", "center", "side2", "startOffset", "endOffset", "setback", "cornerStyle", "distance", "distance2", "overflow", "holdEdge"],
     ),
     ("cellGrid", &["face", "shape", "size", "web", "pitch", "stagger", "margin", "angle", "rows", "columns", "area", "sketch", "profiles", "depth", "keepPartial", "target", "body"]),
     ("subd", &["op", "body", "target", "cage", "creases", "corners", "level", "fit", "evRefine", "symmetry", "source", "thickness"]),

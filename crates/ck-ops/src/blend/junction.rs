@@ -1660,9 +1660,7 @@ fn build_chain(b: &Body, ch: &Chain, picks: &[Option<EdgeId>], sel: &[EdgeId], r
     }
     let input_verts: Vec<Vec3> = b.vertex_ids().map(|v| b.vertex(v).p).collect();
     super::freeform::collapse_short_edges_keeping(&mut out, 6.0 * FF_TOL, &input_verts);
-    crate::surfacing::trim::settle_vertices(&mut out, tol);
-    super::freeform::refit_edges_on_faces(&mut out);
-    crate::surfacing::trim::snap_edge_ends(&mut out, tol);
+    super::freeform::settle_round(b, &mut out, tol);
     merge_round_patches(&mut out, feature);
     Ok(out)
 }

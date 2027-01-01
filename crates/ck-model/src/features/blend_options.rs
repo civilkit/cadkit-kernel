@@ -230,6 +230,9 @@ pub fn reply_for(body: &Body, sel: &[(String, String, Vec3)], kind: Option<&str>
         )
         .put("adjacent", f.adjacent)
         .put("closedSmoothRing", f.closed_smooth_ring);
+    if let Some(lsr) = ck_ops::blend::cliff::largest_smooth_radius(body, sel) {
+        out = out.put("largestSmoothRadius", lsr);
+    }
     if kind != Some("chamfer") {
         // (not an option of the table: the corner style is a setting beside the profile, `{ok, reason?}` like the options)
         let mut g = Obj::new();

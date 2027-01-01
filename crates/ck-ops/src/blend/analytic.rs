@@ -835,6 +835,22 @@ fn blend_edge_hint_inner0(
     // (the section at the far end of a swept arc too, in the retry that reaches into the material: its contact may leave the face
     // there as well, over the same kind of edge)
     let mut sections = vec![(pm_c, [(faces[0], ta_c), (faces[1], tb_c)])];
+    // the middle of the stretch of a straight edge's contact line (through `t`) between the faces the edge ends on, where those
+    // lean from square or are round walls
+    let slid = |t: Vec3| -> Option<Vec3> {
+        let end = |v: ck_topo::body::VertexId, od: Vec3| -> Option<f64> {
+            let pv = b.vertex(v).p;
+            if let Some((_, ns)) = super::ends::oblique_end_planes(b, v, &faces, od) {
+                let [n] = ns[..] else { return None };
+                return Some((pv - t).dot(n) / dir.dot(n));
+            }
+            let (g, _) = oblique_end_surface(b, v, &faces, od, b.bbox())?;
+            let w = (t - pv).reject(dir);
+            Some((pv + w - t).dot(dir) + od.dot(dir) * super::ends::line_to_surface(b, v, g, od, w)?)
+        };
+        let (s0, s1) = (end(ed.v0, -dir)?, end(ed.v1, dir)?);
+        (s1 > s0 + 1e-9).then(|| t + dir * (0.5 * (s0 + s1)))
+    };
     if let (Some((c, axis)), true) = (circ, INTO_MATERIAL.with(|c| c.get()) && !convex && sweep > 0.0 && sweep < std::f64::consts::TAU - 1e-9) {
         let turn = |p: Vec3| {
             let (v, al) = (p - c, sweep);
@@ -851,6 +867,11 @@ fn blend_edge_hint_inner0(
             })
         };
         if point_in_face(b, f, t, tol) == Where::Out && !on_boundary() {
+            // (a straight edge across a leaning sheet, the corner of a window cut in it: the contact runs between the same two
+            // leaning end faces as the edge, but further along, and the point level with the edge's middle may lie past its end)
+            if circ.is_none() && slid(t).is_some_and(|q| point_in_face(b, f, q, tol) == Where::In) {
+                continue;
+            }
             if convex && chamfer && ORIGINAL.with(|o| o.borrow().as_ref().is_some_and(|ob| ob.find_face(&b.face_id_str(f)).is_some_and(|fo| point_in_face(ob, fo, t, tol) != Where::Out))) {
                 continue;
             }
@@ -1158,6 +1179,28 @@ fn blend_edge_hint_inner0(
             lean_clips.push((which, m, pv, -n));
         }
     }
+    // a convex straight edge that runs into a round or conical boss: the tool is cut by the boss's solid (a cylinder where the
+    // tool is cut below, `end_cylinder_solid`; a cone here), and it runs on far enough for the wall to end all of its section.
+    // Not cut by a cone, the run-on took a slot out of a drafted boss; stopped `margin` past the vertex, it left a step in
+    // front of a wall met at a steep slant
+    let mut cone_ends: Vec<OverflowClip> = vec![];
+    if convex && circ.is_none() {
+        for (v, pe, od, which) in [(ed.v0, p0, -dir, 0usize), (ed.v1, p1, dir, 1usize)] {
+            if (if which == 0 { m0 } else { m1 }) != margin || b.vertex(v).p.dist(pe) > 1e-6 * (1.0 + pe.len()) || kink_clips.iter().any(|c| c.0.dist(pe) <= 1e-6 * (1.0 + pe.len())) {
+                continue;
+            }
+            let Some((g, clip @ OverflowClip::Cut(_))) = super::ends::standing_end_surface(b, v, &faces, od, b.bbox()) else { continue };
+            let far = super::ends::run_on_to_surface(b, v, g, od, &[Vec3::ZERO, ta - pm, tb - pm], 4.0 * r).unwrap_or(0.0);
+            let m = margin.max(far + 0.05 * r);
+            if super::diag::on() {
+                eprintln!("{}: the edge runs into a boss at {pe:?}: the tool runs on {m:.6} (margin {margin:.6}) and is cut by it", name.id());
+            }
+            if which == 0 { m0 = m } else { m1 = m }
+            if matches!(b.face(g).surface, Surface::Cone { .. }) {
+                cone_ends.push(clip);
+            }
+        }
+    }
     // chamfer: an end whose only other face is a plane square to the edge that leans toward the material (a vertical edge that
     // stops on the top of the lower step): the tool stops flush on it; run on, it cuts into the material behind
     // (an end face that leans toward the material AND is oblique to the edge, a tapered pocket's sloped end wall under the
@@ -1325,6 +1368,39 @@ fn blend_edge_hint_inner0(
                     m1 = m;
                 }
                 clips.push((pv, n));
+            }
+        }
+    }
+    // a concave straight round that ends on a round or conical wall (a rib standing out to the edge of a boss, a step cut
+    // across a round bar): the tool runs on until the wall has cut all of its section and is trimmed to the wall's material
+    // side, so the round ends on the wall. Stopped at the vertex, square to the edge, it fell short of a wall met at a slant
+    // and left a flat cap standing there. The same where the edge runs into such a wall (a rib's foot against a round boss),
+    // on the wall's open side
+    let mut wall_ends = [false; 2];
+    if !convex && circ.is_none() && matches!(spec, Spec::Fillet(_, FilletProfile::Circular)) {
+        let ctr = pm + off;
+        let mid = ctr + ((ta - ctr).normalize() + (tb - ctr).normalize()).normalize() * r;
+        let section = [Vec3::ZERO, (ta - pm) * 0.5, ta - pm, (tb - pm) * 0.5, tb - pm, mid - pm];
+        for (v, od, which) in [(ed.v0, -dir, 0usize), (ed.v1, dir, 1usize)] {
+            let pv = b.vertex(v).p;
+            if (if which == 0 { m0 } else { m1 }) != 0.0
+                || (if which == 0 { has_start } else { has_end })
+                || pv.dist(if which == 0 { p0 } else { p1 }) > 1e-6 * (1.0 + pv.len())
+                || junc.shared.iter().any(|q| q.dist(pv) < 1e-6 * (1.0 + pv.len()))
+                || ends_on_own_tool(v)
+            {
+                continue;
+            }
+            let Some((g, clip)) = oblique_end_surface(b, v, &faces, od, b.bbox()).or_else(|| super::ends::standing_end_surface(b, v, &faces, od, b.bbox())) else { continue };
+            let Some(far) = super::ends::run_on_to_surface(b, v, g, od, &section, 4.0 * r) else { continue };
+            let m = far + 0.05 * r;
+            if super::diag::on() {
+                eprintln!("{}: the end at {pv:?} is on a round wall: the tool runs on {m:.6} and is trimmed to it", name.id());
+            }
+            if which == 0 { m0 = m } else { m1 = m }
+            wall_ends[which] = true;
+            if !circ_surface_clips.iter().any(|x| x.0 == g) {
+                circ_surface_clips.push((g, clip));
             }
         }
     }
@@ -1934,7 +2010,7 @@ fn blend_edge_hint_inner0(
     for (_, c) in &circ_surface_clips {
         tool = c.apply(&tool, tol)?;
     }
-    for c in &overflow {
+    for c in overflow.iter().chain(&cone_ends) {
         tool = c.apply(&tool, tol)?;
     }
     for cut in &chain_cuts {
@@ -1965,7 +2041,7 @@ fn blend_edge_hint_inner0(
     }
     // a concave (filling) straight tool whose edge ends on a round wall: its end must not stand out past the wall
     if !convex && circ.is_none() {
-        for (v, od, skip) in [(ed.v0, -dir, has_start), (ed.v1, dir, has_end)] {
+        for (v, od, skip) in [(ed.v0, -dir, has_start || wall_ends[0]), (ed.v1, dir, has_end || wall_ends[1])] {
             if skip {
                 continue;
             }

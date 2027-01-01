@@ -133,6 +133,19 @@ name = "ck-json"
 version = "0.1.0"
 
 [[package]]
+name = "ck-live"
+version = "0.1.0"
+dependencies = [
+ "ck-check",
+ "ck-core",
+ "ck-geom",
+ "ck-json",
+ "ck-model",
+ "ck-tess",
+ "ck-topo",
+]
+
+[[package]]
 name = "ck-mbd"
 version = "0.1.0"
 
@@ -230,6 +243,7 @@ name = "ck-sldprt"
 version = "0.1.0"
 dependencies = [
  "ck-check",
+ "ck-core",
  "ck-geom",
  "ck-tess",
  "ck-topo",
@@ -290,6 +304,7 @@ dependencies = [
  "ck-heal",
  "ck-io",
  "ck-json",
+ "ck-live",
  "ck-mbd",
  "ck-mesh",
  "ck-model",

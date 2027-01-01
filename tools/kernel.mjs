@@ -13,6 +13,8 @@ export class Kernel {
   }
   boot() { this.x = new WebAssembly.Instance(this.mod, { env: this.env }).exports; }
   commit() { return new TextDecoder().decode(new Uint8Array(this.x.memory.buffer, this.x.ck_commit() >>> 0, this.x.ck_commit_len() >>> 0)); }
+  /** Bytes for the next request (liveImport), instead of base64 in it. */
+  attach(z) { const p = this.x.ck_alloc(z.length); new Uint8Array(this.x.memory.buffer, p, z.length).set(z); this.x.ck_attach(p, z.length); }
   request(body) {
     const b = new TextEncoder().encode(body.replace(/"format"\s*:\s*"ck-part"/g, '"format":"ck-part"')); this.panic = null;   // the original kernel.wasm only accepts the format's old name; ours reads both
     try {

@@ -475,7 +475,18 @@ pub fn general(c1: &Curve, r1: (f64, f64), c2: &Curve, r2: (f64, f64), tol: f64)
                 j += 1;
             }
             if j > i {
-                let (a, b) = (t1s[i], t1s[j]);
+                // (the last sample on c2 stops up to a step short of where the curves part company: when c2 ends in that
+                // step, on c1, the overlap ends there)
+                let end = |t: f64, beyond: Option<f64>| -> f64 {
+                    let Some(far) = beyond else { return t };
+                    let ends = [r2.0, r2.1].map(|t2| {
+                        let p = c2.eval(t2);
+                        let x = c1.closest_param(p);
+                        fit_param(c1, x, r1, 0.0).filter(|&x| (x - t) * (x - far) <= 0.0 && c1.eval(x).dist(p) <= tol)
+                    });
+                    ends.into_iter().flatten().min_by(|x, y| (x - far).abs().total_cmp(&(y - far).abs())).unwrap_or(t)
+                };
+                let (a, b) = (end(t1s[i], i.checked_sub(1).map(|k| t1s[k])), end(t1s[j], t1s.get(j + 1).copied()));
                 let ta = c2.closest_param(c1.eval(a));
                 let tb = c2.closest_param(c1.eval(b));
                 out.overlaps.push(CcOverlap { a: (a, b), b: (ta, tb) });
@@ -858,6 +869,25 @@ mod tests {
         assert_eq!(r.hits.len(), 4, "{r:?}");
         for h in &r.hits {
             assert!((h.p.len() - 2.0).abs() < 1e-9);
+        }
+    }
+
+    /// Two fits of one curve, the second over part of it only: the overlap ends at the second's own ends, not at the last
+    /// of the samples that lies on it.
+    #[test]
+    fn an_overlap_ends_where_the_shorter_curve_ends() {
+        let f = |x: f64| Vec3::new(x, 0.02 * x * x, 0.001 * x * x * x);
+        let fit = |a: f64, b: f64| {
+            // (the cubic through f: its Bezier points from the ends and end slopes)
+            let d = |x: f64| Vec3::new(1.0, 0.04 * x, 0.003 * x * x) * ((b - a) / 3.0);
+            Curve::BSpline(BSplineCurve::new(3, vec![0., 0., 0., 0., 1., 1., 1., 1.], vec![f(a), f(a) + d(a), f(b) - d(b), f(b)]).unwrap())
+        };
+        let (long, short) = (fit(-3.0, 12.0), fit(1.2345, 7.6543));
+        for (c1, c2, want) in [(&long, &short, [(1.2345 + 3.0) / 15.0, (7.6543 + 3.0) / 15.0]), (&short, &long, [0.0, 1.0])] {
+            let r = intersect(c1, (0.0, 1.0), c2, (0.0, 1.0), 1e-6);
+            assert_eq!(r.overlaps.len(), 1, "{r:?}");
+            let a = r.overlaps[0].a;
+            assert!((a.0 - want[0]).abs() < 1e-7 && (a.1 - want[1]).abs() < 1e-7, "{a:?} not {want:?}");
         }
     }
 

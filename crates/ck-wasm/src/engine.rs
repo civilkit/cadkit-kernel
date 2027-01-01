@@ -32,6 +32,7 @@ pub fn install() {
         import_step: Some(import_hook),
         import_brep: Some(import_brep_hook),
         query: Some(query_hook),
+        live: Some(crate::live::live_hook),
         sketch_offset: Some(sketch_offset_hook),
         match_edges: Some(match_edges_hook),
         ..Hooks::default()

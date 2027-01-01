@@ -282,3 +282,88 @@ fn cut_outside_a_hexagon() {
     assert_exact(&r);
     assert!(r.out.steps[1].note.contains("outside of the profile"), "{}", r.out.steps[1].note);
 }
+
+/// A slot that runs out through a round wall at 45 degrees to the axes, off its middle: the slot's walls end at the wall
+/// short of its crest between them, and the rebuilt cut must still clear the crest.
+#[test]
+fn slot_off_the_middle_of_a_round_wall_across_the_axes() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let o = 30.0 * h;
+    let src = format!(
+        r#"[{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"c","x":0,"y":0}}],"entities":[{{"id":"e1","type":"circle","c":"c","r":50}}],"constraints":[]}},
+        {{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":20}},
+        {{"type":"plane","id":"F3","mode":"frame","origin":[{o},0,{o}],"xDir":[0,1,0],"yDir":[{h},0,{}]}},
+        {{"type":"sketch","id":"F4","plane":{{"kind":"feature","id":"F3"}},"points":[{{"id":"p1","x":5,"y":-7}},{{"id":"p2","x":30,"y":-7}},{{"id":"p3","x":30,"y":4}},{{"id":"p4","x":5,"y":4}}],"entities":[{{"id":"e1","type":"line","p1":"p1","p2":"p2"}},{{"id":"e2","type":"line","p1":"p2","p2":"p3"}},{{"id":"e3","type":"line","p1":"p3","p2":"p4"}},{{"id":"e4","type":"line","p1":"p4","p2":"p1"}}],"constraints":[]}},
+        {{"type":"extrude","id":"F5","op":"cut","sketch":"F4","end":"through"}}]"#,
+        -h
+    );
+    let r = run(&src);
+    assert_exact(&r);
+    assert_eq!(r.out.steps.len(), 2);
+}
+
+/// The top edges of a block rounded as wide as its upright edges are already: the round follows the arcs at the corners,
+/// where it is a piece of a ball.
+#[test]
+fn round_along_corners_as_wide_as_itself() {
+    let up: Vec<String> = [("e1", "e2", 30, -20), ("e2", "e3", 30, 20), ("e3", "e4", -30, 20), ("e4", "e1", -30, -20)]
+        .iter()
+        .map(|(a, b, x, y)| format!(r#"{{"faces":["F2.S.{a}","F2.S.{b}"],"at":[{x},5,{}]}}"#, -y))
+        .collect();
+    let h = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let side = [("e1", 0, 20), ("e2", 30, 0), ("e3", 0, -20), ("e4", -30, 0)].iter().map(|(a, x, z)| format!(r#"{{"faces":["F2.C1","F2.S.{a}"],"at":[{x},10,{z}]}}"#));
+    let arcs = [(30.0 - h, 20.0 - h), (30.0 - h, h - 20.0), (h - 30.0, h - 20.0), (h - 30.0, 20.0 - h)];
+    let arc = arcs.iter().enumerate().map(|(i, (x, z))| format!(r#"{{"faces":["F2.C1","F3.B{i}"],"at":[{x},10,{z}]}}"#));
+    let top: Vec<String> = side.chain(arc).collect();
+    let src = format!(
+        r#"[{BOX},{{"type":"fillet","id":"F3","radius":1,"edges":[{}]}},{{"type":"fillet","id":"F4","radius":1,"edges":[{}]}}]"#,
+        up.join(","),
+        top.join(",")
+    );
+    let r = run(&src);
+    assert_exact(&r);
+    assert!(r.out.steps[2].note.contains("8 edge(s)"), "{}", r.out.steps[2].note);
+}
+
+/// A cut across the top of a bar with a round side that leaves a tilted floor and no wall: the floor's outline bulges past its
+/// corners and past the middle of the arc between them, and the rebuilt cut must take the bulge too.
+#[test]
+fn tilted_floor_on_a_round_bar() {
+    let (s, c) = 20f64.to_radians().sin_cos();
+    let src = format!(
+        r#"[{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"top"}},"points":[{{"id":"p1","x":-10,"y":-8}},{{"id":"p2","x":10,"y":-8}},{{"id":"p3","x":14,"y":4}},{{"id":"p4","x":-10,"y":4}},{{"id":"c","x":6,"y":0}}],"entities":[{{"id":"e1","type":"line","p1":"p1","p2":"p2"}},{{"id":"e2","type":"arc","c":"c","p1":"p2","p2":"p3"}},{{"id":"e3","type":"line","p1":"p3","p2":"p4"}},{{"id":"e4","type":"line","p1":"p4","p2":"p1"}}],"constraints":[]}},
+        {{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":30}},
+        {{"type":"plane","id":"F3","mode":"frame","origin":[0,20,0],"xDir":[1,0,0],"yDir":[0,{s},{}]}},
+        {{"type":"sketch","id":"F4","plane":{{"kind":"feature","id":"F3"}},"points":[{{"id":"p1","x":-60,"y":-60}},{{"id":"p2","x":60,"y":-60}},{{"id":"p3","x":60,"y":60}},{{"id":"p4","x":-60,"y":60}}],"entities":[{{"id":"e1","type":"line","p1":"p1","p2":"p2"}},{{"id":"e2","type":"line","p1":"p2","p2":"p3"}},{{"id":"e3","type":"line","p1":"p3","p2":"p4"}},{{"id":"e4","type":"line","p1":"p4","p2":"p1"}}],"constraints":[]}},
+        {{"type":"extrude","id":"F5","op":"cut","sketch":"F4","end":"through","flip":true}}]"#,
+        -c
+    );
+    let r = run(&src);
+    assert_exact(&r);
+}
+
+/// A gusset between a leaning wall and the plate on top of it: two of its sides show, the other two lie on the wall and under
+/// the plate. The two that show run nearly along the line between their loose ends, and an outline closed with that line is a
+/// sliver of the gusset.
+#[test]
+fn gusset_between_a_leaning_wall_and_a_plate() {
+    for (lean, foot) in [(0.0, 5.0), (2.0, 5.0), (-2.0, 12.0)] {
+        // (the wall: 4 thick, 60 high, its face leaning by `lean` degrees; the plate on top 4 thick)
+        let x = |y: f64| 4.0 + (60.0 - y) * f64::to_radians(lean).tan();
+        let src = format!(
+            r#"[{{"type":"sketch","id":"F1","plane":{{"kind":"std","id":"front"}},"points":[{{"id":"p1","x":0,"y":0}},{{"id":"p2","x":{},"y":0}},{{"id":"p3","x":4,"y":60}},{{"id":"p4","x":40,"y":60}},{{"id":"p5","x":40,"y":64}},{{"id":"p6","x":0,"y":64}}],
+                "entities":[{{"type":"line","id":"e1","p1":"p1","p2":"p2"}},{{"type":"line","id":"e2","p1":"p2","p2":"p3"}},{{"type":"line","id":"e3","p1":"p3","p2":"p4"}},{{"type":"line","id":"e4","p1":"p4","p2":"p5"}},{{"type":"line","id":"e5","p1":"p5","p2":"p6"}},{{"type":"line","id":"e6","p1":"p6","p2":"p1"}}],"constraints":[]}},
+            {{"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":30}},
+            {{"type":"plane","id":"F3","mode":"frame","origin":[0,0,10],"xDir":[1,0,0],"yDir":[0,1,0]}},
+            {{"type":"sketch","id":"F4","plane":{{"kind":"feature","id":"F3"}},"points":[{{"id":"p1","x":2,"y":61}},{{"id":"p2","x":2,"y":{foot}}},{{"id":"p3","x":{},"y":{foot}}},{{"id":"p4","x":30,"y":54}},{{"id":"p5","x":30,"y":61}}],
+                "entities":[{{"type":"line","id":"e1","p1":"p1","p2":"p2"}},{{"type":"line","id":"e2","p1":"p2","p2":"p3"}},{{"type":"line","id":"e3","p1":"p3","p2":"p4"}},{{"type":"line","id":"e4","p1":"p4","p2":"p5"}},{{"type":"line","id":"e5","p1":"p5","p2":"p1"}}],"constraints":[]}},
+            {{"type":"extrude","id":"F5","op":"add","sketch":"F4","end":"blind","depth":5}}]"#,
+            x(0.0),
+            x(foot)
+        );
+        let r = run(&src);
+        assert_exact(&r);
+        let boss = r.out.steps.iter().find(|s| s.name == "Boss-Extrude5").unwrap();
+        println!("lean {lean}: {}", boss.note);
+    }
+}

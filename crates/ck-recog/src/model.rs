@@ -122,7 +122,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn area(&self, f: FaceId) -> f64 {
-        ck_topo::mass::faces_moments(self.b, &[f], Vec3::ZERO).area.abs()
+        ck_topo::mass::faces_moments(self.b, &[f], ck_topo::mass::one_point().unwrap_or(Vec3::ZERO)).area.abs()
     }
 
     pub fn p0(&self, e: EdgeId) -> Vec3 {

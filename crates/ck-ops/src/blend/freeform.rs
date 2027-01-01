@@ -39,7 +39,7 @@ use ck_geom::surface::Surface;
 use ck_geom::curve2::Curve2;
 use ck_geom::{Vec2, Vec3};
 use crate::surfacing::knit::BodyExt;
-use ck_topo::body::{Body, EdgeId, FaceId, FaceName};
+use ck_topo::body::{Body, EdgeId, FaceId, FaceName, VertexId};
 use super::diag::{dbg, failed, failed_hint, unsupported, unsupported_hint};
 use super::model::{Link, Sec, Station, NT, NV};
 
@@ -2399,156 +2399,168 @@ fn blend_chain_inner_support(b: &Body, links: Vec<Link>, r: f64, feature: &str, 
         None
     };
     let op = if convex { Op::Cut } else { Op::Union };
-    // (a ring of several links: a tool of strips fitted to a different wall each)
-    let apply = if closed && ctx.links.len() >= 2 { apply_tool_hooked_ring } else { apply_tool_hooked };
-    // (an earlier round's torus the tool was cut by: its fragments on both sides of the tool's end merge into one face)
-    let old_merge = crate::boolean::assemble::MERGE_TORI.with(|c| c.replace(!torus_clips.is_empty()));
-    // (a tool cut back to a curved face of the body has a face on that face's surface: the pieces of the body's face on both
-    // sides of the tool's edges are one face again)
-    let old_same = crate::boolean::assemble::MERGE_SAME.with(|c| c.replace(!curved_trims.is_empty()));
-    let applied = apply(b, &tool, op, &blend_name, hint, tol.max(FF_TOL), Some(&hook));
-    crate::boolean::assemble::MERGE_SAME.with(|c| c.set(old_same));
-    crate::boolean::assemble::MERGE_TORI.with(|c| c.set(old_merge));
-    let (mut out, _) = applied?;
-    // A check that does not depend on how the tool was made: the faces the tool leaves in the result besides the blend (its
-    // backing strips) must lie on or inside the part the round was made on. A strip that comes out of the far side of a thin
-    // wall stays as material nobody asked for, and the result is closed and valid all the same.
-    dbg("tool applied; checking the backing");
-    if !convex {
-        let prefix = format!("{feature}.TA");
-        // (how far a surviving strip may lie off the part: the sag of its fit grows with the size of the round (0.021 on a round of
-        // radius 8 on a curved shell that always built), while a strip that came out of a wall of a small round was 0.023 to 0.039
-        // outside; 0.5 % of the radius, and 0.02 as the floor)
-        let out_tol = 0.02f64.max(0.005 * r);
-        for f in out.face_ids().collect::<Vec<_>>() {
-            if !out.face_id_str(f).starts_with(&prefix) {
-                continue;
-            }
-            if super::diag::on() {
-                let area = ck_topo::mass_exact::face_vector_area(&out, f).len();
-                let es: Vec<String> = out
-                    .face_edges(f)
-                    .into_iter()
-                    .map(|e| {
-                        let ed = out.edge(e);
-                        let (p, q) = (out.vertex(ed.v0).p, out.vertex(ed.v1).p);
-                        let dmax = (0..=8).map(|i| ck_topo::region::nearest_boundary_distance(b, ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (i as f64 / 8.0))).unwrap_or(0.0)).fold(0.0f64, f64::max);
-                        format!("{:?} {} ({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3}) dmax {:.4} faces {:?}", e, ed.curve.kind(), p.x, p.y, p.z, q.x, q.y, q.z, dmax, out.edge_faces(e).iter().map(|&g| out.face_id_str(g)).collect::<Vec<_>>())
-                    })
-                    .collect();
-                dbg(&format!("TA face {} {:?} kind {} area {:.4}: {}", out.face_id_str(f), f, out.face(f).surface.kind(), area, es.join(" ; ")));
-            }
-            // (the faces of the part near this strip: its distance from the part is at most theirs, within the 0.1 looked at)
-            let fb = crate::bvh::face_box(&out, f).padded(0.1);
-            let cands: Vec<FaceId> = b.face_ids().filter(|&g| crate::bvh::face_box(b, g).overlaps(&fb)).collect();
-            // The strip's own trim region, sampled at a fixed spacing along both its directions, however long the strip is (it
-            // may run round the whole loop, or be a sliver in a groove of the part under it): the box of its edges in its surface
-            // parameters, a grid over that, the samples inside the face judged by their distance from the part. One sample
-            // outside by more than the tolerance refuses the result: a strip left standing in the air is material nobody asked for.
-            let sf = &out.face(f).surface;
-            let mut uv: Vec<(f64, f64)> = vec![];
-            for e in out.face_edges(f) {
-                let ed = out.edge(e);
-                for i in 0..=12 {
-                    let (u, v, _) = sf.closest_point(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (i as f64 / 12.0)));
-                    uv.push((u, v));
+    let join = |weld: f64| -> Result<(Body, f64), BlendError> {
+        // (a ring of several links: a tool of strips fitted to a different wall each)
+        let apply = if closed && ctx.links.len() >= 2 { apply_tool_hooked_ring } else { apply_tool_hooked };
+        // (an earlier round's torus the tool was cut by: its fragments on both sides of the tool's end merge into one face)
+        let old_merge = crate::boolean::assemble::MERGE_TORI.with(|c| c.replace(!torus_clips.is_empty()));
+        // (a tool cut back to a curved face of the body has a face on that face's surface: the pieces of the body's face on both
+        // sides of the tool's edges are one face again)
+        let old_same = crate::boolean::assemble::MERGE_SAME.with(|c| c.replace(!curved_trims.is_empty()));
+        let applied = apply(b, &tool, op, &blend_name, hint.clone(), weld, Some(&hook));
+        crate::boolean::assemble::MERGE_SAME.with(|c| c.set(old_same));
+        crate::boolean::assemble::MERGE_TORI.with(|c| c.set(old_merge));
+        let (mut out, _) = applied?;
+        // A check that does not depend on how the tool was made: the faces the tool leaves in the result besides the blend (its
+        // backing strips) must lie on or inside the part the round was made on. A strip that comes out of the far side of a thin
+        // wall stays as material nobody asked for, and the result is closed and valid all the same.
+        dbg("tool applied; checking the backing");
+        if !convex {
+            let prefix = format!("{feature}.TA");
+            // (how far a surviving strip may lie off the part: the sag of its fit grows with the size of the round (0.021 on a round of
+            // radius 8 on a curved shell that always built), while a strip that came out of a wall of a small round was 0.023 to 0.039
+            // outside; 0.5 % of the radius, and 0.02 as the floor)
+            let out_tol = 0.02f64.max(0.005 * r);
+            for f in out.face_ids().collect::<Vec<_>>() {
+                if !out.face_id_str(f).starts_with(&prefix) {
+                    continue;
                 }
-            }
-            if uv.is_empty() {
-                continue;
-            }
-            let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-            for &(u, v) in &uv {
-                u0 = u0.min(u);
-                u1 = u1.max(u);
-                v0 = v0.min(v);
-                v1 = v1.max(v);
-            }
-            let along = |a: (f64, f64), c: (f64, f64)| {
-                let n = 16;
-                (0..n).map(|i| sf.eval(a.0 + (c.0 - a.0) * (i as f64 / n as f64), a.1 + (c.1 - a.1) * (i as f64 / n as f64)).dist(sf.eval(a.0 + (c.0 - a.0) * ((i + 1) as f64 / n as f64), a.1 + (c.1 - a.1) * ((i + 1) as f64 / n as f64)))).sum::<f64>()
-            };
-            let (lu, lv) = (along((u0, 0.5 * (v0 + v1)), (u1, 0.5 * (v0 + v1))), along((0.5 * (u0 + u1), v0), (0.5 * (u0 + u1), v1)));
-            // (a spacing of a fiftieth of the reach, 0.02 at the least, widened only to keep a very large strip to a few thousand samples)
-            let h = (0.02f64).max(0.02 * kk).max(((lu * lv) / 4000.0).sqrt());
-            let (nu, nv) = (((lu / h).ceil() as usize).clamp(2, 400), ((lv / h).ceil() as usize).clamp(2, 400));
-            let mut worst: Option<(f64, Vec3)> = None;
-            let mut n_in = 0usize;
-            for i in 0..=nu {
-                for j in 0..=nv {
-                    let p = sf.eval(u0 + (u1 - u0) * (i as f64 / nu as f64), v0 + (v1 - v0) * (j as f64 / nv as f64));
-                    if crate::boolean::classify::point_in_face(&out, f, p, 1e-6) == crate::boolean::classify::Where::Out {
-                        continue;
-                    }
-                    n_in += 1;
-                    match ck_topo::region::nearest_boundary_in(b, &cands, p) {
-                        // (no face of the part within 0.1 of it: the strip is in the air)
-                        None => {
-                            worst = Some((f64::INFINITY, p));
-                        }
-                        Some((away, side)) if away > out_tol && side >= 0.0 && worst.is_none_or(|w| away > w.0) => worst = Some((away, p)),
-                        _ => {}
+                if super::diag::on() {
+                    let area = ck_topo::mass_exact::face_vector_area(&out, f).len();
+                    let es: Vec<String> = out
+                        .face_edges(f)
+                        .into_iter()
+                        .map(|e| {
+                            let ed = out.edge(e);
+                            let (p, q) = (out.vertex(ed.v0).p, out.vertex(ed.v1).p);
+                            let dmax = (0..=8).map(|i| ck_topo::region::nearest_boundary_distance(b, ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (i as f64 / 8.0))).unwrap_or(0.0)).fold(0.0f64, f64::max);
+                            format!("{:?} {} ({:.3},{:.3},{:.3})->({:.3},{:.3},{:.3}) dmax {:.4} faces {:?}", e, ed.curve.kind(), p.x, p.y, p.z, q.x, q.y, q.z, dmax, out.edge_faces(e).iter().map(|&g| out.face_id_str(g)).collect::<Vec<_>>())
+                        })
+                        .collect();
+                    dbg(&format!("TA face {} {:?} kind {} area {:.4}: {}", out.face_id_str(f), f, out.face(f).surface.kind(), area, es.join(" ; ")));
+                }
+                // (the faces of the part near this strip: its distance from the part is at most theirs, within the 0.1 looked at)
+                let fb = crate::bvh::face_box(&out, f).padded(0.1);
+                let cands: Vec<FaceId> = b.face_ids().filter(|&g| crate::bvh::face_box(b, g).overlaps(&fb)).collect();
+                // The strip's own trim region, sampled at a fixed spacing along both its directions, however long the strip is (it
+                // may run round the whole loop, or be a sliver in a groove of the part under it): the box of its edges in its surface
+                // parameters, a grid over that, the samples inside the face judged by their distance from the part. One sample
+                // outside by more than the tolerance refuses the result: a strip left standing in the air is material nobody asked for.
+                let sf = &out.face(f).surface;
+                let mut uv: Vec<(f64, f64)> = vec![];
+                for e in out.face_edges(f) {
+                    let ed = out.edge(e);
+                    for i in 0..=12 {
+                        let (u, v, _) = sf.closest_point(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * (i as f64 / 12.0)));
+                        uv.push((u, v));
                     }
                 }
-            }
-            dbg(&format!("backing face {}: {n_in} samples at {h:.3}, worst {:?}", out.face_id_str(f), worst));
-            if let Some((away, p)) = worst {
-                let how = if away.is_finite() {
-                    format!("lies up to {away:.3} outside the part, the wall is too thin or the surface bends away under it too much for this radius")
-                } else {
-                    "stands clear of the part, which the round's size does not fit between its faces".to_string()
+                if uv.is_empty() {
+                    continue;
+                }
+                let (mut u0, mut u1, mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                for &(u, v) in &uv {
+                    u0 = u0.min(u);
+                    u1 = u1.max(u);
+                    v0 = v0.min(v);
+                    v1 = v1.max(v);
+                }
+                let along = |a: (f64, f64), c: (f64, f64)| {
+                    let n = 16;
+                    (0..n).map(|i| sf.eval(a.0 + (c.0 - a.0) * (i as f64 / n as f64), a.1 + (c.1 - a.1) * (i as f64 / n as f64)).dist(sf.eval(a.0 + (c.0 - a.0) * ((i + 1) as f64 / n as f64), a.1 + (c.1 - a.1) * ((i + 1) as f64 / n as f64)))).sum::<f64>()
                 };
-                return Err(failed_hint(
-                    &format!("the round's backing face {} {how} (at ({:.3}, {:.3}, {:.3}))", out.face_id_str(f), p.x, p.y, p.z),
-                    "use a smaller radius",
-                ));
+                let (lu, lv) = (along((u0, 0.5 * (v0 + v1)), (u1, 0.5 * (v0 + v1))), along((0.5 * (u0 + u1), v0), (0.5 * (u0 + u1), v1)));
+                // (a spacing of a fiftieth of the reach, 0.02 at the least, widened only to keep a very large strip to a few thousand samples)
+                let h = (0.02f64).max(0.02 * kk).max(((lu * lv) / 4000.0).sqrt());
+                let (nu, nv) = (((lu / h).ceil() as usize).clamp(2, 400), ((lv / h).ceil() as usize).clamp(2, 400));
+                let mut worst: Option<(f64, Vec3)> = None;
+                let mut n_in = 0usize;
+                for i in 0..=nu {
+                    for j in 0..=nv {
+                        let p = sf.eval(u0 + (u1 - u0) * (i as f64 / nu as f64), v0 + (v1 - v0) * (j as f64 / nv as f64));
+                        if crate::boolean::classify::point_in_face(&out, f, p, 1e-6) == crate::boolean::classify::Where::Out {
+                            continue;
+                        }
+                        n_in += 1;
+                        match ck_topo::region::nearest_boundary_in(b, &cands, p) {
+                            // (no face of the part within 0.1 of it: the strip is in the air)
+                            None => {
+                                worst = Some((f64::INFINITY, p));
+                            }
+                            Some((away, side)) if away > out_tol && side >= 0.0 && worst.is_none_or(|w| away > w.0) => worst = Some((away, p)),
+                            _ => {}
+                        }
+                    }
+                }
+                dbg(&format!("backing face {}: {n_in} samples at {h:.3}, worst {:?}", out.face_id_str(f), worst));
+                if let Some((away, p)) = worst {
+                    let how = if away.is_finite() {
+                        format!("lies up to {away:.3} outside the part, the wall is too thin or the surface bends away under it too much for this radius")
+                    } else {
+                        "stands clear of the part, which the round's size does not fit between its faces".to_string()
+                    };
+                    return Err(failed_hint(
+                        &format!("the round's backing face {} {how} (at ({:.3}, {:.3}, {:.3}))", out.face_id_str(f), p.x, p.y, p.z),
+                        "use a smaller radius",
+                    ));
+                }
+            }
+        }
+        dbg("backing checked");
+        // the imprint welded at FF_TOL: put the vertices back on their faces and
+        // re-fit edges to them, so the result validates at the model tolerance
+        // (the blend surface a junction arc is cut from, and its parameter on it: a ring has one surface per half)
+        let (surfs, junctions): (Vec<BSplineSurface>, Vec<(usize, f64)>) = match &halves {
+            Some(hs) => {
+                let um = fit.u[ring_m];
+                let js = junction_u.iter().map(|&u| if u <= um + 1e-12 { (0, u / um) } else { (1, (u - um) / (1.0 - um)) }).collect();
+                (hs.iter().filter_map(|h| blend_patch(h).ok()).collect(), js)
+            }
+            None => (
+                match &tool.face(blend_f).surface {
+                    Surface::BSpline(bs) => vec![(**bs).clone()],
+                    _ => vec![],
+                },
+                junction_u.iter().map(|&u| (0, u)).collect(),
+            ),
+        };
+        split_blend_at_links(&mut out, &blend_name, &surfs, &junctions, weld);
+        // (vertices that coincide with a tool vertex take the tool's exact spot:
+        // it lies on all the faces it joins)
+        if super::diag::on_level(3) {
+            for v in out.vertex_ids() {
+                eprintln!("PRE-SNAP VERT {:?} {:?}", v, out.vertex(v).p);
+            }
+            for v in tool.vertex_ids() {
+                eprintln!("TOOL VERT {:?} {:?}", v, tool.vertex(v).p);
+            }
+        }
+        for v in out.vertex_ids().collect::<Vec<_>>() {
+            let p = out.vertex(v).p;
+            let near = tool.vertex_ids().map(|w| tool.vertex(w).p).filter(|q| q.dist(p) <= 2.0 * FF_TOL).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+            if let Some(q) = near {
+                out.vertex_mut(v).p = q;
+            }
+        }
+        // (only slivers the imprint made: a short edge of the input between two of its own vertices, far from the blend
+        // or not, is model geometry; collapsing one moved its neighbours' ends by its length and left their edges off
+        // their faces, e.g. a 7.5e-4 mm edge of the fan shroud's grille ring)
+        let input_verts: Vec<Vec3> = b.vertex_ids().map(|v| b.vertex(v).p).collect();
+        collapse_short_edges_keeping(&mut out, 6.0 * FF_TOL, &input_verts);
+        let off = settle_round(b, &mut out, tol);
+        Ok((out, off))
+    };
+    let (out, off) = join(tol.max(FF_TOL))?;
+    // (a corner between faces that meet nearly flat: the loose weld put it up to 1e-3 away and the clean-up found no spot on all
+    // of them near enough. Welded tightly it is where the faces meet)
+    if off > 1.0 && !ck_core::budget::expired() {
+        dbg(&format!("a corner of the round is {off:.1} times too far off its faces: joined again at a tight weld"));
+        if let Ok((tight, o)) = join(0.1 * FF_TOL) {
+            if o < off {
+                return Ok(tight);
             }
         }
     }
-    dbg("backing checked");
-    // the imprint welded at FF_TOL: put the vertices back on their faces and
-    // re-fit edges to them, so the result validates at the model tolerance
-    // (the blend surface a junction arc is cut from, and its parameter on it: a ring has one surface per half)
-    let (surfs, junctions): (Vec<BSplineSurface>, Vec<(usize, f64)>) = match &halves {
-        Some(hs) => {
-            let um = fit.u[ring_m];
-            let js = junction_u.iter().map(|&u| if u <= um + 1e-12 { (0, u / um) } else { (1, (u - um) / (1.0 - um)) }).collect();
-            (hs.iter().filter_map(|h| blend_patch(h).ok()).collect(), js)
-        }
-        None => (
-            match &tool.face(blend_f).surface {
-                Surface::BSpline(bs) => vec![(**bs).clone()],
-                _ => vec![],
-            },
-            junction_u.iter().map(|&u| (0, u)).collect(),
-        ),
-    };
-    split_blend_at_links(&mut out, &blend_name, &surfs, &junctions, tol.max(FF_TOL));
-    // (vertices that coincide with a tool vertex take the tool's exact spot:
-    // it lies on all the faces it joins)
-    if super::diag::on_level(3) {
-        for v in out.vertex_ids() {
-            eprintln!("PRE-SNAP VERT {:?} {:?}", v, out.vertex(v).p);
-        }
-        for v in tool.vertex_ids() {
-            eprintln!("TOOL VERT {:?} {:?}", v, tool.vertex(v).p);
-        }
-    }
-    for v in out.vertex_ids().collect::<Vec<_>>() {
-        let p = out.vertex(v).p;
-        let near = tool.vertex_ids().map(|w| tool.vertex(w).p).filter(|q| q.dist(p) <= 2.0 * FF_TOL).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
-        if let Some(q) = near {
-            out.vertex_mut(v).p = q;
-        }
-    }
-    // (only slivers the imprint made: a short edge of the input between two of its own vertices, far from the blend
-    // or not, is model geometry; collapsing one moved its neighbours' ends by its length and left their edges off
-    // their faces, e.g. a 7.5e-4 mm edge of the fan shroud's grille ring)
-    let input_verts: Vec<Vec3> = b.vertex_ids().map(|v| b.vertex(v).p).collect();
-    collapse_short_edges_keeping(&mut out, 6.0 * FF_TOL, &input_verts);
-    crate::surfacing::trim::settle_vertices(&mut out, tol);
-    refit_edges_on_faces(&mut out);
-    crate::surfacing::trim::snap_edge_ends(&mut out, tol);
     Ok(out)
 }
 
@@ -3256,11 +3268,39 @@ fn build_tool(
 /// pulled onto both surfaces by alternating projection and the curve is
 /// re-interpolated through them, with the vertices as end points. Edges
 /// between grazing (nearly tangent) faces keep their curve (alternating
-/// projection does not converge there).
+/// projection does not converge there), and so do edges with a tolerance or
+/// an end at a vertex with one: an imported solid's own, as far off as its
+/// file says (through the vertices they would leave their faces).
 pub fn refit_edges_on_faces(out: &mut Body) {
-    for e in out.edge_ids().collect::<Vec<_>>() {
+    refit_edges_on_faces_but(out, &std::collections::HashSet::new());
+}
+
+/// The clean-up of `out`, `b` with a round's tool joined to it at the loose weld [`FF_TOL`]: vertices back on their faces,
+/// edges re-fitted to them, so that the result validates at the model tolerance. Only what the round touched: an edge or a
+/// corner elsewhere on the body is the input's own. (An imported solid has corners up to 1e-2 off, as its file says; settled on
+/// their faces they left their edges off them, and the round was refused for it.) Returns how far the round's own corners are
+/// still off their faces, in units of what the validator allows there (1 or less: they are on them).
+pub(super) fn settle_round(b: &Body, out: &mut Body, tol: f64) -> f64 {
+    use crate::surfacing::trim;
+    ck_topo::edit::carry_tols(b, out);
+    let (verts, edges) = ck_topo::edit::untouched(b, out);
+    trim::settle_vertices_but(out, tol, &verts);
+    refit_edges_on_faces_but(out, &edges);
+    trim::snap_edge_ends_but(out, tol, &edges);
+    crate::boolean::assemble::redraw_outlines(out, &edges, tol);
+    let off = |v: VertexId, f: FaceId| {
+        let v = out.vertex(v);
+        out.face(f).surface.distance(v.p) / (1e-5 * (1.0 + v.p.len())).max(v.tol)
+    };
+    let ends = out.edge_ids().flat_map(|e| [out.edge(e).v0, out.edge(e).v1].map(|v| (v, e))).filter(|(v, _)| !verts.contains(v));
+    ends.flat_map(|(v, e)| out.edge_faces(e).into_iter().map(move |f| (v, f))).map(|(v, f)| off(v, f)).fold(0.0, f64::max)
+}
+
+/// [`refit_edges_on_faces`], leaving the edges in `keep` as they are.
+fn refit_edges_on_faces_but(out: &mut Body, keep: &std::collections::HashSet<ck_topo::body::EdgeId>) {
+    for e in out.edge_ids().filter(|e| !keep.contains(e)).collect::<Vec<_>>() {
         let ed = out.edge(e).clone();
-        if !matches!(ed.curve, Curve::BSpline(_)) || ed.v0 == ed.v1 {
+        if !matches!(ed.curve, Curve::BSpline(_)) || ed.v0 == ed.v1 || ed.tol.max(out.vertex(ed.v0).tol).max(out.vertex(ed.v1).tol) > 0.0 {
             continue;
         }
         let fs = out.edge_faces(e);
@@ -3530,5 +3570,50 @@ mod tests {
         let v = mass_props(&r).volume;
         assert!((v - want).abs() < 2e-4 * want.abs().sqrt(), "{v} vs analytic {want}");
         assert!(ck_topo::check::check(&r, 1e-4).is_empty(), "{:?}", ck_topo::check::check(&r, 1e-4));
+    }
+
+    /// The clean-up after a round pulls an edge that drifted off its faces back onto them. Its outline on a free-form face goes
+    /// with it: without one the face's area is taken along 48 chords of the edge.
+    #[test]
+    fn an_edge_the_clean_up_moves_keeps_an_outline() {
+        use ck_geom::curve2::Curve2;
+        use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+        let v = ck_geom::Vec2::new;
+        // a block 200 long whose wall is bulged 40
+        let pts: Vec<_> = (0..=24).map(|k| k as f64 / 24.0).map(|t| v(20.0 + 160.0 * t * (1.0 - t), 200.0 * t)).collect();
+        let w = ck_geom::fit::interpolate(&pts, 3, ck_geom::fit::Param::ChordLength).unwrap();
+        let (t0, t1) = w.domain();
+        let p = [v(0.0, 0.0), v(20.0, 0.0), v(20.0, 200.0), v(0.0, 200.0)];
+        let segs = vec![
+            ProfileSeg::line("a", p[0], p[1]),
+            ProfileSeg { tag: "w".into(), curve: Curve2::BSpline(w), t0, t1, rev: false },
+            ProfileSeg::line("b", p[2], p[3]),
+            ProfileSeg::line("c", p[3], p[0]),
+        ];
+        let fr = ck_geom::Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let pr = Profile::new(fr, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]);
+        let a = extrude("A", &pr, ExtrudeOpts { s0: 0.0, s1: 20.0, dir: None, draft: 0.0 }).unwrap();
+        let wall = |b: &Body| b.face_ids().find(|&f| b.face_id_str(f) == "A.S.w").unwrap();
+        let f = wall(&a);
+        // its top edge, 1e-3 up in the middle
+        let e = a.face_edges(f).into_iter().find(|&e| (a.edge_mid(e).z - 20.0).abs() < 1e-9).unwrap();
+        let mut out = a.clone();
+        let ed = a.edge(e);
+        let at = |k: usize| ed.t0 + (ed.t1 - ed.t0) * k as f64 / 64.0;
+        let off: Vec<Vec3> = (0..=64).map(|k| ed.curve.eval(at(k)) + Vec3::Z * (1e-3 * (std::f64::consts::PI * k as f64 / 64.0).sin())).collect();
+        let c = ck_geom::fit::interpolate(&off, 3, ck_geom::fit::Param::ChordLength).unwrap();
+        (out.edge_mut(e).t0, out.edge_mut(e).t1) = c.domain();
+        out.edge_mut(e).curve = Curve::BSpline(c);
+        assert!(settle_round(&a, &mut out, 1e-6) < 1.0);
+        let ed = out.edge(e);
+        assert!((out.edge_mid(e).z - 20.0).abs() < 1e-6, "the edge is back on the top: {:?}", out.edge_mid(e));
+        let co = out.edge_coedges(e).into_iter().find(|&c| out.coedge_face(c) == f).unwrap();
+        let pc = out.coedge(co).pcurve.as_ref().expect("an outline on the wall");
+        for t in (0..=100).map(|k| ed.t0 + (ed.t1 - ed.t0) * k as f64 / 100.0) {
+            let q = pc.eval(t);
+            assert!(out.face(f).surface.eval(q.x, q.y).dist(ed.curve.eval(t)) < 1e-4);
+        }
+        let area = |b: &Body| ck_topo::mass::face_area(b, wall(b));
+        assert!((area(&out) - area(&a)).abs() < 1e-6 * area(&a), "{} was {}", area(&out), area(&a));
     }
 }

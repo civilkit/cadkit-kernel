@@ -138,9 +138,9 @@ fn reaches(input: &Body, sel: &[EdgeId], r: f64) -> Vec<Reach> {
 
 /// How far past vertex `v` a round of the straight edge `e` between two planes runs before the end face at `v` has cut all of
 /// its section, when that end face is a single plane leaning away from square (`d` the edge's direction leaving `v` along
-/// it, `side` the section's width on each face): the largest `-(w . n) / (o . n)` over the contacts `w = side u` (`u` the
+/// it, `side` the section's width on each face), or a round or conical wall: for a plane the largest `-(w . n) / (o . n)` over the contacts `w = side u` (`u` the
 /// in-face direction away from the edge, on either face), `o = -d`, `n` the end face's outward normal. `None` when the end
-/// is not one plane the body ends at, or the round ends before the vertex.
+/// is not one such face the body ends at, or the round ends before the vertex.
 pub(super) fn lean_reach(b: &Body, e: EdgeId, v: VertexId, d: Vec3, side: f64) -> Option<f64> {
     use ck_geom::surface::Surface;
     if !matches!(b.edge(e).curve, ck_geom::curve::Curve::Line { .. }) {
@@ -159,14 +159,7 @@ pub(super) fn lean_reach(b: &Body, e: EdgeId, v: VertexId, d: Vec3, side: f64) -
         }
     }
     let [g] = ends[..] else { return None };
-    if !matches!(b.face(g).surface, Surface::Plane { .. }) {
-        return None;
-    }
-    let (o, n) = (-d, b.planar_normal(g).normalize());
-    let on = o.dot(n);
-    if on <= 1e-9 {
-        return None;
-    }
+    let o = -d;
     let convex = super::validity::edge_info(b, e)?.convex;
     let (n0, n1) = (b.planar_normal(fs[0]).normalize(), b.planar_normal(fs[1]).normalize());
     // (the in-face direction away from the edge on face f: square to the edge, against the other face's normal on a convex
@@ -177,6 +170,15 @@ pub(super) fn lean_reach(b: &Body, e: EdgeId, v: VertexId, d: Vec3, side: f64) -
         Some(if convex { -w } else { w })
     };
     let ws = [inface(n0, n1)? * side, inface(n1, n0)? * side];
+    if !matches!(b.face(g).surface, Surface::Plane { .. }) {
+        // (a round or conical wall: how far each contact's line runs before it leaves through the wall)
+        return super::ends::run_on_to_surface(b, v, g, o, &ws, 4.0 * side).filter(|&s| s > 0.0);
+    }
+    let n = b.planar_normal(g).normalize();
+    let on = o.dot(n);
+    if on <= 1e-9 {
+        return None;
+    }
     let s = ws.iter().map(|w| -w.dot(n) / on).fold(0.0f64, f64::max);
     (s > 0.0).then_some(s)
 }

@@ -475,6 +475,8 @@ fn face_pieces<'a>(b: &'a Body, f: FaceId, derived: &'a [Option<Curve2>], fine: 
         }
             if fold_ring {
             close_folded_ring(&mut out, ring_start);
+        } else {
+            close_corner_gaps(&b.face(f).surface, &mut out, ring_start);
         }
 }
     // A strip that closes on itself in u (see `closed_u_width`) is bounded by two rails that each go once round the u period at
@@ -495,6 +497,43 @@ fn face_pieces<'a>(b: &'a Body, f: FaceId, derived: &'a [Option<Curve2>], fine: 
         }
     }
     out
+}
+
+/// The widest gap between two outline pieces that meet at a corner (mm) that [`close_corner_gaps`] joins.
+const CORNER_GAP: f64 = 0.05;
+
+/// Join the ends of consecutive pieces of a ring that stop a hair apart (more than 1e-6, up to [`CORNER_GAP`]): the edges
+/// of a stitched body meet at a corner only to the corner's tolerance. Green's theorem needs a closed outline; over an
+/// open one the integral depends on where the parameter origin is, and a gap of 0.01 mm on a face 80 mm wide is
+/// 0.8 mm2 of area. The joint is the straight piece between the two ends. A step to another period or along a
+/// pole line is far longer than that in the parameter plane, measured by the surface's own derivatives, and stays.
+fn close_corner_gaps(surf: &Surface, out: &mut Vec<Piece<'_>>, from: usize) {
+    let n = out.len() - from;
+    let ends: Vec<(Vec2, Vec2)> = out[from..]
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Poly(v) => Some((*v.first()?, *v.last()?)),
+            Piece::Exact(pc, ta, tb) => Some((pc.eval(*ta), pc.eval(*tb))),
+            Piece::Mapped(pc, cv, ta, tb) => Some((mapped_uv(surf, cv, pc, *ta).0, mapped_uv(surf, cv, pc, *tb).0)),
+        })
+        .collect();
+    if n < 2 || ends.len() != n {
+        return;
+    }
+    let joints: Vec<(usize, Vec<Vec2>)> = (0..n)
+        .filter_map(|i| {
+            let (a, b) = (ends[i].1, ends[(i + 1) % n].0);
+            if a == b {
+                return None;
+            }
+            let d = surf.derivs2(a.x, a.y);
+            let gap = (d.du * (b.x - a.x)).len() + (d.dv * (b.y - a.y)).len();
+            (gap > 1e-6 && gap <= CORNER_GAP).then(|| (from + i + 1, vec![a, b]))
+        })
+        .collect();
+    for (at, piece) in joints.into_iter().rev() {
+        out.insert(at, Piece::Poly(piece));
+    }
 }
 
 /// A folded ring (see [`sphere_pole_fold`]) that goes through one pole: the run after the pole is put a whole number of periods
@@ -930,6 +969,7 @@ enum AnalyticInner {
 
 fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand: &dyn Fn(Vec3, Vec3) -> [f64; K], poly_ord: Option<usize>, vpoly: bool, tab_key: Option<u64>, analytic: Option<AnalyticInner>) -> [f64; K] {
     let surf = &b.face(f).surface;
+    let limited = MOST.with(|m| m.get()).is_some();
     let coarse = tab_key.is_some() && COARSE.with(|c| c.get());
     let tab_key = tab_key.map(|k| if coarse { k ^ 0xc0a2_5e00_0000_0001 } else { k });
     let derived = derived_pcurves(b, f);
@@ -969,6 +1009,11 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     }
     let width = (umax - umin).max(1e-12);
     let ang = angular(surf);
+    // (a face blended far past its samples can go round thousands of times: each eighth of a turn would be a cut)
+    if limited && (ang.0 && !(width < TURNS_MOST * std::f64::consts::TAU) || over_most()) {
+        MOST.with(|m| m.set(m.get().map(|x| (0, x.1))));
+        return acc;
+    }
     // (many boundary samples: a face cut by helical flutes)
     let dense_boundary = vpoly && {
         let dense: usize = pieces
@@ -1471,7 +1516,7 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     // v of a constant-v edge being equal to rounding)
     let ckpt: std::cell::RefCell<std::collections::HashMap<u64, Vec<(f64, [f64; K])>>> = Default::default();
     let inner = |u: f64, v: f64| -> [f64; K] {
-        if u - ustar == 0.0 {
+        if u - ustar == 0.0 || limited && over_most() {
             return [0.0; K];
         }
         if long_spline && table_ready() {
@@ -1918,9 +1963,34 @@ pub fn undefined_wrapping_region(b: &Body, f: FaceId) -> bool {
     wu == 1 || wv == 1
 }
 
+thread_local! {
+    /// The point the moments of every body are taken about inside [`about_one_point`].
+    static ONE_POINT: std::cell::Cell<Option<Vec3>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the moments of all bodies ([`lump_moments`], [`mass_props`]) taken about `r` instead of each about the
+/// centre of its own box. For a caller that measures many bodies with most of their faces in common (the solids of one
+/// part's history): a face then has the same moments in all of them and is measured once. The properties are those of
+/// the body either way, to rounding.
+pub fn about_one_point<T>(r: Vec3, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Vec3>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ONE_POINT.with(|p| p.set(self.0));
+        }
+    }
+    let _back = Back(ONE_POINT.with(|p| p.replace(Some(r))));
+    f()
+}
+
+/// The point of [`about_one_point`] while it runs: a face measured about it is not measured again for the body's mass.
+pub fn one_point() -> Option<Vec3> {
+    ONE_POINT.with(|p| p.get())
+}
+
 /// Per-lump moments (wire lump order) about a common reference point.
 pub fn lump_moments(b: &Body) -> Vec<Moments> {
-    let r = ref_point(b);
+    let r = one_point().unwrap_or_else(|| ref_point(b));
     b.lump_ids().map(|l| faces_moments(b, &lump_faces(b, l), r)).collect()
 }
 
@@ -2298,6 +2368,10 @@ thread_local! {
     static FACE_AREA_MEMO: std::cell::RefCell<std::collections::HashMap<[u64; 2], f64>> = std::cell::RefCell::new(Default::default());
 }
 
+fn area_integral(b: &Body, f: FaceId) -> f64 {
+    face_integral_with::<1>(b, f, 1, &|_, n| [n.len()], None, true, None, Some(AnalyticInner::Area))[0].abs()
+}
+
 /// Surface area of face `f`, using closed-form analytic inner antiderivatives for quadrics/planes
 /// and memoised by full face content (matching `face_integral::<1>(b, f, 1, &|_, n| [n.len()])[0].abs()`).
 pub fn face_area(b: &Body, f: FaceId) -> f64 {
@@ -2305,7 +2379,7 @@ pub fn face_area(b: &Body, f: FaceId) -> f64 {
     if let Some(a) = FACE_AREA_MEMO.with(|m| m.borrow().get(&key).copied()) {
         return a;
     }
-    let a = face_integral_with::<1>(b, f, 1, &|_, n| [n.len()], None, true, None, Some(AnalyticInner::Area))[0].abs();
+    let a = area_integral(b, f);
     if a.is_finite() {
         FACE_AREA_MEMO.with(|m| {
             let mut m = m.borrow_mut();
@@ -2321,15 +2395,40 @@ pub fn face_area(b: &Body, f: FaceId) -> f64 {
 /// The area vector (the integral of the normal) and the signed area of face `f`, `[x, y, z, area]`, with the inner
 /// integrals of planes and quadrics in closed form: the cost goes with the boundary, not with the region.
 pub fn face_area_vector(b: &Body, f: FaceId) -> [f64; 4] {
-    face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, None, Some(AnalyticInner::AreaVector))
+    area_vector_memo(0, face_content_key(b, f), |_| face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, None, Some(AnalyticInner::AreaVector)))
+}
+
+thread_local! {
+    /// The results of [`face_area_vector`] and [`face_area_vector_coarse`] by the face's content: a body put in place again
+    /// (an import run again, the solids of a history one after the other) asks for the same faces.
+    static AREA_VECTORS: std::cell::RefCell<[std::collections::HashMap<[u64; 2], [f64; 4]>; 2]> = Default::default();
+}
+
+fn area_vector_memo(tier: usize, key: [u64; 2], integral: impl FnOnce([u64; 2]) -> [f64; 4]) -> [f64; 4] {
+    if let Some(v) = AREA_VECTORS.with(|m| m.borrow()[tier].get(&key).copied()) {
+        return v;
+    }
+    let v = integral(key);
+    // (not what a time limit cut short)
+    if v.iter().all(|x| x.is_finite()) && !ck_core::budget::time_ran_out() {
+        AREA_VECTORS.with(|m| {
+            let m = &mut m.borrow_mut()[tier];
+            if m.len() >= FACE_VOL_ABOUT_CAP {
+                m.clear();
+            }
+            m.insert(key, v);
+        });
+    }
+    v
 }
 
 /// [`face_area_vector`] at the resolution of the post-boolean volume check (wider panels and the cumulative tables of long
 /// spline faces): good to about 1e-3, and many times cheaper on a heavily knotted surface.
 pub fn face_area_vector_coarse(b: &Body, f: FaceId) -> [f64; 4] {
     // (a key of its own: the tables hold this integrand's sums)
-    let key = face_content_key(b, f)[0] ^ 0xa4ea_7ec7_0000_0004;
-    face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, Some(key), Some(AnalyticInner::AreaVector))
+    area_vector_memo(1, face_content_key(b, f), |key| {
+        face_integral_with::<4>(b, f, 1, &|_, n| [n.x, n.y, n.z, n.len()], None, true, Some(key[0] ^ 0xa4ea_7ec7_0000_0004), Some(AnalyticInner::AreaVector))
+    })
 }
 
 /// Total surface area of all faces of `b`, matching `mass_props(b).area` without computing
@@ -2342,6 +2441,33 @@ pub fn surface_area(b: &Body) -> f64 {
         }
     }
     area
+}
+
+thread_local! {
+    /// Inner integrals and evaluations (as [`ck_core::budget::evals`] counts) a face integral may still take; see [`face_area_within`].
+    static MOST: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turns a face may go round where a limit is set: more than a long thread has.
+const TURNS_MOST: f64 = 200.0;
+
+/// Whether the inner integral about to be done is over the limit, if there is one.
+fn over_most() -> bool {
+    MOST.with(|m| {
+        let Some((n, evals)) = m.get() else { return false };
+        let over = n == 0 || ck_core::budget::evals() > evals || n % 64 == 0 && ck_core::budget::time_ran_out();
+        m.set(Some((if over { 0 } else { n - 1 }, evals)));
+        over
+    })
+}
+
+/// [`face_area`] with at most `n` inner integrals and `20 n` evaluations, and within the time there is; None when that is not enough.
+pub fn face_area_within(b: &Body, f: FaceId, n: u64) -> Option<f64> {
+    let had = MOST.with(|m| m.replace(Some((n + 1, ck_core::budget::evals().saturating_add(20 * n)))));
+    // (not by the memo: what was cut short must not stay, and whether there is an answer must not depend on what was asked before)
+    let a = area_integral(b, f);
+    let left = MOST.with(|m| m.replace(had));
+    left.filter(|l| l.0 > 0).map(|_| a)
 }
 
 /// Total signed volume of all faces of `b`, matching `mass_props(b).volume` without computing
@@ -2511,6 +2637,37 @@ mod tests {
         }
         let term = |num: f64, den: f64, j: usize| if den == 0.0 { 0.0 } else { num / den * basis(k, j, p - 1, u) };
         term(u - k[i], k[i + p] - k[i], i) + term(k[i + p + 1] - u, k[i + p + 1] - k[i + 1], i + 1)
+    }
+
+    /// The sides of a stitched face meet at a corner only to its tolerance. The area is that of the outline with the gap
+    /// closed, whichever side the loop starts at (over the open outline it was up to gap x width off, by the start).
+    #[test]
+    fn an_outline_open_by_a_hair_at_a_corner() {
+        let b = box_body();
+        let f = b.face_ids().find(|&f| (face_area(&b, f) - 800.0).abs() < 1e-9).unwrap();
+        let l = b.face(f).loops[0];
+        for side in 0..4 {
+            for off in [Vec2::new(0.01, 0.0), Vec2::new(0.0, 0.01)] {
+                let mut open = b.clone();
+                let c = open.lp(l).coedges[side];
+                let (ta, tb) = open.coedge_params(c);
+                let uv = |t: f64| open.coedge_uv(c, t, None);
+                let (p, q) = (uv(ta.min(tb)), uv(ta.max(tb)));
+                // (its far end is moved, so the corner there is 0.01 open)
+                let k = vec![ta.min(tb), ta.min(tb), ta.max(tb), ta.max(tb)];
+                open.coedges[c.idx()].pcurve = Some(Curve2::BSpline(ck_geom::nurbs::bspline::BSplineCurve::new(1, k, vec![p, q + off]).unwrap()));
+                let areas: Vec<f64> = (0..4)
+                    .map(|start| {
+                        let mut r = open.clone();
+                        r.loops[l.idx()].coedges.rotate_left(start);
+                        face_area(&r, f)
+                    })
+                    .collect();
+                assert!(areas.iter().all(|a| (a - areas[0]).abs() < 1e-9), "{side} {off:?}: {areas:?}");
+                // (the outline is moved by half the shift along one side)
+                assert!((areas[0] - 800.0).abs() < 0.5 * 0.01 * 40.0 + 1e-9, "{side} {off:?}: {areas:?}");
+            }
+        }
     }
 
     /// A circular trim centred on a knot line crosses it exactly at parameters the knot search samples. The face's volume
@@ -2755,6 +2912,60 @@ mod tests {
     }
     fn fr_id() -> Frame {
         Frame::identity()
+    }
+
+    /// Bodies measured about one given point ([`about_one_point`]) have the properties they have measured each about its own:
+    /// the same volume, area, centre and inertia to rounding, from a point among them and from one 300 mm away. The point is
+    /// gone when the scope ends, also by a panic.
+    #[test]
+    fn a_body_measured_about_another_point_is_the_same_body() {
+        let p = [Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 5.0), Vec2::new(10.0, 5.0)];
+        let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{}", i + 1), p[i], p[(i + 1) % 4])).collect());
+        let prof = Profile::new(Frame::identity(), vec![ProfileRegion { outer, holes: vec![] }]);
+        let bodies = [revolve("F2", &prof, Vec3::ZERO, Vec3::Y, 0.0, TAU).unwrap(), revolve("F2", &prof, Vec3::ZERO, Vec3::Y, 0.0, 2.0).unwrap()];
+        for b in &bodies {
+            let own = mass_props(b);
+            for at in [ref_point_of(b) + Vec3::new(3.0, -2.0, 7.0), Vec3::new(200.0, -100.0, 200.0)] {
+                let m = about_one_point(at, || {
+                    assert_eq!(one_point(), Some(at));
+                    mass_props(b)
+                });
+                assert!(close(m.volume, own.volume, 1e-11) && close(m.area, own.area, 1e-12), "{at:?}: {} {}", m.volume, own.volume);
+                assert!(m.com.dist(own.com) < 1e-9, "{at:?}: {:?} {:?}", m.com, own.com);
+                for k in 0..3 {
+                    assert!(close(m.principal[k], own.principal[k], 1e-9), "{at:?}: {:?} {:?}", m.principal, own.principal);
+                }
+            }
+        }
+        let broke = std::panic::catch_unwind(|| about_one_point(Vec3::X, || panic!("inside")));
+        assert!(broke.is_err() && one_point().is_none());
+    }
+
+    /// A face's area vector asked for again is the one found the first time, for each of the two resolutions its own; a face
+    /// with another surface or another outline is not taken for it.
+    #[test]
+    fn the_area_vector_of_a_face_is_remembered_by_its_content() {
+        let bx = |w: f64, d: f64| {
+            let p = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, 4.0), Vec2::new(0.0, 4.0)];
+            let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(&format!("e{}", i + 1), p[i], p[(i + 1) % 4])).collect());
+            revolve("F2", &Profile::new(Frame::identity(), vec![ProfileRegion { outer, holes: vec![] }]), Vec3::new(-d, 0.0, 0.0), Vec3::Y, 0.0, 1.0).unwrap()
+        };
+        let (a, b) = (bx(3.0, 1.0), bx(3.5, 1.0));
+        let of = |x: &Body| x.face_ids().map(|f| (face_area_vector(x, f), face_area_vector_coarse(x, f))).collect::<Vec<_>>();
+        let (first, other) = (of(&a), of(&b));
+        let kept = AREA_VECTORS.with(|m| m.borrow().each_ref().map(|m| m.len()));
+        assert_eq!(first, of(&a));
+        assert_eq!(other, of(&b));
+        assert_eq!(kept, AREA_VECTORS.with(|m| m.borrow().each_ref().map(|m| m.len())), "asked for again, not measured again");
+        for (x, v) in [(&a, &first), (&b, &other)] {
+            for (f, (fine, coarse)) in x.face_ids().zip(v) {
+                let area = face_area(x, f);
+                assert!(close(fine[3].abs(), area, 1e-9) && close(coarse[3].abs(), area, 2e-3), "{fine:?} {coarse:?} {area}");
+            }
+            // (the normals of a closed solid add up to nothing)
+            let sum = v.iter().fold(Vec3::ZERO, |s, (q, _)| s + Vec3::new(q[0], q[1], q[2]));
+            assert!(sum.len() < 1e-9, "{sum:?}");
+        }
     }
 
     #[test]

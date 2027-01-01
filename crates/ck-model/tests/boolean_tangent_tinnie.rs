@@ -11,6 +11,8 @@
 //!   iso-line of the loft. Its pcurve was taken as a straight uv line because the uv samples were within 1e-6,
 //!   which on a 3.5 m face is 1.3e-3 mm off the edge (EDGE_OFF_SURFACE). The line pcurve is now also checked
 //!   in space.
+//! - the shell of the hull: volumes are integrated along the outlines of the faces, and the outline of the inner bottom
+//!   strayed 0.1 mm from its 3.7 m edges between the places where that was checked: 3040 mm^3 too much of 11.1 million.
 //!
 //! Run with `CK_BOOL_DBG=1` to print the arrangements.
 use ck_model::features::Brep;
@@ -66,4 +68,40 @@ fn keel_strip_on_a_lofted_bottom_has_edges_on_the_surface() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(issues.is_empty(), "{issues:?}");
     assert!(volume > 1.0e7, "{volume}");
+}
+
+#[test]
+fn the_shell_of_the_hull_has_the_volume_its_edges_enclose() {
+    use ck_geom::{curve2::Curve2, nurbs::bspline::BSplineCurve, Vec2};
+    // the case down to its shell
+    let mut part = Part::parse(include_str!("../../../tools/cases/tinnie_tangent/floor_bulkhead.ckpart")).unwrap();
+    let shell = part.features.iter().position(|f| f.type_name == "shell").expect("a shell");
+    part.features.truncate(shell + 1);
+    let mut ex = Exec(Brep::new());
+    let r = regen::regen(&part, &RegenOpts::default(), &mut ex);
+    assert!(r.errors.is_empty(), "{:?}", r.errors.iter().map(|e| e.error.describe()).collect::<Vec<_>>());
+    let b = ex.0.body.expect("a body");
+    // the same solid with every fitted outline as the polyline of 4000 points of its edge, each at its nearest point on the face
+    let mut fine = b.clone();
+    let mut fitted = 0;
+    for f in b.face_ids() {
+        let s = &b.face(f).surface;
+        for c in b.face(f).loops.iter().flat_map(|&l| b.lp(l).coedges.clone()) {
+            let e = b.edge(b.coedge(c).edge);
+            let Some(pc @ Curve2::BSpline(_)) = b.coedge(c).pcurve.as_ref() else { continue };
+            let n = 4000;
+            let ts: Vec<f64> = (0..=n).map(|k| e.t0 + (e.t1 - e.t0) * k as f64 / n as f64).collect();
+            let pts = ts.iter().map(|&t| {
+                let q = pc.eval(t);
+                let (u, v, _) = s.closest_point_near(e.curve.eval(t), (q.x, q.y));
+                Vec2::new(u, v)
+            });
+            let knots = [e.t0].into_iter().chain(ts.iter().copied()).chain([e.t1]).collect();
+            fine.coedges[c.idx()].pcurve = Some(Curve2::BSpline(BSplineCurve::new(1, knots, pts.collect()).unwrap()));
+            fitted += 1;
+        }
+    }
+    assert!(fitted > 0, "outlines to check");
+    let (v, want) = (ck_topo::mass::mass_props(&b).volume, ck_topo::mass::mass_props(&fine).volume);
+    assert!((v - want).abs() < 3e-5 * want, "volume {v}, inside the edges {want}");
 }

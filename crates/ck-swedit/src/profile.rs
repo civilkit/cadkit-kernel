@@ -1445,6 +1445,160 @@ fn run_on_to_slant(cx: &Cx, fr: &Fr, span: (f64, f64), (ei, di): (P2, P2), (ej, 
     None
 }
 
+/// Whether a cap of the feature's own reaches outside `loops`: the outline was closed the wrong way (a chord across the
+/// boss instead of along the body it joins).
+fn leaves_cap_out(cx: &Cx, loops: &[Loop2], caps: &[FaceId], fr: &Fr) -> bool {
+    let b = cx.m.b;
+    caps.iter().any(|&g| {
+        b.face(g).loops.iter().flat_map(|&l| b.lp(l).coedges.iter()).any(|&c| {
+            let (ce, n) = (b.coedge(c), b.planar_normal(g));
+            let ed = b.edge(ce.edge);
+            let t = 0.5 * (ed.t0 + ed.t1);
+            let Some(d) = ed.curve.tangent(t).try_normalize() else { return false };
+            // (a little inside the cap from the middle of the edge)
+            let d = if ce.rev { -d } else { d };
+            let q = ed.curve.eval(t) + n.cross(d) * (1e-3 * b.edge_length(ce.edge)).clamp(1e-3, 0.05);
+            crate::sketch_profile::inside(loops, fr.xy(q)) == Some(false)
+        })
+    })
+}
+
+/// The profile from a cap whose rim runs along the feature's own sides and, for the rest, along straight edges of the body it
+/// was joined to (a gusset between a wall and a plate): those stretches lie on the older body's faces, so they are moved a
+/// little into its material (for a cut, out of it, into air), where the outline may run as it likes. The older faces may lean:
+/// at the cap's level the outline is theirs, at the other end of the extrude they are elsewhere.
+fn cap_into_neighbours(cx: &Cx, cap: FaceId, sides: &HashSet<FaceId>, fr: &Fr, span: (f64, f64), cut: bool) -> Result<Loop2, String> {
+    use ck_ops::contain::{Containment, Loc};
+    let b = cx.m.b;
+    let area = |l: &Loop2| loop2_area(l);
+    // (the outer loop; what stands inside the cap is the older body's)
+    let mut outer: Option<Loop2> = None;
+    for &l in &b.face(cap).loops {
+        let mut segs = vec![];
+        for &c in &b.lp(l).coedges {
+            let other = cx.m.across(b.coedge(c).edge, cap).ok_or("an open edge")?;
+            let own = sides.contains(&other);
+            let s = coedge_seg(cx.m, c, fr)?;
+            if !own && !matches!(s, Seg2::Line { .. }) {
+                return Err("the cap meets the older body along a curve".into());
+            }
+            segs.push((s, if own { vec![other] } else { vec![] }));
+        }
+        let lp = Loop2 { segs };
+        if outer.as_ref().is_none_or(|o| area(&lp).abs() > area(o).abs()) {
+            outer = Some(lp);
+        }
+    }
+    let outer = outer.ok_or("cap without loops")?;
+    let k = outer.segs.len();
+    let own: Vec<bool> = outer.segs.iter().map(|s| !s.1.is_empty()).collect();
+    if !own.iter().any(|&o| o) || own.iter().all(|&o| o) {
+        return Err("the cap does not run along the older body".into());
+    }
+    let turn = area(&outer).signum();
+    let ends = |s: &Seg2| match s {
+        Seg2::Line { a, b } | Seg2::Arc { a, b, .. } | Seg2::Spline { a, b, .. } => Some((*a, *b)),
+        _ => None,
+    };
+    let unit = |a: P2, b: P2| {
+        let l = dist2(a, b).max(1e-12);
+        ((b.0 - a.0) / l, (b.1 - a.1) / l)
+    };
+    let prior = prior_body(cx).ok_or("no body before it")?;
+    let pc = Containment::new(&prior, TOL);
+    let levels: Vec<f64> = [0.02, 0.5, 0.98].iter().map(|f| span.0 + f * (span.1 - span.0)).collect();
+    let clear = |q: P2| {
+        levels.iter().all(|&t| {
+            let at = pc.classify_point(fr.o + fr.x * q.0 + fr.y * q.1 + fr.z * t, TOL);
+            if cut { at != Loc::In } else { at != Loc::Out }
+        })
+    };
+    'push: for push in [1.0, 0.5, 0.2, 0.1, 0.05, 0.02] {
+        // (each stretch along the older body as a line moved outward by `push`; the feature's own sides as they are)
+        let moved = |i: usize| -> Option<(P2, P2)> {
+            let (a, b) = ends(&outer.segs[i].0)?;
+            let d = unit(a, b);
+            let o = (d.1 * turn * push, -d.0 * turn * push);
+            Some(((a.0 + o.0, a.1 + o.1), d))
+        };
+        let cross = |(p, d): (P2, P2), (q, e): (P2, P2), near: P2| -> Option<P2> {
+            let den = d.0 * e.1 - d.1 * e.0;
+            if den.abs() < 0.02 {
+                return None;
+            }
+            let s = ((q.0 - p.0) * e.1 - (q.1 - p.1) * e.0) / den;
+            let x = (p.0 + d.0 * s, p.1 + d.1 * s);
+            (dist2(x, near) < 60.0 * push).then_some(x)
+        };
+        let mut segs: Vec<(Seg2, Vec<FaceId>)> = vec![];
+        let start = (0..k).find(|&i| own[i] && !own[(i + 1) % k]).ok_or("no run along the older body")?;
+        // the corner before piece `i` (between it and the piece before), and the extra point a side that meets the moved
+        // line too flat needs
+        let corner = |i: usize| -> Option<Vec<P2>> {
+            let j = (i + k - 1) % k;
+            let near = ends(&outer.segs[i].0)?.0;
+            if own[i] && own[j] {
+                return Some(vec![near]);
+            }
+            let line = |x: usize| -> Option<(P2, P2)> {
+                if !own[x] {
+                    return moved(x);
+                }
+                let (a, b) = ends(&outer.segs[x].0)?;
+                matches!(outer.segs[x].0, Seg2::Line { .. }).then(|| (a, unit(a, b)))
+            };
+            if let Some(x) = line(j).zip(line(i)).and_then(|(p, q)| cross(p, q, near)) {
+                return Some(vec![x]);
+            }
+            // (straight out of the corner on to the moved line, or from one moved line to the next)
+            let foot = |x: usize| moved(x).map(|(p, d)| {
+                let s = (near.0 - p.0) * d.0 + (near.1 - p.1) * d.1;
+                (p.0 + d.0 * s, p.1 + d.1 * s)
+            });
+            match (own[j], own[i]) {
+                (true, false) => Some(vec![near, foot(i)?]),
+                (false, true) => Some(vec![foot(j)?, near]),
+                _ => Some(vec![foot(j)?, foot(i)?]),
+            }
+        };
+        let mut corners = vec![];
+        for s in 0..=k {
+            let i = (start + 1 + s) % k;
+            let Some(c) = corner(i) else { return Err("an end the outline cannot run on from".into()) };
+            corners.push((i, c));
+        }
+        for w in corners.windows(2) {
+            let (i, from, to) = (w[0].0, &w[0].1, &w[1].1);
+            // (the short piece that joins two points of one corner)
+            if let [p, q] = from[..] {
+                segs.push((Seg2::Line { a: p, b: q }, vec![]));
+            }
+            let (a, b) = (from[from.len() - 1], to[0]);
+            let seg = match &outer.segs[i].0 {
+                Seg2::Line { .. } => Seg2::Line { a, b },
+                s => s.clone(),
+            };
+            segs.push((seg, outer.segs[i].1.clone()));
+        }
+        for (s, f) in &segs {
+            if let (true, Some((a, b))) = (f.is_empty(), ends(s)) {
+                // (the ends of the run are the older body's rim: the points past them count)
+                if ![0.1, 0.3, 0.5, 0.7, 0.9].iter().all(|&t| clear(lerp2(a, b, t))) {
+                    continue 'push;
+                }
+            }
+        }
+        segs.retain(|(s, _)| ends(s).is_none_or(|(a, b)| dist2(a, b) > 1e-6));
+        merge_segs(&mut segs);
+        let lp = Loop2 { segs };
+        if not_simple(std::slice::from_ref(&lp)).is_some() || area(&lp).signum() != turn {
+            continue;
+        }
+        return Ok(lp);
+    }
+    Err("no room beside the older body's faces".into())
+}
+
 /// Close the ends of the side traces that nothing meets (the stretch of the profile between them left no side on
 /// the final body): first with chords the material says are safe, then by continuing one trace across a gap.
 ///
@@ -1918,6 +2072,20 @@ fn fillet_foot(cx: &Cx, feat: i64, sides: &[FaceId], fz: Vec3, end: f64, lower: 
     None
 }
 
+/// The range `(lo, hi)` of the faces' vertices and edge mid points along `x`, with an end that a curved edge of theirs passes
+/// moved a little past the crest of that edge: a cut ending at such a face takes all of it, and touches it nowhere.
+fn past_crests(m: &Model, faces: &[FaceId], x: &dyn Fn(Vec3) -> f64, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let (mut a, mut b) = (lo, hi);
+    for ed in faces.iter().flat_map(|&g| m.edges(g)).map(|e| m.b.edge(e)).filter(|ed| !matches!(ed.curve, Curve::Line { .. })) {
+        for i in 0..=64 {
+            let v = x(ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 64.0));
+            (a, b) = (a.min(v), b.max(v));
+        }
+    }
+    let (t, pad) = (TOL * (1.0 + lo.abs().max(hi.abs())), 0.02 * (hi - lo));
+    (if a < lo - t { a - pad } else { lo }, if b > hi + t { b + pad } else { hi })
+}
+
 /// A cut whose only faces are floors: planar faces of one plane and no wall, so the profile reached beyond the body on
 /// every side (a slab removed above a tilted plane). The sketch is a rectangle larger than the material before the cut,
 /// set above it, and the cut runs down to the floor level.
@@ -1984,6 +2152,8 @@ fn slab_cut(cx: &mut Cx, faces: &[FaceId], d1: Option<f64>) -> Option<Result<Str
             b0 = b0.min(q.1);
             b1 = b1.max(q.1);
         }
+        (a0, a1) = past_crests(m, &[g], &|p| fr.xy(p).0, (a0, a1));
+        (b0, b1) = past_crests(m, &[g], &|p| fr.xy(p).1, (b0, b1));
         let pts = [(a0, b0), (a1, b0), (a1, b1), (a0, b1)];
         let segs: Vec<(Seg2, Vec<FaceId>)> = (0..4).map(|i| (Seg2::Line { a: pts[i], b: pts[(i + 1) % 4] }, vec![])).collect();
         loops.push(Loop2 { segs });
@@ -2435,6 +2605,12 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
             }
         }
     }
+    // across the world axes the extent is that of the faces' vertices and edge mid points: the end of a slot that runs out
+    // of a round wall off its middle is an arc whose crest lies between them, and a cut that stopped short of it would
+    // leave a wafer standing
+    if cut && principal(fz).is_none() {
+        (lo, hi) = past_crests(m, faces, &|p| p.dot(fz), (lo, hi));
+    }
     let level_of = |g: FaceId| -> f64 {
         match m.kind(g) {
             Kind::Plane { n, d } => d * n.dot(fz),
@@ -2699,6 +2875,26 @@ pub fn extrude(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], cut: bool) -> Resul
             match side_chain(cx, ss, &fr, wall_span, cut) {
                 Ok(l) => loops = Some((l, if k == 0 { "side traces" } else { "side traces of its own sides" })),
                 Err(e) => why.push(format!("{tag}traces: {e}")),
+            }
+        }
+    }
+    // an outline closed the wrong way leaves part of the feature's own cap out: the cap then gives it, its stretches along the
+    // older body moved into that body
+    let own_caps: Vec<FaceId> = caps.iter().copied().filter(|&g| cx.tags.get(g.idx()).is_some_and(|v| !v.is_empty() && v.iter().all(|t| t.0 == f.id))).collect();
+    if loops.as_ref().is_some_and(|(l, src)| src.starts_with("side traces") && leaves_cap_out(cx, l, &own_caps, &fr)) {
+        let side_set: HashSet<FaceId> = sides.iter().copied().collect();
+        for level_caps in [&cap_lo, &cap_hi] {
+            // (one loop per region of the profile, all from one end)
+            let own: Vec<FaceId> = level_caps.iter().copied().filter(|g| own_caps.contains(g)).collect();
+            if own.is_empty() || own.len() < level_caps.len() {
+                continue;
+            }
+            match own.iter().map(|&g| cap_into_neighbours(cx, g, &side_set, &fr, span, cut)).collect::<Result<Vec<Loop2>, String>>() {
+                Ok(l) => {
+                    loops = Some((l, "cap outline, closed inside the older body"));
+                    break;
+                }
+                Err(e) => why.push(format!("cap along the older body: {e}")),
             }
         }
     }

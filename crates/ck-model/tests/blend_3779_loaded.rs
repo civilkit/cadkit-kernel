@@ -74,10 +74,11 @@ static CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 fn counting_clock() -> f64 {
     (CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) as f64
 }
-/// The most budget checks the whole build may make: 2181 with the macOS libm; the build from before a tangent touch of
-/// a fitted curve became one breakpoint made 3260 (and took three times as long), so the cap sits between the two,
+/// The most budget checks the whole build may make. With the wasm's libm the build machine made 2799 (417a681f), then 2801 with two
+/// more polls on the same path (ee6b163c); the first cap of 2800 was set from 2181 on a Mac. The build from before a tangent
+/// touch of a fitted curve became one breakpoint made 3260 (and took three times as long), so the cap sits between the two,
 /// whatever the machine's load. (Another libm can take another path: if the box needs more, raise it, staying under 3260.)
-const MAX_CHECKS: u64 = 2800;
+const MAX_CHECKS: u64 = 3000;
 
 /// `run` on the counting clock: (error codes, budget checks made, real seconds).
 fn run_counted(feature_ms: f64) -> (Vec<String>, u64, f64) {

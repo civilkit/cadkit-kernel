@@ -252,6 +252,22 @@ pub fn ran_out() -> bool {
     STATE.with(BudgetState::latched)
 }
 
+/// Is it the work limit ([`WorkScope`]) that has run out?
+pub fn work_ran_out() -> bool {
+    STATE.with(|s| s.exp_work.get())
+}
+
+/// Whether a clock limit has run out, whatever became of the work limit. Counts no work; reads the clock when there is a limit.
+pub fn time_ran_out() -> bool {
+    STATE.with(|s| {
+        let over = || s.exp_regen.get() || s.exp_feature.get();
+        if !over() && (s.regen.get().is_some() || s.feature.get().is_some()) {
+            s.check_now();
+        }
+        over()
+    })
+}
+
 /// Count `n` units of work done outside a polling loop (a closest-point search: the blend builders spend most of their
 /// time in those without polling). A work limit that this passes is noticed by the next [`poll`] / [`expired`].
 #[inline]

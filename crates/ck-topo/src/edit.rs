@@ -341,36 +341,133 @@ pub fn merge_faces(b: &mut Body, f: FaceId, g: FaceId) {
     gc(b);
 }
 
-/// Give the edges of `dst` the tolerance of the edge of `src` that has the same two end points and the same midpoint (to 1e-6):
-/// an operation that rebuilds a body (a boolean, a blend) drops the tolerances `src` recorded (a shelled loft's creases lie
-/// a few 1e-4 off their faces), and an edge it left untouched is as far off its faces as it was. Edges that match nothing
-/// (new, moved, split) keep their own. Returns how many edges received a tolerance.
-pub fn carry_edge_tols(src: &Body, dst: &mut Body) -> usize {
-    use std::collections::HashMap;
-    let key = |p: ck_geom::Vec3| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64, (p.z * 1e6).round() as i64);
-    let id = |b: &Body, e: EdgeId| {
-        let ed = b.edge(e);
-        let (a, c) = (key(b.vertex(ed.v0).p), key(b.vertex(ed.v1).p));
-        let m = key(ed.curve.eval(0.5 * (ed.t0 + ed.t1)));
-        if a <= c { (a, c, m) } else { (c, a, m) }
+/// The vertices and edges of `dst`, a body an operation built from `src`, that the operation did not touch: vertices at the
+/// place of one of `src` (to 1e-6) where the same surfaces meet, and edges with the end points and the midpoint of an edge of
+/// `src` that end at two such vertices. An edge the operation cut short still ends at its far corner as it did, so that corner
+/// and the other edges there are untouched. A clean-up of the result leaves these as they are.
+pub fn untouched(src: &Body, dst: &Body) -> (std::collections::HashSet<VertexId>, std::collections::HashSet<EdgeId>) {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    let around = |b: &Body| {
+        let mut at: BTreeMap<VertexId, BTreeSet<FaceId>> = BTreeMap::new();
+        for e in b.edge_ids() {
+            for v in [b.edge(e).v0, b.edge(e).v1] {
+                at.entry(v).or_default().extend(b.edge_faces(e));
+            }
+        }
+        at
     };
+    let mut old: HashMap<PointKey, Vec<BTreeSet<FaceId>>> = HashMap::new();
+    for (v, fs) in around(src) {
+        old.entry(point_key(src.vertex(v).p)).or_default().push(fs);
+    }
+    let mut known: HashMap<(FaceId, FaceId), bool> = HashMap::new();
+    let mut same = |f: FaceId, g: FaceId| *known.entry((f, g)).or_insert_with(|| src.face(f).surface == dst.face(g).surface);
+    let mut verts = HashSet::new();
+    for (v, gs) in around(dst) {
+        let Some(at) = old.get(&point_key(dst.vertex(v).p)) else { continue };
+        // each face of the one corner has its own face of the other
+        if at.iter().any(|fs| {
+            let mut left: Vec<FaceId> = fs.iter().copied().collect();
+            fs.len() == gs.len() && gs.iter().all(|&g| left.iter().position(|&f| same(f, g)).map(|i| left.swap_remove(i)).is_some())
+        }) {
+            verts.insert(v);
+        }
+    }
+    let keys: HashSet<_> = src.edge_ids().map(|e| edge_key(src, e)).collect();
+    let whole = |e: &EdgeId| verts.contains(&dst.edge(*e).v0) && verts.contains(&dst.edge(*e).v1) && keys.contains(&edge_key(dst, *e));
+    let edges = dst.edge_ids().filter(whole).collect();
+    (verts, edges)
+}
+
+type PointKey = (i64, i64, i64);
+
+fn point_key(p: ck_geom::Vec3) -> PointKey {
+    ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64, (p.z * 1e6).round() as i64)
+}
+
+/// An edge by its end points and its midpoint, whichever way it runs.
+fn edge_key(b: &Body, e: EdgeId) -> (PointKey, PointKey, PointKey) {
+    let ed = b.edge(e);
+    let (a, c) = (point_key(b.vertex(ed.v0).p), point_key(b.vertex(ed.v1).p));
+    (a.min(c), a.max(c), point_key(ed.curve.eval(0.5 * (ed.t0 + ed.t1))))
+}
+
+/// Give the edges of `dst` the tolerance of the edge of `src` that has the same two end points and the same midpoint (to 1e-6),
+/// and its vertices the tolerance of the vertex of `src` at the same place: an operation that rebuilds a body (a boolean, a
+/// blend) drops the tolerances `src` recorded (a shelled loft's creases lie a few 1e-4 off their faces, a corner of an imported
+/// solid up to 1e-2 off the ends of its edges), and an edge or a corner it left untouched is as far off as it was. So is a piece
+/// of an edge it cut in two, and an edge that ends on such a piece stops as far short of it as the piece is off their common
+/// face. Edges and vertices that match nothing (new, moved) keep their own. Returns how many received a tolerance.
+pub fn carry_tols(src: &Body, dst: &mut Body) -> usize {
+    use std::collections::HashMap;
+    let mut n = 0;
+    let mut at: HashMap<_, f64> = HashMap::new();
+    for v in src.vertex_ids().map(|v| src.vertex(v)).filter(|v| v.tol > 0.0) {
+        let t = at.entry(point_key(v.p)).or_insert(0.0);
+        *t = t.max(v.tol);
+    }
+    if !at.is_empty() {
+        for v in dst.vertex_ids().collect::<Vec<_>>() {
+            if let Some(&t) = at.get(&point_key(dst.vertex(v).p)).filter(|&&t| t > dst.vertex(v).tol) {
+                dst.vertices[v.idx()].tol = t;
+                n += 1;
+            }
+        }
+    }
     let mut tols: HashMap<_, f64> = HashMap::new();
     for e in src.edge_ids() {
         if src.edge(e).tol > 0.0 {
-            let t = tols.entry(id(src, e)).or_insert(0.0);
+            let t = tols.entry(edge_key(src, e)).or_insert(0.0);
             *t = t.max(src.edge(e).tol);
         }
     }
     if tols.is_empty() {
-        return 0;
+        return n;
     }
-    let mut n = 0;
+    let curve_key = |c: &Curve| {
+        let mut key = vec![];
+        c.push_key(&mut key);
+        key
+    };
+    // (a piece keeps its edge's curve; a line or a circle can carry edges with nothing to do with each other)
+    let mut cut: HashMap<_, (f64, f64, f64)> = HashMap::new();
+    for ed in src.edge_ids().map(|e| src.edge(e)).filter(|ed| ed.tol > 0.0 && matches!(ed.curve, Curve::BSpline(_))) {
+        cut.entry(curve_key(&ed.curve)).or_insert((ed.t0, ed.t1, ed.tol));
+    }
+    let mut ends: HashMap<VertexId, f64> = HashMap::new();
     for e in dst.edge_ids().collect::<Vec<_>>() {
-        if let Some(&t) = tols.get(&id(dst, e)) {
-            if t > dst.edge(e).tol {
-                dst.edges[e.idx()].tol = t;
-                n += 1;
+        let ed = dst.edge(e);
+        let piece = || matches!(ed.curve, Curve::BSpline(_)).then(|| cut.get(&curve_key(&ed.curve))).flatten().filter(|c| ed.t0 >= c.0 && ed.t1 <= c.1);
+        let whole = tols.get(&edge_key(dst, e)).copied();
+        let Some(t) = whole.or_else(|| piece().map(|c| c.2)) else { continue };
+        if whole.is_none() {
+            for v in [ed.v0, ed.v1] {
+                let m = ends.entry(v).or_insert(0.0);
+                *m = m.max(t);
             }
+        }
+        if t > ed.tol {
+            dst.edges[e.idx()].tol = t;
+            n += 1;
+        }
+    }
+    if ends.is_empty() {
+        return n;
+    }
+    let mut short: HashMap<VertexId, f64> = HashMap::new();
+    for ed in dst.edge_ids().map(|e| dst.edge(e)) {
+        for (v, t) in [(ed.v0, ed.t0), (ed.v1, ed.t1)] {
+            if ends.contains_key(&v) {
+                let m = short.entry(v).or_insert(0.0);
+                *m = m.max(dst.vertex(v).p.dist(ed.curve.eval(t)));
+            }
+        }
+    }
+    for (v, d) in short {
+        // (no farther than a cut at a slant takes it)
+        if d > 1e-6 && d > dst.vertex(v).tol && d <= 4.0 * ends[&v] {
+            dst.vertices[v.idx()].tol = d * 1.05;
+            n += 1;
         }
     }
     n

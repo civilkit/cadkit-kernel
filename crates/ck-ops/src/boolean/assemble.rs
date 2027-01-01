@@ -32,7 +32,7 @@ use ck_geom::curve2::Curve2;
 use ck_geom::pcurve::{exact_pcurve_over, pcurve_of, pcurve_of_dense};
 use ck_geom::surface::Surface;
 use ck_geom::{Vec2, Vec3};
-use ck_topo::body::{Body, FaceName, VertexId};
+use ck_topo::body::{Body, CoedgeId, EdgeId, FaceName, VertexId};
 use std::f64::consts::TAU;
 
 /// Directed arrangement edge.
@@ -977,6 +977,7 @@ pub fn select_with(
         let lead_name = af.name.clone();
         let mut comp: Vec<usize> = (0..members.len()).collect();
         let mut cancelled: Vec<usize> = vec![];
+        let mut kept_seams: Vec<usize> = vec![];
         // Seam edges are decided after every other shared edge: whether the
         // two sides of a seam are "already fused" depends on all the other
         // cancellations, not on the order the half-edges happen to be listed
@@ -1007,10 +1008,25 @@ pub fn select_with(
                 }
                 let (ri, rj) = (find(&mut comp, mi), find(&mut comp, mj));
                 if seam && ri == rj {
+                    kept_seams.push(h.0);
                     continue;
                 }
                 comp[ri.max(rj)] = ri.min(rj);
                 cancelled.push(h.0);
+            }
+        }
+        // The seam only has to stay where the fused region goes all the way round the axis. A patch that does not (the end
+        // of a round added onto a round wall, meeting it along an edge that happens to lie on the wall's seam) has no use for
+        // it: kept, it is a slit in the patch, which turned its loop inside out. The region goes round when a loop of what is
+        // left without the seam does. (Not on a ball: a patch of it can hold both poles inside a loop that closes, and only the
+        // seam then says which side of the loop it is)
+        if !kept_seams.is_empty() && matches!(af.surface, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+            let rest: Vec<He> = tagged.iter().map(|x| x.1).filter(|h| !cancelled.contains(&h.0) && !kept_seams.contains(&h.0)).collect();
+            let pu = af.surface.periods().0.unwrap_or(f64::INFINITY);
+            let open = walk(arr, &af.surface, sense, &rest);
+            if !open.is_empty() && open.iter().all(|c| loop_u_advance(&af.surface, &pieces(arr, c), sense).abs() < 0.5 * pu) {
+                super::bool_dbg!("merged face {}: the patch does not go round the axis, its seam {:?} is cancelled", af.name.id(), kept_seams);
+                cancelled.extend(kept_seams);
             }
         }
         let hes: Vec<He> = tagged.iter().map(|x| x.1).filter(|h| !cancelled.contains(&h.0)).collect();
@@ -1278,6 +1294,7 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
         if !of.absorbed.is_empty() {
             b.faces[f.idx()].absorbed = of.absorbed.clone();
         }
+        let drawn = arr.drawn_on(&of.surface);
         let (pu, pv) = of.surface.periods();
         // A sphere's latitude: `sphere_meridian` runs v past the pole, so v and v + 2 pi name one point. Without chaining and
         // sheeting v by whole turns a meridian seam coedge at v in [3 pi / 2, 2 pi] was left beside the equator coedges at v = 0
@@ -1338,7 +1355,7 @@ pub(crate) fn build_unlumped(arr: &Arrangement, faces: &[OutFace]) -> Body {
                 };
                 // (a time limit that ran out skips the fits, the bulk of a build on free-form faces: the body is then not used, the
                 // caller reports the expiry; nothing is memoised for the skipped edges)
-                let pc = if ck_core::budget::expired() { None } else { edge_pcurve(&of.surface, &ae.curve, ae.t0, ae.t1, tol) };
+                let pc = if ck_core::budget::expired() { None } else { drawn(ae).or_else(|| edge_pcurve(&of.surface, &ae.curve, ae.t0, ae.t1, tol)) };
                 let pc = pc.map(|pc| {
                     let (ta, tb) = if rev { (ae.t1, ae.t0) } else { (ae.t0, ae.t1) };
                     let mut pc = pc;
@@ -1495,22 +1512,20 @@ fn edge_pcurve(s: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<Cur
     c.push_key(&mut key);
     key.extend([t0.to_bits(), t1.to_bits(), tol.to_bits()]);
     let fit = || {
-        let conic = matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. });
         if matches!(s, Surface::BSpline(_) | Surface::Screw { .. } | Surface::Plane { .. }) && matches!(c, Curve::BSpline(_)) {
             // (a long cut curve turning round inside a sweep face is ~1 mm off its
             // 32-sample cubic fit at the tip: refine until it reproduces the curve)
             pcurve_of_dense(s, c, t0, t1, tol, 1e-5).ok()
-        } else if matches!(s, Surface::Cone { .. } | Surface::Cylinder { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) && matches!(c, Curve::BSpline(_)) {
-            // (a fitted offset edge between two drafted cones is ~1.5e-4 off its 32-sample pcurve.) To the welding
-            // tolerance in space where the samples allow (`dense_rel`).
-            pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
-        } else if conic && !matches!(s, Surface::Plane { .. }) {
-            // a great circle on a sphere that does not pass through its poles (a
-            // rotated sphere cut by an axis plane) has no exact uv line: the
-            // 32-sample fit deviates ~1e-4, more than the validator's tolerance
-            pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
-        } else {
+        } else if matches!(s, Surface::Plane { .. }) {
             pcurve_of(s, c, t0, t1, tol).ok()
+        } else {
+            // To the welding tolerance in space where the samples allow (`dense_rel`), whatever the curve: a fitted offset
+            // edge between two drafted cones is ~1.5e-4 off its 32-sample pcurve; a great circle on a sphere that does not
+            // pass through its poles (a rotated sphere cut by an axis plane) has no exact uv line and is ~1e-4 off, more than
+            // the validator's tolerance; and on an offset face (the inner skin of a thickened sheet), whose parameter runs
+            // as unevenly as that of the sheet, even a straight edge can be 0.1 off, and a 280 mm one was 0.7 off after a cut
+            // that did not touch it, the volume integrated along it 500 mm³ different.
+            pcurve_of_dense(s, c, t0, t1, tol, dense_rel(c, t0, tol)).ok()
         }
     };
     let words = |pc: &Option<Curve2>| match pc {
@@ -1518,6 +1533,20 @@ fn edge_pcurve(s: &Surface, c: &Curve, t0: f64, t1: f64, tol: f64) -> Option<Cur
         _ => 8,
     };
     ck_core::memo::cached_sized(&MEMO, key, fit, words)
+}
+
+/// Outlines for the edges of `b` that have none on a free-form face (a clean-up that moves an edge drops them), but for those
+/// in `keep`: without one the face's area and volume are taken along 48 chords of the edge, 0.4 mm² off along a 330 mm one.
+/// A fit the validator would not pass is left out.
+pub(crate) fn redraw_outlines(b: &mut Body, keep: &std::collections::HashSet<EdgeId>, tol: f64) {
+    let bare = |b: &Body, c: CoedgeId| b.coedge(c).pcurve.is_none() && super::imprint::keeps_outlines(&b.face(b.coedge_face(c)).surface);
+    for e in b.edge_ids().filter(|e| !keep.contains(e)).collect::<Vec<_>>() {
+        for c in b.edge_coedges(e).into_iter().filter(|&c| bare(b, c)).collect::<Vec<_>>() {
+            let (s, ed) = (&b.face(b.coedge_face(c)).surface, b.edge(e));
+            let pc = edge_pcurve(s, &ed.curve, ed.t0, ed.t1, tol).filter(|pc| super::imprint::lies_on(pc, s, &ed.curve, ed.t0, ed.t1));
+            b.coedges[c.idx()].pcurve = pc;
+        }
+    }
 }
 
 /// A vertex where the face loops pair only part of its incident edges is a pinch:
@@ -1791,7 +1820,7 @@ pub fn rebuild_in_order_keeping_lumps(b: &Body, order: &[ck_topo::body::FaceId])
 }
 
 /// The faces of `b` in `order`, copied with their edges and vertices into a body of one shell (face `k` of the copy
-/// is `order[k]`).
+/// is `order[k]`). They keep their tolerances.
 fn copy_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
     let mut out = Body::new();
     let lump = out.add_lump();
@@ -1815,6 +1844,7 @@ fn copy_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
                             Some(x) => x,
                             None => {
                                 let x = o.add_vertex(b.vertex(v).p);
+                                o.vertices[x.idx()].tol = b.vertex(v).tol;
                                 vmap[v.idx()] = Some(x);
                                 x
                             }
@@ -1822,6 +1852,7 @@ fn copy_in_order(b: &Body, order: &[ck_topo::body::FaceId]) -> Body {
                         let v0 = vid(ed.v0, &mut out);
                         let v1 = vid(ed.v1, &mut out);
                         let x = out.add_edge(ed.curve, ed.t0, ed.t1, v0, v1);
+                        out.edges[x.idx()].tol = ed.tol;
                         emap[e.idx()] = Some(x);
                         x
                     }

@@ -281,42 +281,22 @@
     "source": "OCCT 7.8 BRepGProp adaptive (eps 1e-11) on the STEP exported by our kernel; same geometry as the original's STEP, which OCCT also integrates to this value (the original's own massProps disagrees with it)"
    }
   },
-  "filletConic": {
-   "bucket": "knownMiss",
-   "why": "conic section (rational quadratic, w=rho/(1-rho)) area/arc length exact: orig 1e-16 / 8e-12, ours 1e-9 / 5e-9 (ours conic is slightly off)",
-   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
-   "measured": {
-    "volume": 1e-09,
-    "area": 4.3e-10,
-    "com": 1.4e-09
-   }
-  },
-  "filletConicTwo": {
-   "bucket": "knownMiss",
-   "why": "conic section (rational quadratic, w=rho/(1-rho)) area/arc length exact: orig 1e-16 / 8e-12, ours 1e-9 / 5e-9 (ours conic is slightly off)",
-   "reference": "the original kernel value (independently confirmed by the derivation in why, to <= 1e-9); ours is the one that is off",
-   "measured": {
-    "volume": 5.1e-09,
-    "area": 2.2e-09,
-    "com": 4.1e-09
-   }
-  },
   "filletCurv": {
    "bucket": "pinned",
-   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section test). Profiles differ (section area 1e-4..5e-3); the original is the only definition. Pinned again 2027-01: the round's faces had stopped some 1e-9 short of the end faces. The new volume is the length times the end section to 1e-11 (crates/ck-model/tests/blend_profile_volumes.rs).",
    "volume": {
-    "ours": 7957.3890143734325,
+    "ours": 7957.389046034355,
     "original": 7957.395742538615
    },
    "area": {
-    "ours": 2759.7649953750283,
+    "ours": 2759.7650001241664,
     "original": 2759.766972448005
    },
    "com": {
     "ours": [
-     20.000000166321822,
-     4.975932982189804,
-     -10.050841474788914
+     20.000000000000004,
+     4.9759329822855625,
+     -10.050841474586626
     ],
     "original": [
      19.999999999863434,
@@ -327,20 +307,20 @@
   },
   "filletCurvShape1": {
    "bucket": "pinned",
-   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section test). Profiles differ (section area 1e-4..5e-3); the original is the only definition. Pinned again 2027-01: the round's faces had stopped some 1e-9 short of the end faces. The new volume is the length times the end section to 1e-11 (crates/ck-model/tests/blend_profile_volumes.rs).",
    "volume": {
-    "ours": 7932.154433179053,
+    "ours": 7932.154458229681,
     "original": 7932.365505495142
    },
    "area": {
-    "ours": 2748.7197893295597,
+    "ours": 2748.719793087154,
     "original": 2748.784860106353
    },
    "com": {
     "ours": [
-     20.000000151081064,
-     4.962742485409641,
-     -10.080023664910463
+     20,
+     4.962742485527304,
+     -10.08002366465774
     ],
     "original": [
      19.999999999638682,
@@ -351,19 +331,19 @@
   },
   "filletCurvTwo": {
    "bucket": "pinned",
-   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section test). Profiles differ (section area 1e-4..5e-3); the original is the only definition. Pinned again 2027-01: the round's faces had stopped some 1e-9 short of the end faces. The new volume is the length times the end section to 1e-11 (crates/ck-model/tests/blend_profile_volumes.rs).",
    "volume": {
-    "ours": 7914.7780287468595,
+    "ours": 7914.778092068704,
     "original": 7914.791485074722
    },
    "area": {
-    "ours": 2719.5299907500557,
+    "ours": 2719.530000248332,
     "original": 2719.533944896009
    },
    "com": {
     "ours": [
      20.000000000000004,
-     4.951606823985209,
+     4.951606824372376,
      -10
     ],
     "original": [
@@ -775,20 +755,20 @@
   },
   "varCurv": {
    "bucket": "pinned",
-   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section-polygon test, 1e-9). Profiles differ (section area 1e-4..5e-3); the original is the only definition",
+   "why": "G2 \"curvature\" profile has no independent definition. Both profiles are G2 (curvature 0 at the tangent ends); each kernel mass equals the volume of its OWN geometry (section test). Profiles differ (section area 1e-4..5e-3); the original is the only definition. Pinned again 2027-01: the round's faces had stopped some 1e-9 short of the end faces. (The constant-radius rounds of the same kind are checked against their sections; this one only follows them.)",
    "volume": {
-    "ours": 7953.838078016837,
+    "ours": 7953.838133209732,
     "original": 7953.845387765872
    },
    "area": {
-    "ours": 2759.2503967350026,
+    "ours": 2759.2504050139423,
     "original": 2759.252463356235
    },
    "com": {
     "ours": [
-     19.96428510023394,
-     4.974367198752507,
-     -10.054651412352897
+     19.96428478659663,
+     4.9743671989303655,
+     -10.054651411973527
     ],
     "original": [
      19.964290431888568,

@@ -344,6 +344,25 @@ fn spun_torus(sf: &ck_geom::surface::Surface) -> Option<(Vec3, Vec3, f64, f64)> 
     Some((*axis_o + a * us, a, ur, r))
 }
 
+/// The pick of a ball face (centre `c`, radius `r`) where a round follows the rim of a cylinder as wide as itself: the top
+/// edges of a block whose upright edges have the same round already. The strip along that arc is a torus with no ring left, a
+/// piece of a ball; it borders the cylinder, and touches the plane the round's other strips run along at one point.
+/// `None` for the ball in the corner of three rounds of this feature.
+fn ball_pick(m: &Model, f: FaceId, own: &HashSet<FaceId>, c: Vec3, r: f64) -> Option<Pick> {
+    let tol = 1e-6 * (1.0 + c.len());
+    let beside = |f: FaceId| m.edges(f).into_iter().filter_map(move |e| Some((e, m.across(e, f)?)));
+    let (e, cyl, axis) = beside(f).filter(|x| !own.contains(&x.1)).find_map(|(e, g)| match m.kind(g) {
+        Kind::Cyl { o, a, r: rc, .. } if (rc - r).abs() < tol && (c - *o).cross(*a).len() < tol => Some((e, g, *a)),
+        _ => None,
+    })?;
+    let strips = beside(f).filter(|x| own.contains(&x.1)).map(|x| x.1);
+    let (top, n) = strips.flat_map(beside).filter(|x| !own.contains(&x.1)).find_map(|(_, g)| match m.kind(g) {
+        Kind::Plane { n, d } if n.dot(axis).abs() > 1.0 - 1e-9 && (d - c.dot(*n) - r).abs() < tol => Some((g, *n)),
+        _ => None,
+    })?;
+    Some(Pick { a: top, b: cyl, at: m.mid(e) + n * r, param: r, param2: r, law: None })
+}
+
 /// `f` is the strip of a round of radius `r` on its own (two tangent supports that are not part of it): the image of a
 /// seed fillet's face in a pattern or mirror copy.
 pub(crate) fn lone_round(cx: &Cx, f: FaceId, r: f64) -> bool {
@@ -374,7 +393,7 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -
                 }
             }),
         ),
-        Kind::Sphere { .. } => return Ok(None),
+        Kind::Sphere { c, r, .. } => return Ok(ball_pick(m, f, own, c, r)),
         // a blend between two non-coaxial rounds is a spline patch: a corner of the strips next to it. A spline strip
         // that rests on two supports of its own (the groin where two round rods meet) is a fillet edge itself
         Kind::Other(_) if matches!(m.b.face(f).surface, ck_geom::surface::Surface::BSpline(_)) => return spline_pick(cx, f, own, listed),

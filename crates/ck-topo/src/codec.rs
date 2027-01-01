@@ -29,11 +29,13 @@ const MAGIC: &[u8; 4] = b"CKBD";
 
 pub struct W {
     pub buf: Vec<u8>,
+    /// Byte offset of every float written, in order (see [`encode_marked`]).
+    pub floats: Vec<u32>,
 }
 
 impl W {
     pub fn new() -> W {
-        W { buf: Vec::new() }
+        W { buf: Vec::new(), floats: Vec::new() }
     }
     pub fn u8(&mut self, v: u8) {
         self.buf.push(v);
@@ -48,6 +50,7 @@ impl W {
         self.u32(u32::try_from(n).expect("count fits u32"));
     }
     pub fn f64(&mut self, v: f64) {
+        self.floats.push(self.buf.len() as u32);
         self.buf.extend_from_slice(&v.to_bits().to_le_bytes());
     }
     pub fn str(&mut self, s: &str) {
@@ -361,7 +364,17 @@ fn w_role(w: &mut W, r: &Role) {
 }
 
 /// The binary form of `b`.
+/// [`encode`] and the byte offset of every float in it.
+pub fn encode_marked(b: &Body) -> (Vec<u8>, Vec<u32>) {
+    let w = encode_w(b);
+    (w.buf, w.floats)
+}
+
 pub fn encode(b: &Body) -> Vec<u8> {
+    encode_w(b).buf
+}
+
+fn encode_w(b: &Body) -> W {
     let mut w = W::new();
     w.buf.extend_from_slice(MAGIC);
     w.u32(VERSION);
@@ -436,7 +449,7 @@ pub fn encode(b: &Body) -> Vec<u8> {
         w.bool(l.alive);
         w.opt_str(&l.name);
     }
-    w.buf
+    w
 }
 
 // ------------------------------------------------------------------ reading

@@ -20,6 +20,7 @@
 //!   a cylindrical HOLE has none (concave), planes none, sphere 11841 of
 //!   13293 edges (all convex ones). GUESS: cross-face smooth edges excluded.
 //! - `box` = bounds of the f32 positions (oracle boxes are f32-rounded).
+use crate::cdt::StepScope;
 use crate::curvature::{self, Tol, MIN_CHORD};
 use crate::face::{self, FaceCut, FaceMesh};
 use ck_geom::{Vec2, Vec3};
@@ -681,6 +682,7 @@ fn tessellate_impl(body: &Body, tol: &Tol, ftol: Option<&[Tol]>, memo: bool) -> 
                 continue;
             }
         }
+        let cuts = StepScope::cuts();
         let r = face::mesh_face(body, f, &edges.params, &edges.virt, &edges.ssi, edges.cuts[f.idx()], tol);
         #[cfg(not(target_arch = "wasm32"))]
         if let (Err(e), true) = (&r, std::env::var("CK_TESS_DBG").is_ok()) {
@@ -691,9 +693,9 @@ fn tessellate_impl(body: &Body, tol: &Tol, ftol: Option<&[Tol]>, memo: bool) -> 
         }
         let reason: Option<Rc<str>> = r.as_ref().err().map(|e| Rc::from(e.as_str()));
         let out = r.ok().map(|fm| Rc::new(assemble_face(body, f, fm)));
-        // a face whose refinement a caller's time limit cut short is coarser than the face meshed without one: not kept
+        // a face whose refinement a caller's limit on time or steps cut short is coarser than the face meshed without one: not kept
         // (asked without counting work or reading the clock, so that asking changes nothing)
-        if let (Some(k), false) = (key, ck_core::budget::ran_out()) {
+        if let (Some(k), false) = (key, ck_core::budget::ran_out() || cuts != StepScope::cuts()) {
             FACE_CACHE.with(|c| c.borrow_mut().put(k, out.clone(), reason));
         }
         outs.push(out);
@@ -1010,6 +1012,29 @@ mod tests {
     #[test]
     fn empty_mesh_bbox() {
         assert!(Mesh::default().bbox().is_none());
+    }
+
+    /// A face that a limit on the steps left coarse is not what the next one without the limit gets.
+    #[test]
+    fn a_mesh_cut_short_is_not_remembered() {
+        use ck_topo::make::{Profile, ProfileLoop, ProfileRegion, ProfileSeg};
+        let fr = ck_geom::Frame { o: Vec3::ZERO, x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let half = ProfileLoop::new(vec![
+            ProfileSeg::arc("e1", ck_geom::Vec2::ZERO, ck_geom::Vec2::new(0.0, -50.0), ck_geom::Vec2::new(0.0, 50.0)),
+            ProfileSeg::line("e2", ck_geom::Vec2::new(0.0, 50.0), ck_geom::Vec2::new(0.0, -50.0)),
+        ]);
+        let ball = ck_topo::make::revolve::revolve("F1", &Profile::new(fr, vec![ProfileRegion { outer: half, holes: vec![] }]), Vec3::ZERO, Vec3::Y, 0.0, std::f64::consts::TAU).unwrap();
+        let tol = Tol::new(0.01, 0.5);
+        let tris = |memo: bool| tessellate_impl(&ball, &tol, None, memo).mesh.tri_face.len();
+        let free = tris(false);
+        clear_face_cache();
+        let cuts = StepScope::cuts();
+        let cut = {
+            let _steps = StepScope::start(200_000);
+            tris(true)
+        };
+        assert!(cuts != StepScope::cuts() && cut < free, "{cut} of {free} triangles");
+        assert_eq!(tris(true), free);
     }
 
     /// Once a caller's time limit has run out, the refinement of a face stops (a blend's joint guard meshes the large faces

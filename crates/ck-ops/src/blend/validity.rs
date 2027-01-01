@@ -919,9 +919,9 @@ pub(super) fn check_solid(input: &Body, out: &Body, tol: f64) -> Result<(f64, f6
 
 /// Judge `out`, the result of blending `picks` of `input`, see the module notes.
 pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Spec, tol: f64) -> Result<Body, BlendError> {
-    // (the blend rebuilds the body: the tolerances the input recorded on its edges, e.g. a shell's creases, carry over)
+    // (the blend rebuilds the body: the tolerances the input recorded on its edges and corners, e.g. a shell's creases, carry over)
     let mut out = out;
-    ck_topo::edit::carry_edge_tols(input, &mut out);
+    ck_topo::edit::carry_tols(input, &mut out);
     // (before the switch below: `CK_BLEND_GATE=0` looks at what the builders return unchecked, and this refusal is not a check of
     // the builders' structure but of the result's geometry, which no environment variable may waive)
     // a round along a free-form edge is a swept tool joined to the body across the seams of its patches: a result with an edge

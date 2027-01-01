@@ -47,6 +47,7 @@ mod apply;
 pub mod build;
 pub mod chamfer_var;
 mod chain;
+pub mod cliff;
 mod concave_vertex;
 pub mod corner;
 pub mod corner_g1;

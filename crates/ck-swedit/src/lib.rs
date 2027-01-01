@@ -483,12 +483,15 @@ pub fn rebuild_history(t: &Tagged) -> Outcome {
     let _restore = Search(ck_model::features::max_size::blend_search_enabled());
     ck_model::features::max_size::set_blend_search(false);
     // (the reads below share their regenerations: `session::pooled`; the file's intermediate solids they build share the
-    // reader's content memos: `ck_sldprt::build::keeping_memos`)
+    // reader's content memos: `ck_sldprt::build::keeping_memos`, and all the bodies are measured about one point, so a face
+    // most of them have is measured once)
     let (o, kept) = session::pooled(|| {
         ck_sldprt::build::keeping_memos(|| {
-            let o = rebuild_history_in(t);
-            let k = kept::with_kept_steps(t, &o);
-            (o, k)
+            ck_topo::mass::about_one_point(ck_topo::mass::ref_point_of(t.body), || {
+                let o = rebuild_history_in(t);
+                let k = kept::with_kept_steps(t, &o);
+                (o, k)
+            })
         })
     });
     // (where nothing of the history is editable on its own, features read from the solid's shape are worth more than a

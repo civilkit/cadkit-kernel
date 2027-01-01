@@ -233,7 +233,9 @@ fn thin_pipe_top_rims() {
     // both top rims at 1: refused (the two tools do not join; at sizes where they would cross, as an overflow) with a radius
     // at which the two rounds still fit side by side, and which builds them
     let o = run(&part(WALL, &fillet(1.0, &[top(o_, R), top(i_, ri)])));
-    assert!(o.errs.len() == 1 && (o.errs[0].starts_with("blendOverflow") || o.errs[0].starts_with("blendFailed")), "{:?}", o.errs);
+    // (or, where they do join, as not being the round asked for)
+    let refused = ["blendOverflow", "blendFailed", "blendRadiusMismatch"];
+    assert!(o.errs.len() == 1 && refused.iter().any(|c| o.errs[0].starts_with(c)), "{:?}", o.errs);
     let m = max_size(&o.errs[0]).unwrap_or_else(|| panic!("no maxSize in {}", o.errs[0]));
     assert!(m <= 0.4, "{m}");
     let o = run(&part(WALL, &fillet(m, &[top(o_, R), top(i_, ri)])));

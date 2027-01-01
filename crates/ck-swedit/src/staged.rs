@@ -379,7 +379,12 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
                             let mp = ck_topo::mass::mass_props(&b);
                             let v = oracle::mass_match(&b, &sb);
                             fit = v == oracle::MassMatch::Close;
-                            (Some((mp.volume, mp.com)), if keep { kept::same_solid(&b, &sb) } else { v != oracle::MassMatch::Differs })
+                            if std::env::var("SW_STEP_DIFF").is_ok_and(|d| d == f.name) {
+                                for l in crate::fastverify::surface_diff(&sb.body, &b) {
+                                    eprintln!("SW_STEP_DIFF   {l}");
+                                }
+                            }
+                            (Some((mp.volume, mp.area, mp.com)), if keep { kept::same_solid(&b, &sb) } else { v != oracle::MassMatch::Differs })
                         }
                         other => {
                             if std::env::var("SW_STAGED_DEBUG").is_ok() {
@@ -389,7 +394,7 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
                         }
                     };
                     if std::env::var("SW_STAGED_DEBUG").is_ok() && (!same || std::env::var("SW_STAGED_DUMP").is_ok_and(|d| f.name.contains(&d))) {
-                        eprintln!("STAGED step {} variant {variant}: rebuilt {vol:?}, the file's solid {:.3} com {:?}", f.name, sb.volume(), sb.com());
+                        eprintln!("STAGED step {} variant {variant}: rebuilt (volume, area, com) {vol:?}, the file's solid {:.3}, {:.3} com {:?}", f.name, sb.volume(), ck_topo::mass::mass_props(&sb.body).area, sb.com());
                         for j in &tree.feats[first..] {
                             eprintln!("    {}", j.to_string().chars().take(1500).collect::<String>());
                         }

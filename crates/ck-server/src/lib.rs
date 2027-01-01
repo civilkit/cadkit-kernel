@@ -28,6 +28,7 @@ pub mod comb;
 pub mod curvature;
 pub mod drawing;
 pub mod geometry;
+pub mod live;
 pub mod model;
 pub mod query;
 pub mod reply;
@@ -53,6 +54,13 @@ pub const REQUEST_TYPES: &[(&str, Handler)] = &[
     ("ping", session::ping),
     ("regen", session::regen),
     ("matchEdges", model::match_edges),
+    // Extension: live drags, bodies blended between a few built samples of a path (docs/live-path.md).
+    ("liveSample", live::sample),
+    ("liveExport", live::export),
+    ("liveImport", live::import),
+    ("liveFrame", live::frame),
+    ("liveNeed", live::need),
+    ("liveClose", live::close),
     ("drag", model::drag),
     // Extension: motion studies, a list of poses of drivable mates solved on a copy of the tag's assembly (docs/spec-motion-studies.md).
     ("solvePoses", model::solve_poses),

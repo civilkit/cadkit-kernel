@@ -127,7 +127,14 @@ fn single_round_volume(pick: usize, r: f64) -> f64 {
                 }
             }
         }
-        1 => v = (1.0 - std::f64::consts::PI / 4.0) * r * r * (100.0 - (50.0f64 * 50.0 - 400.0).sqrt()),
+        1 => {
+            // at `s` out from the rib's wall the round is this high, and runs from the plate's end to the boss's wall
+            for i in 0..100 * n {
+                let s = (i as f64 + 0.5) * h / 100.0;
+                let high = r - (r * r - (r - s) * (r - s)).sqrt();
+                v += high * (100.0 - (50.0f64 * 50.0 - (20.0 + s) * (20.0 + s)).sqrt()) * h / 100.0;
+            }
+        }
         _ => {
             // ball centre: r below the wall, r out from the boss
             let cy = -20.0 - r;

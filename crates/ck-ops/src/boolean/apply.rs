@@ -50,9 +50,9 @@ pub struct BoolOut {
 pub fn boolean(a: &Body, b: &Body, op: Op, tol: f64) -> Result<BoolOut, String> {
     let tol = size_scaled_tol(a, b, tol);
     let mut out = boolean_untoleranced(a, b, op, tol)?;
-    // (the result is rebuilt: an edge of an operand that survives as it was keeps the tolerance the operand recorded)
-    ck_topo::edit::carry_edge_tols(a, &mut out.body);
-    ck_topo::edit::carry_edge_tols(b, &mut out.body);
+    // (the result is rebuilt: an edge or a corner of an operand that survives as it was keeps the tolerance the operand recorded)
+    ck_topo::edit::carry_tols(a, &mut out.body);
+    ck_topo::edit::carry_tols(b, &mut out.body);
     Ok(out)
 }
 

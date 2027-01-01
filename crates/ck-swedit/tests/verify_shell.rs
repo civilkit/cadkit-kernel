@@ -105,3 +105,32 @@ fn a_comparison_out_of_time_is_no_match() {
     });
     assert_eq!(late.join().unwrap(), (false, false, None));
 }
+
+#[test]
+fn free_form_faces_pair_by_their_surface_without_measuring() {
+    use ck_geom::surface::Surface;
+    use ck_swedit::fastverify::last_deviation_work;
+    // a plate with a swept bulging side, and the same with that side as a spline surface
+    let swept = plate(100.0, 5.0, 30.0);
+    let spline = {
+        let mut b = swept.clone();
+        let f = b.face_ids().find(|&f| matches!(b.face(f).surface, Surface::Extrusion { .. } | Surface::BSpline(_))).expect("the bulging side");
+        let ((u0, u1), _) = b.face(f).surface.domain();
+        let (lo, hi) = b.bbox();
+        let r = (hi - lo).len();
+        b.faces[f.idx()].surface = Surface::BSpline(Box::new(ck_geom::convert::surface_to_nurbs(&b.face(f).surface, (u0, u1), (-r, r)).unwrap()));
+        for e in b.face_edges(f) {
+            for c in b.edge(e).coedges.clone() {
+                b.coedges[c.idx()].pcurve = None;
+            }
+        }
+        b
+    };
+    for (name, body) in [("swept", &swept), ("spline", &spline)] {
+        let v = verify(body, &body.clone());
+        assert!(v.exact, "{name}: {:e} {:e}", v.rel, v.area_rel);
+        assert_eq!(last_deviation_work(), 0, "{name}: measured point by point");
+    }
+    // the hole elsewhere: no pair for it
+    assert!(!verify(&swept, &plate(100.0, 5.0, 31.0)).exact);
+}

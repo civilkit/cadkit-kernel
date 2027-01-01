@@ -116,6 +116,32 @@ fn hole_crossing_outer_loop_is_flagged() {
     assert!(validate(&b, 1e-7).iter().any(|i| i.code == "LOOP_CROSS"), "{:?}", codes(&b));
 }
 
+/// The hole's outline goes through the plate's side at its own samples (every 22.5 degrees is one): found all the same, and
+/// next to it; a hole that only reaches the side, or stops short of it, is no crossing.
+#[test]
+fn hole_crossing_the_side_on_a_sample_is_flagged() {
+    let plate = |r: f64, cx: f64| {
+        let p = [Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)];
+        let tags = ["e1", "e2", "e3", "e4"];
+        let outer = ProfileLoop::new((0..4).map(|i| ProfileSeg::line(tags[i], p[i], p[(i + 1) % 4])).collect());
+        let hole = ProfileLoop::new(vec![ProfileSeg::circle("h", Vec2::new(cx, 0.0), r)]);
+        extrude("F1", &Profile::new(xz_frame(), vec![ProfileRegion { outer, holes: vec![hole] }]), ExtrudeOpts::blind(3.0))
+    };
+    let r = 5.0;
+    for k in 1..8 {
+        let on_sample = 10.0 - r * (k as f64 * std::f64::consts::PI / 16.0).cos();
+        for off in [0.0, 3e-5, 1e-3, 0.02] {
+            if let Ok(b) = plate(r, on_sample + off) {
+                assert!(validate(&b, 1e-7).iter().any(|i| i.code == "LOOP_CROSS"), "k {k} off {off}: {:?}", codes(&b));
+            }
+        }
+    }
+    for gap in [0.0, 1e-4, 0.1] {
+        let b = plate(r, 10.0 - r - gap).unwrap();
+        assert!(!validate(&b, 1e-7).iter().any(|i| i.code == "LOOP_CROSS"), "gap {gap}: {:?}", codes(&b));
+    }
+}
+
 #[test]
 fn bow_tie_polygon_is_flagged() {
     let p = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)];

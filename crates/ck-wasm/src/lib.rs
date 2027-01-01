@@ -33,6 +33,7 @@ pub const COMMIT: &str = concat!("ck ", env!("CK_WASM_COMMIT"));
 
 pub mod drag;
 pub mod engine;
+pub mod live;
 pub mod mbd_q;
 pub mod mesh_decimate;
 pub mod mesh_features;
@@ -107,6 +108,7 @@ fn progress(p: &ck_core::budget::Progress) -> bool {
 }
 
 thread_local! {
+    static ATTACHED: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -146,10 +148,27 @@ pub unsafe extern "C" fn ck_request(ptr: *mut u8, len: usize) -> u32 {
     // capacity max(len, 1) - hosts always alloc exactly `len` bytes.
     let body = Vec::from_raw_parts(ptr, len, len.max(1));
     let reply = ck_server::handle(&body);
+    // (bytes nobody took are not for a later request)
+    attached();
     drop(body);
     let n = reply.len() as u32;
     REPLY.with(|r| *r.borrow_mut() = reply);
     n
+}
+
+/// Bytes for the next request to use as they are (`liveImport` without `data`), instead of base64 in its message.
+///
+/// # Safety
+/// `ptr` must come from [`ck_alloc`] with `n >= len`.
+#[no_mangle]
+pub unsafe extern "C" fn ck_attach(ptr: *mut u8, len: usize) {
+    let z = Vec::from_raw_parts(ptr, len, len.max(1));
+    ATTACHED.with(|a| *a.borrow_mut() = Some(z));
+}
+
+/// What [`ck_attach`] left, once.
+pub fn attached() -> Option<Vec<u8>> {
+    ATTACHED.with(|a| a.borrow_mut().take())
 }
 
 /// Pointer to the last reply (`ck_request`'s return value bytes long).

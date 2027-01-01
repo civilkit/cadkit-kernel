@@ -141,6 +141,8 @@ pub struct Hooks {
     pub import_brep: Option<ImportHook>,
     pub regen: Option<RegenHook>,
     pub query: Option<QueryHook>,
+    /// The `live*` requests (docs/live-path.md); no body in the tag's state is needed.
+    pub live: Option<QueryHook>,
     pub match_edges: Option<MatchEdgesHook>,
     pub sketch_offset: Option<SketchOffsetHook>,
 }

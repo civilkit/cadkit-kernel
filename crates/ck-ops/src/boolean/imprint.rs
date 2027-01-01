@@ -18,6 +18,7 @@ use crate::bvh::{curve_hull_box, curve_range_box, curve_span_boxes, face_box, Aa
 use crate::intersect::ss::{self, Bounds, SsResult};
 use crate::intersect::{cc, cs, fit_param, param_slack};
 use ck_geom::curve::Curve;
+use ck_geom::curve2::Curve2;
 use ck_geom::surface::Surface;
 use ck_geom::Vec3;
 use ck_topo::body::{Body, EdgeId, FaceId, FaceName};
@@ -71,6 +72,51 @@ pub struct Arrangement {
     /// lookups instead of linear scans (private, filled by `vertex` / `edge`).
     vgrid: ck_core::fxhash::FxHashMap<(i64, i64, i64), Vec<usize>>,
     eidx: ck_core::fxhash::FxHashMap<(usize, usize), Vec<usize>>,
+    /// Where the loose weld of a hooked imprint holds: a point outside it is welded at 1e-6 (None: `tol` everywhere).
+    loose_in: Option<Aabb>,
+    /// The fitted outlines the two bodies came with, by [`outline_key`]: an edge the operation did not cut keeps its own.
+    drawn: ck_core::fxhash::FxHashMap<[u64; 4], Curve2>,
+}
+
+/// Which outline: the surface (its fingerprint) and the edge drawn on it, bit for bit.
+fn outline_key(surface: u64, c: &Curve, t0: f64, t1: f64) -> [u64; 4] {
+    use std::hash::{Hash, Hasher};
+    let mut key = vec![];
+    c.push_key(&mut key);
+    let mut h = ck_core::fxhash::FxHasher::default();
+    key.hash(&mut h);
+    [surface, h.finish(), t0.to_bits(), t1.to_bits()]
+}
+
+/// The surfaces on which an uncut edge keeps its outline: free-form ones, where it is a fit, and open ones, where there is no
+/// seam to choose a side of.
+pub(super) fn keeps_outlines(s: &Surface) -> bool {
+    !matches!(s, Surface::Plane { .. }) && s.periods() == (None, None) && super::classify::closed_u_span(s).is_none() && super::classify::closed_v_span(s).is_none()
+}
+
+/// Whether the outline `pc` follows the edge `c` over `[t0, t1]` on `s` to what the validator allows, also between its samples.
+pub(super) fn lies_on(pc: &Curve2, s: &Surface, c: &Curve, t0: f64, t1: f64) -> bool {
+    let lim = 1e-5 * (1.0 + c.eval(t0).len());
+    (0..16).map(|k| t0 + (t1 - t0) * (k as f64 + 0.382) / 16.0).all(|t| {
+        let q = pc.eval(t);
+        s.eval(q.x, q.y).dist(c.eval(t)) <= lim
+    })
+}
+
+fn outlines_of(bodies: [&Body; 2]) -> ck_core::fxhash::FxHashMap<[u64; 4], Curve2> {
+    let mut out = ck_core::fxhash::FxHashMap::default();
+    for b in bodies {
+        for f in b.face_ids().filter(|&f| keeps_outlines(&b.face(f).surface)) {
+            let surface = b.face(f).surface.fingerprint();
+            for &c in b.face(f).loops.iter().flat_map(|&l| &b.lp(l).coedges) {
+                if let Some(pc @ Curve2::BSpline(_)) = &b.coedge(c).pcurve {
+                    let e = b.edge(b.coedge(c).edge);
+                    out.entry(outline_key(surface, &e.curve, e.t0, e.t1)).or_insert_with(|| pc.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The closed-form section of a plane parallel to a torus axis (`ss::plane_torus_parallel`) is a pair of whole
@@ -132,6 +178,16 @@ struct CutSeg {
     /// exact point there
     soft: [bool; 2],
     win: f64,
+    /// Where an end that passes a loose edge of one of the faces is joined to it (see [`loose_hits`]): the curve ends beside
+    /// that point, within the edge's tolerance.
+    at: [Option<Vec3>; 2],
+}
+
+impl CutSeg {
+    /// The corner the start (0) or the end (1) of the cut goes to.
+    fn corner(&self, k: usize) -> Vec3 {
+        self.at[k].unwrap_or_else(|| self.curve.eval(if k == 0 { self.t0 } else { self.t1 }))
+    }
 }
 
 /// Two edge pieces between the same two vertices that stay within `SLIVER * tol` of each other are one edge: the
@@ -140,9 +196,22 @@ struct CutSeg {
 const SLIVER: f64 = 100.0;
 
 impl Arrangement {
+    /// The outlines on `s` that uncut edges can keep.
+    pub(super) fn drawn_on<'a>(&'a self, s: &'a Surface) -> impl Fn(&ArrEdge) -> Option<Curve2> + 'a {
+        let surface = (!self.drawn.is_empty() && keeps_outlines(s)).then(|| s.fingerprint());
+        move |e| {
+            let pc = self.drawn.get(&outline_key(surface?, &e.curve, e.t0, e.t1))?;
+            // (one the validator would not pass is drawn again)
+            lies_on(pc, s, &e.curve, e.t0, e.t1).then(|| pc.clone())
+        }
+    }
+
     /// Weld `p` into the pool.
     fn vertex(&mut self, p: Vec3) -> usize {
-        let tol = self.tol;
+        let tol = match &self.loose_in {
+            Some(bx) if !bx.overlaps(&Aabb::new(p, p)) => self.tol.min(1e-6),
+            _ => self.tol,
+        };
         let usable = tol > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.x.abs().max(p.y.abs()).max(p.z.abs()) / tol < 1e15;
         if !usable {
             if let Some(i) = self.verts.iter().position(|q| q.dist(p) <= tol) {
@@ -153,7 +222,7 @@ impl Arrangement {
         }
         // Cell width 2*tol: the [p - tol, p + tol] query box spans at most 2 cells per axis
         // (8 probes instead of 27) while covering every point within `tol` of `p`.
-        let cell_w = 2.0 * tol;
+        let cell_w = 2.0 * self.tol;
         let inv = 1.0 / cell_w;
         let ix0 = ((p.x - tol) * inv).floor() as i64;
         let ix1 = ((p.x + tol) * inv).floor() as i64;
@@ -559,7 +628,7 @@ pub fn imprint(a: &Body, b: &Body, tol: f64) -> Arrangement {
 /// [`imprint`] with an optional per-pair SSI override.
 pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> Arrangement {
     let bodies = [a, b];
-    let mut arr = Arrangement { tol, ..Default::default() };
+    let mut arr = Arrangement { tol, drawn: outlines_of(bodies), ..Default::default() };
     // ---- 1. face pairs and cut segments
     let fa: Vec<FaceId> = a.face_ids().collect();
     let fb: Vec<FaceId> = b.face_ids().collect();
@@ -569,6 +638,9 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
     let pad = tol.max(1e-6);
     let boxes_a: Vec<Aabb> = fa.iter().map(|&f| face_box(a, f).padded(EDGE_TOL + pad)).collect();
     let boxes_b: Vec<Aabb> = fb.iter().map(|&f| face_box(b, f).padded(EDGE_TOL + pad)).collect();
+    // (a hooked tool, the round of a free-form edge, is joined at a loose weld, 1e-3; the body it is joined to may have edges
+    // shorter than that elsewhere, which an imported solid does, and welded shut they left it open)
+    arr.loose_in = hook.is_some().then(|| boxes_b.iter().fold(Aabb::EMPTY, |bx, f| bx.union(f)).padded(10.0 * tol));
     let (ta, tb) = (Bvh::build(&boxes_a), Bvh::build(&boxes_b));
     let mut cuts: Vec<CutSeg> = vec![];
     let mut loop_cache = LoopCache::new();
@@ -628,7 +700,7 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                     for e in sb.face_edges(sf_id) {
                         let ed = sb.edge(e);
                         for (t0, t1) in trim(&ed.curve, (ed.t0, ed.t1), &[(bodies[dst], df_id)], &bx, tol, true, &mut loop_cache) {
-                            cuts.push(CutSeg { curve: ed.curve.clone(), t0, t1, faces: vec![(dst, df_id)], soft: [false; 2], win: 0.0 });
+                            cuts.push(CutSeg { curve: ed.curve.clone(), t0, t1, faces: vec![(dst, df_id)], soft: [false; 2], win: 0.0, at: [None; 2] });
                         }
                     }
                 }
@@ -644,8 +716,8 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                     extend_to_face_boundary(&mut c, &[(a, f), (b, g)], tol, max_gap);
                     let curve = c.curve().clone();
                     let r = curve.range();
-                    let mut touches = vec![];
-                    let kept = trim_touches(&curve, r, &[(a, f), (b, g)], &bx, tol, false, &mut loop_cache, Some(&mut touches));
+                    let (mut touches, mut loose) = (vec![], vec![]);
+                    let kept = trim_touches(&curve, r, &[(a, f), (b, g)], &bx, tol, false, &mut loop_cache, Some((&mut touches, &mut loose)));
                     super::bool_dbg!("ssi A{} x B{}: curve range {:?} p0 {:?} pm {:?} kept {:?}", f.idx(), g.idx(), r, curve.eval(r.0), curve.eval(0.5 * (r.0 + r.1)), kept);
                     // whole closed curve: kept pieces contiguous over one
                     // period (a relocated seam crossing splits the range)
@@ -712,8 +784,9 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
                         } else {
                             (t0, t1)
                         };
+                        let corner = |t: f64| loose.iter().find(|x: &&(f64, Vec3)| (x.0 - t).abs() <= 1e-12).map(|x| x.1);
                         let touch = |t: f64| touches.iter().any(|&s: &f64| (s - t).abs() <= 1e-12);
-                        cuts.push(CutSeg { curve: curve.clone(), t0, t1, faces: vec![(0, f), (1, g)], soft: [touch(t0), touch(t1)], win: soft_window(tol, &bx) });
+                        cuts.push(CutSeg { curve: curve.clone(), t0, t1, faces: vec![(0, f), (1, g)], soft: [touch(t0), touch(t1)], win: soft_window(tol, &bx), at: [corner(t0), corner(t1)] });
                     }
                 }
             }
@@ -750,8 +823,8 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
         }
     }
     for c in &cuts {
-        pts.push(c.curve.eval(c.t0));
-        pts.push(c.curve.eval(c.t1));
+        pts.push(c.corner(0));
+        pts.push(c.corner(1));
     }
     pts.extend(extra.iter().copied());
     for &p in &pts {
@@ -850,8 +923,8 @@ pub fn imprint_hooked(a: &Body, b: &Body, tol: f64, hook: Option<PairHook>) -> A
     for c in &cuts {
         let ts = split_params(&c.curve, c.t0, c.t1);
         for w in ts.windows(2) {
-            let v0 = arr.vertex(c.curve.eval(w[0]));
-            let v1 = arr.vertex(c.curve.eval(w[1]));
+            let v0 = arr.vertex(if w[0] == c.t0 { c.corner(0) } else { c.curve.eval(w[0]) });
+            let v1 = arr.vertex(if w[1] == c.t1 { c.corner(1) } else { c.curve.eval(w[1]) });
             if v0 == v1 && c.curve.eval(w[0]).dist(c.curve.eval(0.5 * (w[0] + w[1]))) <= tol {
                 continue; // degenerate
             }
@@ -937,11 +1010,7 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
         exact.extend(body.vertex_ids().map(|v| body.vertex(v).p));
     }
     for c in cuts.iter() {
-        for (k, t) in [c.t0, c.t1].into_iter().enumerate() {
-            if !c.soft[k] {
-                exact.push(c.curve.eval(t));
-            }
-        }
+        exact.extend((0..2).filter(|&k| !c.soft[k]).map(|k| c.corner(k)));
     }
     exact.extend(extra.iter().copied());
     for c in cuts.iter_mut() {
@@ -1187,12 +1256,67 @@ fn touch_window(c1: &Curve, t1: f64, c2: &Curve, t2: f64, tol: f64) -> f64 {
     }
 }
 
+/// The part of either curve a touch may be smeared over, see [`end_touches`].
+const TOUCH_SHARE: f64 = 0.05;
+
+/// Where one of two curves ends on the other and runs tangent to it there, that end is where they meet. (The end curve of a
+/// round leaves the edge of the wall it is tangent to in the round's corner.) The search finds the place only to within the
+/// stretch over which the two stay within the tolerance of each other, 5e-3 for a round of radius 3: as hits or a short
+/// overlap to one side of the corner or both, which would split the curves next to it. Those found within [`touch_window`]
+/// of such an end give way to the end itself, where that is a small part ([`TOUCH_SHARE`]) of both curves: two that stay
+/// together for longer, or a short one from end to end, do overlap.
+fn end_touches(c: &Curve, r: (f64, f64), e: &Curve, re: (f64, f64), res: &mut cc::CcResult, bx: &Aabb, tol: f64) {
+    if res.hits.is_empty() && res.overlaps.is_empty() {
+        return;
+    }
+    let long = |c: &Curve, r: (f64, f64)| {
+        let p = |i: usize| c.eval(r.0 + (r.1 - r.0) * i as f64 / 8.0);
+        (0..8).map(|i| p(i).dist(p(i + 1))).sum::<f64>()
+    };
+    let most = (10.0 * soft_window(tol, bx)).min(TOUCH_SHARE * long(c, r).min(long(e, re)));
+    let on_c = [re.0, re.1].map(|t| (dist_in_range(c, r, e.eval(t)), t)).map(|((t1, d), t2)| (t1, t2, d));
+    let on_e = [r.0, r.1].map(|t| (dist_in_range(e, re, c.eval(t)), t)).map(|((t2, d), t1)| (t1, t2, d));
+    for (t1, t2, d) in on_c.into_iter().chain(on_e) {
+        let (ta, tb) = (c.tangent(t1), e.tangent(t2));
+        if !(d <= tol) || ta.cross(tb).len() >= 0.1 * ta.len() * tb.len() {
+            continue;
+        }
+        let (p, w) = (c.eval(t1), touch_window(c, t1, e, t2, tol).min(most));
+        let near = |t: f64| c.eval(t).dist(p) < w;
+        let n = res.hits.len() + res.overlaps.len();
+        res.hits.retain(|h| !near(h.t1));
+        res.overlaps.retain(|o| !(near(o.a.0) && near(o.a.1)));
+        if res.hits.len() + res.overlaps.len() < n {
+            res.hits.push(cc::CcHit { t1, t2, p });
+        }
+    }
+}
+
 fn trim(c: &Curve, r: (f64, f64), faces: &[(&Body, FaceId)], bx: &Aabb, tol: f64, allow_all_on: bool, cache: &mut LoopCache) -> Vec<(f64, f64)> {
     trim_touches(c, r, faces, bx, tol, allow_all_on, cache, None)
 }
 
-/// [`trim`], also listing in `touches` the breakpoints kept for a tangent touch found as several roots (merged into
-/// one, located only to within [`soft_window`]).
+/// Where `c` passes the edge `e` of the face `faces[k]` within the edge's own tolerance but not within `tol`: the place on `c`,
+/// and the point where the edge itself meets the other face. An edge of an imported solid can lie off a face it bounds (two
+/// surfaces knitted together across a gap), and a cut that follows the face passes it at that distance.
+fn loose_hits(c: &Curve, r: (f64, f64), faces: &[(&Body, FaceId)], k: usize, e: EdgeId, tol: f64) -> Vec<(f64, Vec3)> {
+    let ed = faces[k].0.edge(e);
+    let Some(&(body, f)) = faces.get(1 - k).filter(|_| faces.len() == 2) else { return vec![] };
+    let near = cc::intersect(c, r, &ed.curve, (ed.t0, ed.t1), ed.tol);
+    let on = near.hits.iter().filter(|h| c.eval(h.t1).dist(ed.curve.eval(h.t2)) > tol);
+    let mut meets: Option<Vec<Vec3>> = None;
+    on.filter_map(|h| {
+        let p = c.eval(h.t1);
+        let all = meets.get_or_insert_with(|| edge_surface_hits(&ed.curve, (ed.t0, ed.t1), &body.face(f).surface, tol).hits.iter().map(|x| x.p).collect());
+        // (as far off as the tolerance where they cross square, further along the edge where they cross at a slant)
+        all.iter().copied().filter(|q| q.dist(p) <= 4.0 * ed.tol).min_by(|x, y| x.dist(p).total_cmp(&y.dist(p))).map(|q| (h.t1, q))
+    })
+    .collect()
+}
+
+/// [`trim`], also listing the breakpoints kept for a tangent touch found as several roots (merged into one, located only to
+/// within [`soft_window`]), and those at a loose edge with the point each is joined to ([`loose_hits`]; without the lists
+/// loose edges are taken as exact).
 #[allow(clippy::too_many_arguments)]
 fn trim_touches(
     c: &Curve,
@@ -1202,8 +1326,9 @@ fn trim_touches(
     tol: f64,
     allow_all_on: bool,
     cache: &mut LoopCache,
-    mut touches: Option<&mut Vec<f64>>,
+    lists: Option<(&mut Vec<f64>, &mut Vec<(f64, Vec3)>)>,
 ) -> Vec<(f64, f64)> {
+    let (mut touches, mut loose) = lists.unzip();
     let r = crate::intersect::finite_range(c, r, bx.min, bx.max);
     if !(r.0.is_finite() && r.1.is_finite()) || r.1 - r.0 <= 0.0 {
         return vec![];
@@ -1225,9 +1350,15 @@ fn trim_touches(
     let hull = curve_hull_box(c, r.0, r.1).map(|b| b.padded(REJECT_PAD * tol + 1e-9));
     // (then span by span: the boxes of the curve's knot spans / arcs, built on first use, against the edge's)
     let mut spans: Option<Option<Bvh>> = None;
-    for &(body, f) in faces {
+    for (k, &(body, f)) in faces.iter().enumerate() {
         for e in body.face_edges(f) {
             let ed = body.edge(e);
+            if let Some(v) = loose.as_deref_mut().filter(|_| ed.tol > tol) {
+                let reach = |b: Aabb| b.padded(ed.tol);
+                if hull.as_ref().zip(curve_hull_box(&ed.curve, ed.t0, ed.t1)).is_none_or(|(h, eb)| h.overlaps(&reach(eb))) {
+                    v.extend(loose_hits(c, r, faces, k, e, tol));
+                }
+            }
             if let (Some(h), Some(eb)) = (&hull, curve_hull_box(&ed.curve, ed.t0, ed.t1)) {
                 if !h.overlaps(&eb) {
                     continue;
@@ -1241,9 +1372,12 @@ fn trim_touches(
             }
             verts.push(body.vertex(ed.v0).p);
             verts.push(body.vertex(ed.v1).p);
-            let res = cc::intersect(c, r, &ed.curve, (ed.t0, ed.t1), tol);
+            let mut res = cc::intersect(c, r, &ed.curve, (ed.t0, ed.t1), tol);
             // a fitted (spline) curve on either side: its tangent touches are off by up to sqrt(2 e R), see `soft_window`
             let fitted = matches!(c, Curve::BSpline(_)) || matches!(ed.curve, Curve::BSpline(_));
+            if fitted {
+                end_touches(c, r, &ed.curve, (ed.t0, ed.t1), &mut res, bx, tol);
+            }
             for h in &res.hits {
                 // a hit where the two curves run (nearly) tangent is located only to ~sqrt(tol)
                 let (ta, tb) = (c.tangent(h.t1), ed.curve.tangent(h.t2));
@@ -1272,6 +1406,16 @@ fn trim_touches(
                 }
             }
         }
+    }
+    // (a pass by a loose edge next to a crossing found exactly, at the edge's end or where the edge does lie on the face, is
+    // that crossing; one at the curve's own end, where the face's surface stops short of the edge, is that end)
+    if let Some(v) = loose.as_deref_mut() {
+        let near = |s: f64, t: f64, q: Vec3| c.eval(s).dist(q) <= 2.0 * q.dist(c.eval(t));
+        v.retain(|&(t, q)| !ts[2..].iter().any(|&s| near(s, t, q)));
+        for x in v.iter_mut() {
+            x.0 = [r.0, r.1].into_iter().find(|&s| near(s, x.0, x.1)).unwrap_or(x.0);
+        }
+        ts.extend(v.iter().map(|x| x.0));
     }
     ts.sort_by(|x, y| x.total_cmp(y));
     ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-12 || (*x - *y).abs() <= param_slack(c, *y, tol * 0.5));
@@ -1370,7 +1514,11 @@ fn trim_touches(
         if out_any || (all_on && !allow_all_on) {
             continue;
         }
-        out.push((t0, t1));
+        // (a pass by a loose edge that leaves the curve on both faces is no crossing)
+        match out.last_mut().filter(|l| l.1 == t0 && loose.as_ref().is_some_and(|v| v.iter().any(|x| x.0 == t0))) {
+            Some(l) => l.1 = t1,
+            None => out.push((t0, t1)),
+        }
     }
     out
 }
@@ -1380,11 +1528,52 @@ mod tests {
     use super::*;
     use crate::boolean::tests::{box_body, cyl_body};
 
+    /// A fitted arc of radius 3 that leaves a line at its end: the roots and the stretch found beside that end become the end.
+    /// Two curves that stay together for a good part of either, or a short one that lies on the other from end to end, keep
+    /// their overlap, however flat they are and however long they stay within the tolerance.
+    #[test]
+    fn a_touch_at_an_end_is_that_end_and_an_overlap_stays() {
+        // y = k x^2 / 2 from `x0`, `len` long, as an exact quadratic
+        let bend = |k: f64, x0: f64, len: f64| {
+            let y = |x: f64| 0.5 * k * x * x;
+            let (a, b) = (x0, x0 + len);
+            let pts = vec![Vec3::new(a, y(a), 0.0), Vec3::new(0.5 * (a + b), 0.5 * k * a * b, 0.0), Vec3::new(b, y(b), 0.0)];
+            Curve::BSpline(ck_geom::nurbs::bspline::BSplineCurve::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], pts).unwrap())
+        };
+        let line = Curve::line(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0));
+        let bx = Aabb { min: Vec3::new(-10.0, -10.0, -1.0), max: Vec3::new(10.0, 10.0, 1.0) };
+        let tol = 1e-6;
+        let run = |c: &Curve, e: &Curve, re: (f64, f64), hits: &[f64], overlaps: &[(f64, f64)]| {
+            let foot = |t: f64| e.closest_param(c.eval(t)).clamp(re.0, re.1);
+            let mut res = cc::CcResult::default();
+            res.hits = hits.iter().map(|&t| cc::CcHit { t1: t, t2: foot(t), p: c.eval(t) }).collect();
+            res.overlaps = overlaps.iter().map(|&(a, b)| cc::CcOverlap { a: (a, b), b: (foot(a), foot(b)) }).collect();
+            end_touches(c, (0.0, 1.0), e, re, &mut res, &bx, tol);
+            res
+        };
+        // radius 3, 4 long: within 1e-6 of the line for 2.4e-3
+        let arc = bend(1.0 / 3.0, 0.0, 4.0);
+        let r = run(&arc, &line, (-5.0, 5.0), &[4e-4], &[(1e-4, 6e-4)]);
+        assert!(r.overlaps.is_empty() && r.hits.len() == 1 && r.hits[0].p.len() < 1e-9, "{r:?}");
+        // a crossing of the two farther on is no part of the touch
+        let r = run(&arc, &line, (-5.0, 5.0), &[4e-4, 0.5], &[]);
+        assert!(r.hits.len() == 2 && r.hits.iter().any(|h| h.t1 == 0.5), "{r:?}");
+        // nearly flat (radius 50 000): together for 0.3 of its 0.44, and a piece of 0.086 from end to end
+        let flat = bend(2e-5, 0.0, 0.44);
+        let r = run(&flat, &line, (-5.0, 5.0), &[], &[(0.0, 0.65)]);
+        assert!(r.overlaps.len() == 1 && r.hits.is_empty(), "{r:?}");
+        let short = bend(2e-5, 0.0, 0.086);
+        let r = run(&short, &line, (-5.0, 5.0), &[], &[(0.0, 1.0)]);
+        assert!(r.overlaps.len() == 1 && r.hits.is_empty(), "{r:?}");
+        let r = run(&short, &line, (-5.0, 5.0), &[1.0], &[]);
+        assert!(r.hits.len() == 1 && r.hits[0].t1 == 1.0, "{r:?}");
+    }
+
     /// Two cuts of one face pair that run along each other (here the same line twice) have no crossing between them;
     /// two that cross at an angle are split at their crossing.
     #[test]
     fn cuts_side_by_side_have_no_crossing() {
-        let seg = |o: Vec3, d: Vec3| CutSeg { curve: Curve::line(o, d), t0: 0.0, t1: 10.0, faces: vec![(0, FaceId(0)), (1, FaceId(0))], soft: [false; 2], win: 0.0 };
+        let seg = |o: Vec3, d: Vec3| CutSeg { curve: Curve::line(o, d), t0: 0.0, t1: 10.0, faces: vec![(0, FaceId(0)), (1, FaceId(0))], soft: [false; 2], win: 0.0, at: [None; 2] };
         let along = seg(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
         let mut out = vec![];
         cut_crossings(&along, &seg(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)), 1e-6, &mut out);
@@ -1415,6 +1604,7 @@ mod tests {
             faces: vec![(0, top)],
             soft: [false, true],
             win,
+            at: [None; 2],
         };
         // inside the top face: not on its boundary, the end stays
         let mut cuts = vec![seg(5.0, 15.0)];
@@ -1496,6 +1686,15 @@ mod tests {
             }
             assert_eq!(any_kept, crosses, "{name}");
         }
+    }
+
+    #[test]
+    fn a_loose_weld_holds_only_where_the_tool_is() {
+        let mut arr = Arrangement { tol: 1e-3, loose_in: Some(Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))), ..Default::default() };
+        let d = Vec3::new(5e-4, 0.0, 0.0);
+        let (near, far) = (Vec3::new(0.5, 0.5, 0.5), Vec3::new(9.0, 0.5, 0.5));
+        assert_eq!((arr.vertex(near), arr.vertex(near + d)), (0, 0));
+        assert_eq!((arr.vertex(far), arr.vertex(far + d), arr.vertex(far + d * 1e-3)), (1, 2, 1));
     }
 
     #[test]

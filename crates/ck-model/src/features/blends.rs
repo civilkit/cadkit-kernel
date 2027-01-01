@@ -1730,7 +1730,26 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
     // (the eight edges of a box rounded at half its width: the full round with spherical ends, built on its own when the
     // ordinary builders refuse it as overlapping rounds; see box_full_round.rs)
     let circular = profile == ck_ops::blend::build::FilletProfile::Circular && opts.start_offset.is_none_or(|v| v <= 0.0) && opts.end_offset.is_none_or(|v| v <= 0.0) && opts.setback.is_none();
+    let hold_edge = f.raw.get_bool("holdEdge") == Some(true) || f.raw.get_str("overflow") == Some("holdEdge");
     let build = |radius: f64| {
+        if hold_edge && circular {
+            if propagates(f) {
+                return Err(ck_ops::blend::BlendError::detail(
+                    "blendUnsupported",
+                    "cliff-edge fillet does not support tangent propagation (propagate: true); pick a single straight edge",
+                ));
+            }
+            if let Some(lim) = ck_ops::blend::cliff::largest_smooth_radius(body, &sel) {
+                if radius >= lim * (1.0 - 1e-4) {
+                    return ck_ops::blend::cliff::cliff_fillet(body, &sel, radius, &f.id, super::TOL);
+                }
+            } else {
+                // `holdEdge: true` was explicitly requested on unsupported geometry (circular edge,
+                // multi-edge selection, tapered wall, face with hole, etc.): refuse cleanly instead
+                // of falling through to standard blend_edges which may produce wrong geometry.
+                return ck_ops::blend::cliff::cliff_fillet(body, &sel, radius, &f.id, super::TOL);
+            }
+        }
         let spec = ck_ops::blend::build::Spec::Fillet(radius, profile);
         let plain = if propagates(f) {
             ck_ops::blend::build::blend_edges_tangent_chain(body, &sel, spec, &f.id, super::TOL)
@@ -1738,11 +1757,22 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
             ck_ops::blend::build::blend_edges(body, &sel, spec, &f.id, super::TOL)
         };
         match plain {
-            Err(e) if circular && e.code == "blendOverflow" => match super::box_full_round::try_build(body, &sel, radius, &f.id, super::TOL) {
-                Some(super::box_full_round::Outcome::Built(out)) => Ok(out),
-                Some(super::box_full_round::Outcome::Refused(e2)) => Err(e2),
-                None => Err(e),
-            },
+            Err(e) if circular && e.code == "blendOverflow" => {
+                if hold_edge {
+                    if propagates(f) {
+                        return Err(ck_ops::blend::BlendError::detail(
+                            "blendUnsupported",
+                            "cliff-edge fillet does not support tangent propagation (propagate: true); pick a single straight edge",
+                        ));
+                    }
+                    return ck_ops::blend::cliff::cliff_fillet(body, &sel, radius, &f.id, super::TOL);
+                }
+                match super::box_full_round::try_build(body, &sel, radius, &f.id, super::TOL) {
+                    Some(super::box_full_round::Outcome::Built(out)) => Ok(out),
+                    Some(super::box_full_round::Outcome::Refused(e2)) => Err(e2),
+                    None => Err(e),
+                }
+            }
             x => x,
         }
     };
@@ -1751,6 +1781,7 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
     ck_ops::blend::dispatch::reset_last_blend_ms();
     let mut out = match build(r) {
         Ok(out) => out,
+        Err(e) if hold_edge && e.code == "blendUnsupported" => return Err(blend_error(e)),
         Err(e) => {
             // the picked edge is one piece of an edge the two faces share in several pieces (a junction curve split where
             // a surface's seam crosses it): its ends meet only the other pieces, so the round runs on along them

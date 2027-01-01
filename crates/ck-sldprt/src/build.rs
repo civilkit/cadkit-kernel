@@ -192,6 +192,29 @@ struct B<'a> {
     parts: Vec<PartRead>,
     /// IR edges at each IR vertex (filled on first use).
     vedges: Option<HashMap<usize, Vec<usize>>>,
+    /// The balls found for the blends held to their charts, by surface ([`Balls`]).
+    balls: HashMap<usize, Rc<Balls>>,
+}
+
+/// Where the ball of a blend held to its chart rolls. The blend is built several times over the same sections (its own arc, wider
+/// ones as the support of another blend or for a vertex off it, a window of its tube), and the search for a ball costs far more
+/// than the surface through them.
+struct Balls {
+    /// The supports the balls were asked for on, and the ones they were found on ([`B::support_at`]).
+    asked_on: [Rc<Surface>; 2],
+    on: [Rc<Surface>; 2],
+    /// Centre and contacts of each, in the order they were found.
+    found: RefCell<Vec<Ball>>,
+    /// The answer for a point and the distance the centre may be from it, bit for bit.
+    asked: RefCell<HashMap<[u64; 4], Option<Vec3>>>,
+}
+
+type Ball = (Vec3, [(f64, f64); 2]);
+
+#[cfg(test)]
+thread_local! {
+    /// The blends built, and whether each was held to its chart.
+    static BLENDS_BUILT: RefCell<Vec<(usize, bool)>> = const { RefCell::new(vec![]) };
 }
 
 type ProjectKey = (u64, u64, [u64; 2], [u64; 3]);
@@ -247,6 +270,26 @@ struct GEntry {
 #[derive(Default)]
 struct GeoMemo {
     entries: HashMap<GKey, GEntry>,
+    /// The content of the IR's nodes ([`B::node_key`]), and the node of each content.
+    keys: HashMap<Node, Option<PcurveKey>>,
+    nodes: HashMap<PcurveKey, Node>,
+}
+
+/// A node of an IR by its index.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Node {
+    Surface(usize),
+    Curve(usize),
+}
+
+/// A [`GKey`] by content instead of by index (which kind, the node's content, the rest of the key): the same in every IR that
+/// has the node and all it is built from, as the solids of one file at its saved states have most of theirs.
+type FileKey = (u8, PcurveKey, [u64; 3]);
+
+/// An [`Ev`] by content.
+enum FileEv {
+    Push(Approx),
+    Touch(FileKey),
 }
 thread_local! {
     /// Ball-centre projections already found ([`B::project_offsets`]); emptied at the start of every build.
@@ -257,6 +300,143 @@ thread_local! {
     /// Ball feet already found ([`B::blend_foot`]): the cross-sections of a blend built again for other arcs (as a
     /// support, as a wider face surface) stand at the same centres. Emptied at the start of every build.
     static FOOT_MEMO: std::cell::RefCell<HashMap<FootKey, (f64, f64, Vec3)>> = std::cell::RefCell::new(HashMap::new());
+    /// The entries of [`GeoMemo`] by content, for the builds to come: filled inside [`keeping_memos`] only.
+    static FILE_MEMO: std::cell::RefCell<HashMap<FileKey, (Result<GVal, SldprtError>, Rc<Vec<FileEv>>)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn push_v3s(w: &mut Vec<u64>, v: &[V3]) {
+    w.push(v.len() as u64);
+    w.extend(v.iter().flatten().map(|x| x.to_bits()));
+}
+
+fn push_f64s(w: &mut Vec<u64>, v: &[f64]) {
+    w.push(v.len() as u64);
+    w.extend(v.iter().map(|x| x.to_bits()));
+}
+
+fn push_text(w: &mut Vec<u64>, t: &str) {
+    w.push(t.len() as u64);
+    w.extend(t.bytes().map(u64::from));
+}
+
+fn push_nurbs(w: &mut Vec<u64>, c: &NurbsCurveIr) {
+    let NurbsCurveIr { degree, dim, ctrl, weights, knots, periodic, closed } = c;
+    w.extend([*degree as u64, *dim as u64, *periodic as u64, *closed as u64, weights.is_some() as u64, ctrl.len() as u64]);
+    for p in ctrl {
+        push_f64s(w, p);
+    }
+    push_f64s(w, weights.as_deref().unwrap_or(&[]));
+    push_f64s(w, knots);
+}
+
+/// Every field of a surface node but the nodes it refers to, which are given beside (for [`B::node_key`]).
+fn surface_words(n: &IrSurfaceNode) -> (Vec<u64>, Vec<Option<Node>>) {
+    let IrSurfaceNode { id, geom, sense_plus } = n;
+    let mut w = vec![1, *id as u64, *sense_plus as u64];
+    let mut refs = vec![];
+    match geom {
+        IrSurface::Plane { o, n, x } => {
+            w.push(0);
+            push_v3s(&mut w, &[*o, *n, *x]);
+        }
+        IrSurface::Cylinder { o, axis, r, x } => {
+            w.extend([1, r.to_bits()]);
+            push_v3s(&mut w, &[*o, *axis, *x]);
+        }
+        IrSurface::Cone { o, axis, r, sin, cos, x } => {
+            w.extend([2, r.to_bits(), sin.to_bits(), cos.to_bits()]);
+            push_v3s(&mut w, &[*o, *axis, *x]);
+        }
+        IrSurface::Sphere { c, r, axis, x } => {
+            w.extend([3, r.to_bits()]);
+            push_v3s(&mut w, &[*c, *axis, *x]);
+        }
+        IrSurface::Torus { c, axis, major, minor, x } => {
+            w.extend([4, major.to_bits(), minor.to_bits()]);
+            push_v3s(&mut w, &[*c, *axis, *x]);
+        }
+        IrSurface::Nurbs(s) => {
+            let NurbsSurfIr { du, dv, nu, nv, ctrl, weights, uknots, vknots, u_periodic, v_periodic } = s;
+            w.extend([5, *du as u64, *dv as u64, *nu as u64, *nv as u64, *u_periodic as u64, *v_periodic as u64, weights.is_some() as u64]);
+            push_v3s(&mut w, ctrl);
+            push_f64s(&mut w, weights.as_deref().unwrap_or(&[]));
+            push_f64s(&mut w, uknots);
+            push_f64s(&mut w, vknots);
+        }
+        IrSurface::Swept { section, dir } => {
+            w.push(6);
+            push_v3s(&mut w, &[*dir]);
+            refs.push(section.map(Node::Curve));
+        }
+        IrSurface::Spun { profile, base, axis } => {
+            w.push(7);
+            push_v3s(&mut w, &[*base, *axis]);
+            refs.push(profile.map(Node::Curve));
+        }
+        IrSurface::Offset { base, dist } => {
+            w.extend([8, dist.to_bits()]);
+            refs.push(base.map(Node::Surface));
+        }
+        IrSurface::Blend { supports, support_plus, spine, spine_plus, range, limits } => {
+            w.extend([9, support_plus[0] as u64, support_plus[1] as u64, *spine_plus as u64, range[0].to_bits(), range[1].to_bits()]);
+            for l in limits {
+                push_v3s(&mut w, l.as_slice());
+            }
+            refs.extend([supports[0].map(Node::Surface), supports[1].map(Node::Surface), spine.map(Node::Curve)]);
+        }
+        IrSurface::Unsupported(t) => {
+            w.push(10);
+            push_text(&mut w, t);
+        }
+    }
+    (w, refs)
+}
+
+/// As [`surface_words`], of a curve node.
+fn curve_words(n: &IrCurveNode) -> (Vec<u64>, Vec<Option<Node>>) {
+    let IrCurveNode { id, geom, sense_plus } = n;
+    let mut w = vec![2, *id as u64, *sense_plus as u64];
+    let mut refs = vec![];
+    match geom {
+        IrCurve::Line { o, d } => {
+            w.push(0);
+            push_v3s(&mut w, &[*o, *d]);
+        }
+        IrCurve::Circle { c, n, x, r } => {
+            w.extend([1, r.to_bits()]);
+            push_v3s(&mut w, &[*c, *n, *x]);
+        }
+        IrCurve::Ellipse { c, n, x, a, b } => {
+            w.extend([2, a.to_bits(), b.to_bits()]);
+            push_v3s(&mut w, &[*c, *n, *x]);
+        }
+        IrCurve::BCurve(c) => {
+            w.push(3);
+            push_nurbs(&mut w, c);
+        }
+        IrCurve::Trimmed { basis, p1, p2, t1, t2 } => {
+            w.extend([4, t1.to_bits(), t2.to_bits()]);
+            push_v3s(&mut w, &[*p1, *p2]);
+            refs.push(basis.map(Node::Curve));
+        }
+        IrCurve::Intersection { pts, surfaces, bounds, chordal } => {
+            w.extend([5, chordal.to_bits(), bounds[0].map_or(0, |b| b.1 as u64), bounds[1].map_or(0, |b| b.1 as u64)]);
+            push_v3s(&mut w, pts);
+            refs.extend(surfaces.iter().chain(&bounds.map(|b| b.map(|b| b.0))).map(|s| s.map(Node::Surface)));
+        }
+        IrCurve::Sp { surface, uv } => {
+            w.extend([6, uv.is_some() as u64]);
+            if let Some(c) = uv {
+                push_nurbs(&mut w, c);
+            }
+            refs.push(surface.map(Node::Surface));
+        }
+        IrCurve::Unsupported(t) => {
+            w.push(7);
+            push_text(&mut w, t);
+        }
+    }
+    (w, refs)
 }
 
 /// The surface, curve and range of a coedge's parameter curve ([`B::face`]), by content: two independent 64-bit hashes
@@ -294,10 +474,11 @@ fn clear_memos() {
     FAR_GRID.with(|m| m.borrow_mut().clear());
     FOOT_MEMO.with(|m| m.borrow_mut().clear());
     PCURVE_MEMO.with(|m| m.borrow_mut().clear());
+    FILE_MEMO.with(|m| m.borrow_mut().clear());
 }
 
-/// Runs `f` with the content memos of [`build`] (pcurves, ball feet, offset projections, far-foot grids) kept from one build
-/// to the next, and empties them when the outermost scope ends. For a caller that builds many bodies of one file (the
+/// Runs `f` with the content memos of [`build`] (surfaces and curves, pcurves, ball feet, offset projections, far-foot grids)
+/// kept from one build to the next, and empties them when the outermost scope ends. For a caller that builds many bodies of one file (the
 /// file's intermediate solids, read while its history is rebuilt): most of their faces are the faces of the others, and
 /// each memo entry is a pure function of its key (the content), so the bodies built are the very same.
 pub fn keeping_memos<T>(f: impl FnOnce() -> T) -> T {
@@ -333,7 +514,7 @@ pub fn build(irs: &[&Ir], limits: &Limits) -> R<Built> {
         let (mut solids, mut approx, mut notes, mut parts) = (0usize, vec![], vec![], vec![]);
         let mut err: Option<SldprtError> = None;
         for (k, ir) in irs.iter().enumerate() {
-            let mut b = B { ir, body, geo: geo[k].clone(), touched: Default::default(), frames: vec![], verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: filter_splits(&splits, k), need_split: vec![], parts: vec![], vedges: None };
+            let mut b = B { ir, body, geo: geo[k].clone(), touched: Default::default(), frames: vec![], verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: filter_splits(&splits, k), need_split: vec![], parts: vec![], vedges: None, balls: HashMap::new() };
             let r = b.run(&mut solids);
             need_all.push(std::mem::take(&mut b.need_split));
             approx.extend(b.approx);
@@ -767,7 +948,7 @@ impl<'a> B<'a> {
         if let Some(f) = self.frames.last_mut() {
             f.push(Ev::Touch(key.clone()));
         }
-        if self.geo.borrow().entries.contains_key(&key) {
+        if self.known(&key) {
             return self.retake(&key);
         }
         self.frames.push(vec![]);
@@ -776,8 +957,107 @@ impl<'a> B<'a> {
         if key.kept() && val.is_ok() {
             self.touched.insert(key.clone());
         }
+        self.keep_by_content(&key, &val, &log);
         self.geo.borrow_mut().entries.insert(key, GEntry { val: val.clone(), log: Rc::new(log) });
         val
+    }
+
+    /// Whether the entry `key` is built: by this build, or by an earlier one from the same content (then it is this build's
+    /// from here on, with the entries it took).
+    fn known(&mut self, key: &GKey) -> bool {
+        if self.geo.borrow().entries.contains_key(key) {
+            return true;
+        }
+        if KEEP_MEMOS.with(|k| k.get()) == 0 {
+            return false;
+        }
+        let Some((val, log)) = self.file_key(key).and_then(|k| FILE_MEMO.with(|m| m.borrow().get(&k).cloned())) else { return false };
+        let mut evs = vec![];
+        for ev in log.iter() {
+            evs.push(match ev {
+                FileEv::Push(a) => Ev::Push(a.clone()),
+                FileEv::Touch(k) => match self.index_key(k) {
+                    Some(k) if self.known(&k) => Ev::Touch(k),
+                    _ => return false,
+                },
+            });
+        }
+        self.geo.borrow_mut().entries.insert(key.clone(), GEntry { val, log: Rc::new(evs) });
+        true
+    }
+
+    /// Keeps a finished entry for the builds to come, where there will be any ([`keeping_memos`]) and no limit cut it short.
+    fn keep_by_content(&mut self, key: &GKey, val: &R<GVal>, log: &[Ev]) {
+        if KEEP_MEMOS.with(|k| k.get()) == 0 || ck_core::budget::work_ran_out() || ck_core::budget::time_ran_out() {
+            return;
+        }
+        let Some(k) = self.file_key(key) else { return };
+        let evs: Option<Vec<FileEv>> = log
+            .iter()
+            .map(|ev| match ev {
+                Ev::Push(a) => Some(FileEv::Push(a.clone())),
+                Ev::Touch(t) => self.file_key(t).map(FileEv::Touch),
+            })
+            .collect();
+        if let Some(evs) = evs {
+            FILE_MEMO.with(|m| m.borrow_mut().insert(k, (val.clone(), Rc::new(evs))));
+        }
+    }
+
+    fn file_key(&mut self, key: &GKey) -> Option<FileKey> {
+        let (kind, node, rest) = match *key {
+            GKey::Curve(c, trim) => (0, Node::Curve(c), trim.map_or([0; 3], |(a, b)| [1, a, b])),
+            GKey::Inter(c, ext, relaxed) => (1, Node::Curve(c), [ext as u64, relaxed as u64, 0]),
+            GKey::Held(c) => (2, Node::Curve(c), [0; 3]),
+            GKey::Surface(s) => (3, Node::Surface(s), [0; 3]),
+            GKey::Support(s) => (4, Node::Surface(s), [0; 3]),
+            GKey::Tube(s) => (5, Node::Surface(s), [0; 3]),
+            GKey::Blend(s, [a, b]) => (6, Node::Surface(s), [a, b, 0]),
+        };
+        Some((kind, self.node_key(node)?, rest))
+    }
+
+    /// The key of this IR for one by content ([`Self::file_key`], the other way).
+    fn index_key(&self, k: &FileKey) -> Option<GKey> {
+        let node = self.geo.borrow().nodes.get(&k.1).copied()?;
+        Some(match (k.0, node, k.2) {
+            (0, Node::Curve(c), [some, a, b]) => GKey::Curve(c, (some == 1).then_some((a, b))),
+            (1, Node::Curve(c), [ext, relaxed, _]) => GKey::Inter(c, ext == 1, relaxed == 1),
+            (2, Node::Curve(c), _) => GKey::Held(c),
+            (3, Node::Surface(s), _) => GKey::Surface(s),
+            (4, Node::Surface(s), _) => GKey::Support(s),
+            (5, Node::Surface(s), _) => GKey::Tube(s),
+            (6, Node::Surface(s), [a, b, _]) => GKey::Blend(s, [a, b]),
+            _ => return None,
+        })
+    }
+
+    /// The content of an IR node: its id and every field, with the content of the nodes it refers to in place of their
+    /// indices. `None` for a node that refers to itself through others (or to a node that does).
+    fn node_key(&mut self, node: Node) -> Option<PcurveKey> {
+        if let Some(k) = self.geo.borrow().keys.get(&node) {
+            return *k;
+        }
+        // (while its own nodes are asked for)
+        self.geo.borrow_mut().keys.insert(node, None);
+        let (mut w, refs) = match node {
+            Node::Surface(s) => surface_words(&self.ir.surfaces[s]),
+            Node::Curve(c) => curve_words(&self.ir.curves[c]),
+        };
+        for r in refs {
+            match r {
+                None => w.push(0),
+                Some(n) => {
+                    let k = self.node_key(n)?;
+                    w.extend([1, k.0, k.1, k.2 as u64]);
+                }
+            }
+        }
+        let key = pcurve_key(&w);
+        let mut g = self.geo.borrow_mut();
+        g.keys.insert(node, Some(key));
+        g.nodes.insert(key, node);
+        Some(key)
     }
 
     /// Take a memo entry already built: what building it did, again, unless this pass took it before and keeps it.
@@ -1477,28 +1757,42 @@ impl<'a> B<'a> {
     /// it is from `q` (zero where `q` is on the offset).
     fn nearest_on_offset(sup: &Surface, off: f64, q: Vec3, mut u: f64, mut v: f64) -> Option<(f64, f64, f64)> {
         let ((u0, u1), (v0, v1)) = sup.domain();
+        // the offset point and its derivatives, from the support's own up to the second (by differences that is five evaluations
+        // of point and normal at every step: only at a pole of the support, where its derivatives give no normal)
         let o = |u: f64, v: f64| sup.eval(u, v) + sup.normal(u, v).normalize() * off;
         let (hu, hv) = (1e-6 * (u1 - u0), 1e-6 * (v1 - v0));
+        let at = |u: f64, v: f64| -> (Vec3, Vec3, Vec3) {
+            let d = sup.derivs2(u, v);
+            let m = d.du.cross(d.dv);
+            let len = m.len();
+            if !(len > 1e-9 * d.du.len2().max(d.dv.len2())) {
+                let ju = (o((u + hu).min(u1), v) - o((u - hu).max(u0), v)) / ((u + hu).min(u1) - (u - hu).max(u0));
+                let jv = (o(u, (v + hv).min(v1)) - o(u, (v - hv).max(v0))) / ((v + hv).min(v1) - (v - hv).max(v0));
+                return (o(u, v), ju, jv);
+            }
+            let n = m / len;
+            let turn = |mu: Vec3| (mu - n * n.dot(mu)) / len;
+            let (mu, mv) = (d.duu.cross(d.dv) + d.du.cross(d.duv), d.duv.cross(d.dv) + d.du.cross(d.dvv));
+            (d.p + n * off, d.du + turn(mu) * off, d.dv + turn(mv) * off)
+        };
         let mut lam = 1e-3;
-        let mut r = o(u, v) - q;
+        let (c, mut ju, mut jv) = at(u, v);
+        let mut r = c - q;
         for _ in 0..40 {
-            let ju = (o((u + hu).min(u1), v) - o((u - hu).max(u0), v)) / ((u + hu).min(u1) - (u - hu).max(u0));
-            let jv = (o(u, (v + hv).min(v1)) - o(u, (v - hv).max(v0))) / ((v + hv).min(v1) - (v - hv).max(v0));
             let (a, b, c) = (ju.dot(ju), ju.dot(jv), jv.dot(jv));
             let (g0, g1) = (ju.dot(r), jv.dot(r));
             let (a2, c2) = (a * (1.0 + lam), c * (1.0 + lam));
             let det = a2 * c2 - b * b;
-            if det.abs() < 1e-300 {
+            if !(det.abs() >= 1e-300) {
                 return None;
             }
             let du = -(c2 * g0 - b * g1) / det;
             let dv = -(a2 * g1 - b * g0) / det;
             let (nu, nv) = ((u + du).clamp(u0, u1), (v + dv).clamp(v0, v1));
-            let nr = o(nu, nv) - q;
+            let (no, nju, njv) = at(nu, nv);
+            let nr = no - q;
             if nr.len() < r.len() {
-                u = nu;
-                v = nv;
-                r = nr;
+                (u, v, r, ju, jv) = (nu, nv, nr, nju, njv);
                 lam = (lam * 0.3).max(1e-9);
                 if r.len() < 1e-10 * (1.0 + q.len()) {
                     break;
@@ -2015,13 +2309,19 @@ impl<'a> B<'a> {
         let on = if swapped { [1, 0] } else { [0, 1] };
         let fps = [0, 1].map(|k| Self::fp_of(&sup[k]));
         let mut worst = 0.0f64;
+        // (the contact found last on each support is a start for the next: a point near enough by it needs no search of the whole
+        // support, whose nearest point is no further)
+        let mut last: [Option<(f64, f64)>; 2] = [None; 2];
         for win in params.windows(2) {
             for fr in [0.25, 0.5, 0.75] {
                 let u = win[0] + (win[1] - win[0]) * fr;
                 for e in 0..2 {
                     let p = surf.eval(u, vf[e]);
                     let k = on[e];
-                    let d = sup[k].closest_point_fp(p, fps[k]).2.dist(p);
+                    let near = last[k].map(|h| sup[k].closest_point_near_fp(p, h, fps[k])).filter(|q| q.2.dist(p) <= 0.1 * MAX_APPROX_MM);
+                    let (a, b, q) = near.unwrap_or_else(|| sup[k].closest_point_fp(p, fps[k]));
+                    last[k] = Some((a, b));
+                    let d = q.dist(p);
                     if !d.is_finite() {
                         return f64::INFINITY;
                     }
@@ -2076,9 +2376,18 @@ impl<'a> B<'a> {
             IrSurface::Blend { spine: Some(sc), .. } => matches!(self.ir.curves[*sc].geom, IrCurve::Intersection { .. }),
             _ => false,
         };
-        // as before first; the blends that cannot be reproduced so are tried again with their sections measured where the
-        // surface comes nearest them, then (on a chart spine) with the locus followed between the chart points, and then
-        // with the centres held to the chart: that also where the surface found before runs off the chart
+        // a blend whose centres, searched for, leave the chart is built with them held to it. (Asked first: it does not depend
+        // on the surface, and building that by the search only to build it again was a third of the time of a body of a
+        // thousand rounds.) The others as before; the ones that cannot be reproduced so are tried again with their sections
+        // measured where the surface comes nearest them, then (on a chart spine) with the locus followed between the chart
+        // points, and then held to the chart as well
+        let mut held = false;
+        if charted && self.off_chart(si) {
+            held = true;
+            if let Ok(s) = self.blend_surface_from(si, arcs, BlendTry { nearest: true, march: false, chart: true }) {
+                return Ok(s);
+            }
+        }
         let mut first = None;
         let mut found = None;
         for (nearest, march) in [(false, false), (true, false), (true, true)] {
@@ -2096,7 +2405,7 @@ impl<'a> B<'a> {
                 }
             }
         }
-        if charted && (found.is_none() || self.off_chart(si)) {
+        if charted && !held && found.is_none() {
             if let Ok(s) = self.blend_surface_from(si, arcs, BlendTry { nearest: true, march: false, chart: true }) {
                 return Ok(s);
             }
@@ -2110,6 +2419,8 @@ impl<'a> B<'a> {
 
     fn blend_surface_from(&mut self, si: usize, arcs: Arcs, how: BlendTry) -> R<Surface> {
         let BlendTry { nearest, march, chart } = how;
+        #[cfg(test)]
+        BLENDS_BUILT.with(|m| m.borrow_mut().push((si, chart)));
         let narc: usize = match arcs {
             Arcs::Past(w) => if w > 0.0 { 21 } else { 13 },
             Arcs::Window(a, b) => ((48.0 * (b - a) / TUBE_ARC).ceil() as usize).clamp(12, 48) + 1,
@@ -2130,30 +2441,54 @@ impl<'a> B<'a> {
         let sci = spine.ok_or_else(|| gerr(format!("blend #{nid} without spine")))?;
         // a chart point is on the locus to the chart's chordal error
         let mut held = 0.0;
+        let mut balls = Rc::new(Balls { asked_on: sup.clone(), on: sup.clone(), found: Default::default(), asked: Default::default() });
         if let (true, IrCurve::Intersection { pts, chordal, .. }) = (chart, &self.ir.curves[sci].geom) {
             held = (2.0 * chordal * SCALE).max(MAX_APPROX_MM);
-            let at: Vec<Vec3> = pts.iter().map(|q| pt(*q)).collect();
-            sup = [self.support_at(a, off[0], &at)?, self.support_at(b, off[1], &at)?];
+            let known = self.balls.get(&si).filter(|b| (0..2).all(|k| Rc::ptr_eq(&b.asked_on[k], &sup[k]))).cloned();
+            let known = match known {
+                Some(known) => {
+                    // (a tube taken for a support is part of this blend each time it is built: see [`Self::retake`])
+                    for (k, s) in [a, b].into_iter().enumerate() {
+                        if !Rc::ptr_eq(&known.on[k], &known.asked_on[k]) {
+                            self.tube(s)?;
+                        }
+                    }
+                    known
+                }
+                None => {
+                    let at: Vec<Vec3> = pts.iter().map(|q| pt(*q)).collect();
+                    let on = [self.support_at(a, off[0], &at)?, self.support_at(b, off[1], &at)?];
+                    let b = Rc::new(Balls { asked_on: sup.clone(), on, found: Default::default(), asked: Default::default() });
+                    self.balls.insert(si, b.clone());
+                    b
+                }
+            };
+            sup = known.on.clone();
+            balls = known;
         }
         let keys = Self::supports_keys(&sup);
         let fps = [0, 1].map(|k| if matches!(*sup[k], Surface::BSpline(_)) { keys[k] } else { None });
         // held to the chart, every ball starts from the contacts of the nearest ones found before it (more than one: across
         // the seam of a closed support only the ones on the far side lead to it)
-        let balls: RefCell<Vec<(Vec3, [(f64, f64); 2])>> = RefCell::new(vec![]);
         let centre = |p: Vec3, within: f64| -> Option<Vec3> {
             if !chart {
                 return Self::project_offsets_keyed(&sup, keys, off, p);
             }
-            let mut near: Vec<(f64, [(f64, f64); 2])> = balls.borrow().iter().map(|b| (b.0.dist(p), b.1)).collect();
+            let ask = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), within.to_bits()];
+            if let Some(c) = balls.asked.borrow().get(&ask) {
+                return *c;
+            }
+            let mut near: Vec<(f64, [(f64, f64); 2])> = balls.found.borrow().iter().map(|b| (b.0.dist(p), b.1)).collect();
             if near.len() > 4 {
                 near.select_nth_unstable_by(3, |a, b| a.0.total_cmp(&b.0));
                 near.truncate(4);
             }
             near.sort_by(|a, b| a.0.total_cmp(&b.0));
             let hints: Vec<_> = near.into_iter().map(|b| b.1).collect();
-            let b = Self::ball_near(&sup, fps, off, p, &hints, within)?;
-            balls.borrow_mut().push(b);
-            Some(b.0)
+            let b = Self::ball_near(&sup, fps, off, p, &hints, within);
+            balls.asked.borrow_mut().insert(ask, b.map(|b| b.0));
+            balls.found.borrow_mut().extend(b);
+            b.map(|b| b.0)
         };
         let swap = !*spine_plus;
         // spine centres
@@ -2213,7 +2548,7 @@ impl<'a> B<'a> {
         }
         let feet_of = |c: Vec3| -> Option<(Vec3, Vec3)> {
             let f = if chart {
-                let known = balls.borrow().iter().rev().find(|b| b.0 == c).map(|b| b.1)?;
+                let known = balls.found.borrow().iter().rev().find(|b| b.0 == c).map(|b| b.1)?;
                 [0, 1].map(|k| sup[k].eval(known[k].0, known[k].1))
             } else {
                 [0, 1].map(|k| Self::blend_foot(&sup[k], off[k], c, None, fps[k], true).2)
@@ -2406,6 +2741,7 @@ impl<'a> B<'a> {
         };
         let (mut surf, mut params) = build(&entries)?;
         let mut worst_final = f64::INFINITY;
+        let mut measured = false;
         let mut prev_worst = f64::INFINITY;
         // refinement stops when a round no longer gains much (a quarter): where the sections stay further off than the
         // reader accepts, it goes on while a round still gains a little (near a crease of a support, where a spline
@@ -2425,6 +2761,7 @@ impl<'a> B<'a> {
                 }
                 let (round_worst, inserts) = measure(&surf, &params, &entries);
                 worst_final = round_worst;
+                measured = true;
                 if inserts.is_empty() || (round > 0 && round_worst > stall * prev_worst) {
                     break;
                 }
@@ -2440,11 +2777,14 @@ impl<'a> B<'a> {
                 let (s, p) = build(&entries)?;
                 surf = s;
                 params = p;
+                measured = false;
             }
         }
         // the surface taken is the one measured last: when the refinement stopped on sections it added (or never ran, at
         // 400 sections or more), it is measured once more
-        worst_final = measure(&surf, &params, &entries).0;
+        if !measured {
+            worst_final = measure(&surf, &params, &entries).0;
+        }
         if worst_final.is_infinite() {
             return Err(gerr(format!("blend #{nid}: the rolling-ball surface could not be measured between two of its sections (no cross-section of the ball found there)")));
         }
@@ -5061,7 +5401,7 @@ mod tests {
 
     /// A builder over `ir` with nothing built yet.
     fn builder(ir: &Ir) -> B<'_> {
-        B { ir, body: Body::new(), geo: Rc::default(), touched: Default::default(), frames: vec![], verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: HashMap::new(), need_split: vec![], parts: vec![], vedges: None }
+        B { ir, body: Body::new(), geo: Rc::default(), touched: Default::default(), frames: vec![], verts: HashMap::new(), edges: HashMap::new(), approx: vec![], notes: vec![], splits: HashMap::new(), need_split: vec![], parts: vec![], vedges: None, balls: HashMap::new() }
     }
 
     fn sn(id: i64, geom: IrSurface) -> IrSurfaceNode {
@@ -5164,6 +5504,59 @@ mod tests {
         let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
         let p = s.eval(u, v);
         assert!(s.normal(u, v).normalize().dot((p - Vec3::new(1.0, p.y, 1.0)).normalize()) > 0.999);
+    }
+
+    /// The solids of one file at its saved states number their nodes differently and have most of them in common: a blend is
+    /// built once for all of them, and taken by content with what building it recorded. One whose support has moved is not
+    /// the same blend though its own node says the same, and nothing is kept outside [`keeping_memos`].
+    #[test]
+    fn a_blend_of_another_state_of_the_file_is_taken_by_content() {
+        let wall = |x: f64| round_ir(IrSurface::Plane { o: [x, 0.0, 0.0], n: [1.0, 0.0, 0.0], x: [0.0, 1.0, 0.0] });
+        // the same file with one more surface and one more curve in front of the others
+        let shifted = |ir: &Ir| {
+            let mut ir = ir.clone();
+            ir.surfaces.insert(0, sn(90, IrSurface::Plane { o: [0.5, 0.0, 0.0], n: [0.0, 1.0, 0.0], x: [1.0, 0.0, 0.0] }));
+            ir.curves.insert(0, cn(91, IrCurve::Line { o: [0.5, 0.0, 0.0], d: [1.0, 0.0, 0.0] }));
+            for n in &mut ir.surfaces {
+                if let IrSurface::Blend { supports, spine, .. } = &mut n.geom {
+                    supports.iter_mut().chain([spine]).flatten().for_each(|i| *i += 1);
+                }
+            }
+            ir
+        };
+        let rec = |b: &B| b.approx.iter().map(|a| format!("{} {:e}", a.what, a.max_err_mm)).collect::<Vec<_>>();
+        let built = |ir: &Ir, s: usize| {
+            let mut b = builder(ir);
+            let out = (b.surface(s).unwrap(), b.support(s).unwrap());
+            (out, rec(&b))
+        };
+        clear_memos();
+        let (plain, want) = built(&wall(0.0), 2);
+        assert_eq!(want.len(), 2, "{want:?}");
+        assert!(FILE_MEMO.with(|m| m.borrow().is_empty()), "nothing kept for a file built once");
+        keeping_memos(|| {
+            let (first, r1) = built(&wall(0.0), 2);
+            let (again, r2) = built(&shifted(&wall(0.0)), 3);
+            assert!(Rc::ptr_eq(&first.0, &again.0) && Rc::ptr_eq(&first.1, &again.1), "built twice");
+            assert!(*first.0 == *plain.0 && *first.1 == *plain.1, "not the blend built alone");
+            assert!(r1 == want && r2 == want, "{r1:?} {r2:?} {want:?}");
+            // the wall 1e-5 m further out: the same blend node, another blend
+            let (moved, _) = built(&wall(-1e-5), 2);
+            assert!(!Rc::ptr_eq(&first.0, &moved.0));
+            let (alone, _) = std::thread::scope(|t| t.spawn(|| { let ((a, b), r) = built(&wall(-1e-5), 2); ((Surface::clone(&a), Surface::clone(&b)), r) }).join().unwrap());
+            assert!(*moved.0 == alone.0 && *moved.1 == alone.1, "not the blend of the moved wall");
+        });
+        assert!(FILE_MEMO.with(|m| m.borrow().is_empty()), "emptied when the scope ends");
+    }
+
+    /// Nodes that refer to each other in a ring have no content key (and asking for one comes to an end).
+    #[test]
+    fn nodes_in_a_ring_are_not_taken_by_content() {
+        let offset = |id: i64, base: usize| sn(id, IrSurface::Offset { base: Some(base), dist: 0.001 });
+        let ir = Ir { schema: "test".into(), surfaces: vec![offset(1, 1), offset(2, 0), sn(3, IrSurface::Plane { o: [0.0; 3], n: [0.0, 0.0, 1.0], x: [1.0, 0.0, 0.0] }), offset(4, 2)], ..Default::default() };
+        let mut b = builder(&ir);
+        let keys = [0, 1, 2, 3].map(|s| b.node_key(Node::Surface(s)).is_some());
+        assert_eq!(keys, [false, false, true, true]);
     }
 
     #[test]
@@ -5346,6 +5739,80 @@ mod tests {
         }
         let ends = [v0, v1].map(|v| s.eval(0.5 * (u0 + u1), v));
         assert!(ends.iter().any(|p| (p.z - 5.0).abs() < 1e-3) && ends.iter().any(|p| ((p.x - 1.0).hypot(p.z - 1.0) - 1.0).abs() < 1e-3), "{ends:?}");
+    }
+
+    #[test]
+    fn a_blend_whose_search_leaves_its_chart_is_built_on_the_chart_at_once() {
+        // the search finds the ball on the near side of the tube, not where the chart has it
+        let (ir, _) = far_side_ir();
+        let mut b = builder(&ir);
+        assert!(b.off_chart(4));
+        let built = |b: &mut B, arcs: Arcs| {
+            BLENDS_BUILT.with(|m| m.borrow_mut().clear());
+            let s = b.blend_surface_m(4, arcs).unwrap_or_else(|e| panic!("{e:?}"));
+            (s, BLENDS_BUILT.with(|m| m.borrow().iter().filter(|x| x.0 == 4).copied().collect::<Vec<_>>()))
+        };
+        let (_, first) = built(&mut b, Arcs::Past(0.0));
+        assert_eq!(first, [(4, true)], "one build, held to the chart");
+        // the same ball rolls under the wider arc: the balls of the first build are there for the second, and give the
+        // surface a builder that never made the first one gets
+        let known = b.balls[&4].found.borrow().len();
+        let (wide, second) = built(&mut b, Arcs::Past(0.5));
+        assert_eq!(second, [(4, true)]);
+        let mut fresh = builder(&ir);
+        let (alone, _) = built(&mut fresh, Arcs::Past(0.5));
+        let (all, own) = (b.balls[&4].found.borrow().len(), fresh.balls[&4].found.borrow().len());
+        assert!(known > 0 && own > 0 && all < known + own, "{known} and {own} balls, {all} in all");
+        let ((u0, u1), (v0, v1)) = alone.domain();
+        for i in 0..=20 {
+            for j in 0..=6 {
+                let (u, v) = (u0 + (u1 - u0) * i as f64 / 20.0, v0 + (v1 - v0) * j as f64 / 6.0);
+                assert!(wide.eval(u, v).dist(alone.eval(u, v)) < 1e-7, "at {u} {v}");
+            }
+        }
+        // the tube that stands for the support is part of both builds, also where the balls were known: a later pass that
+        // takes only the second one takes the tube's own notes with it
+        for arcs in [Arcs::Past(0.0), Arcs::Past(0.5)] {
+            let g = b.geo.borrow();
+            assert!(g.entries[&GKey::Blend(4, arcs.key())].log.iter().any(|e| matches!(e, Ev::Touch(GKey::Tube(2)))), "{arcs:?}");
+        }
+    }
+
+    #[test]
+    fn a_blend_whose_search_stays_on_its_chart_is_built_by_the_search() {
+        let (rc, r) = (0.004, 0.001);
+        let ir = boss_round_ir(rc, r, boss_chart(rc, r, 9, FRAC_PI_2));
+        let mut b = builder(&ir);
+        assert!(!b.off_chart(2));
+        BLENDS_BUILT.with(|m| m.borrow_mut().clear());
+        b.blend_surface(2, Arcs::Past(0.0)).expect("the round");
+        assert_eq!(BLENDS_BUILT.with(|m| m.borrow().clone()), [(2, false)]);
+    }
+
+    #[test]
+    fn the_foot_under_an_offset_point_is_found_from_a_start_beside_it() {
+        // a saddle, and a cap whose first row is one point (a pole). The centre is on the offset of a known point: near the
+        // support, and past its radius of curvature, where the nearest point is another one
+        let net = |z: &dyn Fn(f64, f64) -> Vec3| -> Surface {
+            let ctrl = (0..16).map(|k| z((k / 4) as f64 / 3.0, (k % 4) as f64 / 3.0)).collect();
+            let k = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            Surface::BSpline(Box::new(BSplineSurface::new(3, 3, k.clone(), k, 4, 4, ctrl, None).unwrap()))
+        };
+        let saddle = net(&|u, v| Vec3::new(10.0 * u, 10.0 * v, 6.0 * (u - 0.5) * (u - 0.5) - 4.0 * (v - 0.5) * (v - 0.5) + u * v));
+        let cap = net(&|u, v| Vec3::new(8.0 * u * (1.2 * v).cos(), 8.0 * u * (1.2 * v).sin(), 5.0 - 4.0 * u * u));
+        for (s, (u, v)) in [(&saddle, (0.35, 0.6)), (&saddle, (0.8, 0.2)), (&cap, (0.5, 0.4)), (&cap, (0.15, 0.7))] {
+            for off in [0.5, -0.5, 3.0, -3.0, 40.0] {
+                let q = s.eval(u, v) + s.normal(u, v).normalize() * off;
+                let (fu, fv, miss) = B::nearest_on_offset(s, off, q, u + 0.03, v - 0.03).expect("a foot");
+                assert!(miss < 1e-9 * (1.0 + q.len()), "{off}: missed by {miss:e}");
+                assert!((fu - u).abs() < 1e-6 && (fv - v).abs() < 1e-6, "{off}: {fu} {fv}");
+            }
+        }
+        // from the pole itself, whose derivatives give no normal, the answer is a number or none
+        let q = cap.eval(0.2, 0.5) + cap.normal(0.2, 0.5).normalize() * 0.5;
+        if let Some((u, v, miss)) = B::nearest_on_offset(&cap, 0.5, q, 0.0, 0.5) {
+            assert!(u.is_finite() && v.is_finite() && miss <= (cap.eval(0.0, 0.5) + cap.normal(0.0, 0.5).normalize() * 0.5).dist(q));
+        }
     }
 
     #[test]

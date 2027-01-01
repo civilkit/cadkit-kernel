@@ -266,6 +266,11 @@ pub fn fillet_mixed_curved(b: &Body, edges: &[(String, String, Vec3)], radii: &[
                 continue;
             }
             let Some(ef) = end_face(b, e, v) else { continue };
+            // (the corner is on a flat top or bottom, see the module's comment: a wall edge that ends on a round wall has no rim
+            // there for the ball to go on along, its round stops at the wall)
+            if !matches!(b.face(ef).surface, Surface::Plane { .. }) {
+                continue;
+            }
             let rims: Vec<usize> = (0..n).filter(|&i| i != w && inc.contains(&eids[i])).collect();
             // one or both rim edges at this end selected, convex, on the end face
             if rims.is_empty() || !rims.iter().all(|&i| conc[i] == Some(false) && b.edge_faces(eids[i]).contains(&ef)) {

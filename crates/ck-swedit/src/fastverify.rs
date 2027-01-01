@@ -128,6 +128,27 @@ pub fn measure(b: &Body) -> Measure {
     Measure { volume, area, areas }
 }
 
+/// Faces `f` of the import and `g` of the rebuild are walls swept straight along one direction, and the edges of either lie
+/// on the other's surface to 1e-6 (the two profiles need not start and end alike).
+fn same_extrusion(orig: &Body, f: FaceId, new: &Body, g: FaceId) -> bool {
+    use ck_geom::surface::Surface;
+    let (s, t) = (&orig.face(f).surface, &new.face(g).surface);
+    let (Surface::Extrusion { dir: d, .. }, Surface::Extrusion { dir: e, .. }) = (s, t) else { return false };
+    let far = |b: &Body, f: FaceId, t: &Surface| {
+        let edges = b.face_edges(f);
+        let pts = edges.iter().map(|&e| b.edge(e)).flat_map(|ed| (0..=8).map(|i| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 8.0)));
+        pts.map(|p| t.distance(p) / (1.0 + p.len())).fold(0.0, f64::max)
+    };
+    d.normalize().cross(e.normalize()).len() < 1e-7 && far(orig, f, t) < 1e-6 && far(new, g, s) < 1e-6
+}
+
+/// The two faces lie on one free-form surface: the very same data, as where the rebuild starts from the file's own solid.
+fn same_free_form(orig: &Body, f: FaceId, new: &Body, g: FaceId) -> bool {
+    use ck_geom::surface::Surface;
+    let (s, t) = (&orig.face(f).surface, &new.face(g).surface);
+    matches!(s, Surface::BSpline(_) | Surface::Offset { .. }) && s.kind() == t.kind() && s.fingerprint() == t.fingerprint()
+}
+
 /// The two bodies have the same faces: a bijection by surface and area.
 fn same_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &HashMap<FaceId, f64>) -> bool {
     if orig.num_faces() != new.num_faces() {
@@ -137,8 +158,10 @@ fn same_faces(orig: &Body, new: &Body, ao: &HashMap<FaceId, f64>, an: &HashMap<F
     let mut free: Vec<(ck_topo::body::FaceId, f64)> = mn.faces.iter().map(|&f| (f, an.get(&f).copied().unwrap_or_else(|| mn.area(f)))).collect();
     for &f in &mo.faces {
         let a = ao.get(&f).copied().unwrap_or_else(|| mo.area(f));
-        let Some(i) = free.iter().position(|&(g, ga)| close(a, ga, 1e-6) && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g) || same_revolution(orig, f, new, g))) else {
-            return false
+        let Some(i) = free.iter().position(|&(g, ga)| {
+            close(a, ga, 1e-6) && (same_surface(mo.kind(f), mn.kind(g), 1e-6) || spun_on_quadric(orig, f, new, g) || same_revolution(orig, f, new, g) || same_extrusion(orig, f, new, g) || same_free_form(orig, f, new, g))
+        }) else {
+            return false;
         };
         free.swap_remove(i);
     }

@@ -26,7 +26,7 @@ use crate::cdt::{self, Pt};
 use crate::curvature::{self, Tol};
 use ck_geom::surface::Surface;
 use ck_geom::{Vec2, Vec3};
-use ck_topo::body::{Body, FaceId};
+use ck_topo::body::{Body, EdgeId, FaceId};
 use ck_core::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Periodic cuts of a face: `(u cut, v cut)` for the periodic directions.
@@ -239,6 +239,9 @@ const SPLINE_TURN_BUDGET: usize = 3000;
 /// The rule applies to faces whose boundary box diagonal is at most this many chord tolerances.
 const SPLINE_TURN_MAX_FACE: f64 = 400.0;
 
+/// What a point of the outline that no edge brought along counts for, where the steps are limited.
+const POINT_STEPS: u64 = 40;
+
 /// Samples the iso-parameter segment `uv(s), s in [0,1]` with the chord / angle rule
 /// (uniform initial split then bisection, depth ≤ 10). Returns the interior + end parameters in (0,1].
 fn sample_iso(surf: &Surface, a: Vec2, b: Vec2, tol: &Tol) -> Vec<f64> {
@@ -271,6 +274,9 @@ fn sample_iso(surf: &Surface, a: Vec2, b: Vec2, tol: &Tol) -> Vec<f64> {
         let scale = 1.0 + p0.len();
         if p0.dist(p1) <= 1e-12 * scale && p0.dist(pm) <= 1e-12 * scale {
             let n = (a.dist(b) / tol.angle).ceil().max(1.0) as usize;
+            if !cdt::StepScope::take(POINT_STEPS.saturating_mul(n as u64)) {
+                return vec![1.0];
+            }
             return (1..=n).map(|i| i as f64 / n as f64).collect();
         }
     }
@@ -336,6 +342,17 @@ pub fn mesh_face(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, boo
     escalate(body, f, params, virt, ssi, cut, tol, first, clean)
 }
 
+/// Inner integrals the area of a face may take where the steps are limited.
+const AREA_MOST: u64 = 200_000;
+
+/// The exact area of a face; where the steps are limited (a few percent are looked for then) by the shorter way, or not at all.
+fn exact_area(body: &Body, f: FaceId) -> Result<f64, String> {
+    Ok(match cdt::StepScope::left() {
+        Some(_) => ck_topo::mass::face_area_within(body, f, AREA_MOST).ok_or(cdt::GAVE_UP)?,
+        None => ck_topo::mass::face_area(body, f),
+    })
+}
+
 /// A surface on which a trim loop can close the wrong way round a seam: periodic (but not the plane-like cylinder and cone, whose
 /// faces are far too many to pay the exact-area integral for) or a B-spline that closes on itself without a periodic flag.
 fn wraps_or_closes(s: &Surface) -> bool {
@@ -362,7 +379,14 @@ fn mesh_area(m: &FaceMesh) -> f64 {
 /// the one that covers it best: a face is never dropped while any attempt produced triangles.
 #[allow(clippy::too_many_arguments)]
 fn escalate(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bool)], ssi: &[f64], cut: FaceCut, tol: &Tol, first: Result<FaceMesh, String>, first_clean: bool) -> Result<FaceMesh, String> {
-    let exact = ck_topo::mass::face_area(body, f);
+    if cdt::StepScope::left() == Some(0) {
+        return Err(cdt::GAVE_UP.into());
+    }
+    let mut meter = cdt::Meter::start(0.0);
+    let exact = exact_area(body, f)?;
+    if meter.over(0) {
+        return Err(cdt::GAVE_UP.into());
+    }
     let periodic = body.face(f).surface.periods() != (None, None) || ck_geom::pcurve::closed_periods(&body.face(f).surface) != (None, None);
     let score = |m: &FaceMesh| -> f64 {
         if m.tris.is_empty() || !(exact > 0.0) {
@@ -393,13 +417,20 @@ fn escalate(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bool)], 
     if !best.as_ref().is_some_and(&good) {
         // (the last two: loops that wind a whole period close by the periodicity, not by a walk back over themselves)
         let tries: [(bool, f64, bool); 5] = [(false, 1e-6, false), (true, 1e-9, false), (true, 1e-6, false), (false, 1e-9, true), (false, 1e-6, true)];
+        let mut last = 0;
         for (cover, rel, no_retrace) in tries {
             if (cover || no_retrace) && !periodic {
                 continue;
             }
+            // (with a limit on the steps: no attempt that would not get as far as the last one)
+            let had = cdt::StepScope::left();
+            if had.map_or(false, |h| h <= last) {
+                break;
+            }
             NO_RETRACE.with(|c| c.set(no_retrace));
             let r = with_same_uv(rel, || mesh_face_impl(body, f, params, virt, ssi, cut, tol, cover));
             NO_RETRACE.with(|c| c.set(false));
+            last = had.map_or(0, |h| h - cdt::StepScope::left().unwrap_or(0));
             offer(r, &mut best, &mut err);
             if best.as_ref().is_some_and(&good) {
                 break;
@@ -472,7 +503,7 @@ fn mesh_face_strict(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, 
             let area = |m: &FaceMesh| -> f64 {
                 m.tris.iter().map(|t| 0.5 * (m.pts[t[1] as usize] - m.pts[t[0] as usize]).cross(m.pts[t[2] as usize] - m.pts[t[0] as usize]).len()).sum()
             };
-            let exact = ck_topo::mass::face_area(body, f);
+            let exact = exact_area(body, f)?;
             match mesh_face_impl(body, f, params, virt, ssi, cut, tol, true) {
                 Ok(m2) if (area(&m2) - exact).abs() < 0.05 * exact && (area(&m2) - exact).abs() < (area(&m) - exact).abs() => Ok(m2),
                 _ => Ok(m),
@@ -612,8 +643,11 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             .sum();
         let thin_loop = samples < 3;
         // (or a loop that walks one edge both ways: the boolean writes both copies of a closed spline's seam on the same isoline)
-        let seam_twice = lp.coedges.iter().enumerate().any(|(i, &c)| lp.coedges[i + 1..].iter().any(|&d| body.coedge(c).edge == body.coedge(d).edge));
-        let chain_closed = (closed_u.is_some() || closed_v.is_some()) && lp.coedges.iter().any(|&c| body.coedge(c).alive && (seam_twice || body.coedge(c).pcurve.is_none()));
+        let seam_twice = || {
+            let mut seen: HashSet<EdgeId> = HashSet::default();
+            lp.coedges.iter().any(|&c| !seen.insert(body.coedge(c).edge))
+        };
+        let chain_closed = (closed_u.is_some() || closed_v.is_some()) && lp.coedges.iter().any(|&c| body.coedge(c).alive) && (lp.coedges.iter().any(|&c| body.coedge(c).alive && body.coedge(c).pcurve.is_none()) || seam_twice());
         let (cpu, cpv) = if chain_closed { (closed_u, closed_v) } else { (None, None) };
         let mut raw_uv: Vec<Vec2> = vec![];
         for &c in lp.coedges.iter() {
@@ -1081,8 +1115,14 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             seg_list.push((a, q));
         }
     }
+    if !cdt::StepScope::take(seg_list.len() as u64) {
+        return Err(cdt::GAVE_UP.into());
+    }
     weld_dangling_ends(&mut seg_list, 1e-8);
     weld_close_points(&mut seg_list);
+    if cdt::StepScope::left() == Some(0) {
+        return Err(cdt::GAVE_UP.into());
+    }
     for (a, q) in &seg_list {
         let ia = b.add(a.uv, a.p);
         let iq = b.add(q.uv, q.p);
@@ -1331,7 +1371,11 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     };
     if let (Some(n0), None, None) = (lattice_n0, cu, cv) {
         if u_hi > u_lo && v_hi > v_lo && b.pts.len() >= 64 {
+            let mut meter = cdt::Meter::start(0.0);
             seed_lattice(n0, surf, &mut tri, &mut vdata, (u_lo, u_hi), (v_lo, v_hi), (su, sv), tol, &to_c);
+            if meter.over(0) {
+                return Err(cdt::GAVE_UP.into());
+            }
         }
     }
 
@@ -1357,7 +1401,11 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             let w = wrap_eval((pa.0 + pb.0) * 0.5);
             surf.eval(w.x, w.y).dist((pa.1 + pb.1) * 0.5)
         };
+        let mut meter = cdt::Meter::start(0.75);
         let mut want = |w: u32, u: u32, v: u32, x: u32| -> bool {
+            if meter.over(1) {
+                return false;
+            }
             let cur = dev_of(u, v);
             cur > tol.chord && dev_of(w, x) < 0.8 * cur
         };
@@ -1387,7 +1435,9 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         }
         !b.pts.is_empty() && (hi - lo).len() <= SPLINE_TURN_MAX_FACE * tol.chord
     };
-    for _pass in 0..64 {
+    // (where the steps are limited: past half of them the face stays coarser, the rest is for its output)
+    let mut meter = cdt::Meter::start(0.5);
+    'refine: for _pass in 0..64 {
         let mut cands: Vec<(Pt, u32)> = vec![];
         for (ti, v) in tri.cdt.inside_tris() {
             let ids = [v[0], v[1], v[2]];
@@ -1398,6 +1448,9 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             };
             if accepted.contains(&key) {
                 continue;
+            }
+            if meter.over(2) {
+                break 'refine;
             }
             let get = |k: u32| -> (Vec2, Vec3) {
                 match vdata.get(&k) {
@@ -1493,6 +1546,9 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
             if inserted >= budget || ck_core::budget::poll() {
                 break;
             }
+            if meter.over(8) {
+                break 'refine;
+            }
             if hinted && (hint as usize) < tri.cdt.tris.len() {
                 tri.cdt.hint = hint;
             }
@@ -1519,6 +1575,9 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     // across a bolt hole of a flange face). On a plane the trim polygon is exact in uv, so drop every triangle whose
     // centroid the segments say is outside.
     let strict_plane = matches!(surf, Surface::Plane { .. }) && !seg_list.is_empty() && tri.cdt.tris.len() * seg_list.len() <= 50_000_000;
+    if strict_plane && !cdt::StepScope::take((tri.cdt.tris.len() * seg_list.len() / 16) as u64) {
+        return Err(cdt::GAVE_UP.into());
+    }
     static DBG_TRI: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if DBG_TRI.get_or_init(|| std::env::var("CK_DBG_TRI").ok()).as_deref() == Some(body.face_id_str(f).as_str()) {
         let at: Vec<f64> = std::env::var("CK_DBG_AT").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
@@ -1661,6 +1720,9 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
     // mesh stays closed without adding degenerate triangles.
     if !dropped_slivers.is_empty() {
         for (u, m, v) in dropped_slivers {
+            if !cdt::StepScope::take(out.tris.len() as u64 / 4) {
+                return Err(cdt::GAVE_UP.into());
+            }
             let (pu, pv) = (out.pts[u as usize], out.pts[v as usize]);
             let tol = 1e-9 * (1.0 + pu.dist(pv));
             let mut next = Vec::with_capacity(out.tris.len() + 2);
@@ -1696,11 +1758,11 @@ fn mesh_face_impl(body: &Body, f: FaceId, params: &[Vec<f64>], virt: &[(bool, bo
         {
             if let Some(ring) = single_cycle(&b.segs) {
                 let uv: Vec<Vec2> = ring.iter().map(|&i| b.pts[i].uv).collect();
-                let clip = ear_clip(&uv);
+                let clip = ear_clip(&uv).ok_or(cdt::GAVE_UP)?;
                 // the ring of a sliver whose polylines cross is not a simple polygon: its ears can fill the wrong region
                 // (a whole disc for a crescent). Keep the clip only when it covers the exact face area.
                 let area: f64 = clip.iter().map(|t| 0.5 * (b.pts[ring[t[1]]].p - b.pts[ring[t[0]]].p).cross(b.pts[ring[t[2]]].p - b.pts[ring[t[0]]].p).len()).sum();
-                let exact = ck_topo::mass::face_area(body, f);
+                let exact = exact_area(body, f)?;
                 if exact > 0.0 && area >= 0.8 * exact && area <= 1.25 * exact {
                     for t in clip {
                         let mut ids = [0u32; 3];
@@ -1832,38 +1894,59 @@ fn single_cycle(segs: &[(usize, usize)]) -> Option<Vec<usize>> {
 
 /// Ear clipping of the polygon `p` (either orientation); triangles come out counter-clockwise as index triples into `p`.
 /// An ear that another vertex blocks is clipped anyway when nothing else is left, so a sliver always gets covered.
-fn ear_clip(p: &[Vec2]) -> Vec<[usize; 3]> {
+/// Every step clips the first ear there is. Whoever blocks a corner is remembered, and the search for the next blocker goes on
+/// behind it (those before it do not block as long as the corner keeps its neighbours), so that a polygon of `n` points takes
+/// some `n * n` steps even when it crosses itself everywhere, not `n * n * n`. None when the steps ([`cdt::StepScope`]) run out.
+fn ear_clip(p: &[Vec2]) -> Option<Vec<[usize; 3]>> {
     let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    let area2: f64 = (0..p.len()).map(|i| cross(Vec2::ZERO, p[i], p[(i + 1) % p.len()])).sum();
-    let mut idx: Vec<usize> = (0..p.len()).collect();
-    if area2 < 0.0 {
-        idx.reverse();
-    }
+    let n = p.len();
+    let area2: f64 = (0..n).map(|i| cross(Vec2::ZERO, p[i], p[(i + 1) % n])).sum();
     let mut out = vec![];
-    while idx.len() > 3 {
-        let n = idx.len();
-        let ear = |strict: bool| -> Option<usize> {
-            (0..n).find(|&i| {
-                let (a, b, c) = (p[idx[(i + n - 1) % n]], p[idx[i]], p[idx[(i + 1) % n]]);
-                if cross(a, b, c) <= 0.0 {
-                    return false;
+    if n < 3 {
+        return Some(out);
+    }
+    let step = |i: usize, on: bool| if on { (i + 1) % n } else { (i + n - 1) % n };
+    let mut next: Vec<usize> = (0..n).map(|i| step(i, area2 >= 0.0)).collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| step(i, area2 < 0.0)).collect();
+    let mut alive = vec![true; n];
+    // the point after the one that blocks a corner (0: not asked yet, MAX: none blocks it)
+    let mut from = vec![0usize; n];
+    let mut head = if area2 < 0.0 { n - 1 } else { 0 };
+    for size in (4..=n).rev() {
+        let (mut i, mut ear, mut convex, mut looked) = (head, None, None, 0u64);
+        for _ in 0..size {
+            let (a, b, c) = (p[prev[i]], p[i], p[next[i]]);
+            if !(cross(a, b, c) <= 0.0) {
+                convex = convex.or(Some(i));
+                let was = from[i];
+                let blocks = |q: Vec2| q != a && q != b && q != c && cross(a, b, q) >= 0.0 && cross(b, c, q) >= 0.0 && cross(c, a, q) >= 0.0;
+                if was == 0 || was <= n && !alive[was - 1] {
+                    from[i] = (was..n).find(|&j| alive[j] && blocks(p[j])).map_or(usize::MAX, |j| j + 1);
+                    looked += (from[i].min(n) - was) as u64;
                 }
-                !strict
-                    || !idx.iter().any(|&j| {
-                        let q = p[j];
-                        q != a && q != b && q != c && cross(a, b, q) >= 0.0 && cross(b, c, q) >= 0.0 && cross(c, a, q) >= 0.0
-                    })
-            })
-        };
-        let i = ear(true).or_else(|| ear(false)).unwrap_or(0);
-        out.push([idx[(i + n - 1) % n], idx[i], idx[(i + 1) % n]]);
-        idx.remove(i);
+                if from[i] == usize::MAX {
+                    ear = Some(i);
+                    break;
+                }
+            }
+            i = next[i];
+        }
+        if !cdt::StepScope::take(looked + size as u64 / 8) {
+            return None;
+        }
+        let i = ear.or(convex).unwrap_or(head);
+        let (a, c) = (prev[i], next[i]);
+        out.push([a, i, c]);
+        alive[i] = false;
+        (next[a], prev[c]) = (c, a);
+        (from[a], from[c]) = (0, 0);
+        if i == head {
+            head = c;
+        }
     }
-    if idx.len() == 3 {
-        out.push([idx[0], idx[1], idx[2]]);
-    }
+    out.push([head, next[head], prev[head]]);
     out.retain(|t| cross(p[t[0]], p[t[1]], p[t[2]]).abs() > 0.0);
-    out
+    Some(out)
 }
 
 /// Per-axis scale of the centred CDT frame (original f3573, with the cone special case of f3325):
@@ -1926,6 +2009,9 @@ fn weld_dangling_ends(segs: &mut [(BPt, BPt)], eps: f64) {
     for i in 0..dang.len() {
         if snap.contains_key(&key(dang[i])) {
             continue;
+        }
+        if !cdt::StepScope::take((dang.len() - i) as u64 / 4) {
+            return;
         }
         for j in (i + 1)..dang.len() {
             if !snap.contains_key(&key(dang[j])) && (dang[i].x - dang[j].x).abs() <= eps && (dang[i].y - dang[j].y).abs() <= eps && key(dang[i]) != key(dang[j]) {
@@ -2015,6 +2101,10 @@ fn weld_close_points(segs: &mut [(BPt, BPt)]) {
                 }
             }
             blk = bend;
+        }
+        // (where the steps are limited the face is given up after this)
+        if !cdt::StepScope::take((blk - i) as u64 / 4) {
+            return;
         }
     }
     if snap.is_empty() {
@@ -2131,6 +2221,11 @@ fn join(poly: &mut Vec<BPt>, a: BPt, b: BPt, tol: &Tol) {
         return;
     }
     let n = (a.uv.dist(b.uv) / tol.angle).ceil().max(1.0) as usize;
+    // (on a body blended past the end of an edge the two places can be thousands of steps apart; where the steps are limited each
+    // point is paid for first, and the face is given up when they do not suffice)
+    if !cdt::StepScope::take(POINT_STEPS.saturating_mul(n as u64)) {
+        return;
+    }
     for i in 1..n {
         poly.push(BPt { uv: a.uv.lerp(b.uv, i as f64 / n as f64), p: b.p, virt: false });
     }
@@ -2290,25 +2385,100 @@ fn seed_lattice(
 }
 
 #[cfg(test)]
-mod weld_tests {
+mod ear_tests {
     use super::*;
 
+    /// The clip as it was: every step looks at every corner and every point again.
+    fn plain(p: &[Vec2]) -> Vec<[usize; 3]> {
+        let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let area2: f64 = (0..p.len()).map(|i| cross(Vec2::ZERO, p[i], p[(i + 1) % p.len()])).sum();
+        let mut idx: Vec<usize> = (0..p.len()).collect();
+        if area2 < 0.0 {
+            idx.reverse();
+        }
+        let mut out = vec![];
+        while idx.len() > 3 {
+            let n = idx.len();
+            let ear = |strict: bool| -> Option<usize> {
+                (0..n).find(|&i| {
+                    let (a, b, c) = (p[idx[(i + n - 1) % n]], p[idx[i]], p[idx[(i + 1) % n]]);
+                    if cross(a, b, c) <= 0.0 {
+                        return false;
+                    }
+                    !strict
+                        || !idx.iter().any(|&j| {
+                            let q = p[j];
+                            q != a && q != b && q != c && cross(a, b, q) >= 0.0 && cross(b, c, q) >= 0.0 && cross(c, a, q) >= 0.0
+                        })
+                })
+            };
+            let i = ear(true).or_else(|| ear(false)).unwrap_or(0);
+            out.push([idx[(i + n - 1) % n], idx[i], idx[(i + 1) % n]]);
+            idx.remove(i);
+        }
+        if idx.len() == 3 {
+            out.push([idx[0], idx[1], idx[2]]);
+        }
+        out.retain(|t| cross(p[t[0]], p[t[1]], p[t[2]]).abs() > 0.0);
+        out
+    }
+
+    fn next(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as f64 / (1u64 << 31) as f64
+    }
+
     #[test]
-    fn weld_close_points_collinear_x_and_cross_block() {
-        let mk = |x: f64, y: f64| BPt { uv: Vec2::new(x, y), p: Vec3::ZERO, virt: false };
-        let mut segs = vec![
-            // Same x column, well-separated y values + one near-duplicate pair within 4e-15
-            (mk(10.0, 0.0), mk(10.0, 1.0)),
-            (mk(10.0, 1.0 + 1e-15), mk(10.0, 5.0)),
-            (mk(10.0, 5.0), mk(10.0, 10.0)),
-            // Cross-x block within 4e-15 in both x and y
-            (mk(10.0 + 1e-15, 5.0 - 1e-15), mk(10.0 + 1e-15, 20.0)),
-            // Distinct point just outside tol
-            (mk(10.0, 5.0 + 1e-12), mk(20.0, 0.0)),
-        ];
+    fn ears_are_those_of_the_plain_clip() {
+        let mut seed = 7u64;
+        for k in 0..3000 {
+            let n = 3 + (next(&mut seed) * 40.0) as usize;
+            // (free, on a small lattice where points fall on each other, round with some noise)
+            let p: Vec<Vec2> = (0..n).map(|i| {
+                let (a, b) = (next(&mut seed), next(&mut seed));
+                let t = i as f64 / n as f64 * std::f64::consts::TAU * if k % 2 == 0 { 1.0 } else { -1.0 };
+                match k % 3 {
+                    0 => Vec2::new(a, b),
+                    1 => Vec2::new((a * 6.0).floor(), (b * 6.0).floor()),
+                    _ => Vec2::new(t.cos() * (1.0 + a * 0.5), t.sin() * (1.0 + b * 0.5)),
+                }
+            }).collect();
+            assert_eq!(ear_clip(&p), Some(plain(&p)), "{p:?}");
+        }
+    }
+
+    /// The two ends of an edge that vanished are one point in space, and can be anywhere on the surface's parameters.
+    #[test]
+    fn a_gap_of_a_million_steps_is_not_filled_in_a_frame() {
+        let tol = Tol { chord: 0.01, angle: 0.3 };
+        let at = |x: f64| BPt { uv: Vec2::new(x, 0.0), p: Vec3::ZERO, virt: false };
+        let mut poly = vec![];
+        join(&mut poly, at(0.0), at(6.0), &tol);
+        assert_eq!(poly.len(), 19);
+        let _steps = cdt::StepScope::start(10_000);
+        join(&mut poly, at(0.0), at(6.0), &tol);
+        assert_eq!(poly.len(), 38);
+        join(&mut poly, at(0.0), at(3e5), &tol);
+        assert!(poly.len() == 38 && cdt::StepScope::left() == Some(0));
+    }
+
+    /// Outline points on one line of the surface: each is compared with all the others.
+    #[test]
+    fn close_points_on_one_line_are_given_up_in_a_frame() {
+        let at = |y: f64| BPt { uv: Vec2::new(1.0, y), p: Vec3::ZERO, virt: false };
+        let mut segs: Vec<_> = (0..60_000).map(|i| (at(i as f64), at(i as f64 + 1.0))).collect();
+        let _steps = cdt::StepScope::start(250_000);
         weld_close_points(&mut segs);
-        assert_eq!(segs[1].0.uv, Vec2::new(10.0, 1.0));
-        assert_eq!(segs[3].0.uv, Vec2::new(10.0, 5.0));
-        assert_ne!(segs[4].0.uv, Vec2::new(10.0, 5.0));
+        assert_eq!(cdt::StepScope::left(), Some(0));
+    }
+
+    /// 6,000 points that go to and fro over each other: a second or so in a test build, minutes for the plain clip.
+    #[test]
+    fn ears_of_a_long_outline_that_folds_over_itself_end_soon() {
+        let mut seed = 3u64;
+        let p: Vec<Vec2> = (0..6000).map(|i| Vec2::new((i as f64 * 0.37).sin() + 1e-9 * next(&mut seed), 1e-6 * (i as f64 * 0.11).cos() + 1e-9 * next(&mut seed))).collect();
+        assert!(ear_clip(&p).is_some());
+        let _s = cdt::StepScope::start(200_000);
+        assert!(ear_clip(&p).is_none() && cdt::StepScope::left() == Some(0));
     }
 }

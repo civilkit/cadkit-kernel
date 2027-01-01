@@ -527,6 +527,17 @@ pub(super) fn oblique_floor_plane(b: &Body, v: ck_topo::body::VertexId, faces: &
 /// is run on past the end and trimmed to the material side of that surface: the solid of revolution inside the surface
 /// (kept when the material is inside it, cut away when the material is outside), big enough to hold the tool's box.
 pub(super) fn oblique_end_surface(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], out: Vec3, bb: (Vec3, Vec3)) -> Option<(FaceId, OverflowClip)> {
+    end_surface(b, v, faces, out, bb, false)
+}
+
+/// As [`oblique_end_surface`] for an edge that runs into a round or conical wall standing there (a rib's foot against a round
+/// boss, a step's corner against the inside of a ring): the tool is trimmed to the open side of the wall.
+pub(super) fn standing_end_surface(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], out: Vec3, bb: (Vec3, Vec3)) -> Option<(FaceId, OverflowClip)> {
+    end_surface(b, v, faces, out, bb, true)
+}
+
+/// [`oblique_end_surface`], or [`standing_end_surface`] with `into`.
+fn end_surface(b: &Body, v: ck_topo::body::VertexId, faces: &[FaceId], out: Vec3, bb: (Vec3, Vec3), into: bool) -> Option<(FaceId, OverflowClip)> {
     let mut ends: Vec<FaceId> = vec![];
     for x in b.edge_ids().filter(|&x| b.edge(x).v0 == v || b.edge(x).v1 == v) {
         for f in b.edge_faces(x) {
@@ -546,7 +557,7 @@ pub(super) fn oblique_end_surface(b: &Body, v: ck_topo::body::VertexId, faces: &
     };
     let pv = b.vertex(v).p;
     let n = nrm_at(b, g, pv);
-    if !(n.dot(out) > 1e-6) {
+    if !((if into { -n.dot(out) } else { n.dot(out) }) > 1e-6) {
         return None;
     }
     let ax = frame.z.normalize();
@@ -591,7 +602,50 @@ pub(super) fn oblique_end_surface(b: &Body, v: ck_topo::body::VertexId, faces: &
     let fr = ck_geom::frame_from(frame.o, x.cross(ax), x);
     let prof = Profile::new(fr, vec![ProfileRegion { outer: ProfileLoop::new(segs), holes: vec![] }]).normalized();
     let solid = ck_topo::make::revolve::revolve("clip", &prof, frame.o, ax, 0.0, std::f64::consts::TAU).ok()?;
-    Some((g, if inside { OverflowClip::Keep(solid) } else { OverflowClip::Cut(solid) }))
+    Some((g, if inside != into { OverflowClip::Keep(solid) } else { OverflowClip::Cut(solid) }))
+}
+
+/// How far past `v` (direction `out`, unit) a straight tool has to run for the cylinder or cone `g` that ends the edge to cut
+/// all of its section: the largest distance from the section's points `section` (offsets from the edge) along `out` to the
+/// surface, zero at least. `None` when one of those lines misses the surface, or meets it further off than `limit` or from
+/// the other side: the wall does not close the round there. The edge leaves the material through the wall at `v`, or runs into
+/// a wall standing there.
+pub(super) fn run_on_to_surface(b: &Body, v: ck_topo::body::VertexId, g: FaceId, out: Vec3, section: &[Vec3], limit: f64) -> Option<f64> {
+    let mut far = 0.0f64;
+    for w in section {
+        far = far.max(line_to_surface(b, v, g, out, *w).filter(|t| t.abs() <= limit)?);
+    }
+    Some(far)
+}
+
+/// Where the line through `v + w` along `out` passes the cylinder or cone `g` that ends an edge at `v`, the same way through
+/// it as the edge does, as a distance from there along `out` (negative: before it).
+pub(super) fn line_to_surface(b: &Body, v: ck_topo::body::VertexId, g: FaceId, out: Vec3, w: Vec3) -> Option<f64> {
+    let (frame, r, slope) = match &b.face(g).surface {
+        Surface::Cylinder { frame, r } => (*frame, *r, 0.0),
+        Surface::Cone { frame, r, semi_angle } => (*frame, *r, semi_angle.tan()),
+        _ => return None,
+    };
+    let (ax, pv) = (frame.z.normalize(), b.vertex(v).p);
+    let side = nrm_at(b, g, pv).dot(out).signum();
+    // |q + t d|^2 = (rho + slope (dz) t)^2 with q, d square to the axis and rho the surface's radius at the point's height
+    let rel = pv + w - frame.o;
+    let (h, dz) = (rel.dot(ax), out.dot(ax));
+    let (q, d, rho) = (rel - ax * h, out - ax * dz, r + slope * h);
+    let (qa, qb, qc) = (d.dot(d) - (slope * dz).powi(2), q.dot(d) - rho * slope * dz, q.dot(q) - rho * rho);
+    let roots = if qa.abs() < 1e-12 {
+        if qb.abs() < 1e-12 { return None }
+        [-qc / (2.0 * qb); 2]
+    } else {
+        let disc = qb * qb - qa * qc;
+        if disc < 0.0 { return None }
+        [(-qb - disc.sqrt()) / qa, (-qb + disc.sqrt()) / qa]
+    };
+    // (on this nappe, and through the wall the same way as the edge at `v`)
+    roots
+        .into_iter()
+        .filter(|t| rho + slope * dz * t > 0.0 && nrm_at(b, g, pv + w + out * *t).dot(out) * side > 1e-6)
+        .min_by(|x, y| x.abs().total_cmp(&y.abs()))
 }
 
 /// The only other face at vertex `v` (any surface) leans over the edge's continuation past `v` (direction `out`): its

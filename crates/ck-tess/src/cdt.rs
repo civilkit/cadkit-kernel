@@ -312,8 +312,18 @@ pub mod predicates {
         }
     }
 
+    thread_local! {
+        static EXACT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many exact stages this thread has run: each takes as long as dozens of the plain ones.
+    pub fn exact_runs() -> u64 {
+        EXACT.with(|e| e.get())
+    }
+
     /// The exact sign stage of [`orient2d`].
     fn orient2d_exact(a: Pt, b: Pt, c: Pt) -> f64 {
+        EXACT.with(|e| e.set(e.get() + 1));
         let (acx, n1) = diff2(a[0], c[0]);
         let (acy, n2) = diff2(a[1], c[1]);
         let (bcx, n3) = diff2(b[0], c[0]);
@@ -579,6 +589,7 @@ pub mod predicates {
 }
 
 use self::predicates::{incircle, orient2d};
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 pub type Pt = [f64; 2];
@@ -616,6 +627,8 @@ pub struct Cdt {
     pub hint: u32,
     /// Count of segments that could not be recovered (original: field at +0x30).
     pub failed: u32,
+    /// Steps left (see [`StepScope`]): at nothing the segments still to come fail instead of being looked for.
+    left: Cell<u64>,
     /// The flip stack of [`Cdt::legalize`], kept between insertions so that each one does not allocate its own.
     lstack: Vec<(u32, usize)>,
 }
@@ -635,7 +648,7 @@ impl Cdt {
         let r2 = r + r;
         let pts = vec![[cx - r2, lo], [cx + r2, lo], [cx, cy + r2]];
         let t = Tri { v: [0, 1, 2], n: [NONE; 3], c: [false; 3], region: 0, alive: true };
-        Cdt { eps, pts, tris: vec![t], vt: vec![0, 0, 0], hint: 0, failed: 0, lstack: Vec::new() }
+        Cdt { eps, pts, tris: vec![t], vt: vec![0, 0, 0], hint: 0, failed: 0, left: Cell::new(u64::MAX), lstack: Vec::new() }
     }
 
     pub fn is_super(&self, v: u32) -> bool { v < 3 }
@@ -646,6 +659,15 @@ impl Cdt {
     }
 
     pub fn orient(&self, a: u32, b: u32, c: u32) -> f64 { orient2d(self.pts[a as usize], self.pts[b as usize], self.pts[c as usize]) }
+
+    fn spend(&self, n: u64) {
+        self.left.set(self.left.get().saturating_sub(n));
+    }
+
+    /// Whether the steps are used up.
+    pub fn spent(&self) -> bool {
+        self.left.get() == 0
+    }
 
     /// Makes the neighbour's pointer for the edge `(a, b)` of a new triangle (seen from the neighbour as `(b, a)`) point at `t`
     /// (original: the first of n[0..3] equal to the old triangle id is overwritten; same effect for a consistent mesh).
@@ -666,6 +688,13 @@ impl Cdt {
     /// The triangle holding the edge between `u` and `v` and the index of that edge in it (original f3278): fan walk from `vt[u]`,
     /// preferring the triangle where the edge runs `u -> v`.
     pub fn find_edge(&self, u: u32, v: u32) -> Option<(u32, usize)> {
+        let mut steps = 1;
+        let r = self.fan_edge(u, v, &mut steps);
+        self.spend(steps);
+        r
+    }
+
+    fn fan_edge(&self, u: u32, v: u32, steps: &mut u64) -> Option<(u32, usize)> {
         let start = self.vt[u as usize];
         if start == NONE { return None; }
         let mut cur = start;
@@ -689,6 +718,7 @@ impl Cdt {
             }
             if nxt != NONE && nxt != start && cnt < 0xfff {
                 cnt += 1;
+                *steps += 1;
                 cur = nxt;
             } else {
                 break;
@@ -705,6 +735,7 @@ impl Cdt {
             let nxt = tr.n[k2];
             if nxt != NONE && nxt != start && cnt < 0xfff {
                 cnt += 1;
+                *steps += 1;
                 cur = nxt;
             } else {
                 return None;
@@ -804,12 +835,14 @@ impl Cdt {
                     continue 'walk;
                 }
             }
+            WALKED.with(|w| w.set(w.get() + steps as u64));
             return Some(t);
         }
     }
 
     fn locate_scan(&self, p: Pt) -> Loc {
         // original f3301: brute-force scan in triangle order
+        WALKED.with(|w| w.set(w.get() + 5 * self.tris.len() as u64));
         for (i, tr) in self.tris.iter().enumerate() {
             if !tr.alive { continue; }
             let (a, b, c) = (self.pts[tr.v[0] as usize], self.pts[tr.v[1] as usize], self.pts[tr.v[2] as usize]);
@@ -860,6 +893,7 @@ impl Cdt {
         while let Some((t, k)) = stack.pop() {
             budget -= 1;
             if budget <= 0 { return; }
+            self.spend(1);
             let tr = self.tris[t as usize];
             if !tr.alive || tr.c[k] { continue; }
             let s = tr.n[k];
@@ -962,6 +996,8 @@ impl Cdt {
         crate::tr!(6, 0, a0, b0, 0);
         let mut work: Vec<(u32, u32)> = vec![(a0, b0)];
         let mut iters = 0u32;
+        // crossings that were put beside the edge they are on
+        let mut beside = 0u32;
         // Work budget in iterations (no clock: the wasm host's clock is not trusted to fire): a legitimate segment is split once per
         // constrained edge it crosses, so a few multiples of the point count is generous. A segment that keeps splitting (two nearly
         // overlapping constraints whose crossing point creeps along them, one new point per round, each round walking the whole fan)
@@ -969,7 +1005,7 @@ impl Cdt {
         let cap = (2_000 + 8 * self.pts.len() as u32).min(100_001);
         while let Some((a, b)) = work.pop() {
             iters += 1;
-            if iters >= cap { self.failed += 1; break; }
+            if iters >= cap || self.spent() { self.failed += 1; break; }
             if a == b { continue; }
             if let Some((t, k)) = self.find_edge(a, b) {
                 self.mark_edge(t, k);
@@ -977,6 +1013,19 @@ impl Cdt {
             }
             match self.segment_walk(a, b) {
                 Walk::Split(m) => { work.push((m, b)); work.push((a, m)); }
+                Walk::Beside(p, q, m) => {
+                    work.push((m, b));
+                    work.push((a, m));
+                    // the crossing point is rounded, so `m` is a hair beside the edge p-q, which is still whole: the segment crosses it
+                    // again a hair further on. Mostly that ends after a few. Two edges that nearly lie on each other went on for
+                    // thousands of points, with a fan at `p` that took minutes to flip out: so p-q is led through `m` as well.
+                    beside += 1;
+                    if beside > BESIDE {
+                        if let Some((t, k)) = self.find_edge(p, q) { self.unmark_edge(t, k); }
+                        work.push((m, q));
+                        work.push((p, m));
+                    }
+                }
                 Walk::Touch(p, q, v) => {
                     // the segment ends (within rounding) on the constrained edge p-q: split that edge at the vertex `v`
                     // (a or b) and retry both halves and the segment
@@ -1014,6 +1063,7 @@ impl Cdt {
             let nxt = tr.n[(k + 1) % 3];
             if nxt != NONE && nxt != start && cnt < 0xfff { cnt += 1; cur = nxt; } else { break; }
         }
+        self.spend(cnt as u64);
         if wedge.is_none() {
             let mut cur = start;
             let mut cnt = 0u32;
@@ -1046,12 +1096,22 @@ impl Cdt {
                 // ill-conditioned and would otherwise creep along them, one new point a hair from the last each round)
                 let eps = 1e-9 * (1.0 + pa[0].abs().max(pa[1].abs()).max(pb[0].abs()).max(pb[1].abs()));
                 let near = |q: [f64; 2]| (pt[0] - q[0]).abs().max((pt[1] - q[1]).abs()) < eps;
-                let m = if near(pa) { a } else if near(pb) { b } else { self.insert_point(pt) };
+                let (m, on) = if near(pa) {
+                    (a, true)
+                } else if near(pb) {
+                    (b, true)
+                } else {
+                    match self.locate(pt) {
+                        Loc::In(t) => (self.insert_in_tri(t, pt), false),
+                        Loc::Edge(t, k) => (self.insert_on_edge(t, k, pt), true),
+                        Loc::Vertex(v) => (v, true),
+                    }
+                };
                 if m == a || m == b {
                     if p == m || q == m || p == a || p == b || q == a || q == b { return Walk::Fail; }
                     return Walk::Touch(p, q, m);
                 }
-                return Walk::Split(m);
+                return if on { Walk::Split(m) } else { Walk::Beside(p, q, m) };
             }
             crossed.push((p, q));
             let nb = tr.n[k];
@@ -1064,7 +1124,8 @@ impl Cdt {
             k = if o > 0.0 { (j + 1) % 3 } else { (j + 2) % 3 };
             cur = nb;
             count += 1;
-            if count == 1_000_001 { return Walk::Fail; }
+            self.spend(1);
+            if count == 1_000_001 || self.spent() { return Walk::Fail; }
         }
 
         // --- 3. flip the crossed edges out, FIFO
@@ -1073,7 +1134,7 @@ impl Cdt {
         let mut popped = 0u32;
         while let Some((u, v)) = queue.pop_front() {
             popped += 1;
-            if popped == 200_000 { return Walk::Fail; }
+            if popped == 200_000 || self.spent() { return Walk::Fail; }
             let mut requeue = true;
             if let Some((t, k)) = self.find_edge(u, v) {
                 let tr = self.tris[t as usize];
@@ -1118,12 +1179,117 @@ impl Cdt {
                         changed = true;
                     }
                 }
-                if !changed || pass > 0x3e { break; }
+                if !changed || pass > 0x3e || self.spent() { break; }
                 pass += 1;
             }
         }
         self.mark_segment(a, b);
         Walk::Recovered
+    }
+}
+
+/// So often a segment may miss the edges it crosses before those are led through the crossing points too.
+const BESIDE: u32 = 8;
+
+/// Steps (triangles looked at or flipped) one triangulation may take: so many for each point, and at least so many. Meshes of real faces
+/// take under 200 a point; past it the triangulation is given up ([`GAVE_UP`]).
+const STEPS: (u64, u64) = (20_000, 20_000_000);
+
+thread_local! {
+    static SCOPE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// How often something was left out for want of steps or time ([`StepScope::cuts`]).
+    static CUTS: Cell<u64> = const { Cell::new(0) };
+    /// Triangles passed on the way to a point.
+    static WALKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Fewer steps for all triangulations until it ends (a frame of a drag has no time for a hard one).
+pub struct StepScope {
+    prev: Option<u64>,
+    given: u64,
+}
+
+impl StepScope {
+    pub fn start(steps: u64) -> StepScope {
+        let prev = SCOPE.with(|s| s.get());
+        let given = prev.map_or(steps, |p| p.min(steps));
+        SCOPE.with(|s| s.set(Some(given)));
+        StepScope { prev, given }
+    }
+
+    /// Steps left in the innermost scope.
+    pub fn left() -> Option<u64> {
+        SCOPE.with(|s| s.get())
+    }
+
+    /// Take `n` steps for work outside a triangulation. False once they are used up; without a scope always true.
+    pub fn take(n: u64) -> bool {
+        SCOPE.with(|s| match s.get() {
+            None => true,
+            Some(left) => {
+                s.set(Some(left.saturating_sub(n)));
+                if left <= n {
+                    StepScope::cut();
+                }
+                left > n
+            }
+        })
+    }
+
+    fn cut() {
+        CUTS.with(|c| c.set(c.get().wrapping_add(1)));
+    }
+
+    /// Changes when a limit on the steps made a triangulation leave something out: such a mesh may be coarse, or missing, where one without
+    /// the limit is not.
+    pub fn cuts() -> u64 {
+        CUTS.with(|c| c.get())
+    }
+}
+
+/// What an exact sign and an evaluation of a surface count for, in steps.
+const DEAR: (u64, u64) = (16, 6);
+
+/// Takes what is done beside the steps off a [`StepScope`]: exact signs and evaluations. Does nothing without a scope.
+pub struct Meter {
+    on: bool,
+    seen: (u64, u64),
+    stop: u64,
+}
+
+impl Meter {
+    /// `keep`: the share of the steps left now that has to stay for what comes after.
+    pub fn start(keep: f64) -> Meter {
+        let left = StepScope::left();
+        WALKED.with(|w| w.set(0));
+        Meter { on: left.is_some(), seen: (predicates::exact_runs(), ck_core::budget::evals()), stop: left.map_or(0, |l| (l as f64 * keep) as u64) }
+    }
+
+    /// Count what was done since the last call and `n` steps. True when no more should be done, by the steps or by the clock.
+    pub fn over(&mut self, n: u64) -> bool {
+        if !self.on {
+            return false;
+        }
+        let now = (predicates::exact_runs(), ck_core::budget::evals());
+        let n = n + WALKED.with(|w| w.replace(0)) + DEAR.0 * now.0.wrapping_sub(self.seen.0) + DEAR.1 * now.1.wrapping_sub(self.seen.1);
+        self.seen = now;
+        StepScope::take(n);
+        let over = StepScope::left().map_or(false, |l| l <= self.stop) || ck_core::budget::time_ran_out();
+        if over {
+            StepScope::cut();
+        }
+        over
+    }
+}
+
+/// What [`triangulate`] answers when it used up its steps before every segment was in: the outline folds over itself, and what
+/// follows from half of it is not worth the time.
+pub const GAVE_UP: &str = "the outline folds over itself: given up";
+
+impl Drop for StepScope {
+    fn drop(&mut self) {
+        // (what was used in here is used of the scope around it too)
+        SCOPE.with(|s| s.set(self.prev.map(|p| p - self.given.saturating_sub(s.get().unwrap_or(0)))));
     }
 }
 
@@ -1133,6 +1299,8 @@ enum Walk {
     Touch(u32, u32, u32),
     /// Re-queue the segment as `(a, m)` and `(m, b)`.
     Split(u32),
+    /// The same, but `m` came to lie beside the constrained edge `(p, q)` that is crossed there.
+    Beside(u32, u32, u32),
     Fail,
 }
 
@@ -1354,23 +1522,51 @@ pub fn triangulate(pts: &[Pt], segs: &[(usize, usize)]) -> Result<Triangulation,
     }
     let eps = mx.max(1e-9) * 1e-13;
     let mut cdt = Cdt::new(b, eps);
-    let mut vmap = Vec::with_capacity(pts.len());
-    if pts.len() >= BRIO_MIN {
-        // Big faces: insertion in boundary order makes every new point a hull extension of a long thin strip, so each
-        // insertion flips O(n) edges around the far super-triangle corners (quadratic). Insert in a spatially coherent
-        // randomised order (BRIO) instead; vertices are numbered in insertion order, `vmap` maps the caller's indices.
-        vmap.resize(pts.len(), 0);
-        for i in brio_order(pts, b) {
-            vmap[i] = cdt.insert_point(pts[i]);
+    let scope = SCOPE.with(|s| s.get());
+    let own = (STEPS.0 * pts.len() as u64).max(STEPS.1);
+    let steps = scope.map_or(own, |s| s.min(own));
+    if steps == 0 {
+        return Err(GAVE_UP.into());
+    }
+    cdt.left.set(steps);
+    // (where the steps are limited, exact signs count too, and the clock is looked at)
+    let mut dear = predicates::exact_runs();
+    let mut over = |cdt: &Cdt| {
+        scope.is_some() && {
+            let now = predicates::exact_runs();
+            cdt.spend(1 + WALKED.with(|w| w.replace(0)) + DEAR.0 * (now - dear));
+            dear = now;
+            if ck_core::budget::time_ran_out() {
+                cdt.left.set(0);
+            }
+            cdt.spent()
         }
-    } else {
-        for &p in pts {
-            vmap.push(cdt.insert_point(p));
+    };
+    let mut vmap = vec![0; pts.len()];
+    // Big faces: insertion in boundary order makes every new point a hull extension of a long thin strip, so each
+    // insertion flips O(n) edges around the far super-triangle corners (quadratic). Insert in a spatially coherent
+    // randomised order (BRIO) instead; vertices are numbered in insertion order, `vmap` maps the caller's indices.
+    let order = if pts.len() >= BRIO_MIN { brio_order(pts, b) } else { (0..pts.len()).collect() };
+    for i in order {
+        if over(&cdt) {
+            break;
         }
+        vmap[i] = cdt.insert_point(pts[i]);
     }
     for &(a, b) in segs {
+        if over(&cdt) {
+            break;
+        }
         cdt.insert_segment(vmap[a], vmap[b]);
     }
+    if let Some(s) = scope {
+        SCOPE.with(|x| x.set(Some(s.saturating_sub(steps - cdt.left.get()))));
+    }
+    if cdt.spent() {
+        return Err(GAVE_UP.into());
+    }
+    // (what refines the face later has limits of its own)
+    cdt.left.set(u64::MAX);
     cdt.classify_parity();
     Ok(Triangulation { cdt, vmap })
 }
@@ -1378,6 +1574,86 @@ pub fn triangulate(pts: &[Pt], segs: &[(usize, usize)]) -> Result<Triangulation,
 #[cfg(test)]
 mod layer_tests {
     use super::*;
+
+    /// A closed outline of 55 points on a lattice of 0.1, each off by some 1e-11: many edges nearly lie on each other.
+    const FOLDED: [Pt; 55] = [
+        [0.10000000001470553, 0.10000000000509184],
+        [0.20000000001339263, 0.5000000000038057],
+        [0.5000000000168404, 4.72705085191383e-12],
+        [0.10000000000153646, 0.400000000014133],
+        [0.10000000002082765, 0.3000000000210879],
+        [2.0123773799412706e-11, 0.5000000000078729],
+        [0.30000000001186544, 0.10000000001948153],
+        [0.500000000012425, 0.40000000000727226],
+        [0.3000000000206438, 0.10000000000195772],
+        [1.0104068290496038e-11, 0.3000000000054952],
+        [0.30000000000753135, 0.30000000000557187],
+        [2.2778145780611268e-11, 0.20000000001807353],
+        [0.30000000000446203, 0.5000000000093583],
+        [4.979328528224797e-12, 0.3000000000018874],
+        [1.4347150253378875e-11, 0.5000000000032807],
+        [0.3000000000034864, 0.10000000000772868],
+        [0.40000000000056135, 0.30000000000026167],
+        [0.5000000000175063, 0.30000000000204824],
+        [0.3000000000125972, 1.2575299023378207e-11],
+        [0.20000000000735801, 0.10000000000969142],
+        [0.400000000018667, 0.3000000000036293],
+        [0.10000000002191244, 0.30000000000203486],
+        [0.20000000001929277, 0.20000000000002377],
+        [0.20000000002093488, 0.10000000000943485],
+        [0.5000000000216797, 0.5000000000206475],
+        [0.5000000000085907, 0.30000000000902993],
+        [0.40000000001571223, 0.20000000001228893],
+        [0.20000000001302076, 0.30000000001397276],
+        [0.20000000001872043, 0.20000000000155438],
+        [0.20000000000867285, 0.2000000000080355],
+        [2.1100703939615517e-11, 0.2000000000091366],
+        [0.4000000000049168, 0.30000000001026567],
+        [0.20000000001449597, 3.7631512476327045e-12],
+        [0.3000000000094851, 0.10000000000801375],
+        [2.2384327683244273e-11, 5.967606178471936e-12],
+        [0.2000000000089983, 0.20000000001767598],
+        [0.1000000000181315, 0.5000000000157838],
+        [0.20000000001391244, 9.619582765408683e-12],
+        [0.40000000000936425, 0.3000000000176918],
+        [0.10000000002158607, 0.5000000000025774],
+        [9.545358697574982e-12, 0.5000000000165008],
+        [0.500000000016041, 0.2000000000158121],
+        [2.2612760606560173e-11, 0.4000000000052651],
+        [8.155796188756845e-13, 0.40000000001070757],
+        [0.40000000000929703, 0.10000000002188705],
+        [0.20000000000429344, 0.30000000000997024],
+        [0.10000000000184361, 0.20000000001099438],
+        [0.10000000000732236, 0.5000000000102659],
+        [0.10000000001587413, 0.10000000000779226],
+        [0.20000000001066584, 5.6103934102097035e-12],
+        [0.5000000000045492, 0.400000000018681],
+        [0.30000000002068244, 1.9835953195341884e-11],
+        [0.20000000001117632, 0.30000000002081895],
+        [9.129839747538018e-12, 0.5000000000048661],
+        [0.4000000000005309, 0.4000000000149706],
+    ];
+
+    #[test]
+    fn edges_that_nearly_lie_on_each_other_end_soon() {
+        // (without leading the crossed edges through the crossing points: over 6,000 rounds, 3,000 points, 600,000 flips tried)
+        let segs: Vec<(usize, usize)> = (0..FOLDED.len()).map(|i| (i, (i + 1) % FOLDED.len())).collect();
+        let _s = StepScope::start(u64::MAX - 1);
+        let t = triangulate(&FOLDED, &segs).unwrap();
+        let used = u64::MAX - 1 - StepScope::left().unwrap();
+        assert!(used < 100_000 && t.cdt.pts.len() < 1_000 && t.cdt.failed == 0, "{used} steps, {} points, {} failed", t.cdt.pts.len(), t.cdt.failed);
+    }
+
+    #[test]
+    fn a_triangulation_gives_up_when_its_steps_are_used_up() {
+        let segs: Vec<(usize, usize)> = (0..FOLDED.len()).map(|i| (i, (i + 1) % FOLDED.len())).collect();
+        let all = triangulate(&FOLDED, &segs).unwrap().cdt.pts.len();
+        {
+            let _s = StepScope::start(1_500);
+            assert!(triangulate(&FOLDED, &segs).err().as_deref() == Some(GAVE_UP) && StepScope::left() == Some(0));
+        }
+        assert!(StepScope::left().is_none() && triangulate(&FOLDED, &segs).unwrap().cdt.pts.len() == all);
+    }
 
     /// A walk started anywhere gives the location the walk from the hint gives: on random points, on grid points and edge
     /// midpoints of a triangulated lattice (exactly on edges and vertices), from every kind of start triangle.
