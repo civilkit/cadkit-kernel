@@ -1607,11 +1607,9 @@ pub(crate) fn plain_round_picks(body: &ck_topo::body::Body, state: &RegenState, 
         return None;
     }
     let r = state.size(f, "radius", 0.0).ok().filter(|r| *r > 0.0 && r.is_finite())?;
-    let sel = with_collinear_run(body, select_edges_in(body, edges).ok()?);
-    let sel = if propagates(f) { propagate_tangent(body, sel) } else { sel };
+    let (sel, own) = with_continuations(body, state, f, select_edges_in(body, edges).ok()?);
     let mut out = Vec::with_capacity(sel.len());
-    for (i, pick) in sel.into_iter().enumerate() {
-        let own = f.raw.get("edges").and_then(|a| a.as_arr()).and_then(|a| a.get(i)).and_then(|p| p.get("radius")).map(|x| crate::expr::eval_field(Some(x), &state.vars, f64::NAN).unwrap_or(f64::NAN));
+    for (pick, own) in sel.into_iter().zip(own) {
         let radius = own.unwrap_or(r);
         if !(radius > 0.0 && radius.is_finite()) {
             return None;
@@ -1619,6 +1617,23 @@ pub(crate) fn plain_round_picks(body: &ck_topo::body::Body, state: &RegenState, 
         out.push((pick, radius));
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The picks `sel` of the fillet `f` with what they continue in (the rest of a straight edge cut in collinear pieces, and with
+/// `propagate` the tangent chain), and the radius each pick carries of its own (`edges[i].radius`): a continuation has the
+/// radius of the pick it continues.
+fn with_continuations(body: &ck_topo::body::Body, state: &RegenState, f: &Feature, sel: Vec<(String, String, Vec3)>) -> (Vec<(String, String, Vec3)>, Vec<Option<f64>>) {
+    let (sel, run) = collinear_run_from(body, sel);
+    let (sel, chain) = if propagates(f) {
+        propagate_tangent_from(body, sel)
+    } else {
+        let all = (0..sel.len()).collect();
+        (sel, all)
+    };
+    let picks = f.raw.get("edges").and_then(|a| a.as_arr()).unwrap_or_default();
+    let own = |i: usize| picks.get(i)?.get("radius").map(|x| crate::expr::eval_field(Some(x), &state.vars, f64::NAN).unwrap_or(f64::NAN));
+    let radii = chain.iter().map(|&i| own(run[i])).collect();
+    (sel, radii)
 }
 
 /// How many of [`plain_round_picks`]'s picks are the fillet's own (with their collinear runs): the rest are the ones
@@ -1651,18 +1666,12 @@ fn exec_fillet_inner(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Resu
     }
     let profile = fillet_profile(state, f)?;
     let sel = select_edges(br, edges)?;
-    let sel = with_collinear_run(br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?, sel);
-    let sel = if propagates(f) { propagate_tangent(br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?, sel) } else { sel };
+    // a pick may carry its own `radius`; the feature's radius is the default
+    let (sel, own) = with_continuations(br.body.as_ref().ok_or_else(|| FeatureError::new("missingEdge"))?, state, f, sel);
     // a profile the builders do not take for these edges is refused at once, from the table the `blendOptions` query reads
     if let Some(e) = br.body.as_ref().and_then(|b| profile_refusal(b, &sel, profile)) {
         return Err(e);
     }
-    // a pick may carry its own `radius`; the feature's radius is the default
-    let own: Vec<Option<f64>> = (0..sel.len())
-        .map(|i| {
-            f.raw.get("edges").and_then(|a| a.as_arr()).and_then(|a| a.get(i)).and_then(|p| p.get("radius")).map(|x| crate::expr::eval_field(Some(x), &state.vars, f64::NAN).unwrap_or(f64::NAN))
-        })
-        .collect();
     let radii: Vec<f64> = own.iter().map(|o| o.unwrap_or(r)).collect();
     if own.iter().any(Option::is_some) {
         if radii.iter().any(|x| !(*x > 0.0) || !x.is_finite()) {
@@ -2009,10 +2018,16 @@ fn exec_vertex_chamfer(br: &mut Brep, state: &mut RegenState, f: &Feature, edges
 /// run is rounded, whichever piece was picked and with or without `propagate`. New picks are `(face a, face b,
 /// midpoint)` in the order the edge lists its faces.
 pub(crate) fn with_collinear_run(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)>) -> Vec<(String, String, Vec3)> {
+    collinear_run_from(body, sel).0
+}
+
+/// [`with_collinear_run`], and for each pick of the result the index in `sel` of the pick it continues (or is).
+fn collinear_run_from(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)>) -> (Vec<(String, String, Vec3)>, Vec<usize>) {
     use ck_geom::curve::Curve;
     use ck_topo::body::EdgeId;
-    let mut out = sel.clone();
-    let mut run: Vec<EdgeId> = sel.iter().filter_map(|(a, b, at)| ck_ops::blend::build::find_edge(body, a, b, *at)).collect();
+    let mut from: Vec<usize> = (0..sel.len()).collect();
+    let (mut run, mut whose): (Vec<EdgeId>, Vec<usize>) = sel.iter().enumerate().filter_map(|(i, (a, b, at))| Some((ck_ops::blend::build::find_edge(body, a, b, *at)?, i))).unzip();
+    let mut out = sel;
     let line_dir = |e: EdgeId| -> Option<Vec3> {
         let ed = body.edge(e);
         if !matches!(ed.curve, Curve::Line { .. }) || ed.v0 == ed.v1 {
@@ -2030,7 +2045,7 @@ pub(crate) fn with_collinear_run(body: &ck_topo::body::Body, sel: Vec<(String, S
     };
     let mut i = 0;
     while i < run.len() {
-        let e = run[i];
+        let (e, pick) = (run[i], whose[i]);
         i += 1;
         let Some(d) = line_dir(e) else { continue };
         let fe = body.edge_faces(e);
@@ -2056,10 +2071,12 @@ pub(crate) fn with_collinear_run(body: &ck_topo::body::Body, sel: Vec<(String, S
                 let mid = edx.curve.eval(0.5 * (edx.t0 + edx.t1));
                 out.push((body.face_id_str(fx[0]), body.face_id_str(fx[1]), mid));
                 run.push(x);
+                from.push(pick);
+                whose.push(pick);
             }
         }
     }
-    out
+    (out, from)
 }
 
 /// Two picked edges on either side of one narrow face whose rounds overlap across it (a corner broken by a flat too narrow
@@ -2160,9 +2177,15 @@ pub(crate) fn propagates(f: &Feature) -> bool {
 /// shares a face with it (both, for the other half of a seam-split ring) and leaves in the same direction (parallel tangents) joins the
 /// selection. New picks are `(face a, face b, midpoint)` in the order the edge lists its faces.
 pub(crate) fn propagate_tangent(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)>) -> Vec<(String, String, Vec3)> {
+    propagate_tangent_from(body, sel).0
+}
+
+/// [`propagate_tangent`], and for each pick of the result the index in `sel` of the pick it continues (or is).
+fn propagate_tangent_from(body: &ck_topo::body::Body, sel: Vec<(String, String, Vec3)>) -> (Vec<(String, String, Vec3)>, Vec<usize>) {
     use ck_topo::body::EdgeId;
-    let mut out = sel.clone();
-    let mut chain: Vec<EdgeId> = sel.iter().filter_map(|(a, b, at)| ck_ops::blend::build::find_edge(body, a, b, *at)).collect();
+    let mut from: Vec<usize> = (0..sel.len()).collect();
+    let (mut chain, mut whose): (Vec<EdgeId>, Vec<usize>) = sel.iter().enumerate().filter_map(|(i, (a, b, at))| Some((ck_ops::blend::build::find_edge(body, a, b, *at)?, i))).unzip();
+    let mut out = sel;
     let tangent_at = |e: EdgeId, v: ck_topo::body::VertexId| -> Option<Vec3> {
         let ed = body.edge(e);
         if ed.v0 == ed.v1 {
@@ -2174,7 +2197,7 @@ pub(crate) fn propagate_tangent(body: &ck_topo::body::Body, sel: Vec<(String, St
     };
     let mut i = 0;
     while i < chain.len() {
-        let e = chain[i];
+        let (e, pick) = (chain[i], whose[i]);
         i += 1;
         let ed = body.edge(e);
         let fe = body.edge_faces(e);
@@ -2207,8 +2230,10 @@ pub(crate) fn propagate_tangent(body: &ck_topo::body::Body, sel: Vec<(String, St
                 let mid = ed2.curve.eval(0.5 * (ed2.t0 + ed2.t1));
                 out.push((body.face_id_str(f2[0]), body.face_id_str(f2[1]), mid));
                 chain.push(e2);
+                from.push(pick);
+                whose.push(pick);
             }
         }
     }
-    out
+    (out, from)
 }

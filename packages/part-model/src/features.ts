@@ -1410,7 +1410,12 @@ export interface KnurlBandFeature {
   count?: Expr;
   pitch?: Expr;
   depth?: Expr;
+  /** groove section: 'v' (default) or 'round', a circular arc (cylinders only) */
+  profile?: 'v' | 'round';
+  /** included angle of a V groove in degrees, default 90 */
   angle?: Expr;
+  /** width of a round groove at the surface, default 2 * depth (a half circle), which is also the least it can be */
+  width?: Expr;
   helixAngle?: Expr;
   ringPitch?: Expr;
   [key: string]: unknown;

@@ -298,3 +298,81 @@ fn guides_and_centre_lines_refuse_conditions() {
     let o = run_part(&format!(r#"{{"format":"ck-part","version":1,"features":[{}]}}"#, f.join(",")));
     assert_eq!(code(&o), "loftConditionCombo", "{:?}", o.errors);
 }
+
+fn warned(o: &Out, code: &str) -> Vec<String> {
+    let text = |e: &regen::FeatureError, k: &str| e.params.iter().find(|(n, _)| n == k).map(|(_, v)| v.to_string()).unwrap_or_default();
+    o.warnings.iter().filter(|w| w.error.code == code).map(|w| format!("{} {}", text(&w.error, "detail"), text(&w.error, "suggest"))).collect()
+}
+
+#[test]
+fn a_misspelled_key_of_a_condition_is_named() {
+    // `angel` counted as unset: the loft left at 90 degrees with nothing said
+    let o = two(10.0, 20.0, &cond(r#"{"type":"directional","angel":60}"#, "null"));
+    let w = warned(&o, "unknownField");
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("conditions[0].angel") && w[0].contains("angle"), "{w:?}");
+    assert!((vol(&o) - vol(&two(10.0, 20.0, &cond(&dir(90.0, 1.0), "null")))).abs() < 1e-9, "only a warning: the shape is the one without the key");
+    // the second entry, a key with nothing near it
+    let w = warned(&two(10.0, 20.0, &cond("null", r#"{"type":"directional","magnitude":2}"#)), "unknownField");
+    assert!(w.len() == 1 && w[0].contains("conditions[1].magnitude"), "{w:?}");
+    // every key an entry reads, and no conditions at all
+    for c in [cond(r#"{"type":"directional","angle":60,"weight":1,"face":null}"#, "null"), cond("null", "null"), String::new()] {
+        assert!(warned(&two(10.0, 20.0, &c), "unknownField").is_empty(), "{c}");
+    }
+}
+
+#[test]
+fn local_rails_dropped_for_an_end_condition_are_named() {
+    let rs = [10.0, 15.0, 10.0];
+    let ends = |rails: &str| run_part(&stack(&rs, &format!(r#","railSmoothing":"{rails}","conditions":[{},null,null]"#, dir(60.0, 1.0))));
+    let (local, natural) = (ends("local"), ends("natural"));
+    assert!((vol(&local) - vol(&natural)).abs() < 1e-9, "the end condition runs on the natural rails");
+    let w = warned(&local, "loftRailSmoothingIgnored");
+    assert!(w.len() == 1 && w[0].contains("an end condition"), "{w:?}");
+    assert!(warned(&natural, "loftRailSmoothingIgnored").is_empty());
+    assert!(warned(&ends("auto"), "loftRailSmoothingIgnored").is_empty(), "auto asks for no particular rails");
+    // where the local rails are built, or there is no rail to smooth, nothing is said
+    let free = run_part(&stack(&rs, r#","railSmoothing":"local""#));
+    assert!(vol(&free) > 0.0 && warned(&free, "loftRailSmoothingIgnored").is_empty());
+    let pair = two(10.0, 20.0, &format!(r#","railSmoothing":"local"{}"#, cond(&dir(60.0, 1.0), "null")));
+    assert!(vol(&pair) > 0.0 && warned(&pair, "loftRailSmoothingIgnored").is_empty());
+}
+
+#[test]
+fn a_rail_smoothing_the_loft_does_not_know_is_refused() {
+    let with = |rails: &str| run_part(&stack(&[10.0, 15.0, 10.0], &format!(r#","railSmoothing":{rails}"#)));
+    for bad in [r#""Local""#, r#""smooth""#, "true", "1"] {
+        assert_eq!(code(&with(bad)), "invalidValue", "{bad}");
+    }
+    assert!((vol(&with("null")) - vol(&with(r#""natural""#))).abs() < 1e-9);
+}
+
+/// The angle is applied, or refused by name, on every kind of section and at either end; never built as if it were not there.
+#[test]
+fn no_angle_is_dropped_silently() {
+    let sheet = |extra: &str| run_part(&stack(&[10.0, 15.0], &format!(r#","surface":true{extra}"#)));
+    let area = |o: &Out| {
+        assert!(o.errors.is_empty(), "{:?}", o.errors);
+        let b = &o.brep.surfs.iter().find(|(id, _)| id == "L").expect("the sheet").1;
+        ck_topo::mass::mass_props(b).area
+    };
+    let free = area(&sheet(""));
+    let mut seen = vec![free];
+    for c in [cond(&dir(60.0, 1.0), "null"), cond(&dir(90.0, 1.0), "null"), cond(&dir(120.0, 1.0), "null"), cond("null", &dir(60.0, 1.0)), cond("null", &dir(120.0, 1.0))] {
+        let a = area(&sheet(&c));
+        assert!(seen.iter().all(|s| (s - a).abs() > 1e-3 * free), "{c}: area {a} is one of {seen:?}");
+        seen.push(a);
+    }
+    // two walls joined at a corner: refused at either end, also a degree off the normal
+    let front = r#"{"kind":"std","id":"front"}"#;
+    for (i, c) in [cond(&dir(89.0, 1.0), "null"), cond("null", &dir(89.0, 1.0))].iter().enumerate() {
+        let f = [
+            square("S0", front, 10.0),
+            r#"{"type":"plane","id":"P1","mode":"offset","base":{"kind":"std","id":"front"},"offset":30}"#.to_string(),
+            square("S1", r#"{"kind":"feature","id":"P1"}"#, 15.0),
+            format!(r#"{{"type":"loft","id":"L","op":"add","sketches":["S0","S1"]{c}}}"#),
+        ];
+        let o = run_part(&format!(r#"{{"format":"ck-part","version":1,"features":[{}]}}"#, f.join(",")));
+        assert_eq!(code(&o), "loftConditionCorner", "end {i}: {:?}", o.errors);
+    }
+}

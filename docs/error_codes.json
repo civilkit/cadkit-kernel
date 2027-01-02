@@ -401,6 +401,18 @@
       {"when":"does not grow across","cause":"The surface narrows to a point or a line along this edge.","action":"Pick another edge."},
       {"when":"not smooth with the face","cause":"The surface beyond this edge has a crease, so the extension would not be smooth.","action":"Pick another edge."},
       {"when":"shared with another face","cause":"This edge's sides are joined to another face, which would have to change too.","action":"Pick an open end of the sheet, or extend before joining the faces."},
+      {"when":"not all of them are flat","cause":"An edge of a joined surface can be extended only when all its faces are flat.","action":"Extend this face first, then join it to the others."},
+      {"when":"not a plain rectangle","cause":"A face joined to others can be extended only when it is a rectangle.","action":"Extend this face first, then join it to the others."},
+      {"when":"larger than the tolerance","cause":"The distance to extend by is zero or too small.","action":"Enter a larger distance."},
+      {"when":"curved edge of a flat face","cause":"A curved edge of a flat surface can't be extended.","action":"Pick a straight edge, or make the outline larger in the sketch."},
+      {"when":"square to its axis","cause":"A round surface can be extended only when it is cut off square at both ends.","action":"Extend the surface before trimming it at an angle."},
+      {"when":"circles about its axis","cause":"A round surface can be extended only when it is cut off square at both ends.","action":"Extend the surface before trimming or cutting it."},
+      {"when":"straight side does not extend","cause":"A cone can be extended only at its round edges.","action":"Pick a round edge."},
+      {"when":"no circular edge across","cause":"A round surface can be extended only when it is cut off square at both ends.","action":"Extend the surface before trimming or cutting it."},
+      {"when":"between two arcs about the axis","cause":"A round surface can be extended only when it is cut off square at both ends.","action":"Extend the surface before trimming or cutting it."},
+      {"when":"more than two heights","cause":"A round surface with a notch in its outline can't be extended.","action":"Extend the surface before trimming or cutting it."},
+      {"when":"another edge along this circle","cause":"A round surface with a notch in its outline can't be extended.","action":"Extend the surface before trimming or cutting it."},
+      {"when":"kind of surface does not extend","cause":"Only flat, cylindrical, conical and free-form surfaces can be extended.","action":"Make the surface larger where it is first drawn."},
       {"when":"spline face","cause":"Only a surface that still has its four original sides can be extended this way.","action":"Extend the surface before trimming or cutting it."},
       {"cause":"This edge can't be extended.","action":"Pick a straight or smooth open edge."}
     ]},
@@ -670,6 +682,9 @@
     ]},
     "loftProfiles": {"severity": "error", "rows": [
       {"cause":"A loft needs at least two profiles.","action":"Pick two or more profiles."}
+    ]},
+    "loftRailSmoothingIgnored": {"severity": "warning", "rows": [
+      {"cause":"Local rails have no effect on this loft: its rails are natural.","action":"Free the ends and remove the guides or centre line, or set the rails to natural."}
     ]},
     "loftSectionTooSmall": {"severity": "error", "rows": [
       {"cause":"A profile crosses itself and is tiny next to the loft.","action":"Redraw the profile so it doesn't cross itself, or make it larger."}

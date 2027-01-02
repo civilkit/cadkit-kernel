@@ -21,7 +21,7 @@
 //!   inner corner) is `thinTooThick {limit, minRadius, maxThickness, thickness, side}`, with `maxSize`
 //!   (thin.thickness) when that thickness fits every chain (see max_size.rs).
 
-use super::extrude::{profile_seg, sketch_axis, REGION_NONE, REGION_UNKNOWN};
+use super::extrude::{crossed_spline, profile_seg, sketch_axis, REGION_NONE, REGION_UNKNOWN};
 use super::FeatureKind;
 use crate::regen::{codes, FeatureError, RegenState, SketchResult};
 use crate::sketch::profile::{open_chains, Seg};
@@ -705,6 +705,10 @@ pub fn thin_profile(state: &RegenState, sk: &SketchResult, f: &Feature, th: &Thi
     };
     let mut chains: Vec<Chain> = vec![];
     for chain in selected_chains(sk, f)? {
+        // a spline that crosses itself has no wall of any thickness: say that, not that the wall is too thick
+        if let Some(e) = crossed_spline(&chain.segs) {
+            return Err(e);
+        }
         match axis {
             Some((o, d)) => chains.extend(drop_on_axis(chain, sk, o, d)),
             None => chains.push(chain),

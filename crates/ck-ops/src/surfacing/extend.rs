@@ -128,6 +128,10 @@ pub fn extend(body: &Body, edges: &[EdgeId], shape: Shape, end: &End, feature: &
     Ok(out)
 }
 
+fn unsupported(detail: &str) -> ExtendError {
+    ExtendError::detail("extendUnsupported", detail)
+}
+
 fn map_reach(e: ReachError) -> ExtendError {
     ExtendError { code: e.code, detail: e.detail }
 }
@@ -174,7 +178,7 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
         Surface::Plane { frame } => {
             let ed = out.edge(e);
             let Curve::Line { o, d: du } = &ed.curve else {
-                return Err(ExtendError::code("extendUnsupported"));
+                return Err(unsupported("a curved edge of a flat face does not extend"));
             };
             let u = du.normalize();
             let ext = frame.z.cross(u).normalize();
@@ -199,18 +203,19 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
             // rim edges (circles/arcs in a plane perpendicular to the axis)
             // move along the axis
             let ed = out.edge(e);
+            let askew = || unsupported("this edge of the cylinder face does not run square to its axis");
             let Curve::Circle { frame: cf, .. } = &ed.curve else {
-                return Err(ExtendError::code("extendUnsupported"));
+                return Err(askew());
             };
             if cf.z.cross(frame.z).len() > 1e-9 {
-                return Err(ExtendError::code("extendUnsupported"));
+                return Err(askew());
             }
             let p = ed.curve.eval(ed.t0);
             let q = ed.curve.eval(ed.t1);
             let v0 = (p - frame.o).dot(frame.z);
             let v1 = (q - frame.o).dot(frame.z);
             if (v0 - v1).abs() > tol {
-                return Err(ExtendError::code("extendUnsupported"));
+                return Err(askew());
             }
             let v = v0;
             // the face's other rim-like edge (constant height)
@@ -226,7 +231,7 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
                     let (h0, h1) = ((a - frame.o).dot(frame.z), (b - frame.o).dot(frame.z));
                     ((h0 - h1).abs() <= tol).then_some(h0)
                 })
-                .ok_or_else(|| ExtendError::code("extendUnsupported"))?;
+                .ok_or_else(|| unsupported("the far edge of the cylinder face does not run square to its axis"))?;
             let dir = if other_v > v { -1.0 } else { 1.0 };
             let dist = match end {
                 End::Distance(dd) => *dd,
@@ -239,7 +244,7 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
             let centre = frame.o + frame.z.scale(new_v);
             Curve::Circle { frame: Frame { o: centre, ..*cf }, r: *r }
         }
-        _ => return Err(ExtendError::code("extendUnsupported")),
+        _ => return Err(unsupported("a face on this kind of surface does not extend")),
     };
 
     // the moved edge's endpoints (images of the original's v0/v1 ends)
@@ -350,15 +355,21 @@ fn extend_face(out: &mut Body, f: FaceId, e: EdgeId, shape: Shape, end: &End, to
 /// neighbour). Asked for by a distance only, on a sheet of flat faces with straight edges, so that the new strip can be
 /// shown clear of every other face without the construction: each one lies wholly outside the strip's box.
 fn extend_beside_shared(out: &mut Body, f: FaceId, e: EdgeId, end: &End, tol: f64) -> Result<(), ExtendError> {
-    let no = || ExtendError::detail("extendUnsupported", "the extension would change a side shared with another face");
+    let no = || unsupported("the extension would change a side shared with another face");
     let End::Distance(d) = *end else {
-        return Err(ExtendError::detail("extendUnsupported", "distance only"));
+        return Err(unsupported("a face joined to others extends by a distance only"));
     };
     let loop0 = face_loop(out, f);
     let one_loop = out.face(f).loops.iter().filter(|&&l| out.lp(l).alive).count() == 1;
     let flat = |b: &Body, x: FaceId| matches!(b.face(x).surface, Surface::Plane { .. }) && b.face_edges(x).iter().all(|&y| matches!(b.edge(y).curve, Curve::Line { .. }));
-    if !(d > tol) || !d.is_finite() || !one_loop || loop0.len() != 4 || !out.face_ids().all(|x| flat(out, x)) {
-        return Err(no());
+    if !(d > tol) || !d.is_finite() {
+        return Err(unsupported("the extension distance must be larger than the tolerance"));
+    }
+    if !out.face_ids().all(|x| flat(out, x)) {
+        return Err(unsupported("the sheet is joined from several faces and not all of them are flat with straight edges"));
+    }
+    if !one_loop || loop0.len() != 4 {
+        return Err(unsupported("the face is joined to others and is not a plain rectangle"));
     }
     let Surface::Plane { frame } = out.face(f).surface.clone() else { return Err(no()) };
     let pos = loop0.iter().position(|&(x, _)| x == e).expect("edge in face");

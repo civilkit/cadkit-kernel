@@ -466,6 +466,22 @@ fn tension(f: &Feature, key: &str) -> Option<f64> {
     }
 }
 
+/// WARNING `loftRailSmoothingIgnored {detail, hint}`: `railSmoothing: "local"` on a loft that cannot have the local rails.
+pub const RAILS_IGNORED: &str = "loftRailSmoothingIgnored";
+
+/// `railSmoothing` (unset and `null`: the default). A value that is none of the three is refused, not built as `natural`.
+fn rails_of(f: &Feature) -> Result<ck_ops::loft::RailSmoothing, FeatureError> {
+    match f.raw.get("railSmoothing") {
+        None | Some(Json::Null) => Ok(Default::default()),
+        Some(v) => v.as_str().and_then(ck_ops::loft::RailSmoothing::parse).ok_or_else(|| {
+            FeatureError::new(codes::INVALID_VALUE)
+                .with("field", Json::Str("railSmoothing".into()))
+                .with("detail", Json::Str(format!("railSmoothing {v} is not one the loft builds")))
+                .with("hint", Json::Str("use one of natural, local, auto".into()))
+        }),
+    }
+}
+
 /// One resolved end condition: the tension (`weight`) and the angle (degrees) of a directional end.
 #[derive(Clone, Copy)]
 struct EndCond {
@@ -763,7 +779,7 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     }
     let start_normal = conds[0].map(|c| c.weight).or_else(|| tension(f, "startNormal"));
     let end_normal = conds[1].map(|c| c.weight).or_else(|| tension(f, "endNormal"));
-    let opts = LoftOpts { surface: *surface, guides, start_normal, end_normal, start_angle: conds[0].map(|c| c.angle), end_angle: conds[1].map(|c| c.angle), connectors, apex_tangent: f.raw.get("apexTangent").and_then(|v| v.as_f64()).filter(|t| t.is_finite()), centre, rails: f.raw.get("railSmoothing").and_then(|v| v.as_str()).and_then(ck_ops::loft::RailSmoothing::parse).unwrap_or_default(), developable: matches!(f.raw.get("developable"), Some(Json::Bool(true))), twist: twist_of(f)? };
+    let opts = LoftOpts { surface: *surface, guides, start_normal, end_normal, start_angle: conds[0].map(|c| c.angle), end_angle: conds[1].map(|c| c.angle), connectors, apex_tangent: f.raw.get("apexTangent").and_then(|v| v.as_f64()).filter(|t| t.is_finite()), centre, rails: rails_of(f)?, developable: matches!(f.raw.get("developable"), Some(Json::Bool(true))), twist: twist_of(f)? };
     let out = loft(&f.id, &profiles, &opts).map_err(err)?;
     // never silent: a solid that leaves the sections' boxes (a smooth loft through uneven sections bulges past the widest
     // middle one) is reported, with how far and what to change
@@ -783,6 +799,24 @@ pub fn exec_loft(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
         let w = FeatureError::new("loftTwistSnapped")
             .with("detail", Json::Str(format!("the corners cannot pair at a twist of {asked} degrees: the loft turns by {} degrees (on average) instead", off.built)))
             .with("hint", Json::Str(format!("the corners pair at {at} degrees (and whole turns more); use one of these, or \"auto\"")));
+        state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
+    }
+    // never silent: the local rails are built for plain lofts only, and an end condition (or guides, a centre line, a point
+    // end) leaves the natural ones in place
+    state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == RAILS_IGNORED));
+    if opts.rails == ck_ops::loft::RailSmoothing::Local && profiles.len() > 2 && !out.local_rails {
+        let why = if start_normal.or(end_normal).is_some() {
+            "an end condition"
+        } else if guided {
+            "guide curves"
+        } else if opts.centre.is_some() {
+            "a centre line"
+        } else {
+            "a point end"
+        };
+        let w = FeatureError::new(RAILS_IGNORED)
+            .with("detail", Json::Str(format!("railSmoothing \"local\" has no effect together with {why}: the loft runs on the natural rails")))
+            .with("hint", Json::Str(format!("remove {why} to get the local rails, or set railSmoothing to \"natural\"")));
         state.result.warnings.push(crate::regen::RegenError { feature: f.id.clone(), error: w });
     }
     state.result.warnings.retain(|x| !(x.feature == f.id && x.error.code == "loftSelfCross"));

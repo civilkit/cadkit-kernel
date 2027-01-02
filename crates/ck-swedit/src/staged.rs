@@ -7,7 +7,7 @@
 //! the rebuilt document gives the faces from one state to the next; a draft is read as the planes that differ between the
 //! solid before it and the one after.
 
-use crate::later_draft::Later;
+use crate::later_draft::{Later, Neutral};
 use crate::{classify, full_regen_in, hoist, keep_prefix_by, kept, later_draft, moveface, oracle, read_class, session, Class, Cx, Outcome, Status, Step, Tagged};
 use ck_geom::Vec3;
 use ck_json::{Json, Obj};
@@ -27,10 +27,33 @@ struct Named {
     tags: Vec<i64>,
 }
 
+/// The plane a draft turned its faces about, by the file's face id where it is a face.
+#[derive(Clone, Copy)]
+enum NeutralKey {
+    Face(Key),
+    Level(Vec3, f64),
+}
+
+impl NeutralKey {
+    fn of(n: &Neutral, keys: &[Option<Key>]) -> Option<NeutralKey> {
+        Some(match *n {
+            Neutral::Face(h) => NeutralKey::Face(keys.get(h.idx()).copied().flatten()?),
+            Neutral::Level(n, d) => NeutralKey::Level(n, d),
+        })
+    }
+
+    fn on(&self, by_key: &HashMap<Key, FaceId>) -> Option<Neutral> {
+        Some(match self {
+            NeutralKey::Face(k) => Neutral::Face(*by_key.get(k)?),
+            NeutralKey::Level(n, d) => Neutral::Level(*n, *d),
+        })
+    }
+}
+
 /// A face an earlier draft step tilted (the patterns after it tilt their copies again, `later_draft::after_pattern`).
 struct Drafted {
     face: Key,
-    neutral: Key,
+    neutral: NeutralKey,
     pos: usize,
     feat: i64,
     angle: f64,
@@ -168,7 +191,7 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
                 }
             }
         }
-        let mut later: Vec<Later> = drafted.iter().filter_map(|d| Some(Later { face: *by_key.get(&d.face)?, pos: d.pos, feat: d.feat, angle: d.angle, neutral: *by_key.get(&d.neutral)?, before: d.before.clone() })).collect();
+        let mut later: Vec<Later> = drafted.iter().filter_map(|d| Some(Later { face: *by_key.get(&d.face)?, pos: d.pos, feat: d.feat, angle: d.angle, neutral: d.neutral.on(&by_key)?, before: d.before.clone() })).collect();
         let mine = if *class == Class::Draft {
             oracle::before(t.body, f.id)
                 .filter(|b| b.faults == 0)
@@ -220,7 +243,13 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
             fit: bool,
         }
         let mut tries: Vec<Try> = vec![];
-        for variant in 0..2 {
+        for variant in 0..3 {
+            // last, an extrude the file ends on other faces: the same one up to the next faces it meets (a boss that stops on
+            // a drafted or curved wall has no one depth)
+            let next = if variant == 2 && ends_on_faces(f.id) { tries.iter().position(|x| x.r.is_ok()).and_then(|i| Some((i, up_to_next(&tries[i].feats)?))) } else { None };
+            if variant == 2 && next.is_none() {
+                break;
+            }
             tree.feats.truncate(first);
             tree.ids.0 = ids0;
             let prev = crate::profile::listed_depth(variant == 0);
@@ -228,11 +257,22 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
             let prev_state = crate::blend::from_state(true);
             let mut cx = Cx { m: &m, tags: &sb.tags, unit_mm: t.unit_mm, tree: std::mem::take(&mut tree), names: names.clone(), notes: vec![], later: later.clone(), undrafted: None, sess: std::mem::take(&mut sess), shift: HashMap::new(), regen_failed: false, start_names: HashMap::new() };
             let mut step = Step { sw_id: f.id, name: f.name.clone(), kind: f.kind.clone(), faces: faces.len(), status: Status::Rebuilt, note: String::new() };
-            let r: Result<(), String> = if *class == Class::Draft {
+            let r: Result<(), String> = if let Some((i, fs)) = next {
+                let t = &tries[i];
+                cx.tree.feats.extend(fs);
+                cx.tree.ids.0 = t.ids;
+                cx.names = t.names.clone();
+                cx.notes = t.notes.clone();
+                step = t.step.clone();
+                step.note.push_str("; ends on the next faces it meets (at the depth of its far end it does not give the file's solid)");
+                Ok(())
+            } else if *class == Class::Draft {
                 later_draft::rebuild(&mut cx, f).map(|(note, status)| {
                     step.note = note;
                     step.status = status;
                 })
+            } else if faces.is_empty() && f.kind == "Move Face" && oracle::before(t.body, f.id).filter(|b| b.faults == 0).and_then(|b| moveface::from_states(&mut cx, f, &sb.keys, &b.kinds)).map(|note| step.note = note).is_some() {
+                Ok(())
             } else if faces.is_empty() && f.kind == "Move Face" && moveface::rebuild(&mut cx, f, &feats, &steps, &mut ranges, &mut made, &groups).map(|note| step.note = note).is_some() {
                 Ok(())
             } else if let Some(bt) = &turned {
@@ -374,7 +414,8 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
             let mut fit = false;
             let good = r.is_ok()
                 && (!own_state || !emitted || !sb.sound() || {
-                    let (vol, same) = match sess.borrow_mut().rebuild(&tree.feats) {
+                    let redone = sess.borrow_mut().rebuild(&tree.feats);
+                    let (vol, same) = match redone {
                         Ok((Some(b), errs)) if errs.is_empty() => {
                             let mp = ck_topo::mass::mass_props(&b);
                             let v = oracle::mass_match(&b, &sb);
@@ -388,7 +429,7 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
                         }
                         other => {
                             if std::env::var("SW_STAGED_DEBUG").is_ok() {
-                                eprintln!("STAGED step {} variant {variant}: the document does not rebuild: {}", f.name, match &other { Ok((_, errs)) => errs.join("; "), Err(e) => e.clone() });
+                                eprintln!("STAGED step {} variant {variant}: the document does not rebuild: {}", f.name, match &other { Ok(_) => sess.borrow().error_details().join("; "), Err(e) => e.clone() });
                             }
                             (None, false)
                         }
@@ -440,7 +481,7 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
         } else {
             r
         };
-        if pick > 0 {
+        if pick == 1 {
             step.note.push_str("; ends from the faces of the file's solid after the feature (the listed depth does not give that solid)");
         }
         tree.feats.truncate(first);
@@ -489,7 +530,7 @@ pub(crate) fn read(t: &Tagged, how: kept::Keep) -> Option<(Outcome, bool)> {
                 ranges.push((a, b));
                 if *class == Class::Draft && step.status == Status::Rebuilt {
                     for l in &mine {
-                        if let (Some(face), Some(neutral)) = (sb.keys.get(l.face.idx()).copied().flatten(), sb.keys.get(l.neutral.idx()).copied().flatten()) {
+                        if let (Some(face), Some(neutral)) = (sb.keys.get(l.face.idx()).copied().flatten(), NeutralKey::of(&l.neutral, &sb.keys)) {
                             drafted.push(Drafted { face, neutral, pos: k, feat: f.id, angle: l.angle, before: l.before.clone() });
                         }
                     }
@@ -637,7 +678,10 @@ fn put(t: &Tagged, sb: &oracle::StateBody, back: usize, stand: &mut Stand, tree:
 /// The faces draft `f` tilted: the planar faces of the solid after it (`m`) that lay on another plane in the solid before
 /// it (`before`, by the file's face ids), each with the plane it turned about. A face turns about the line its two planes
 /// share; the neutral plane holds that line of every face, so it is a planar face of the solid that holds the lines of the
-/// most faces (and stands across the faces, not along them).
+/// most faces (and stands across the faces, not along them). Where the solid has no flat face there (the draft names a
+/// plane of the file's own, or a later cut took the face away), the plane is the one normal to a pull direction that holds
+/// the lines of the most faces and that they make the draft's angle with. The angle is the one the face turned by: the
+/// file's draft sets a face to its angle, and a face that leaned the other way turns further.
 fn tilted(m: &Model, keys: &[Option<Key>], before: &HashMap<Key, Kind>, f: &SwFeature, pos: usize) -> Vec<Later> {
     // (face, plane before, hinge point and direction, angle)
     let mut found: Vec<(FaceId, Kind, Vec3, Vec3, f64)> = vec![];
@@ -662,6 +706,8 @@ fn tilted(m: &Model, keys: &[Option<Key>], before: &HashMap<Key, Kind>, f: &SwFe
     let cands: Vec<FaceId> = m.faces.iter().copied().filter(|h| !found.iter().any(|x| x.0 == *h)).collect();
     let best = cands.iter().copied().map(|h| (found.iter().filter(|x| holds(h, x)).count(), h)).filter(|x| x.0 > 0).max_by(|a, b| a.0.cmp(&b.0).then(b.1.idx().cmp(&a.1.idx()))).map(|x| x.1);
     let listed = later_draft::angle(f);
+    let turned = |by: f64| listed.filter(|a| (a.abs() - by.abs()).abs() < 1e-6).unwrap_or(by.abs());
+    let mut levels: Vec<(Vec3, f64)> = vec![];
     let mut out = vec![];
     // a round wall the draft turned into a cone (same axis, the cone's radius at its origin the cylinder's): it turns about
     // the circle at that origin, so the neutral is a planar face normal to the axis through it
@@ -674,17 +720,30 @@ fn tilted(m: &Model, keys: &[Option<Key>], before: &HashMap<Key, Kind>, f: &SwFe
             continue;
         }
         let on_neutral = |h: FaceId| matches!(m.kind(h), Kind::Plane { n, d } if n.dot(a).abs() > 1.0 - 1e-9 && (n.dot(o) - d).abs() < 1e-6 * size);
-        if let Some(neutral) = m.faces.iter().copied().find(|&h| h != g && on_neutral(h)) {
-            out.push(Later { face: g, pos, feat: f.id, angle: listed.unwrap_or(half.abs().to_degrees()), neutral, before: was });
-        }
+        levels.push((a, a.dot(o)));
+        let neutral = m.faces.iter().copied().find(|&h| h != g && on_neutral(h)).map_or(Neutral::Level(a, a.dot(o)), Neutral::Face);
+        out.push(Later { face: g, pos, feat: f.id, angle: turned(half.to_degrees()), neutral, before: was });
     }
+    // the planes without a face the flat walls may have turned about: those of the round walls, and one normal to each
+    // principal axis or to the lines of two of the walls, at the height of a wall's line
+    let mut pulls = vec![Vec3::X, Vec3::Y, Vec3::Z];
+    if let Some(u) = found.first().map(|x| x.3) {
+        pulls.extend(found.iter().map(|x| u.cross(x.3)).find(|c| c.len() > 1e-3).map(|c| c.normalize()));
+    }
+    levels.extend(found.iter().flat_map(|x| pulls.iter().map(|&e| (e, e.dot(x.2)))));
+    let lies = |l: &(Vec3, f64), x: &(FaceId, Kind, Vec3, Vec3, f64)| -> bool {
+        let Kind::Plane { n, .. } = m.kind(x.0) else { return false };
+        l.0.dot(x.3).abs() < 1e-7 && (l.0.dot(x.2) - l.1).abs() < 1e-6 * (1.0 + l.1.abs()) && (n.dot(l.0).abs().min(1.0).asin().to_degrees() - listed.unwrap_or(x.4).abs()).abs() < 1e-5
+    };
+    let level = levels.iter().map(|l| (found.iter().filter(|x| lies(l, x)).count(), *l)).rev().max_by_key(|x| x.0).map(|x| x.1);
     for x in &found {
         let neutral = match best.filter(|&h| holds(h, x)) {
             Some(h) => Some(h),
             None => cands.iter().copied().find(|&h| holds(h, x)),
         };
+        let neutral = neutral.map(Neutral::Face).or_else(|| level.filter(|l| lies(l, x)).map(|l| Neutral::Level(l.0, l.1)));
         if let Some(neutral) = neutral {
-            out.push(Later { face: x.0, pos, feat: f.id, angle: listed.unwrap_or(x.4), neutral, before: x.1.clone() });
+            out.push(Later { face: x.0, pos, feat: f.id, angle: turned(x.4), neutral, before: x.1.clone() });
         }
     }
     out
@@ -718,7 +777,7 @@ fn tilted_swept(m: &Model, keys: &[Option<Key>], b: &oracle::StateBody, f: &SwFe
             (nn.dot(a).abs() > 1.0 - 1e-9 && on).then_some(n)
         });
         if let Some(neutral) = neutral {
-            out.push(Later { face: g, pos, feat: f.id, angle, neutral, before: mb.kind(h).clone() });
+            out.push(Later { face: g, pos, feat: f.id, angle, neutral: Neutral::Face(neutral), before: mb.kind(h).clone() });
         }
     }
     out
@@ -750,6 +809,25 @@ struct LumpOf {
     volume: f64,
     com: Vec3,
     name: String,
+}
+
+/// Whether the file ends the extrude `id` on something other than a length: up to next, a vertex, a surface, a distance from
+/// one, a body.
+fn ends_on_faces(id: i64) -> bool {
+    crate::sketch_profile::end_info(id).is_some_and(|x| matches!(x.0, 2..=5 | 7))
+}
+
+/// The features read for an extrude with its end on the next faces it meets in place of the depth read for it, where it is
+/// one blind extrude.
+fn up_to_next(feats: &[ck_json::Json]) -> Option<Vec<ck_json::Json>> {
+    let (last, rest) = feats.split_last()?;
+    if last.get_str("type") != Some("extrude") || last.get_str("end") != Some("blind") || rest.iter().any(|f| f.get_str("type") != Some("sketch")) {
+        return None;
+    }
+    let ck_json::Json::Obj(kv) = last else { return None };
+    let mut next = ck_json::Json::Obj(kv.iter().filter(|(k, _)| k != "depth").cloned().collect());
+    next.set("end", "upToNext");
+    Some(rest.iter().cloned().chain([next]).collect())
 }
 
 fn lumps_of(b: &ck_topo::body::Body) -> Vec<LumpOf> {
@@ -1075,6 +1153,141 @@ pub fn one_step(t: &Tagged, name: &str) -> Result<OneStep, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The features `feats`, then those of one step of the file, `step` (a draft or a move-face of size `size`), built; the
+    /// step read back from the two solids, put on `feats`, and built again: what the reader says of it, with the solid it
+    /// gives and the one it should.
+    fn read_back(feats: &str, step: &str, kind: &str, size: f64) -> (Result<(String, Status), String>, [(f64, f64, Vec3); 2], Vec<Json>) {
+        let list = |s: &str| match ck_json::parse(s) {
+            Ok(Json::Arr(v)) => v,
+            x => panic!("{x:?}"),
+        };
+        let build = |fs: &[Json]| {
+            let (b, errs) = ck_recog::rebuild::rebuild(fs).unwrap();
+            assert!(errs.is_empty(), "{errs:?}");
+            b.unwrap()
+        };
+        let feats = list(feats);
+        let mut all = feats.clone();
+        all.extend(list(step));
+        let (was, now) = (build(&feats), build(&all));
+        // (a face keeps its name through the draft, as it keeps its id in the file)
+        let mut ids: Vec<String> = was.face_ids().map(|f| was.face_id_str(f)).collect();
+        ids.sort();
+        let keys = |b: &ck_topo::body::Body| -> Vec<Option<Key>> { (0..b.faces.len()).map(|i| ids.iter().position(|x| *x == b.face_id_str(FaceId(i as u32))).map(|k| (1, k as i64))).collect() };
+        let (kw, kn) = (keys(&was), keys(&now));
+        let (mw, m) = (Model::new(&was), Model::new(&now));
+        let before: HashMap<Key, Kind> = mw.faces.iter().filter_map(|&f| Some((kw[f.idx()]?, mw.kind(f).clone()))).collect();
+        let f = SwFeature { id: 50, name: format!("{kind}1"), kind: kind.into(), dims: vec![ck_sldprt::meta::SwDim { name: "D1".into(), text: size.to_string(), value: Some(size) }] };
+        let later = if kind == "Draft" { tilted(&m, &kn, &before, &f, 9) } else { vec![] };
+        let tags = vec![vec![]; now.faces.len()];
+        let names = m.faces.iter().map(|&g| (g, now.face_id_str(g))).collect();
+        let mut tree = Tree { feats, ..Default::default() };
+        tree.ids.0 = 50;
+        let mut cx = Cx { m: &m, tags: &tags, unit_mm: 1.0, tree, names, notes: vec![], later, undrafted: None, sess: Default::default(), shift: HashMap::new(), regen_failed: false, start_names: HashMap::new() };
+        let r = if kind == "Draft" { later_draft::rebuild(&mut cx, &f) } else { moveface::from_states(&mut cx, &f, &kn, &before).map(|n| (n, Status::Rebuilt)).ok_or("not read".into()) };
+        let mp = |b: &ck_topo::body::Body| {
+            let p = ck_topo::mass::mass_props(b);
+            (p.volume, p.area, p.com)
+        };
+        let feats = cx.tree.feats;
+        let got = mp(&build(&feats));
+        (r, [got, mp(&now)], feats)
+    }
+
+    fn same(x: [(f64, f64, Vec3); 2]) -> bool {
+        (x[0].0 - x[1].0).abs() < 1e-7 * x[1].0 && (x[0].1 - x[1].1).abs() < 1e-7 * x[1].1 && x[0].2.dist(x[1].2) < 1e-6
+    }
+
+    /// A post 30 high on a plate, drafted about a plane 12 up the post, where no flat face lies.
+    #[test]
+    fn a_draft_about_a_plane_without_a_face_is_read() {
+        let post = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":4,"y":-3}],"entities":[{"type":"circle","id":"w","c":"c","r":9}],"constraints":[]},
+            {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":30},
+            {"type":"plane","id":"F3","mode":"offset","base":{"kind":"std","id":"top"},"offset":12}]"#;
+        let box_ = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"a","x":-10,"y":-6},{"id":"b","x":14,"y":-6},{"id":"c","x":14,"y":8},{"id":"d","x":-10,"y":8}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}],"constraints":[]},
+            {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":30},
+            {"type":"plane","id":"F3","mode":"offset","base":{"kind":"std","id":"top"},"offset":12}]"#;
+        for (feats, faces) in [(post, r#""F2.S.w""#), (box_, r#""F2.S.e1""#), (box_, r#""F2.S.e1","F2.S.e2","F2.S.e4""#)] {
+            for a in [2.0, -2.0] {
+                let draft = format!(r#"[{{"type":"draft","id":"F4","neutral":{{"kind":"feature","id":"F3"}},"faces":[{faces}],"angle":{a}}}]"#);
+                let (r, x, feats) = read_back(feats, &draft, "Draft", 2.0);
+                let (note, status) = r.unwrap();
+                assert!(status == Status::Rebuilt && note.contains("the plane at 12.0000"), "{faces} {a}: {status:?} {note}");
+                assert!(same(x), "{faces} {a}: {x:?}");
+                assert_eq!(feats.iter().filter(|f| f.get_str("type") == Some("draft")).count(), 1);
+            }
+        }
+    }
+
+    /// The file's draft sets a wall to its angle: one that leaned out by 1 degree and leans in by 1 after it turned by 2.
+    #[test]
+    fn a_wall_that_leaned_the_other_way_turns_further() {
+        let feats = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"a","x":-10,"y":-6},{"id":"b","x":14,"y":-6},{"id":"c","x":14,"y":8},{"id":"d","x":-10,"y":8}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}],"constraints":[]},
+            {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":30},
+            {"type":"draft","id":"F3","neutral":{"kind":"std","id":"top"},"faces":["F2.S.e1","F2.S.e2"],"angle":1}]"#;
+        // (e1 leans the other way after it, e3 stood straight)
+        let draft = r#"[{"type":"draft","id":"F4","neutral":{"kind":"std","id":"top"},"faces":["F2.S.e1"],"angle":-2},{"type":"draft","id":"F5","neutral":{"kind":"std","id":"top"},"faces":["F2.S.e3"],"angle":-1}]"#;
+        let (r, x, feats) = read_back(feats, draft, "Draft", 1.0);
+        let (note, status) = r.unwrap();
+        assert!(status == Status::Rebuilt && same(x), "{status:?} {note} {x:?}");
+        let mut turned: Vec<f64> = feats[3..].iter().filter_map(|f| f.get("angle").and_then(|a| a.as_f64())).map(f64::abs).collect();
+        turned.sort_by(f64::total_cmp);
+        assert_eq!(turned, [1.0, 2.0], "{note}");
+    }
+
+    /// Faces moved out or in by one distance: a flat one, a round wall, a cone, the wall of a hole, and two at once. What the
+    /// solids do not show as such a move (a wall moved by another distance than the file lists, a tilt) is not read as one.
+    #[test]
+    fn a_moved_face_is_read_from_the_solids_around_it() {
+        let feats = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":4,"y":-3}],"entities":[{"type":"circle","id":"w","c":"c","r":20}],"constraints":[]},
+            {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":30},
+            {"type":"sketch","id":"F3","plane":{"kind":"std","id":"top"},"points":[{"id":"c","x":4,"y":-3}],"entities":[{"type":"circle","id":"h","c":"c","r":7}],"constraints":[]},
+            {"type":"extrude","id":"F4","op":"cut","sketch":"F3","end":"throughBoth"},
+            {"type":"draft","id":"F5","neutral":{"kind":"std","id":"top"},"faces":["F2.S.w"],"angle":3}]"#;
+        let plain = &feats[..feats.find(",\n            {\"type\":\"draft\"").unwrap()];
+        let plain = format!("{plain}]");
+        for (feats, faces) in [(plain.as_str(), r#""F2.C1""#), (&plain, r#""F2.S.w""#), (&plain, r#""F4.S.h""#), (feats, r#""F2.S.w""#), (&plain, r#""F2.S.w","F2.C1""#)] {
+            for d in [1.5, -1.5] {
+                let step = format!(r#"[{{"type":"moveFace","id":"F6","faces":[{faces}],"mode":"offset","distance":{d}}}]"#);
+                let (r, x, feats) = read_back(feats, &step, "Move Face", 1.5);
+                let (note, _) = r.unwrap_or_else(|e| panic!("{faces} {d}: {e}"));
+                assert!(same(x), "{faces} {d}: {note} {x:?}");
+                assert_eq!(feats.last().and_then(|f| f.get("distance")).and_then(|x| x.as_f64()), Some(d));
+                assert!(read_back(&plain, &step, "Move Face", 2.0).0.is_err(), "{faces} {d}: another distance");
+            }
+        }
+        let tilt = r#"[{"type":"draft","id":"F6","neutral":{"kind":"std","id":"top"},"faces":["F2.S.w"],"angle":1.5}]"#;
+        assert!(read_back(&plain, tilt, "Move Face", 1.5).0.is_err());
+    }
+
+    /// A round post under a sloping roof, read with one depth, and the same one up to the next face: it ends on the slope.
+    #[test]
+    fn a_post_read_with_a_depth_goes_up_to_the_next_face() {
+        // (a bracket open to the right, its roof rising from 25 to 35 over x = 5 .. 40)
+        let bracket = r#"[{"type":"sketch","id":"F1","plane":{"kind":"std","id":"front"},"points":[{"id":"a","x":0,"y":0},{"id":"b","x":40,"y":0},{"id":"c","x":40,"y":5},{"id":"d","x":5,"y":5},{"id":"e","x":5,"y":25},{"id":"f","x":40,"y":35},{"id":"g","x":40,"y":45},{"id":"h","x":0,"y":45}],"entities":[{"id":"e1","type":"line","p1":"a","p2":"b"},{"id":"e2","type":"line","p1":"b","p2":"c"},{"id":"e3","type":"line","p1":"c","p2":"d"},{"id":"e4","type":"line","p1":"d","p2":"e"},{"id":"e5","type":"line","p1":"e","p2":"f"},{"id":"e6","type":"line","p1":"f","p2":"g"},{"id":"e7","type":"line","p1":"g","p2":"h"},{"id":"e8","type":"line","p1":"h","p2":"a"}],"constraints":[]},
+            {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"mid","depth":20},
+            {"type":"plane","id":"F3","mode":"offset","base":{"kind":"std","id":"top"},"offset":5}]"#;
+        let post = r#"[{"type":"sketch","id":"F4","plane":{"kind":"feature","id":"F3"},"points":[{"id":"c","x":15,"y":0}],"entities":[{"type":"circle","id":"w","c":"c","r":4}],"constraints":[]},
+            {"type":"extrude","id":"F5","op":"add","sketch":"F4","end":"blind","depth":20}]"#;
+        let list = |s: &str| ck_json::parse(s).unwrap().as_arr().unwrap().to_vec();
+        let volume = |step: &[Json]| {
+            let all: Vec<Json> = list(bracket).into_iter().chain(step.iter().cloned()).collect();
+            let (b, errs) = ck_recog::rebuild::rebuild(&all).unwrap();
+            assert!(errs.is_empty(), "{errs:?}");
+            ck_topo::mass::mass_props(&b.unwrap()).volume
+        };
+        let (none, read, next) = (volume(&[]), list(post), up_to_next(&list(post)).unwrap());
+        let disc = std::f64::consts::PI * 16.0;
+        assert!((volume(&read) - none - disc * 20.0).abs() < 1e-6);
+        // (the slope over the middle of the post, 20 + 10 / 3.5 above its foot)
+        let end = volume(&next) - none;
+        assert!((end - disc * (20.0 + 10.0 / 3.5)).abs() < 1e-6, "{end}");
+        assert!(next[1].get("depth").is_none() && next[1].get_str("id") == Some("F5"));
+        // a middle-plane extrude, or one with another feature beside it, has no next face to go to
+        let of = |from: &str, to: &str| up_to_next(&list(&post.replace(from, to)));
+        assert!(of("\"blind\"", "\"mid\"").is_none() && of("\"type\":\"sketch\"", "\"type\":\"plane\"").is_none());
+    }
 
     /// The small cube with a hole (`ck-sldprt` tests/fixtures), its cube read `h` high (10 is right) by a feature the file
     /// is taken to keep no solid after, and its hole not read.

@@ -1092,6 +1092,16 @@ fn rebuild(br: &mut Brep, state: &mut RegenState, c: &Chain, members: &[Member],
             }
         }
     }
+    // the edges `current` picks on the body before it are rounded: one that only the rounds before it made (the curved end
+    // of a corner's round) is on no face of the base body, so the run was built without it, and where its corner does not
+    // close over it the edge is still there, sharp. (Not judged where `before` has `current` already: its edges are gone.)
+    if let Some(f) = state.part.features.iter().find(|g| g.id == current) {
+        let own: Vec<Pick> = super::blends::plain_round_picks(before, state, f).unwrap_or_default().into_iter().map(|(p, _)| p).collect();
+        if ck_ops::blend::validity::left_sharp(before, &out, &own).is_some() {
+            state.result.warnings.truncate(warnings);
+            return None;
+        }
+    }
     Some(out)
 }
 

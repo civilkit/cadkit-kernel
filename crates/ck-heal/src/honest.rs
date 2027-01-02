@@ -4,7 +4,9 @@
 //! half-built solid.
 
 use ck_check::Issue;
+use ck_geom::curve::Curve;
 use ck_geom::surface::Surface;
+use ck_geom::Vec3;
 use ck_topo::body::{Body, EdgeId, FaceId, LumpId, VertexId};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -146,6 +148,9 @@ fn whole_surface(s: &Surface, area: f64) -> bool {
 /// The tolerances are fractions of the part's area, so an error smaller than that is not seen: a few per cent of the
 /// volume of a part of 0.1 mm3 can pass.
 pub fn volume_unverified(b: &Body) -> Option<Reason> {
+    if closes_by_its_bounds(b, ck_check::DEFAULT_TOL_CAP) {
+        return None;
+    }
     unverified(b, &area_vectors(b, ck_topo::mass::face_area_vector_coarse))
 }
 
@@ -185,6 +190,70 @@ fn closure_fault(b: &Body, vectors: &[FaceVector], margin: f64) -> Option<Reason
         return None;
     }
     Some(Reason { code: "volumeUnverified".into(), faces: against, message: "the volume of this part cannot be trusted (its faces do not enclose it consistently), so it came in as surfaces".into() })
+}
+
+/// Whether [`closure_fault`] finds nothing, told with no integral over a free-form face: the bounds of a face on an open
+/// patch give its area vector and the sign of its area ([`vector_of_bounds`]; no other region has them), and the length of
+/// the vector is the least its area can be. Only says yes when sure, with half the margin to spare; the integrals of a large
+/// free-form part take seconds. (The other faces are measured as ever: theirs are in closed form, or need the region.)
+fn closes_by_its_bounds(b: &Body, cap: f64) -> bool {
+    let v: Vec<FaceVector> = b.face_ids().map(|f| (f, vector_of_bounds(b, f, cap).unwrap_or_else(|| ck_topo::mass::face_area_vector_coarse(b, f)))).collect();
+    closure_fault(b, &v, 0.5).is_none()
+}
+
+/// The area vector of a face from its bounds alone, half the integral of `r x dr` round them (Stokes), and its length with
+/// the sign of the face's sense. For a B-spline patch whose ends do not meet within `cap`, with a parameter curve to every
+/// edge, every loop closed in the parameters, and the region they enclose there on the side the sense gives; else `None`. (A
+/// face turned against its bounds is for the integral to weigh: round a deep bulge the vector is short and its area large.)
+fn vector_of_bounds(b: &Body, f: FaceId, cap: f64) -> Option<[f64; 4]> {
+    let surf = &b.face(f).surface;
+    let Surface::BSpline(s) = surf else { return None };
+    let all: Vec<_> = b.face(f).loops.iter().flat_map(|&l| b.lp(l).coedges.iter().copied()).collect();
+    if surf.periods() != (None, None) || all.iter().any(|&c| b.coedge(c).pcurve.is_none()) || closes_within(s, cap) || !loops_close_in_uv(b, f, s) {
+        return None;
+    }
+    // three Gauss points to a span: exact for a cubic edge
+    const X: [f64; 3] = [-0.774_596_669_241_483_4, 0.0, 0.774_596_669_241_483_4];
+    const W: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+    let mut sum = Vec3::ZERO;
+    let (mut region, mut round) = (0.0, 0.0);
+    for &l in &b.face(f).loops {
+        // (about a point of the loop: nothing is lost far from the origin)
+        let &first = b.lp(l).coedges.first()?;
+        let uv0 = b.coedge_uv(first, b.coedge_params(first).0, None);
+        let o = s.eval(uv0.x, uv0.y);
+        let mut last = uv0;
+        for &c in &b.lp(l).coedges {
+            let curve = &b.edge(b.coedge(c).edge).curve;
+            let (ta, tb) = b.coedge_params(c);
+            let (lo, hi) = (ta.min(tb), ta.max(tb));
+            let mut ts: Vec<f64> = match curve {
+                Curve::BSpline(k) => k.knots.iter().copied().filter(|t| *t > lo && *t < hi).collect(),
+                _ => (1..8).map(|i| lo + (hi - lo) * i as f64 / 8.0).collect(),
+            };
+            ts.extend([lo, hi]);
+            ts.sort_by(f64::total_cmp);
+            ts.dedup();
+            if ta > tb {
+                ts.reverse();
+            }
+            for w in ts.windows(2) {
+                let (mid, half) = (0.5 * (w[0] + w[1]), 0.5 * (w[1] - w[0]));
+                for (x, g) in X.iter().zip(W) {
+                    let t = mid + half * x;
+                    let uv = b.coedge_uv(c, t, Some(last));
+                    sum = sum + (s.eval(uv.x, uv.y) - o).cross(curve.deriv(t)) * (0.5 * g * half);
+                    let (p, q) = (last - uv0, uv - uv0);
+                    region += 0.5 * p.cross(q);
+                    round += (q - p).len();
+                    last = uv;
+                }
+            }
+        }
+    }
+    // (a region too thin in the parameters for its sign to be sure)
+    let sure = region.abs() > 1e-6 * round * round && (region > 0.0) == b.face(f).sense;
+    (sure && sum.len().is_finite()).then(|| [sum.x, sum.y, sum.z, sum.len() * region.signum()])
 }
 
 /// Whether a B-spline surface's two ends meet within `cap` in either direction: then the face's bounds have a complement
@@ -315,7 +384,7 @@ pub fn sort_caps(body: &Body, parts: &[PartIn], caps: &[f64]) -> Sorted {
         let issues = ck_check::validate_cap(&sub, 1e-6, caps[k]);
         // (only a part that would otherwise count as a solid: a volume that does not add up is not one)
         let mut fault = None;
-        if issues.is_empty() && reasons.iter().all(|r| r.code == SURFACE_MODEL) {
+        if issues.is_empty() && reasons.iter().all(|r| r.code == SURFACE_MODEL) && !closes_by_its_bounds(&sub, caps[k]) {
             // (asked first: it needs only the coarse integral, where refusing a part takes the full one)
             let coarse = area_vectors(&sub, ck_topo::mass::face_area_vector_coarse);
             if let Some(wrong) = turned_flags(&sub, &coarse, caps[k]) {
@@ -372,7 +441,7 @@ pub fn refused_face(code: &str, face: impl Into<String>, message: &str) -> Reaso
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ck_geom::{Frame, Vec2, Vec3};
+    use ck_geom::{Frame, Vec2};
     use ck_topo::make::{extrude, ExtrudeOpts, Profile, ProfileLoop, ProfileRegion, ProfileSeg};
 
     fn block(x0: f64) -> Body {
@@ -444,5 +513,64 @@ mod tests {
         assert!(ck_check::validate(&e, 1e-6).is_empty());
         assert_eq!(b.face(fs[2]).name, e.face(e.face_ids().nth(2).unwrap()).name);
         let _ = Vec3::ZERO;
+    }
+
+    /// The block with its top face a patch that bulges by `h` in the middle (its rims stay straight), and that face.
+    fn bulged(h: f64) -> (Body, FaceId) {
+        use ck_geom::curve2::Curve2;
+        use ck_geom::nurbs::bsurf::BSplineSurface;
+        let mut b = block(0.0);
+        let top = b.face_ids().find(|&f| matches!(&b.face(f).surface, Surface::Plane { frame } if b.edge_mid(b.coedge(b.lp(b.face(f).loops[0]).coedges[0]).edge).z > 9.0 && (frame.z.z.abs() > 0.9) && b.lp(b.face(f).loops[0]).coedges.iter().all(|&c| b.edge_mid(b.coedge(c).edge).z > 9.0))).unwrap();
+        let k = vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0];
+        let ctrl = (0..9).map(|i| Vec3::new(5.0 * (i / 3) as f64, 5.0 * (i % 3) as f64, if i == 4 { 10.0 + h } else { 10.0 })).collect();
+        b.faces[top.idx()].surface = Surface::BSpline(Box::new(BSplineSurface::new(2, 2, k.clone(), k, 3, 3, ctrl, None).unwrap()));
+        b.faces[top.idx()].sense = true;
+        for c in b.lp(b.face(top).loops[0]).coedges.clone() {
+            let (ta, tb) = b.coedge_params(c);
+            let cv = b.edge(b.coedge(c).edge).curve.clone();
+            let (p, q) = (cv.eval(ta), cv.eval(tb));
+            let d = Vec2::new(q.x - p.x, q.y - p.y) * (1.0 / (tb - ta));
+            b.coedges[c.idx()].pcurve = Some(Curve2::Line { o: Vec2::new(p.x, p.y) - d * ta, d });
+        }
+        (b, top)
+    }
+
+    #[test]
+    fn the_bounds_of_a_patch_give_its_area_vector() {
+        for h in [0.0, 3.0, -8.0, 400.0] {
+            let (b, f) = bulged(h);
+            let (v, w) = (vector_of_bounds(&b, f, 1e-3).expect("an open patch"), ck_topo::mass::face_area_vector(&b, f));
+            for k in 0..3 {
+                assert!((v[k] - w[k]).abs() < 1e-6 * w[3].abs(), "bulge {h}: {v:?} {w:?}");
+            }
+            // (never more than the area, with its sign)
+            assert!(v[3] > 99.0 && v[3] <= w[3] * (1.0 + 1e-9), "bulge {h}: {v:?} {w:?}");
+            assert!(closes_by_its_bounds(&b, 1e-3), "bulge {h}");
+        }
+        // a plane, and a patch whose edges have no parameter curves, are for the integral
+        let (mut b, f) = bulged(3.0);
+        assert!(b.face_ids().filter(|&g| g != f).all(|g| vector_of_bounds(&b, g, 1e-3).is_none()));
+        for c in b.lp(b.face(f).loops[0]).coedges.clone() {
+            b.coedges[c.idx()].pcurve = None;
+        }
+        assert!(vector_of_bounds(&b, f, 1e-3).is_none());
+    }
+
+    #[test]
+    fn the_bounds_do_not_vouch_for_a_face_turned_over_or_out_of_place() {
+        for h in [0.0, 3.0, 400.0] {
+            let (mut b, f) = bulged(h);
+            b.faces[f.idx()].sense = false;
+            assert!(vector_of_bounds(&b, f, 1e-3).is_none(), "bulge {h}");
+            assert!(!closes_by_its_bounds(&b, 1e-3) && volume_unverified(&b).is_some(), "bulge {h}");
+        }
+        // the patch's parameter curves take in half of it
+        let (mut b, f) = bulged(3.0);
+        for c in b.lp(b.face(f).loops[0]).coedges.clone() {
+            if let Some(ck_geom::curve2::Curve2::Line { o, d }) = &mut b.coedges[c.idx()].pcurve {
+                (o.x, d.x) = (o.x * 0.5, d.x * 0.5);
+            }
+        }
+        assert!(!closes_by_its_bounds(&b, 1e-3));
     }
 }

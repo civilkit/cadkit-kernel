@@ -18,7 +18,7 @@ use ck_json::Json;
 const COMMON: &[&str] = &["id", "type", "num", "name", "suppressed", "group", "autoName", "visible", "userHidden", "color", "after", "tolerance", "autoFuzzy", "retryPerturb", "origin", "frozenFrame", "frozenAxis"];
 
 /// Known fields per feature type, beyond [`COMMON`]. Nested keys (inside `thin`, `endRef`, the
-/// edge picks, ...) are not checked.
+/// edge picks, ...) are checked only where [`NESTED`] lists them.
 pub const TABLE: &[(&str, &[&str])] = &[
     // `seq`, `prop` and `gear` are carried by the sketch editor and echoed back, as are the app's view data and records:
     // `dimPlacement` (where a dimension label was dragged), `refDims` (reference dimensions) and `cornerHoles`
@@ -80,17 +80,25 @@ pub const TABLE: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Keys of the entries of a list field: feature type, field, what an entry reads. A misspelled one counts as unset, so a
+/// loft end asked to leave at `angel` 60 left at the default 90 and nothing said so.
+const NESTED: &[(&str, &str, &[&str])] = &[("loft", "conditions", &["type", "angle", "weight", "face"])];
+
 /// The fields of `f` that its type does not know, in document order, each with the known field it
 /// is probably a misspelling of (a case difference or an edit distance of at most 2).
-/// Empty for a type that is not in [`TABLE`].
+/// A key inside a list entry comes as `conditions[0].angel`, after the feature's own. Empty for a type that is not in [`TABLE`].
 pub fn unknown_fields(f: &Feature) -> Vec<(String, Option<&'static str>)> {
     let (Some((_, known)), Json::Obj(members)) = (TABLE.iter().find(|(t, _)| *t == f.type_name), &f.raw) else { return vec![] };
-    members
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .filter(|k| !COMMON.contains(k) && !known.contains(k))
-        .map(|k| (k.to_string(), known.iter().copied().find(|c| c.eq_ignore_ascii_case(k)).or_else(|| nearest(k, known))))
-        .collect()
+    let meant = |k: &str, known: &[&'static str]| known.iter().copied().find(|c| c.eq_ignore_ascii_case(k)).or_else(|| nearest(k, known));
+    let mut out: Vec<(String, Option<&'static str>)> =
+        members.iter().map(|(k, _)| k.as_str()).filter(|k| !COMMON.contains(k) && !known.contains(k)).map(|k| (k.to_string(), meant(k, known))).collect();
+    for (_, field, keys) in NESTED.iter().filter(|(t, _, _)| *t == f.type_name) {
+        for (i, entry) in f.raw.get(field).and_then(|v| v.as_arr()).into_iter().flatten().enumerate() {
+            let Json::Obj(entry) = entry else { continue };
+            out.extend(entry.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(k, _)| (format!("{field}[{i}].{k}"), meant(k, keys))));
+        }
+    }
+    out
 }
 
 /// The known field closest to `k` within an edit distance of 2 (and at most a third of its length,

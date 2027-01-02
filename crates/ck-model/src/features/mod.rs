@@ -64,7 +64,7 @@
 //! | wrap            | sketch, profiles, face, op, depth, method, alongAxis, around, rotation, taper, flip, tolerance (see wrap.rs) |
 //! | cellGrid        | face, shape, size, web or pitch, stagger, margin, angle, rows + columns, area or sketch, depth (see cell_grid.rs) |
 //! | subd            | cage {points, faces}, creases [[a,b(,sharpness)]], corners, level, op, body (see subd.rs) |
-//! | knurlBand       | axis, center, radius, radius2, from, to, pattern, count, depth, angle, helixAngle, ringPitch (see knurl_band.rs) |
+//! | knurlBand       | axis, center, radius, radius2, from, to, pattern, count, depth, profile, angle, width, helixAngle, ringPitch (see knurl_band.rs) |
 //! | torus, pipe, coil, boundingSolid, dome | see solids.rs |
 //! | thread          | face, standard, size, class, length, hand, start, modeled (parsed from the raw DOM, see thread.rs) |
 //! | projectCurve    | sketch \| curve, faces, degree, tolerance, direction (see project_curve.rs) |

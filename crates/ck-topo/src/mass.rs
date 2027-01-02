@@ -291,7 +291,7 @@ fn seam_other_side(b: &Body, f: FaceId, l: crate::body::LoopId, c: crate::body::
 }
 
 /// `pc` moved by `s` in the parameter plane.
-fn shift_curve2(pc: &Curve2, s: Vec2) -> Curve2 {
+pub fn shift_curve2(pc: &Curve2, s: Vec2) -> Curve2 {
     match pc {
         Curve2::Line { o, d } => Curve2::Line { o: *o + s, d: *d },
         Curve2::Circle { c, x, r, ccw } => Curve2::Circle { c: *c + s, x: *x, r: *r, ccw: *ccw },
@@ -1353,7 +1353,15 @@ fn face_integral_with<const K: usize>(b: &Body, f: FaceId, res: usize, integrand
     // low-degree polynomial in v on a span, so keep the cumulative integral
     // at every u knot for a few v nodes and Lagrange-interpolate in v
     // (an extrusion's knots only cut the inner integral: its tables are not built)
-    let long_spline = analytic_tab || (!matches!(surf, Surface::Extrusion { .. }) && knots_u.len() >= if matches!(surf, Surface::Screw { .. }) { 6 } else { 32 });
+    // (a non-rational face with one span across, a ruled wall say, has one table of a few nodes: it pays off well before the
+    // table of a face with many rows does)
+    let one_row = matches!(surf, Surface::BSpline(bs) if bs.weights.is_none() && bs.deg_v <= 3 && bs.nv == bs.deg_v + 1);
+    let long_from = match surf {
+        Surface::Screw { .. } => 6,
+        _ if one_row => 8,
+        _ => 32,
+    };
+    let long_spline = analytic_tab || (!matches!(surf, Surface::Extrusion { .. }) && knots_u.len() >= long_from);
     // per v span: Chebyshev-Lobatto nodes (exact for the polynomial integrands, ~1e-12 for the smooth
     // area element |Su x Sv|) and the cumulative integral at every u knot for each node
     type VSpanTab<const K: usize> = (f64, f64, Vec<f64>, Vec<Vec<[f64; K]>>);
@@ -2746,6 +2754,68 @@ mod tests {
             eprintln!("circle ({cx}, {cy}, {r}): {got:.12} want {finer:.12} rel {:.2e}", got / finer - 1.0);
             assert!((got - finer).abs() <= 1e-10 * finer.abs(), "circle ({cx}, {cy}, {r}): {got} want {finer}");
         }
+    }
+
+    /// A leaning, twisted wall of 27 spans with a slanted outline: its volume share, area and second moment against the same
+    /// integrals taken the other way round (across first, along second), and how often the wall is evaluated for them.
+    #[test]
+    fn a_ruled_wall_of_many_spans_is_integrated_once_along() {
+        let n = 30;
+        let knots: Vec<f64> = [0.0; 4].into_iter().chain((1..n - 3).map(|i| i as f64 / (n - 3) as f64)).chain([1.0; 4]).collect();
+        let mut ctrl = vec![];
+        for i in 0..n {
+            let x = 100.0 * i as f64 / (n - 1) as f64;
+            ctrl.push(Vec3::new(x, 4.0 * (x / 9.0).sin(), 0.0));
+            ctrl.push(Vec3::new(x + 2.0, 3.0 + 5.0 * (x / 9.0 + 0.2).sin(), 20.0));
+        }
+        let surf = ck_geom::nurbs::bsurf::BSplineSurface::new(3, 1, knots.clone(), vec![0.0, 0.0, 1.0, 1.0], n, 2, ctrl, None).unwrap();
+        let wall = Surface::BSpline(Box::new(surf));
+        let of = |p: Vec3, n: Vec3| [p.dot(n) / 3.0, n.len(), p.x * p.x * p.x * n.x / 3.0];
+        let uv = [Vec2::new(0.05, 0.1), Vec2::new(0.9, 0.2), Vec2::new(0.95, 0.9), Vec2::new(0.1, 0.8)];
+        let mut b = Body::new();
+        let lump = b.add_lump();
+        let shell = b.add_shell(lump);
+        let face = b.add_face(shell, wall.clone(), true, FaceName::other("F1", "wall"));
+        let lp = b.add_loop(face);
+        let vs: Vec<_> = uv.iter().map(|q| b.add_vertex(wall.eval(q.x, q.y))).collect();
+        for i in 0..4 {
+            let (p, q) = (uv[i], uv[(i + 1) % 4]);
+            // (the 3D curve is not read for a stored line pcurve on a spline face: only its parameter range is)
+            let e = b.add_edge(Curve::line(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)), 0.0, 1.0, vs[i], vs[(i + 1) % 4]);
+            b.add_coedge(lp, e, false, Some(Curve2::Line { o: p, d: q - p }));
+        }
+        let evals = std::cell::Cell::new(0usize);
+        let got = face_integral_vpoly::<3>(&b, face, 1, &|p, n| {
+            evals.set(evals.get() + 1);
+            of(p, n)
+        });
+        let on = |i: usize, u: f64| uv[i].y + (u - uv[i].x) * (uv[(i + 1) % 4].y - uv[i].y) / (uv[(i + 1) % 4].x - uv[i].x);
+        let mut cuts: Vec<f64> = knots.iter().copied().chain(uv.iter().map(|q| q.x)).filter(|&u| (0.05..=0.95).contains(&u)).collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let gl = gauss_legendre(8);
+        let mut want = [0.0; 3];
+        for w in cuts.windows(2) {
+            for half in 0..2 {
+                let h = 0.5 * (w[1] - w[0]);
+                for &(x, wx) in &gl {
+                    let u = w[0] + h * (half as f64 + 0.5 + 0.5 * x);
+                    let (lo, hi) = (on(if u > uv[1].x { 1 } else { 0 }, u), on(if u < uv[3].x { 3 } else { 2 }, u));
+                    for &(y, wy) in &gl {
+                        let d = wall.derivs1(u, 0.5 * (lo + hi) + 0.5 * (hi - lo) * y);
+                        let g = of(d.p, d.du.cross(d.dv));
+                        for k in 0..3 {
+                            want[k] += 0.25 * h * wx * (hi - lo) * wy * g[k];
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0..3 {
+            assert!((got[k] - want[k]).abs() < 1e-10 * want[k].abs(), "integral {k}: {} want {}", got[k], want[k]);
+        }
+        // (9 rows of 27 spans, then one or two spans for each sample of the outline: it was every span up to the sample)
+        assert!(evals.get() < 60_000, "{} evaluations", evals.get());
     }
 
     /// A face of three edges on a surface fitted through its sections, whose first section should be a point and is 1e-5 mm

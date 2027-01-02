@@ -393,7 +393,8 @@ export function refCheckNeeded(before: PartDoc, candidate: PartDoc, ops: EditOp[
   return later(before) || later(candidate);
 }
 
-/** Structural check of one op against the document. Returns an error or null. */
+/** Structural check of one op against the document. `current` is the document as the earlier ops of a batch leave it:
+ *  positions (`add` index, `move` target) and references are read off it. Returns an error or null. */
 export function checkOp(doc: PartDoc, op: EditOp, current: PartDoc = doc): string | null {
   const ids = new Set(doc.features.map((f) => f.id));
   switch (op.op) {
@@ -406,7 +407,7 @@ export function checkOp(doc: PartDoc, op: EditOp, current: PartDoc = doc): strin
       if (id !== undefined && !isId(id)) return `bad id ${JSON.stringify(id)}`;
       if (typeof id === 'string' && BAD_ID.test(id)) return `bad id ${id}`;
       if (typeof id === 'string' && ids.has(id)) return `id ${id} already exists`;
-      if (op.index !== undefined && (op.index < 0 || op.index > doc.features.length)) {
+      if (op.index !== undefined && (op.index < 0 || op.index > current.features.length)) {
         return `index ${op.index} out of range`;
       }
       return null;
@@ -428,13 +429,14 @@ export function checkOp(doc: PartDoc, op: EditOp, current: PartDoc = doc): strin
     }
     case 'move': {
       if (!ids.has(op.id)) return `unknown feature ${op.id}`;
-      if (op.to < 0 || op.to >= doc.features.length) return `index ${op.to} out of range`;
+      if (op.to < 0 || op.to >= current.features.length) return `index ${op.to} out of range`;
       // Definition order: sketch/seeds references must keep pointing backwards.
-      const order = doc.features.map((f) => f.id);
+      const order = current.features.map((f) => f.id);
+      if (!order.includes(op.id)) return null;   // an earlier op of the batch removed it: `checkBatch` says so
       order.splice(order.indexOf(op.id), 1);
       order.splice(op.to, 0, op.id);
       const pos = new Map(order.map((id, i) => [id, i]));
-      for (const f of doc.features) {
+      for (const f of current.features) {
         const refs: string[] = [];
         const g = f as unknown as Record<string, unknown>;
         if (typeof g.sketch === 'string') refs.push(g.sketch);

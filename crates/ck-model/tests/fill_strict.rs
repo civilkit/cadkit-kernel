@@ -184,7 +184,8 @@ fn holed_plate(extra: &str) -> String {
 }
 
 
-/// The pinned base results: (case, reply hash, bodies hash). Cases named as in `all_cases`.
+/// The pinned base results: (case, reply hash, bodies hash). Cases named as in `all_cases`. (The bodies of the drafted arc walls
+/// were pinned again when a draft began to store the outlines of its cones: same curves, corners and surfaces, same replies.)
 const PINS: &[(&str, u64, u64)] = &[
     ("prism4 single G0", 0xccb88f0bf270c4ef, 0x0811c61748ed87b1),
     ("prism4 3of4 single G0", 0xccb88f0bf270c4ef, 0xa962a9492b166faa),
@@ -202,7 +203,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism3 nSided G0", 0xd82267fa7c9b822a, 0xeb84cdbb2ca63f34),
     ("drafted prism n=3 nSided G0", 0xd82267fa7c9b822a, 0x841071050ba7b1db),
     ("arc walls n=3 nSided G0", 0x800df5a7e63de5d7, 0x829c5910946aa5d9),
-    ("drafted arc walls n=3 nSided G0", 0x800df5a7e63de5d7, 0x0360ee57d54d6396),
+    ("drafted arc walls n=3 nSided G0", 0x800df5a7e63de5d7, 0x1aa563002b308898),
     ("saddle on prism n=3 nSided G0", 0x19364406bb8a02f0, 0x85b7056d6ff8c79e),
     ("saddle on drafted prism n=3 nSided G0", 0x19364406bb8a02f0, 0x79d90722eb70bc22),
     ("saddle on arc walls n=3 nSided G0", 0x6e98db0b08238ad7, 0x27563e01cefd4a5f),
@@ -210,7 +211,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism3 nSided G1", 0xd82267fa7c9b822a, 0x0e533e790a151b74),
     ("drafted prism n=3 nSided G1", 0xd82267fa7c9b822a, 0x8543ea8f134b6094),
     ("arc walls n=3 nSided G1", 0x800df5a7e63de5d7, 0x9ef5904927ffb1f8),
-    ("drafted arc walls n=3 nSided G1", 0x800df5a7e63de5d7, 0xce0837a27f0a9e1d),
+    ("drafted arc walls n=3 nSided G1", 0x800df5a7e63de5d7, 0xbaf1ceedaee5e45f),
     ("saddle on prism n=3 nSided G1", 0x19364406bb8a02f0, 0xfdd68bedc21b944b),
     ("saddle on drafted prism n=3 nSided G1", 0x19364406bb8a02f0, 0x4728e57bfedc1dc3),
     ("saddle on arc walls n=3 nSided G1", 0x6e98db0b08238ad7, 0x8bac460a74ad2395),
@@ -218,7 +219,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism4 nSided G0", 0xccb88f0bf270c4ef, 0x51cd5296c16f4cb0),
     ("drafted prism n=4 nSided G0", 0xccb88f0bf270c4ef, 0x9396a9fdf6d6d697),
     ("arc walls n=4 nSided G0", 0x241b07b30c42a54e, 0x564af1709a8cc6b5),
-    ("drafted arc walls n=4 nSided G0", 0x241b07b30c42a54e, 0x96a0cac3b612a8e7),
+    ("drafted arc walls n=4 nSided G0", 0x241b07b30c42a54e, 0x13e3d5847d3c4384),
     ("saddle on prism n=4 nSided G0", 0xea7e95ba9bdd0dff, 0x7ec6b05959cac82f),
     ("saddle on drafted prism n=4 nSided G0", 0xea7e95ba9bdd0dff, 0xc9142fc513dedd80),
     ("saddle on arc walls n=4 nSided G0", 0xa7cdeb6eedf4c7dc, 0x300b54724b5fe729),
@@ -226,7 +227,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism4 nSided G1", 0xccb88f0bf270c4ef, 0x2615b80bd2c010ca),
     ("drafted prism n=4 nSided G1", 0xccb88f0bf270c4ef, 0x912208940b3283a6),
     ("arc walls n=4 nSided G1", 0x241b07b30c42a54e, 0x9fcdec30e1e4c3d5),
-    ("drafted arc walls n=4 nSided G1", 0x241b07b30c42a54e, 0xde1d47a6a5576557),
+    ("drafted arc walls n=4 nSided G1", 0x241b07b30c42a54e, 0x9ef47a98b0e98b8c),
     ("saddle on prism n=4 nSided G1", 0xea7e95ba9bdd0dff, 0x9f318edddac3ea18),
     ("saddle on drafted prism n=4 nSided G1", 0xea7e95ba9bdd0dff, 0x90ec6e267602b442),
     ("saddle on arc walls n=4 nSided G1", 0xa7cdeb6eedf4c7dc, 0xcdda2f79588aa8de),
@@ -234,7 +235,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism5 nSided G0", 0x349958df826fe064, 0x7aba76739de5be82),
     ("drafted prism n=5 nSided G0", 0x349958df826fe064, 0x50c36a1ce6a3d09e),
     ("arc walls n=5 nSided G0", 0x754f71af714ccfec, 0xe3f4077ceea0070b),
-    ("drafted arc walls n=5 nSided G0", 0x754f71af714ccfec, 0x861fc4f44228a29e),
+    ("drafted arc walls n=5 nSided G0", 0x754f71af714ccfec, 0xf4419a58b9051b2d),
     ("saddle on prism n=5 nSided G0", 0x3d1ca226617143fe, 0x17128c27e78fa11f),
     ("saddle on drafted prism n=5 nSided G0", 0x3d1ca226617143fe, 0xe3a0cbbb98fc59bb),
     ("saddle on arc walls n=5 nSided G0", 0x81169d8a91973816, 0x09c18749329e8598),
@@ -242,7 +243,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism5 nSided G1", 0x349958df826fe064, 0xfbb008a123d264dc),
     ("drafted prism n=5 nSided G1", 0x349958df826fe064, 0x988e50ab2a82afe5),
     ("arc walls n=5 nSided G1", 0x754f71af714ccfec, 0xd18742f74a2dc958),
-    ("drafted arc walls n=5 nSided G1", 0x754f71af714ccfec, 0x906e036a8b716e39),
+    ("drafted arc walls n=5 nSided G1", 0x754f71af714ccfec, 0x46dafa943cf0d036),
     ("saddle on prism n=5 nSided G1", 0x3d1ca226617143fe, 0x3916d0a925a09f3e),
     ("saddle on drafted prism n=5 nSided G1", 0x3d1ca226617143fe, 0x6c6927b033bcb330),
     ("saddle on arc walls n=5 nSided G1", 0x81169d8a91973816, 0x322b7fe1986ce060),
@@ -250,7 +251,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism6 nSided G0", 0x3470343de02e5983, 0x87a361799179b2e5),
     ("drafted prism n=6 nSided G0", 0x3470343de02e5983, 0x16d8ebcf341d9304),
     ("arc walls n=6 nSided G0", 0x977a995b4c0bb091, 0x0ba3c3d41374b6ea),
-    ("drafted arc walls n=6 nSided G0", 0x977a995b4c0bb091, 0x89bbf01e5c398cf3),
+    ("drafted arc walls n=6 nSided G0", 0x977a995b4c0bb091, 0x16a72aa32cae1859),
     ("saddle on prism n=6 nSided G0", 0x91f67b5ab22e8c7b, 0xd5a13801ce2190ea),
     ("saddle on drafted prism n=6 nSided G0", 0x91f67b5ab22e8c7b, 0x1aec4c610dc9a0ef),
     ("saddle on arc walls n=6 nSided G0", 0x825f0db5de524935, 0x66df7bd214425cdd),
@@ -258,7 +259,7 @@ const PINS: &[(&str, u64, u64)] = &[
     ("prism6 nSided G1", 0x3470343de02e5983, 0xd541d534dece1137),
     ("drafted prism n=6 nSided G1", 0x3470343de02e5983, 0x756d4d4131801cef),
     ("arc walls n=6 nSided G1", 0x977a995b4c0bb091, 0xa50417fa02280d6e),
-    ("drafted arc walls n=6 nSided G1", 0x977a995b4c0bb091, 0x5dcb63e4603b7efe),
+    ("drafted arc walls n=6 nSided G1", 0x977a995b4c0bb091, 0x01587e62143fdd8c),
     ("saddle on prism n=6 nSided G1", 0x91f67b5ab22e8c7b, 0x101b3dd1dbe401b5),
     ("saddle on drafted prism n=6 nSided G1", 0x91f67b5ab22e8c7b, 0xa11a112553de70f5),
     ("saddle on arc walls n=6 nSided G1", 0x825f0db5de524935, 0xf8e9d53da81d5efc),
@@ -749,4 +750,34 @@ fn a_fairing_that_is_not_built_is_named() {
     let (res, _) = run(&holed_plate(r#""continuity":"G0","fairing":"plate","guideStrength":0.9"#));
     assert!(res.errors.is_empty());
     assert_eq!(ignored(&res), 0);
+}
+
+/// A `continuity` or `fairing` the fill does not know used to build the default patch without a word (a fill asked for
+/// `G4` came back at `G0`); a `guideStrength` written as an expression counted as the default, also a broken one.
+#[test]
+fn options_the_fill_does_not_know_are_refused() {
+    let fill = |extra: &str| run(&prism_part(4, 4, &format!(r#""merge":true{extra}"#)));
+    for (field, extra) in [
+        ("continuity", r#","continuity":"G4""#),
+        ("continuity", r#","continuity":"g1""#),
+        ("continuity", r#","continuity":2"#),
+        ("continuity", r#","continuity":"G4","patch":"nSided""#),
+        ("fairing", r#","fairing":"smooth""#),
+        ("fairing", r#","fairing":true"#),
+    ] {
+        let (res, ex) = fill(extra);
+        assert_eq!(errors(&res), vec![("F5".to_string(), "invalidValue".to_string())], "{extra}");
+        assert_eq!(param(&res, "field"), Some(Json::Str(field.into())), "{extra}");
+        assert!(param(&res, "hint").is_some_and(|h| h.as_str().is_some_and(|h| h.starts_with("use one of "))), "{extra}");
+        assert!(ex.0.body.is_none(), "{extra}: nothing is built");
+    }
+    let (res, _) = fill(r#","guideStrength":"=strong""#);
+    assert_eq!(errors(&res), vec![("F5".to_string(), "badExpression".to_string())]);
+    // unset, null and every known value build as before: the dish closed to a solid
+    for extra in ["", r#","continuity":null,"fairing":null"#, r#","continuity":"G0","fairing":"plate","guideStrength":"=1/2""#, r#","fairing":"variation""#] {
+        let (res, ex) = fill(extra);
+        assert_eq!(errors(&res), vec![], "{extra}");
+        let v = ck_topo::mass::mass_props(ex.0.body.as_ref().expect("the dish is closed")).volume;
+        assert!((v - 2.0 * R * R * H).abs() < 1e-6 * v, "{extra}: {v}");
+    }
 }

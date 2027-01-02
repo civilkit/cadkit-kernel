@@ -234,10 +234,11 @@ pub(crate) fn identical(file: &Body, new: &Body, feats: &[Json]) -> Option<ck_re
     // (the edges only: a face between them may be the same shape on another kind of surface)
     apart(file, new, import_state::edge_digest).filter(|&d| d < 1e-6)?;
     let v = |a: f64, b: f64, rel: f64, area_rel: f64| ck_recog::rebuild::Verify { vol_orig: a, vol_new: b, sym_diff: None, rel, bbox_dev: 0.0, area_rel, exact: true, close: true };
-    let p = ck_topo::mass::mass_props(file);
     if feats.last().is_some_and(|f| f.get("reason").is_some() && f.get("state").and_then(|x| x.as_f64()) == Some(0.0)) {
-        return Some(v(p.volume, p.volume, 0.0, 0.0));
+        let volume = ck_topo::mass::body_volume(file);
+        return Some(v(volume, volume, 0.0, 0.0));
     }
+    let p = ck_topo::mass::mass_props(file);
     let q = ck_topo::mass::mass_props(new);
     let area_rel = (p.area - q.area).abs() / p.area.abs().max(1e-12);
     let rel = ((p.volume - q.volume).abs() / p.volume.abs().max(1e-12)).max(area_rel);

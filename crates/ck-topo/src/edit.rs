@@ -43,6 +43,66 @@ pub fn split_edge(b: &mut Body, e: EdgeId, t: f64) -> (VertexId, EdgeId) {
     (v, ne)
 }
 
+/// Undo the splits that divide nothing: a vertex between two edges alone that run on along one curve, between the same two
+/// faces (the point an extruded circle started at, left on a rim after a cut took the seam away). The edge that arrives
+/// there goes on to the end of the other, which is dropped. Returns how many were joined.
+pub fn join_split_edges(b: &mut Body) -> usize {
+    let mut joined = 0;
+    for v in b.vertex_ids().collect::<Vec<_>>() {
+        let at: Vec<EdgeId> = b.edge_ids().filter(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v).collect();
+        let [x, y] = at[..] else { continue };
+        let (e, g) = if b.edge(x).v1 == v { (x, y) } else { (y, x) };
+        let (ed, go) = (b.edge(e).clone(), b.edge(g).clone());
+        // (one arrives, the other leaves, and together they are not a ring: a ring needs its vertex)
+        if ed.v1 != v || go.v0 != v || ed.v0 == v || go.v1 == v || ed.v0 == go.v1 {
+            continue;
+        }
+        let (mut fe, mut fg) = (b.edge_faces(e), b.edge_faces(g));
+        fe.sort();
+        fg.sort();
+        if fe != fg || b.is_seam(e) || b.is_seam(g) {
+            continue;
+        }
+        let by = ed.curve.period().map_or(0.0, |p| ((ed.t1 - go.t0) / p).round() * p);
+        let size = 1.0 + b.vertex(v).p.len();
+        let end = go.t1 + by;
+        let on = |k: usize| {
+            let t = go.t0 + (go.t1 - go.t0) * k as f64 / 4.0;
+            ed.curve.eval(t + by).dist(go.curve.eval(t)) < 1e-9 * size
+        };
+        if (ed.t1 - go.t0 - by).abs() > 1e-9 * (1.0 + ed.t1.abs()) || !(0..=4).all(on) {
+            continue;
+        }
+        // (a coedge's parameter curve serves the longer edge when it runs on into the other's)
+        let (ce, cg) = (b.edge_coedges(e), b.edge_coedges(g));
+        for &c in &ce {
+            let surf = &b.face(b.coedge_face(c)).surface;
+            let fits = b.coedge(c).pcurve.as_ref().is_some_and(|p| {
+                (1..=4).all(|k| {
+                    let t = go.t0 + by + (go.t1 - go.t0) * k as f64 / 4.0;
+                    let uv = p.eval(t);
+                    surf.eval(uv.x, uv.y).dist(ed.curve.eval(t)) < 1e-7 * size
+                })
+            });
+            if !fits {
+                b.coedges[c.idx()].pcurve = None;
+            }
+        }
+        for o in cg {
+            let lp = b.coedge(o).lp;
+            b.loops[lp.idx()].coedges.retain(|&x| x != o);
+            b.coedges[o.idx()].alive = false;
+        }
+        b.edges[e.idx()].t1 = end;
+        b.edges[e.idx()].v1 = go.v1;
+        b.edges[e.idx()].tol = ed.tol.max(go.tol);
+        b.edges[g.idx()].alive = false;
+        b.vertices[v.idx()].alive = false;
+        joined += 1;
+    }
+    joined
+}
+
 /// Reverse a LINE edge's parameterisation (t -> -t): swaps its vertices,
 /// flips its coedges and their (line) pcurves. Returns false if `e` is not
 /// a line or carries a non-line pcurve.

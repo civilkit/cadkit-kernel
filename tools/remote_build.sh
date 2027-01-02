@@ -153,14 +153,17 @@ fi
 T0=$(date +%s)
 echo "remote_build: $NAME checks=$CHECKS cargo-test=${CTEST:-none} jobs=${JOBS:-auto} slots=$SLOTS"
 [ "$QUICK" = 1 ] && echo "QUICK: not a release verification"
-# 1. sync the source (never target/, .git, node_modules, .claude/). Files deleted locally are not deleted
-#    on the box (--reset wipes the box's source copy first; the target dir is kept).
+# 1. sync the source (never target/, .git, node_modules, .claude/). Files deleted locally stay on the box, except that the job moves
+#    those under crates/ aside (--reset wipes the box's source copy first; the target dir is kept).
+#    By content (-c) and without the sender's file times (no -t): a file whose content changes gets the box's time of this sync, later than
+#    any compile there so far. Cargo compares only times; with the sender's, a file edited before that compile looked already compiled.
 if [ "$RESET" = 1 ]; then rsh "rm -rf -- $RB/wt/$NAME" || exit 3; fi
 rsh "mkdir -p $RB/wt/$NAME $RB/target $RB/runs/$NAME" || { echo "ssh failed" >&2; exit 3; }
-rsync -a -e "ssh ${SSHO[*]}" \
+rsync -rlpgoDc -e "ssh ${SSHO[*]}" \
   --exclude='/target' --exclude='/target-*' --exclude='.git' --exclude='node_modules' --exclude='.claude' \
   --exclude='/packages/dist' --exclude='*.log' --exclude='.DS_Store' \
   "$WT"/ "$H:ci/remote-build/wt/$NAME/" 2> >(grep -Ev "$QUIET" >&2) || { echo "rsync failed" >&2; exit 3; }
+( cd "$WT" && bx_files crates ) | rsh "cat > $RB/runs/$NAME/crates.txt" || { echo "ssh failed" >&2; exit 3; }   # see bx_leftovers
 echo "synced in $(( $(date +%s) - T0 ))s"
 
 # 2. build + checks on the box (script on stdin, every argument quoted)
@@ -177,6 +180,7 @@ export PYTHONUTF8=1
 cd "$SRC" || exit 2
 mkdir -p "$RUN"; exec 8>"$RUN/job.lock"
 flock -n 8 || { echo "BUSY: another job holds $NAME"; exit 75; }   # released when this job (and anything it started) ends
+PREV=$(cat "$RUN/job.info" 2>/dev/null); MARK="$CARGO_TARGET_DIR/.ck-synced"   # see bx_target
 printf 'started %s, pid %s, checks %s, cargo-test %s, quick %s\n' "$(date -u +%FT%TZ)" "$$" "$CHECKS" "$CTEST" "$QUICK" > "$RUN/job.info"
 rm -f "$RUN/job.meta" "$RUN/job.timeout"; bx_meta kind="$KIND" host="$SUBHOST" state=waiting submitted="$(date +%s)" limit="$LIMIT" slot=-
 touch "$RUN/.last-used"; rm -f "$RUN/gate_summary.txt"; R="$RUN/remote_results.txt"; : > "$R"; TT="$RUN/test_times.txt"; : > "$TT"; TTRAW="$RUN/test_times.raw"; : > "$TTRAW"
@@ -196,10 +200,11 @@ rec() { # rec name rc secs
   if [ "$2" = 0 ]; then echo "ok $1 $3" >> "$R"; echo "== ok   $1 (${3}s)"; else echo "FAIL $1 $3 rc=$2" >> "$R"; echo "== FAIL $1 (${3}s, rc=$2)"; FAILS=$((FAILS+1)); fi
 }
 step() { local n=$1; shift; local t=$SECONDS rc; echo "== $n"; "$@"; rc=$?; rec "$n" $rc $((SECONDS-t)); return 0; }
-if [ ! -d "$CARGO_TARGET_DIR" ] && [ -d "$HOME/ci/cache/kernel-build-target" ]; then   # seed deps (plain copy: hardlinks would be rewritten in place)
-  echo "seeding target dir"; cp -a "$HOME/ci/cache/kernel-build-target" "$CARGO_TARGET_DIR"
-fi
-mkdir -p "$CARGO_TARGET_DIR"
+bx_leftovers "$SRC" "$RUN/crates.txt" "$RUN/leftovers" crates \
+  || { echo "FAIL: could not clear files of an earlier sync from the source"; echo "FAIL source-tree 0 rc=1" >> "$R"; exit 1; }
+# seed the registry crates (plain copy: hardlinks would be rewritten in place); no workspace crate is reused that this source may not match
+bx_target "$CARGO_TARGET_DIR" "$HOME/ci/cache/kernel-build-target" "$HOME/ci/state/kernelbuild.lock" "$MARK" "$PREV" \
+  || { echo "FAIL: could not prepare the target dir"; echo "FAIL target-dir 0 rc=1" >> "$R"; exit 1; }
 BINRUN="timeout -k 10 $BINT"   # every native test binary runs under this (cargo runner): a hung one fails after --test-timeout, the rest go on
 # N cargo job slots on the whole box (--slots, default 3): the first is the old single build.lock itself, so a job started by an
 # older copy of this script (one flock on build.lock) still excludes every new job from that slot. A job takes the first free
@@ -229,7 +234,16 @@ fi
 echo "build slot $SLOT of $SLOTS taken ($KIND job, limit ${LIMIT}s), cargo jobs $JOBS${RUSTC_WRAPPER:+ wrapper=$RUSTC_WRAPPER}${MOLD_BIN:+ linker=mold}"
 if [ "$NOWASM" != 1 ]; then
   # the wasm is always the release (fat LTO) build: the gate and anything fetched from the run must come from the build that ships
-  step build-wasm env CK_BUILD_REV="$REV" nice -n 5 cargo build --locked -q -p ck-wasm ${WASMF:+--features "$WASMF"} --target wasm32-unknown-unknown --release
+  build_wasm() { env CK_BUILD_REV="$REV" nice -n 5 cargo build --locked -q -p ck-wasm ${WASMF:+--features "$WASMF"} --target wasm32-unknown-unknown --release --message-format=json-render-diagnostics > "$RUN/wasm_units.json"; }
+  # the proof that the wasm is this source's (bx_units): without it the run fails and the wasm is removed, so nothing is checked or fetched
+  wasm_sources() { bx_units check "$CARGO_TARGET_DIR" "$RUN/wasm_units.json" && cp "$RUN/job.info" "$MARK"; }
+  rm -f "$MARK" "$W"   # (a failed build must not leave an older wasm for the checks either)
+  step build-wasm build_wasm
+  if [ -s "$W" ]; then step wasm-sources wasm_sources; else wasm_sources; fi
+  [ -f "$MARK" ] || rm -f "$W"
+else   # (a cargo test reads the wasm in the target dir when there is one: an older source's must not be there)
+  bx_units wasm "$CARGO_TARGET_DIR" "$W" > /dev/null || rm -f "$W"
+  cp "$RUN/job.info" "$MARK"
 fi
 [ -s "$W" ] && echo "wasm bytes $(wc -c < "$W")"
 # --musl-libm: the cargo test binaries run with the host libm's transcendental functions replaced by the `libm` crate's
@@ -274,6 +288,9 @@ crashfuzz_check() {
 CH=$(printf '%s' "$CHECKS" | tr ',' ' ')
 case " $CH " in *" all "*) CH="gate large sample herringbone loft apex fillet section spline thin suite lint text engrave projcurve dfm mbd";; esac
 case " $CH " in *" none "*) CH="";; esac
+if [ "$NOWASM" = 1 ] && [ -n "$CH" ]; then   # checks on the wasm of an earlier run: only if it is this source's
+  step wasm-sources bx_units wasm "$CARGO_TARGET_DIR" "$W"; grep -q '^ok wasm-sources ' "$R" || W=""
+fi
 # the gate in the background (node, no build lock needed, so --quick starts it before the cargo tests)
 export CK_GATE_WORKERS="${CK_GATE_WORKERS:-4}"   # gate.mjs worker threads (1 = the old sequential run)
 start_gate() {
@@ -547,8 +564,10 @@ fi
 # 3. copy back
 if [ "$SYNC_BACK" = 1 ]; then
   mkdir -p "$OUT"
-  rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/target/$NAME/wasm32-unknown-unknown/release/ck_wasm.wasm" "$OUT/ck_wasm.wasm" 2>/dev/null \
-    && echo "wasm -> $OUT/ck_wasm.wasm" || echo "(no wasm to copy back)"
+  # only a wasm this run proved to be built from this source (a cargo-test run used to bring back whatever lay in the target dir)
+  rsh "grep -q '^ok wasm-sources ' $RB/runs/$NAME/remote_results.txt" \
+    && rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/target/$NAME/wasm32-unknown-unknown/release/ck_wasm.wasm" "$OUT/ck_wasm.wasm" 2>/dev/null \
+    && echo "wasm -> $OUT/ck_wasm.wasm" || echo "(no wasm of this source to copy back$([ -s "$OUT/ck_wasm.wasm" ] && echo "; $OUT/ck_wasm.wasm is from an earlier run"))"
   rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/runs/$NAME/remote_results.txt" "$OUT/remote_results.txt" 2>/dev/null
   rsync -aq -e "ssh ${SSHO[*]}" "$H:ci/remote-build/runs/$NAME/test_times.txt" "$OUT/test_times.txt" 2>/dev/null && [ -s "$OUT/test_times.txt" ] && echo "test times -> $OUT/test_times.txt"
   rm -f "$OUT/clippy.txt"

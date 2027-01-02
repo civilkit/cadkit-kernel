@@ -208,7 +208,7 @@ Patches a hole bounded by a chain of edges.
 | `edges` | list of edge picks | required | `{"faces": [face], "at": [x, y, z]}`: with one face, the open boundary edge of that face nearest `at`; with two faces, the edge they share. All edges must be in one body and form a closed chain. |
 | `merge` | boolean | `false` | Add the patch to the body it borders. A result that closes a shell becomes the solid body. Without it the patch is a sheet of its own. |
 | `continuity` | string | `"G0"` | `G0`, `G1`, `G2` or `G3`: how smoothly the patch must join the faces round it. The join is measured on the result before it is returned (see below). A single-face patch is a plane on a planar boundary and a ruled surface elsewhere, so it reaches `G1` or above only beside faces in its own plane; asked for more, it is refused. |
-| `fairing` | string | `"meowNURBS"` | `meowNURBS`, `plate`, `curvature` or `variation`. |
+| `fairing` | string | `"meowNURBS"` | `meowNURBS`, `plate`, `curvature` or `variation`. Anything else, like any other `continuity` than `G0` to `G3`, is refused (`invalidValue {field, detail, hint}`). |
 | `guideStrength` | number | `0.5` | Strength of the fairing guide (0 to 1). Read, but it does not change the shape today (see below). |
 | `patch` | string | `"single"` | `single` or `nSided`. `nSided` fills a closed ring of at least 3 edges with N bicubic faces round a centre vertex instead of one planar or ruled face (`continuity` is then `G0` or `G1`; `fairing` and `guideStrength` are not used). |
 | `patchTolerance` | number | `1e-4` | `nSided` only: the largest distance of a patch side from the edge it stands for, in mm. |

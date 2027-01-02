@@ -45,7 +45,7 @@ The warning above is what the kernel returned for an `extrude` of a 10 x 10 squa
 
 - It is a warning, never an error: the feature runs exactly as it would without the extra field, and the rest of the reply is unchanged. A part with no unknown fields has no `warnings` entry for this.
 - `fields` lists the unknown names in document order. `suggest` has an entry only for names within two edits of a known field (a swapped pair of letters counts as one edit; so does a difference of case).
-- Always accepted, for every feature: `id`, `type`, `num`, `name`, `suppressed`, the editor fields `group`, `autoName`, `visible`, `userHidden` and `after`, and the boolean fields `tolerance` and `autoFuzzy`. A `sketch` also carries the editor fields `seq`, `prop` and `gear`. Keys inside a field's value (the members of `thin`, `endRef` or an edge pick) are not checked.
+- Always accepted, for every feature: `id`, `type`, `num`, `name`, `suppressed`, the editor fields `group`, `autoName`, `visible`, `userHidden` and `after`, and the boolean fields `tolerance` and `autoFuzzy`. A `sketch` also carries the editor fields `seq`, `prop` and `gear`. Keys inside a field's value (the members of `thin`, `endRef` or an edge pick) are not checked, except in the `conditions` of a `loft`: an entry's `angel` comes as `conditions[0].angel`.
 - A suppressed feature is not checked. A feature type that is not in the table is not checked; the table starts with the most used types and grows with the format.
 
 | Type | Fields it reads |

@@ -15,7 +15,7 @@ fn file() -> Vec<u8> {
 fn read(unknown: &[&str]) -> Outcome {
     let mut imp = ck_sldprt::import_sldprt(&file()).unwrap();
     for f in imp.meta.features.iter_mut().filter(|f| unknown.contains(&f.name.as_str())) {
-        f.kind = "SurfaceCut".into();
+        f.kind = "Flex".into();
     }
     rebuild_history(&Tagged::from_import(&imp))
 }
@@ -40,7 +40,7 @@ fn a_feature_that_cannot_be_read_is_kept_and_follows_an_edit_before_it() {
     assert!(ck_json::to_string(&o.json()).contains(r#""status":"kept""#));
     let step = o.features.last().unwrap();
     assert_eq!((step.get_str("type"), step.get("state").and_then(|x| x.as_f64()), step.get("base").and_then(|x| x.as_f64())), (Some("importBody"), Some(0.0), Some(1.0)));
-    assert!(step.get_str("reason").is_some_and(|r| r.contains("SurfaceCut")), "{}", ck_json::to_string(step));
+    assert!(step.get_str("reason").is_some_and(|r| r.contains("Flex")), "{}", ck_json::to_string(step));
     // the document on its own gives the file's solid, the faces of the cube under their own names
     let mut doc = o.part_json(Some(&file()));
     let (b, e) = prefix::regen_part(&doc).unwrap();

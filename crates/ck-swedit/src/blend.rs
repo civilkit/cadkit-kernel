@@ -264,8 +264,9 @@ fn var_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, dims: &[f64]) -> Result<P
 
 /// The pick of a spline strip tangent to two plane / cylinder supports that are not strips of this feature (a fillet
 /// along the groin of two cylinders): the radius is that of the round strips and corner spheres next to it; `None`
-/// when the patch is a corner of the strips beside it.
-fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -> Result<Option<Pick>, String> {
+/// when the patch is a corner of the strips beside it. `any`: whatever its two supports are and the strips next to it (a
+/// round along the edges of a drafted part: free-form strips between cones and planes, end to end), at the listed radius.
+fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>, any: bool) -> Result<Option<Pick>, String> {
     let m = cx.m;
     let tangent = |e: EdgeId, g: FaceId| {
         let p = m.mid(e);
@@ -273,12 +274,20 @@ fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -
         // (the spline of an imported file may carry the opposite orientation: the direction is not compared)
         nf.cross(ng).len() < 3e-3
     };
-    let sup = supports(cx, f, own, |e, g| if tangent(e, g) { m.b.edge_length(e) } else { 0.0 });
+    let mut sup = supports(cx, f, own, |e, g| if tangent(e, g) { m.b.edge_length(e) } else { 0.0 });
+    if any {
+        // (a rail over several faces of one surface is one support: the longest of them, and the longest on another)
+        let other = sup.iter().position(|x| x.0 != sup[0].0 && !same_support(m, x.0, m, sup[0].0));
+        sup = match other {
+            Some(k) => vec![sup[0], sup[k]],
+            None => return Ok(None),
+        };
+    }
     let round = |g: FaceId| matches!(m.kind(g), Kind::Plane { .. } | Kind::Cyl { .. });
     // a strip that touches nothing but its two supports (a round right round the foot of a drafted boss: a cone or a
     // drafted elliptical wall on a drafted wall) is an edge of its own whatever the supports are, at the listed radius
     let alone = sup.len() == 2 && m.edges(f).into_iter().filter_map(|e| m.across(e, f)).all(|g| sup.iter().any(|x| x.0 == g));
-    if sup.len() != 2 || !(sup.iter().all(|x| round(x.0)) || (alone && listed.is_some())) {
+    if sup.len() != 2 || !(sup.iter().all(|x| round(x.0)) || ((alone || any) && listed.is_some())) {
         return Ok(None);
     }
     let r = m.edges(f).into_iter().filter_map(|e| m.across(e, f)).filter(|g| own.contains(g)).find_map(|g| match m.kind(g) {
@@ -286,7 +295,7 @@ fn spline_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -
         Kind::Torus { minor, .. } => Some(*minor),
         _ => None,
     });
-    let Some(r) = r.or(listed.filter(|_| alone)) else { return Ok(None) };
+    let Some(r) = (if any { listed } else { r.or(listed.filter(|_| alone)) }) else { return Ok(None) };
     let (a, b) = (sup[0].0, sup[1].0);
     // the ball centre off a rail point, then the nearest point of both supports (alternating projections)
     let pa = m.mid(sup[0].1);
@@ -396,7 +405,7 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -
         Kind::Sphere { c, r, .. } => return Ok(ball_pick(m, f, own, c, r)),
         // a blend between two non-coaxial rounds is a spline patch: a corner of the strips next to it. A spline strip
         // that rests on two supports of its own (the groin where two round rods meet) is a fillet edge itself
-        Kind::Other(_) if matches!(m.b.face(f).surface, ck_geom::surface::Surface::BSpline(_)) => return spline_pick(cx, f, own, listed),
+        Kind::Other(_) if matches!(m.b.face(f).surface, ck_geom::surface::Surface::BSpline(_)) => return spline_pick(cx, f, own, listed, false),
         k => return Err(format!("fillet face is a {}", k.name())),
     };
     // supports: the neighbours the strip is tangent to along their shared edge
@@ -456,7 +465,22 @@ fn fillet_pick(cx: &Cx, f: FaceId, own: &HashSet<FaceId>, listed: Option<f64>) -
     // the sharp edge nearest the ball's centre: on both support surfaces (plane / plane, plane / cylinder), else
     // from the normals
     let on_both = |q: Vec3| point_near(m, a, q).dist(q) < 1e-6 * (1.0 + q.len()) && point_near(m, b, q).dist(q) < 1e-6 * (1.0 + q.len());
-    let at = plane_plane_corner(m, a, b, c).or_else(|| plane_cyl_corner(m, a, b, c)).filter(|&q| on_both(q)).unwrap_or(c - (na + nb) * (r / k));
+    // (the ball lies in the material of a convex edge, outside that of a concave one)
+    let side = if (c - pa).dot(na) < 0.0 { -1.0 } else { 1.0 };
+    let met = |mut q: Vec3| {
+        for _ in 0..40 {
+            if on_both(q) {
+                break;
+            }
+            q = point_near(m, b, point_near(m, a, q));
+        }
+        q
+    };
+    let at = plane_plane_corner(m, a, b, c).or_else(|| plane_cyl_corner(m, a, b, c)).filter(|&q| on_both(q)).unwrap_or_else(|| {
+        let q = c - (na + nb) * (side * r / k);
+        // (from the normals: on a curved support only nearly)
+        Some(met(q)).filter(|&p| on_both(p) && p.dist(q) < r).unwrap_or(q)
+    });
     Ok(Some(Pick { a, b, at, param: r, param2: r, law: None }))
 }
 
@@ -644,6 +668,18 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
             None => corners += 1,
         }
     }
+    // no strip between planes and cylinders: the free-form ones, whatever they rest on (only against the file's own solid
+    // after the feature, which tells a strip from a corner patch taken for one)
+    if picks.is_empty() && !chamfer && !var && FROM_STATE.with(|x| x.get()) {
+        let listed = crate::dim(cx, f, "D1");
+        for &g in faces.iter().filter(|&&g| matches!(cx.m.b.face(g).surface, ck_geom::surface::Surface::BSpline(_))) {
+            if let Some(p) = spline_pick(cx, g, &own, listed, true)? {
+                picks.push(p);
+                strip.push(g);
+                corners -= 1;
+            }
+        }
+    }
     if picks.is_empty() {
         return Err("no strip face".into());
     }
@@ -680,12 +716,16 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     // boolean split carries a region suffix), else the names the read-back gave them
     let prefix = cx.sess.borrow_mut().rebuild(&cx.tree.feats).ok().and_then(|(b, _)| b);
     let pm = prefix.as_ref().map(Model::new);
-    let rebuilt_names = |p: &Pick| -> Option<(String, String)> {
+    // (a point of each edge and its length: no point of it lies nearer to `p` than the one less the other. With hundreds of
+    // strips and thousands of edges the exact distance of every pair is most of the reading)
+    let reach: Vec<(EdgeId, Vec3, f64)> = prefix.as_ref().map_or(vec![], |pb| pb.edge_ids().map(|e| (e, pb.edge_mid(e), pb.edge_length(e))).collect());
+    let within = |p: Vec3, d: f64| reach.iter().filter(move |(_, mid, len)| !(mid.dist(p) - 1.001 * len > d)).map(|x| x.0);
+    let rebuilt_names = |p: &Pick| -> Option<(EdgeId, String, String)> {
         let (pb, pm) = (prefix.as_ref()?, pm.as_ref()?);
         // (a free-form support of the file and the rebuilt one are two approximations of one surface, some 3e-3 apart:
         // the pick point lies that far off the rebuilt edge)
         let tol = if matches!(cx.m.kind(p.a), Kind::Other(_)) || matches!(cx.m.kind(p.b), Kind::Other(_)) { 1e-4 } else { 1e-6 } * (1.0 + p.at.len());
-        for e in pb.edge_ids() {
+        for e in within(p.at, tol) {
             let fs = pb.edge_faces(e);
             if fs.len() != 2 {
                 continue;
@@ -697,13 +737,32 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
             let (sa, sb) = (same_support(cx.m, p.a, pm, fs[0]), same_support(cx.m, p.b, pm, fs[1]));
             let (ta, tb) = (same_support(cx.m, p.a, pm, fs[1]), same_support(cx.m, p.b, pm, fs[0]));
             if sa && sb {
-                return Some((pb.face_id_str(fs[0]), pb.face_id_str(fs[1])));
+                return Some((e, pb.face_id_str(fs[0]), pb.face_id_str(fs[1])));
             }
             if ta && tb {
-                return Some((pb.face_id_str(fs[1]), pb.face_id_str(fs[0])));
+                return Some((e, pb.face_id_str(fs[1]), pb.face_id_str(fs[0])));
             }
         }
-        None
+        // (the strip of a short edge runs on past the end of it, and its middle with it: the nearest edge of the two supports)
+        let size = p.param.max(p.param2);
+        let mut best: Option<(f64, EdgeId, String, String)> = None;
+        for e in within(p.at, 2.0 * size) {
+            let fs = pb.edge_faces(e);
+            if fs.len() != 2 {
+                continue;
+            }
+            let ed = pb.edge(e);
+            let d = ck_ops::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p.at).1;
+            if d > 2.0 * size || best.as_ref().is_some_and(|x| x.0 <= d) {
+                continue;
+            }
+            if same_support(cx.m, p.a, pm, fs[0]) && same_support(cx.m, p.b, pm, fs[1]) {
+                best = Some((d, e, pb.face_id_str(fs[0]), pb.face_id_str(fs[1])));
+            } else if same_support(cx.m, p.a, pm, fs[1]) && same_support(cx.m, p.b, pm, fs[0]) {
+                best = Some((d, e, pb.face_id_str(fs[1]), pb.face_id_str(fs[0])));
+            }
+        }
+        best.map(|(_, e, a, b)| (e, a, b))
     };
     // the other edges a strip replaced (`all_edges`): the rebuilt body's edges between the strip's two supports that lie
     // under the strip (one strip of the file can run over several edges of the rebuilt body: arcs of one circle that cuts
@@ -746,14 +805,24 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
             }
         }
     }
-    let extra: usize = more.iter().map(|v| v.len()).sum();
     let mut ids = vec![];
+    let mut count = 0;
     for (param, param2, law, idx) in &groups {
         let mut edges: Vec<Json> = vec![];
+        // (a strip the file keeps in pieces is one edge of the rebuilt body, listed once; where each pick's edge stands)
+        let mut listed: Vec<(EdgeId, usize)> = vec![];
+        let mut at_edge: Vec<usize> = vec![];
         for &i in idx {
             let p = &picks[i];
             let (na, nb) = match rebuilt_names(p) {
-                Some(x) => x,
+                Some((e, na, nb)) => {
+                    if let Some(&(_, k)) = listed.iter().find(|x| x.0 == e && law.is_none()) {
+                        at_edge.push(k);
+                        continue;
+                    }
+                    listed.push((e, edges.len()));
+                    (na, nb)
+                }
                 // (a support a later step changed: the starting body of an imported part still has it)
                 None => {
                     let name = |g: FaceId| cx.name_of(g).or_else(|e| cx.start_names.get(&g).cloned().ok_or(e));
@@ -761,6 +830,7 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
                 }
             };
             let e = Obj::new().put("faces", arr(vec![s(&na), s(&nb)])).put("at", vec3(p.at));
+            at_edge.push(edges.len());
             edges.push(if law.is_some() { e.put("radii", arr(vec![n(p.param), n(p.param2)])).build() } else { e.build() });
         }
         // (after the picks: the blend names its faces by the order of its edges)
@@ -778,9 +848,10 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
         } else {
             o.put("chamferType", "distances").put("distance", n(*param)).put("distance2", n(*param2))
         };
+        count += edges.len();
         cx.tree.push(o.put("edges", arr(edges)).build());
         // the blend names its faces by the order of its edges
-        for (k, &i) in idx.iter().enumerate() {
+        for (&k, &i) in at_edge.iter().zip(idx) {
             cx.names.insert(strip[i], format!("{id}.B{k}"));
         }
         ids.push(id);
@@ -798,7 +869,7 @@ pub fn blend(cx: &mut Cx, f: &SwFeature, faces: &[FaceId], chamfer: bool) -> Res
     if chamfer && !same(groups[0].0, groups[0].1) {
         note.push_str(&format!(" / {:.4}", groups[0].1));
     }
-    note.push_str(&format!("; {} edge(s)", picks.len() + extra));
+    note.push_str(&format!("; {count} edge(s)"));
     if groups.len() > 1 {
         note.push_str(&format!(", {} sizes", groups.len()));
     }

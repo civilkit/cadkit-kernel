@@ -397,6 +397,7 @@ enum End {
 }
 
 /// A member: segment, section frame, section, the two ends.
+#[derive(Debug, Clone)]
 struct Member {
     seg: Seg,
     d: Vec3,
@@ -469,8 +470,20 @@ fn str_list(j: Option<&Json>) -> Vec<&str> {
     j.and_then(|a| a.as_arr()).map(|a| a.iter().filter_map(|s| s.as_str()).collect()).unwrap_or_default()
 }
 
-/// `frame`.
-pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+/// A frame worked out from its payload, before any solid is built: what is cut, and with what.
+#[derive(Debug, Clone)]
+struct Plan {
+    ms: Vec<Member>,
+    /// Per member: the planes `(p, n)` that bisect it from a neighbour cut against the same member at the same node (material
+    /// kept where (x - p).n >= 0).
+    trims: Vec<Vec<(Vec3, Vec3)>>,
+    /// The joints and the 3-way nodes, for the hardware.
+    joints: Vec<hw::JointAt>,
+    nodes3: Vec<hw::Node3>,
+}
+
+/// Work out the members of a frame and how each of their ends is cut.
+fn plan(state: &RegenState, f: &Feature) -> Result<Plan, FeatureError> {
     let segs = segments(state, f)?;
     let base_prof = f.raw.get("profile").filter(|p| !matches!(p, Json::Null)).ok_or_else(|| invalid("the frame needs a `profile`"))?;
     let base_rot = state.num(f, "rotate", 0.0)?;
@@ -749,14 +762,23 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             }
         }
     }
-    // build each member: the section extruded over the whole axial range, then the plane ends cut off, the copes cut and the
-    // trims against neighbours at a shared node
-    let hw_out = hw::place(state, f, &ms, &jl, &nodes3)?;
-    let mut list = vec![];
-    let mut tools: Vec<Body> = vec![];
-    let square_cap = |m: &Member, n: Vec3| (m.d.dot(n).abs() - 1.0).abs() < 1e-9;
-    for (idx, m) in ms.iter().enumerate() {
-        let tag = format!("{}.M{}", f.id, idx + 1);
+    Ok(Plan { ms, trims, joints: jl, nodes3 })
+}
+
+/// `body` less `tool`; a failure names the member and the cut.
+fn cut(body: &Body, tool: &Body, key: &str, what: String) -> Result<Body, FeatureError> {
+    ck_ops::boolean::boolean(body, tool, ck_ops::boolean::Op::Cut, super::TOL)
+        .map(|o| o.body)
+        .map_err(|e| FeatureError::new("booleanFailed").with("detail", Json::Str(format!("member {key} {what}: {e}"))))
+}
+
+impl Plan {
+    /// The solid of member `idx`: the section extruded over the whole axial range, then the plane ends cut off, the copes cut
+    /// and the trims against neighbours at a shared node. Faces `<tag>.*`.
+    fn solid(&self, idx: usize, tag: &str) -> Result<Body, FeatureError> {
+        let m = &self.ms[idx];
+        let key = m.seg.key.as_str();
+        let square_cap = |n: Vec3| (m.d.dot(n).abs() - 1.0).abs() < 1e-9;
         let (lo0, _) = m.end_range(m.ends[0]);
         let (_, hi1) = m.end_range(m.ends[1]);
         let (s0, s1) = (lo0, hi1);
@@ -766,33 +788,28 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
         let margin = 1.0 + 0.05 * m.sec.radius();
         let ext = |e: End, lo: f64, hi: f64| match e {
             End::Square { .. } => (lo, hi),
-            End::Cope { n, sq, .. } if sq.is_some() || square_cap(m, n) => (lo, hi),
+            End::Cope { n, sq, .. } if sq.is_some() || square_cap(n) => (lo, hi),
             End::Plane { .. } | End::Cope { .. } => (lo - margin, hi + margin),
         };
         let (a0, _) = ext(m.ends[0], s0, s0);
         let (_, a1) = ext(m.ends[1], s1, s1);
         let fr = Frame { o: m.seg.a, x: m.sx, y: m.sy, z: m.d };
         let prof = Profile::new(fr, m.sec.regions.clone()).normalized();
-        let mut body = extrude(&tag, &prof, ExtrudeOpts { s0: a0, s1: a1, dir: None, draft: 0.0 }).map_err(|e| invalid(format!("member {}: {e}", m.seg.key)))?;
+        let mut body = extrude(tag, &prof, ExtrudeOpts { s0: a0, s1: a1, dir: None, draft: 0.0 }).map_err(|e| invalid(format!("member {}: {e}", m.seg.key)))?;
         let big = 4.0 * (m.len + (a1 - a0) + m.sec.radius());
-        let cut = |body: &Body, tool: &Body, what: String| -> Result<Body, FeatureError> {
-            ck_ops::boolean::boolean(body, tool, ck_ops::boolean::Op::Cut, super::TOL)
-                .map(|o| o.body)
-                .map_err(|e| FeatureError::new("booleanFailed").with("detail", Json::Str(format!("member {} {what}: {e}", m.seg.key))))
-        };
         for (k, e) in m.ends.iter().enumerate() {
             // keep (x - p).n >= 0 at the start end; at the far end the member lies on the side the plane normal points to as well
             let (p, n) = match *e {
                 End::Plane { p, n } => (p, n),
-                End::Cope { q, n, sq: None, .. } if !square_cap(m, n) => (q, n),
+                End::Cope { q, n, sq: None, .. } if !square_cap(n) => (q, n),
                 _ => continue,
             };
             let tool = half_space(&format!("{tag}.T{k}"), p, n, big)?;
-            body = cut(&body, &tool, format!("end {k}"))?;
+            body = cut(&body, &tool, key, format!("end {k}"))?;
         }
         for (k, e) in m.ends.iter().enumerate() {
             let End::Cope { q, j, .. } = *e else { continue };
-            let t = &ms[j];
+            let t = &self.ms[j];
             // the member it meets, filled in (no bore), over the length this end can touch
             let regions: Vec<ProfileRegion> = match t.sec.round {
                 Some(r) => vec![ProfileRegion { outer: ProfileLoop::new(vec![ProfileSeg::circle("e1", Vec2::ZERO, r + COPE_GAP)]), holes: vec![] }],
@@ -804,18 +821,32 @@ pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<
             let at = (q - t.seg.a).dot(t.d);
             let tprof = Profile::new(Frame { o: t.seg.a, x: t.sx, y: t.sy, z: t.d }, regions).normalized();
             let tool = extrude(&format!("{tag}.C{k}"), &tprof, ExtrudeOpts { s0: at - half, s1: at + half, dir: None, draft: 0.0 }).map_err(|e| invalid(format!("cope tool: {e}")))?;
-            body = cut(&body, &tool, format!("cope {k}"))?;
+            body = cut(&body, &tool, key, format!("cope {k}"))?;
         }
-        for (k, &(p, n)) in trims[idx].iter().enumerate() {
+        for (k, &(p, n)) in self.trims[idx].iter().enumerate() {
             let tool = half_space(&format!("{tag}.B{k}"), p, n, big)?;
-            body = cut(&body, &tool, format!("trim {k}"))?;
+            body = cut(&body, &tool, key, format!("trim {k}"))?;
         }
+        Ok(body)
+    }
+}
+
+/// `frame`.
+pub fn exec_frame(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
+    let plan = plan(state, f)?;
+    let ms = &plan.ms;
+    let hw_out = hw::place(state, f, ms, &plan.joints, &plan.nodes3)?;
+    let mut list = vec![];
+    let mut tools: Vec<Body> = vec![];
+    for (idx, m) in ms.iter().enumerate() {
+        let tag = format!("{}.M{}", f.id, idx + 1);
+        let mut body = plan.solid(idx, &tag)?;
         // holes drilled for bolted hardware
         let mut holes = 0.0;
         if let Some((_, drills, _)) = &hw_out {
             for (k, d) in drills.iter().enumerate().filter(|(_, d)| d.member == idx) {
                 let tool = d.tool(&format!("{tag}.D{k}"))?;
-                body = cut(&body, &tool, format!("hole {k}"))?;
+                body = cut(&body, &tool, &m.seg.key, format!("hole {k}"))?;
                 holes += 1.0;
             }
         }

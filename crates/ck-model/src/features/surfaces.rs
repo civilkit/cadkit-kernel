@@ -341,8 +341,24 @@ fn plane_sheet(fr: ck_geom::Frame) -> Body {
 /// does not follow.
 pub const FILL_FAIRING_IGNORED: &str = "fillFairingIgnored";
 
+/// `invalidValue {field, detail, hint}` when the field is set to anything but one of `known` (unset and `null`: the default).
+fn one_of(f: &Feature, field: &str, known: &[&str]) -> Result<(), FeatureError> {
+    match f.raw.get(field) {
+        None | Some(Json::Null) => Ok(()),
+        Some(Json::Str(s)) if known.contains(&s.as_str()) => Ok(()),
+        Some(v) => Err(FeatureError::new(codes::INVALID_VALUE)
+            .with("field", Json::Str(field.into()))
+            .with("detail", Json::Str(format!("{field} {v} is not one the {} feature builds", f.type_name)))
+            .with("hint", Json::Str(format!("use one of {}", known.join(", "))))),
+    }
+}
+
 pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let FeatureKind::Fill { merge, continuity, fairing, .. } = &f.kind else { unreachable!() };
+    // a level or fairing the fill does not know is refused, not built as the default patch
+    one_of(f, "continuity", &["G0", "G1", "G2", "G3"])?;
+    one_of(f, "fairing", &["meowNURBS", "plate", "curvature", "variation"])?;
+    let strength = state.num(f, "guideStrength", 0.5)?;
     let picks = edge_picks(f);
     if picks.is_empty() {
         return Err(missing());
@@ -360,7 +376,6 @@ pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     let slot = slot.unwrap();
     let body = br.slot_body(slot).ok_or_else(missing)?.clone();
     let mode = fairing.as_deref().and_then(sf::fair::Fairing::parse).unwrap_or(sf::fair::Fairing::MeowNurbs);
-    let strength = f.raw.get("guideStrength").and_then(|v| v.as_f64()).unwrap_or(0.5);
     let cont = match continuity {
         super::Continuity::G0 => "G0",
         super::Continuity::G1 => "G1",
@@ -397,7 +412,7 @@ pub fn exec_fill(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(
     }
     // there is one patch fit: on a boundary that is not planar every `fairing` and `guideStrength` builds the same patch,
     // so a choice other than the default is said to have had no effect (on a planar boundary every mode is the plane)
-    let strength_asked = f.raw.get("guideStrength").and_then(|v| v.as_f64()).is_some_and(|s| s != 0.5);
+    let strength_asked = strength != 0.5;
     state.result.warnings.retain(|w| !(w.feature == f.id && w.error.code == FILL_FAIRING_IGNORED));
     if (mode != sf::fair::Fairing::MeowNurbs || strength_asked) && out.face_ids().any(|x| out.face(x).name.feature == f.id && !out.face(x).surface.is_planar(1e-6)) {
         let w = FeatureError::new(FILL_FAIRING_IGNORED)

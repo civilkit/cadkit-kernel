@@ -2,6 +2,8 @@
 //! either refuse with a reason or return a body that `validate` accepts, never report success with an invalid solid.
 //! The rim of an end cap (R 6) and the bottom rim (R 1.5, tangent chain) once came back "ok" with EDGE_OFF_SURFACE.
 
+mod effort;
+
 use ck_model::features::Brep;
 use ck_model::regen::{self, FeatureExec, RegenOpts, RegenResult};
 use ck_model::Part;
@@ -23,6 +25,8 @@ impl FeatureExec for Exec {
 struct Run {
     res: RegenResult,
     body: Option<ck_topo::body::Body>,
+    /// What the regen took: [`effort::effort`] (what the tests bound) and wall seconds (printed only).
+    effort: u64,
     secs: f64,
 }
 
@@ -57,13 +61,13 @@ fn dome() -> String {
     out.join(",")
 }
 
-/// The host clock the app gives the kernel (native tests have none unless they install it): the blend and size-search
-/// budgets then apply as in the app.
+/// A host clock, as the app gives the kernel (native tests have none unless they install one): the blend and size-search time
+/// limits then apply as in the app. It runs on the effort spent, not on wall time, so a loaded machine takes the same course as
+/// an idle one.
 fn host_ms() -> f64 {
-    thread_local! { static T0: Instant = Instant::now(); }
     // (`CK_CLOCK_SCALE`: a clock that runs this many times faster, to stand in for a slower host such as the wasm build)
     let k = std::env::var("CK_CLOCK_SCALE").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0);
-    T0.with(|t| t.elapsed().as_secs_f64() * 1000.0 * k)
+    effort::clock_ms() * k
 }
 
 fn run(extra: &str) -> Run {
@@ -71,14 +75,14 @@ fn run(extra: &str) -> Run {
     let src = format!(r#"{{"format":"ck-part","version":1,"features":[{}{extra}]}}"#, dome());
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec(Brep::new());
-    let t = Instant::now();
+    let (e, t) = (effort::effort(), Instant::now());
     let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
-    Run { res, body: ex.0.body.clone(), secs: t.elapsed().as_secs_f64() }
+    Run { res, body: ex.0.body.clone(), effort: effort::effort() - e, secs: t.elapsed().as_secs_f64() }
 }
 
 /// The verdict every blend owes: a refusal (the body rolled back to the valid loft), or a valid result.
 fn refused_or_valid(r: &Run, what: &str) {
-    eprintln!("{what}: {:.1} s, errors {:?}, warnings {:?}, issues {:?}", r.secs, r.errors(), r.res.warnings.iter().map(|w| w.error.describe()).collect::<Vec<_>>(), r.issues());
+    eprintln!("{what}: effort {}, {:.1} s, errors {:?}, warnings {:?}, issues {:?}", r.effort, r.secs, r.errors(), r.res.warnings.iter().map(|w| w.error.describe()).collect::<Vec<_>>(), r.issues());
     let b = r.body.as_ref().expect("a body");
     let issues = ck_check::validate(b, 1e-6);
     // (a blend built to its weld accuracy may leave an edge up to `WELD_OFF` off its faces: `validate` names it, the blend
@@ -132,8 +136,9 @@ fn both_end_caps_then_the_bottom_rim_refuse_or_are_valid() {
 fn the_bottom_rim_round_r1_5_refuses_or_is_valid() {
     let r = run(r#",{"type":"fillet","id":"FI3","radius":1.5,"propagate":true,"edges":[{"faces":["L1.S.e2","L1.S.e1"],"at":[60,0,33]},{"faces":["L1.S.e2","L1.S.e1"],"at":[60,0,-33]}]}"#);
     refused_or_valid(&r, "bottom R1.5");
-    // (with the host clock a fillet that cannot be built is refused in seconds: 31 s without it, the size search's builds)
-    assert!(r.secs < 20.0, "bottom R1.5 took {:.1} s", r.secs);
+    // with the host clock a fillet that cannot be built is refused soon: 8.7 million measured, 15.9 million without its time limits
+    // (the size search's builds)
+    assert!(r.effort < 12_000_000, "bottom R1.5: effort {}", r.effort);
 }
 
 /// Exploration (run by hand with `--ignored --nocapture`, `ONLY=<name part>`): more sizes and combinations on the dome.
@@ -240,9 +245,9 @@ fn run_part(features: &str) -> Run {
     let src = format!(r#"{{"format":"ck-part","version":1,"features":[{features}]}}"#);
     let part = Part::from_json(&ck_json::parse(&src).unwrap()).unwrap();
     let mut ex = Exec(Brep::new());
-    let t = Instant::now();
+    let (e, t) = (effort::effort(), Instant::now());
     let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
-    Run { res, body: ex.0.body.clone(), secs: t.elapsed().as_secs_f64() }
+    Run { res, body: ex.0.body.clone(), effort: effort::effort() - e, secs: t.elapsed().as_secs_f64() }
 }
 
 /// R 1.5 on the two long bottom edges and the sliver of the cut dome: it came back ok with EDGE_OFF_SURFACE (1.4e-3 on
@@ -256,7 +261,8 @@ fn the_cut_dome_bottom_rim_r1_5_refuses_or_is_valid() {
         r#"{base},{{"type":"fillet","id":"F18","radius":1.5,"edges":[{{"faces":["F15.S.e1~2","F17.S.e3"],"at":[57.71,0,10.467]}},{{"faces":["F15.S.e1~2","F17.S.e3"],"at":[1.441,0,-31.872]}},{{"faces":["F15.S.e1~1","F17.S.e3"],"at":[1.555,0,31.843]}}]}}"#
     ));
     refused_or_valid(&r, "cut dome rim R1.5 (two long edges and the sliver)");
-    assert!(r.secs < 30.0, "took {:.1} s", r.secs);
+    // 14 million measured, 41.7 million without the clock's limits
+    assert!(r.effort < 25_000_000, "effort {}", r.effort);
 }
 
 /// The whole bottom rim of the cut dome (its five edges): ok with EDGE_OFF_SURFACE after 20 s, then a refusal after 30 s (the
@@ -268,7 +274,8 @@ fn the_cut_dome_whole_bottom_rim_r1_5_refuses_or_is_valid_in_seconds() {
         cut_dome()
     ));
     refused_or_valid(&r, "cut dome whole rim R1.5");
-    assert!(r.secs < 60.0, "took {:.1} s", r.secs);
+    // 51 million measured; 70 million when the driver's alternative attempts are not stopped after `RETRY_MS`
+    assert!(r.effort < 62_000_000, "effort {}", r.effort);
 }
 
 /// Diagnostic: runs every `.ckpart` in the folder `CK_REPRO_DIR` (one regen, then `validate`) and prints the outcome.
@@ -286,9 +293,9 @@ fn repro_dir() {
         ck_core::budget::set_clock(host_ms);
         let part = Part::from_json(&ck_json::parse(&std::fs::read_to_string(&p).unwrap()).unwrap()).unwrap();
         let mut ex = Exec(Brep::new());
-        let t = Instant::now();
+        let (e, t) = (effort::effort(), Instant::now());
         let res = regen::regen(&part, &RegenOpts::default(), &mut ex);
-        let r = Run { res, body: ex.0.body.clone(), secs: t.elapsed().as_secs_f64() };
+        let r = Run { res, body: ex.0.body.clone(), effort: effort::effort() - e, secs: t.elapsed().as_secs_f64() };
         let vol = r.body.as_ref().map_or(0.0, |b| ck_topo::mass::mass_props(b).volume);
         eprintln!(
             "{}: {:.1} s, volume {vol:.4}, errors {:?}, issues {:?}",

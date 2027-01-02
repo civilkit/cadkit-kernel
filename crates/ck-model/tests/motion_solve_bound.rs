@@ -7,17 +7,20 @@
 //! drive fixes it to it), so such a pose closes or is refused at once; and every pose has a work budget and a time budget, the
 //! request a time budget, past which the pose is refused with `motionSolveBudgetExceeded` (never returned half-solved).
 //!
+//! What a request may take is bounded by its effort (`effort`: counted, the same under any machine load), not by seconds.
+//!
 //! Engine: as in `motion_loop_solve` (crank on a fixed pivot, rods on the crank pins, pistons in fixed bores). Cylinder k has
 //! mates F{200+10k} (rod on crank pin), F{201+10k} (rod off the crank), F{202+10k} (rod on piston pin), F{203+10k} (piston in bore).
+
+mod effort;
 
 use ck_core::linalg::Vec3;
 use ck_model::features::mate::{self, rows, Row, Xf};
 use ck_model::features::{mate_kinds, motion, Brep};
 use ck_model::regen::{regen, RegenOpts};
 use ck_model::Part;
+use effort::{effort, within};
 use std::cell::Cell;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
 fn ins(id: &str, part: &str, extra: &str) -> String {
     format!(r#"{{"type":"insertPart","id":"{id}","name":"{id}","part":{part}{extra}}}"#)
@@ -174,28 +177,20 @@ fn measured(run: &motion::Runner, id: &str) -> f64 {
     mate_kinds::drive_value(&run.br, m).unwrap().to_degrees()
 }
 
-/// Run `f` on its own thread; fail if it takes longer than `secs` (the hang this file guards against must fail, not stall CI).
-fn within<R: Send + 'static>(secs: u64, what: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    match rx.recv_timeout(Duration::from_secs(secs)) {
-        Ok(r) => r,
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{what}: still running after {secs} s"),
-        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: failed (see the panic above)"),
-    }
-}
+/// The most [`effort`] a pose that settles, or is refused at once, may take. Measured: 4 000 to 40 000, and 190 000 for the follower
+/// that cannot be carried; a pose that creeps until its work budget ends it takes 3.7 million on the four-cylinder engine (and
+/// crept for 52 s before there was one).
+const POSE: u64 = 1_000_000;
 
 /// Drive the rod-on-piston-pin hinge of cylinder `cyl` to `deg` from the assembled pose. The pose either solves, and then every
 /// mate holds (measured afresh), the driven hinge reads `deg`, and every piston sits where the closed form puts it for the crank
-/// angle the solve reached; or it is refused with `mateConflict` / `motionSolveBudgetExceeded`. Returns (solved, seconds).
-fn drive_rod_pin(e: &Engine, cyl: usize, deg: f64) -> (bool, f64) {
+/// angle the solve reached; or it is refused with `mateConflict` / `motionSolveBudgetExceeded`. Returns (solved, effort).
+fn drive_rod_pin(e: &Engine, cyl: usize, deg: f64) -> (bool, u64) {
     let id = format!("F{}", 202 + 10 * cyl);
     let mut run = motion::Runner::new(&e.body, &e.asm);
-    let t = Instant::now();
+    let t = effort();
     let r = run.solve(&[(id.clone(), deg)]);
-    let s = t.elapsed().as_secs_f64();
+    let s = effort() - t;
     match r {
         Ok(()) => {
             residuals_ok(&run).unwrap_or_else(|m| panic!("{id}={deg}: {m}"));
@@ -215,29 +210,30 @@ fn drive_rod_pin(e: &Engine, cyl: usize, deg: f64) -> (bool, f64) {
 #[test]
 fn a_hinge_driven_inside_four_closed_loops_settles_or_is_refused_at_once() {
     // (r 20, l 60: the rod tilts at most asin(20/60) = 19.47 degrees off the bore; 5 degrees on cylinder 1 crept for 52 s before)
-    let (rows, slowest) = within(120, "rod pin drives", || {
+    let (rows, most) = within(3_000_000, "rod pin drives", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
         let mut rows = vec![];
-        let mut slowest = 0.0f64;
+        let mut most = 0;
         for cyl in [0, 1, 3] {
             for deg in [0.5, 1.0, 2.0, 5.0, 10.0, -5.0, 30.0] {
                 let (ok, s) = drive_rod_pin(&e, cyl, deg);
-                slowest = slowest.max(s);
+                most = most.max(s);
                 rows.push((cyl, deg, ok));
             }
         }
-        (rows, slowest)
+        (rows, most)
     });
     for (cyl, deg, ok) in &rows {
         // within the tilt the rod can reach, the crank turns to match; past it, no pose exists
         assert_eq!(*ok, deg.abs() < 19.0, "cylinder {cyl} at {deg}: solved {ok}");
     }
-    assert!(slowest < 5.0, "slowest pose {slowest} s");
+    eprintln!("hardest pose: effort {most}");
+    assert!(most < POSE, "effort of the hardest pose: {most}, at most {POSE} expected");
 }
 
 #[test]
 fn a_hinge_driven_inside_one_closed_loop_matches_the_crank_it_implies() {
-    within(60, "single loop", || {
+    within(1_000_000, "single loop", || {
         let e = engine(40.0, 45.0, &[0.0]);
         // asin(40/45) = 62.7 degrees
         for deg in [0.5, 5.0, 30.0, 60.0, -45.0] {
@@ -249,18 +245,20 @@ fn a_hinge_driven_inside_one_closed_loop_matches_the_crank_it_implies() {
 
 #[test]
 fn a_sweep_of_a_hinge_inside_closed_loops_ends_quickly() {
-    let (s, secs) = within(120, "sweep", || {
+    let (s, spent) = within(3_000_000, "sweep", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
-        let t = Instant::now();
+        let t = effort();
         let o = motion::SweepOpts { contact: motion::ContactOpts::off(), steps: 20, tol: 0.05, ..motion::SweepOpts::default() };
         let s = motion::sweep(&e.body, &e.asm, "F212", 0.0, 30.0, &o).unwrap();
-        (s, t.elapsed().as_secs_f64())
+        (s, effort() - t)
     });
     // the rod stops at or before the tilt it reaches no further (19.47 degrees: the crank at 90, where the crank races ahead of the
     // rod, so the stop may come as a flip)
     assert!(matches!(s.stop, motion::StopReason::Solver { .. } | motion::StopReason::BranchJump { .. }), "{:?}", s.stop);
     assert!(s.reached > 15.0 && s.reached < 19.48, "reached {}", s.reached);
-    assert!(secs < 30.0, "{secs} s");
+    eprintln!("sweep: effort {spent}");
+    // measured 280 000; one pose creeping to its work budget would take 3.7 million
+    assert!(spent < 1_500_000, "effort {spent}");
 }
 
 fn crank_poses() -> Vec<Vec<(String, f64)>> {
@@ -274,7 +272,7 @@ fn replies(e: &Engine, b: &motion::Budgets) -> String {
 
 #[test]
 fn the_budgets_change_no_pose_that_settles() {
-    within(120, "budgets", || {
+    within(5_000_000, "budgets", || {
         let unlimited = motion::Budgets { pose_work: Some(0), pose_ms: 0.0, request_ms: 0.0 };
         for (r, l, ph) in [(20.0, 60.0, vec![0.0]), (20.0, 60.0, vec![0.0, 180.0, 180.0, 0.0])] {
             let e = engine(r, l, &ph);
@@ -288,7 +286,7 @@ fn the_budgets_change_no_pose_that_settles() {
 
 #[test]
 fn a_pose_out_of_work_is_refused_naming_what_was_moving() {
-    within(60, "work budget", || {
+    within(1_000_000, "work budget", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
         let tight = motion::Budgets { pose_work: Some(5), ..motion::Budgets::default() };
         let ps = motion::solve_poses_budget(&e.body, &e.asm, &[vec![(DRV.to_string(), 37.0)]], &motion::ContactOpts::off(), &tight).unwrap();
@@ -318,7 +316,7 @@ fn stepping_clock() -> f64 {
 
 #[test]
 fn poses_past_the_request_budget_are_refused_and_never_half_solved() {
-    let (capped, free) = within(120, "request budget", || {
+    let (capped, free) = within(1_000_000, "request budget", || {
         let e = engine(20.0, 60.0, &[0.0]);
         let msg = |ms: &str| {
             let poses: Vec<String> = (0..=12).map(|i| format!(r#"{{"{DRV}":{}}}"#, 10.0 * i as f64)).collect();
@@ -365,7 +363,7 @@ fn wrap180(x: f64) -> f64 {
 
 #[test]
 fn a_couple_leader_the_parts_turn_carries_its_follower() {
-    within(60, "couple leader", || {
+    within(1_000_000, "couple leader", || {
         // the crank leads the wheel
         let e = engine_with(20.0, 60.0, &[0.0], &wheel("F100"));
         // driven through its leader: the wheel follows
@@ -376,9 +374,10 @@ fn a_couple_leader_the_parts_turn_carries_its_follower() {
         // angle (it was left behind, or the pose refused)
         for deg in [5.0, -12.0] {
             let mut run = motion::Runner::new(&e.body, &e.asm);
-            let t = Instant::now();
+            let t = effort();
             let r = run.solve(&[("F202".to_string(), deg)]);
-            assert!(t.elapsed().as_secs_f64() < 5.0);
+            let spent = effort() - t;
+            assert!(spent < POSE, "{deg}: effort {spent}, at most {POSE} expected");
             assert!(r.is_ok(), "{deg}: {r:?} {:?}", run.conflict);
             residuals_ok(&run).unwrap();
             let crank = measured(&run, DRV);
@@ -408,15 +407,16 @@ fn a_couple_leader_the_parts_turn_carries_its_follower() {
 
 #[test]
 fn a_follower_that_cannot_be_carried_is_refused_naming_the_leader() {
-    within(60, "follower on the loop", || {
+    within(1_000_000, "follower on the loop", || {
         // the crank leads the rod's own hinge on the crank pin (on the loop): driving the rod's other hinge turns the crank, and
         // the follower then cannot take the couple's value without a second drive of the rod
         let extra = vec![r#"{"type":"mate","id":"F301","kind":"couple","leader":"F100","follower":"F200","ratio":1,"offset":0}"#.to_string()];
         let e = engine_with(20.0, 60.0, &[0.0], &extra);
         let mut run = motion::Runner::new(&e.body, &e.asm);
-        let t = Instant::now();
+        let t = effort();
         let r = run.solve(&[("F202".to_string(), 5.0)]);
-        assert!(t.elapsed().as_secs_f64() < 5.0, "{} s", t.elapsed().as_secs_f64());
+        let spent = effort() - t;
+        assert!(spent < POSE, "effort {spent}, at most {POSE} expected");
         assert_eq!(r.as_ref().map_err(|e| e.0.as_str()), Err("mateConflict"), "{r:?}");
         let c = run.conflict.clone().expect("the couple named");
         assert_eq!(c.coupling, "F301");
@@ -431,7 +431,7 @@ fn json_of(p: &motion::Pose) -> String {
 
 #[test]
 fn a_refused_pose_changes_nothing_after_it() {
-    within(60, "refused poses", || {
+    within(2_000_000, "refused poses", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0]);
         let crank = |d: f64| vec![(DRV.to_string(), d)];
         let alone = motion::solve_poses(&e.body, &e.asm, &[crank(30.0), crank(60.0)]).unwrap();
@@ -460,14 +460,21 @@ fn a_refused_pose_changes_nothing_after_it() {
 fn a_study_of_a_pose_the_parts_cannot_reach_ends_in_seconds() {
     // both hinges of a rod driven (on the crank pin and on the piston pin): the part-by-part pass creeps and never settles; with
     // no host clock (native, the gate) each pose crept for 10 to 20 s before
-    let (ps, secs) = within(120, "both hinges", || {
+    let (ps, one, spent) = within(60_000_000, "both hinges", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
         let poses: Vec<Vec<(String, f64)>> = (0..361).map(|i| vec![("F200".to_string(), 40.0 + i as f64), ("F202".to_string(), 5.0)]).collect();
-        let t = Instant::now();
+        let t = effort();
+        motion::solve_poses(&e.body, &e.asm, &poses[..1]).unwrap();
+        let one = effort() - t;
+        let t = effort();
         let ps = motion::solve_poses(&e.body, &e.asm, &poses).unwrap();
-        (ps, t.elapsed().as_secs_f64())
+        (ps, one, effort() - t)
     });
-    assert!(secs < 10.0, "{secs} s");
+    eprintln!("one pose out of reach: effort {one}; 361 of them: {spent}");
+    // the pose ends at its work budget (measured 3.7 million), and the study costs the three poses that run out of theirs: the rest
+    // are refused unsolved
+    assert!(one < 10_000_000, "one pose: effort {one}");
+    assert!(spent < 4 * one, "the study: effort {spent}, one pose {one}");
     assert!(ps.iter().all(|p| p.error.is_some()));
     // after a few poses out of budget the rest is refused unsolved, naming the first cause
     let over = ps.iter().position(|p| p.detail.as_deref().is_some_and(|d| d.starts_with("Not solved"))).expect("the rest stopped");
@@ -485,7 +492,7 @@ fn a_hinge_driven_past_its_limits_mate_is_a_conflict_naming_the_limit() {
     // a door on a hinge (F3) whose swing a `limits` mate (F4) stops at 110 degrees: the drive and the limit move the door in turn,
     // so a pose past it never settles; it is refused as a conflict naming the limit, never as out of budget, and it does not count
     // towards stopping the rest of the request
-    let (ps, secs) = within(120, "door past its limit", || {
+    let (ps, spent) = within(1_000_000, "door past its limit", || {
         let p = Part::parse(include_str!("fixtures/assembly-hinge-door.ckpart")).unwrap();
         let mut ex = Brep::new();
         let res = regen(&p, &RegenOpts::default(), &mut ex);
@@ -494,9 +501,9 @@ fn a_hinge_driven_past_its_limits_mate_is_a_conflict_naming_the_limit() {
         let door = |d: f64| vec![("F3".to_string(), d)];
         let single = motion::solve_poses(&body, &asm, &[door(150.0)]).unwrap();
         let study: Vec<_> = [50.0, 150.0, 60.0, 150.0, 170.0, 130.0, 160.0, 80.0, -150.0, 100.0].into_iter().map(door).collect();
-        let t = Instant::now();
+        let t = effort();
         let ps = motion::solve_poses(&body, &asm, &study).unwrap();
-        (single.into_iter().chain(ps).collect::<Vec<_>>(), t.elapsed().as_secs_f64())
+        (single.into_iter().chain(ps).collect::<Vec<_>>(), effort() - t)
     });
     for (i, p) in ps.iter().enumerate() {
         let past = [0, 2, 4, 5, 6, 7, 9].contains(&i);
@@ -511,7 +518,9 @@ fn a_hinge_driven_past_its_limits_mate_is_a_conflict_naming_the_limit() {
             assert!(p.error.is_none(), "{i}: {:?} {:?}", p.error, p.detail);
         }
     }
-    assert!(secs < 20.0, "{secs} s");
+    eprintln!("door study: effort {spent}");
+    // measured 19 000 for the ten poses
+    assert!(spent < 200_000, "effort {spent}");
 }
 
 #[test]
@@ -520,7 +529,7 @@ fn a_carried_couple_counts_the_whole_turns_of_its_leader() {
     // the crank a little must carry the wheel a little (as driving the crank there does), not half a turn. The crank turned
     // through the loop has no bound on its turn, so a ratio that is not a whole number (the whole turns matter) is refused
     // naming the couple; a whole-number ratio is carried
-    within(120, "camshaft", || {
+    within(3_000_000, "camshaft", || {
         for ratio in [0.5, 2.0, -2.0, -0.5] {
             let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F100", ratio, 0.0));
             for start in [350.0, 190.0, 170.0, 10.0, 530.0] {
@@ -552,7 +561,7 @@ fn a_carried_couple_counts_the_whole_turns_of_its_leader() {
 
 #[test]
 fn a_couple_off_its_value_is_carried_even_when_its_leader_stays() {
-    within(60, "couple off at rest", || {
+    within(1_000_000, "couple off at rest", || {
         // the rod's piston-pin hinge leads a wheel at ratio 2, offset 10: in the assembled pose both read 0, off by 10
         let e = engine_with(20.0, 60.0, &[0.0], &wheel_r("F202", 2.0, 10.0));
         for crank in [0.0, 1e-9, 15.0, 0.0] {
@@ -582,7 +591,7 @@ fn a_study_with_refused_poses_between_gives_the_plain_study_bit_for_bit() {
     // poses that run out of budget (both hinges of rod 0 driven, one past its reach) between the poses of a crank study: every crank pose is the
     // same, bit for bit, as in the study alone (a refused pose is undone exactly; before, rounding built up until valid poses were
     // refused)
-    let (plain, mixed, secs) = within(400, "refused poses between", || {
+    let (plain, mixed, alone, spent) = within(60_000_000, "refused poses between", || {
         let e = engine(20.0, 60.0, &[0.0, 180.0, 180.0, 0.0]);
         let crank: Vec<Vec<(String, f64)>> = (0..=360).map(|i| vec![(DRV.to_string(), i as f64)]).collect();
         let mut mix = vec![];
@@ -597,10 +606,12 @@ fn a_study_with_refused_poses_between_gives_the_plain_study_bit_for_bit() {
         // inside it, bit for bit as with the default, and each refused pose stops after 1000 units instead of 8400, which took
         // about 35 s of the test's time on the box)
         let b = motion::Budgets { pose_work: Some(1000), ..Default::default() };
+        let t = effort();
         let plain = motion::solve_poses_budget(&e.body, &e.asm, &crank, &motion::ContactOpts::off(), &b).unwrap();
-        let t = Instant::now();
+        let alone = effort() - t;
+        let t = effort();
         let mixed = motion::solve_poses_budget(&e.body, &e.asm, &mix, &motion::ContactOpts::off(), &b).unwrap();
-        (plain, mixed, t.elapsed().as_secs_f64())
+        (plain, mixed, alone, effort() - t)
     });
     assert!(plain.iter().all(|p| p.error.is_none()));
     let refused: Vec<_> = mixed.iter().filter(|p| p.error.is_some()).collect();
@@ -610,12 +621,14 @@ fn a_study_with_refused_poses_between_gives_the_plain_study_bit_for_bit() {
     for (i, (a, b)) in solved.iter().zip(plain.iter().map(json_of)).enumerate() {
         assert!(*a == b, "crank pose {i} differs");
     }
-    assert!(secs < 120.0, "{secs} s");
+    eprintln!("crank study alone: effort {alone}; with the refused poses: {spent}");
+    // each refused pose stops at the work budget of 1000 (measured 370 000 each; 3.7 million at the assembly's own 8400)
+    assert!(spent < alone + 36 * 800_000, "effort {spent}, the crank study alone {alone}");
 }
 
 #[test]
 fn a_pose_past_a_limit_on_a_loop_is_a_conflict_and_does_not_stop_the_study() {
-    within(120, "piston limit", || {
+    within(10_000_000, "piston limit", || {
         // a `limits` mate on the piston's travel in its bore
         let mut found = None;
         for lim in [r#","min":-230,"max":-190"#, r#","min":190,"max":230"#] {
@@ -666,7 +679,7 @@ fn stepped_hinge(id: &str, sgn: f64) -> Vec<f64> {
 
 #[test]
 fn a_couple_led_by_a_hinge_on_a_moving_part_is_refused_unless_its_swing_is_bounded() {
-    within(600, "crank and rod", || {
+    within(15_000_000, "crank and rod", || {
         // the rod's hinge on the crank pin (F200) turns a whole turn per crank turn: led at 0.5, a crank pose in one go is either
         // placed as the 1-degree study places it or refused naming the couple (the measured turn is right only within half a
         // turn, and nothing bounds this hinge's turn)
@@ -714,7 +727,7 @@ fn a_couple_led_by_a_hinge_on_a_moving_part_is_refused_unless_its_swing_is_bound
 
 #[test]
 fn a_bounded_leader_set_by_half_a_turn_or_more_is_refused_naming_the_couple() {
-    within(120, "bounded leader set by whole turns", || {
+    within(1_000_000, "bounded leader set by whole turns", || {
         // rod 30, crank 20: the piston-pin hinge F202 swings less than 42 degrees either way; set to 370 it would sit at 10 and
         // the couple would give the wheel 185, a turn no motion of the parts makes: refused naming the couple, nothing moved
         let e = engine_with(20.0, 30.0, &[0.0], &wheel_r("F202", 0.5, 0.0));
@@ -736,7 +749,7 @@ fn a_bounded_leader_set_by_half_a_turn_or_more_is_refused_naming_the_couple() {
 
 #[test]
 fn a_held_ground_hinge_leads_its_couple_with_a_symmetric_mate_on_the_ground() {
-    within(120, "symmetric mate on the ground", || {
+    within(1_000_000, "symmetric mate on the ground", || {
         // a wheel F300 on the ground's pin, off every loop and held while the crank turns, leads a second wheel F400 at 0.5; a
         // symmetric mate places a plate F40 against the ground elsewhere: the ground is not a part the symmetric mate can move,
         // so F300 still holds its value and every crank pose solves with the couple met

@@ -1064,25 +1064,29 @@ fn snap_touch_ends(cuts: &mut [CutSeg], bodies: [&Body; 2], extra: &[Vec3], tol:
 /// curve of a face pair asks it for each edge near one of its ends, again for each curve of the pair and again in each
 /// attempt of a boolean's ladder; with a free-form surface (a line against a B-spline net) one query is a scan of the net.
 /// A pure function of its inputs; a search cut short by the budget (it then finds nothing) is not recorded.
+/// A repeat counts the same work ([`ck_core::budget::tick`]): a work limit must not depend on what ran before on the thread.
 fn edge_surface_hits(c: &Curve, r: (f64, f64), s: &Surface, tol: f64) -> cs::CsResult {
     thread_local! {
-        static MEMO: std::cell::RefCell<ck_core::fxhash::FxHashMap<Vec<u64>, cs::CsResult>> = std::cell::RefCell::new(Default::default());
+        static MEMO: std::cell::RefCell<ck_core::fxhash::FxHashMap<Vec<u64>, (cs::CsResult, u64)>> = std::cell::RefCell::new(Default::default());
     }
     let mut key = Vec::with_capacity(40);
     c.push_key(&mut key);
     s.push_key(&mut key);
     key.extend([r.0.to_bits(), r.1.to_bits(), tol.to_bits()]);
-    if let Some(hit) = MEMO.with(|m| m.borrow().get(&key).cloned()) {
+    if let Some((hit, work)) = MEMO.with(|m| m.borrow().get(&key).cloned()) {
+        ck_core::budget::tick(work);
         return hit;
     }
+    let work0 = ck_core::budget::work();
     let res = cs::intersect(c, r, s, tol);
+    let work = ck_core::budget::work() - work0;
     if !ck_core::budget::ran_out() {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             if m.len() >= 4096 {
                 m.clear();
             }
-            m.insert(key, res.clone());
+            m.insert(key, (res.clone(), work));
         });
     }
     res
@@ -1527,6 +1531,23 @@ fn trim_touches(
 mod tests {
     use super::*;
     use crate::boolean::tests::{box_body, cyl_body};
+
+    /// A work limit must come out the same whatever ran before on the thread: a repeat that is only looked up counts the work
+    /// the search did.
+    #[test]
+    fn a_repeated_edge_surface_query_counts_the_same_work() {
+        let (ku, n) = (vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 4);
+        let net = (0..n * n).map(|k| { let (i, j) = ((k / n) as f64, (k % n) as f64); Vec3::new(i, j, 0.3 * (i * 1.3).sin() * (j * 0.9).cos()) }).collect();
+        let s = Surface::BSpline(Box::new(ck_geom::nurbs::bsurf::BSplineSurface::new(3, 3, ku.clone(), ku, n, n, net, None).unwrap()));
+        let c = Curve::Line { o: Vec3::new(0.2, 0.4, -1.0), d: Vec3::new(2.4, 1.7, 2.0) };
+        let ask = || {
+            let w = ck_core::budget::work();
+            (edge_surface_hits(&c, (0.0, 1.0), &s, 1e-6).hits.len(), ck_core::budget::work() - w)
+        };
+        let first = ask();
+        assert!(first.0 > 0 && first.1 > 0, "{first:?}");
+        assert_eq!(ask(), first);
+    }
 
     /// A fitted arc of radius 3 that leaves a line at its end: the roots and the stretch found beside that end become the end.
     /// Two curves that stay together for a good part of either, or a short one that lies on the other from end to end, keep

@@ -199,38 +199,48 @@ fn all_regions(sk: &SketchResult) -> Result<Profile, FeatureError> {
 /// `profileSelfIntersect {entity, at}`: a spline of the outline crosses itself.
 pub const PROFILE_CROSSES: &str = "profileSelfIntersect";
 
-/// Refuses a profile with a spline that crosses itself (in one piece, or between the pieces it was split into). The
-/// region finder splits outlines where different entities cross, not where one spline does, so such an outline reaches
-/// the sweep as it is and makes faces that run through each other. Lines, arcs and ellipses cannot cross themselves.
+/// Refuses a profile with a spline that crosses itself (see [`crossed_spline`]).
 fn uncrossed(p: Profile) -> Result<Profile, FeatureError> {
-    for l in p.regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
-        let mut tags: Vec<&str> = l.segs.iter().filter(|s| matches!(s.curve, Curve2::BSpline(_))).map(|s| s.tag.as_str()).collect();
-        tags.sort_unstable();
-        tags.dedup();
-        for tag in tags {
-            // chords of the spline's pieces, 32 to a knot span
-            let mut chords: Vec<(Vec2, Vec2)> = vec![];
-            for s in l.segs.iter().filter(|s| s.tag == tag) {
-                let Curve2::BSpline(c) = &s.curve else { continue };
-                let mut ts: Vec<f64> = vec![s.t0, s.t1];
-                ts.extend(c.knots.iter().copied().filter(|&k| k > s.t0 && k < s.t1));
-                ts.sort_by(f64::total_cmp);
-                ts.dedup();
-                for w in ts.windows(2) {
-                    let at = |i: usize| s.curve.eval(w[0] + (w[1] - w[0]) * i as f64 / 32.0);
-                    chords.extend((0..32).map(|i| (at(i), at(i + 1))));
-                }
+    let loops = p.regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes));
+    match loops.into_iter().find_map(|l| crossed_spline(&l.segs)) {
+        Some(e) => Err(e),
+        None => Ok(p),
+    }
+}
+
+/// `profileSelfIntersect` when a spline of the chain crosses itself (in one piece, or between the pieces it was split
+/// into). The region finder splits outlines where different entities cross, not where one spline does, so such an
+/// outline reaches the sweep as it is and makes faces that run through each other. Lines, arcs and ellipses cannot cross
+/// themselves.
+pub(super) fn crossed_spline(segs: &[ProfileSeg]) -> Option<FeatureError> {
+    let mut tags: Vec<&str> = segs.iter().filter(|s| matches!(s.curve, Curve2::BSpline(_))).map(|s| s.tag.as_str()).collect();
+    tags.sort_unstable();
+    tags.dedup();
+    for tag in tags {
+        // chords of the spline's pieces, 32 to a knot span
+        let mut chords: Vec<(Vec2, Vec2)> = vec![];
+        for s in segs.iter().filter(|s| s.tag == tag) {
+            let Curve2::BSpline(c) = &s.curve else { continue };
+            let mut ts: Vec<f64> = vec![s.t0, s.t1];
+            ts.extend(c.knots.iter().copied().filter(|&k| k > s.t0 && k < s.t1));
+            ts.sort_by(f64::total_cmp);
+            ts.dedup();
+            for w in ts.windows(2) {
+                let at = |i: usize| s.curve.eval(w[0] + (w[1] - w[0]) * i as f64 / 32.0);
+                chords.extend((0..32).map(|i| (at(i), at(i + 1))));
             }
-            if let Some(q) = crossing(chords) {
-                return Err(FeatureError::new(PROFILE_CROSSES)
+        }
+        if let Some(q) = crossing(chords) {
+            return Some(
+                FeatureError::new(PROFILE_CROSSES)
                     .with("entity", Json::Str(tag.to_string()))
                     .with("at", Json::Arr(vec![Json::Num(q.x), Json::Num(q.y)]))
                     .with("detail", Json::Str(format!("the spline {tag} crosses itself near ({:.4}, {:.4}), so the outline does not bound a region", q.x, q.y)))
-                    .with("hint", Json::Str("move the spline points so the curve does not loop or double back".into())));
-            }
+                    .with("hint", Json::Str("move the spline points so the curve does not loop or double back".into())),
+            );
         }
     }
-    Ok(p)
+    None
 }
 
 /// A point where two of the chords cross properly (each strictly separates the other's ends; chords that only share or

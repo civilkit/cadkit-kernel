@@ -85,6 +85,20 @@ thread_local! {
     static GIVEN: Cell<usize> = const { Cell::new(0) };
 }
 
+/// The work (`ck_core::budget::work`) one blend may do while a history is read. Of some 600 steps that build in the files this
+/// was measured on the largest, 216 rounds of a gear, did 1.9 million; refusals went on to 17 million, a minute each, and
+/// were most of the reading. A blend cut short is refused, and its step kept as the file's own solid.
+pub const BLEND_WORK: u64 = 4_000_000;
+
+thread_local! {
+    static WORK: Cell<u64> = const { Cell::new(BLEND_WORK) };
+}
+
+/// Set the work one blend may do on this thread (returns the previous setting; for the tests).
+pub fn set_blend_work(units: u64) -> u64 {
+    WORK.with(|w| w.replace(units))
+}
+
 /// How many refusals were given again on this thread (for the tests).
 pub fn given() -> usize {
     GIVEN.with(Cell::get)
@@ -125,6 +139,24 @@ fn asked(br: &Brep, s: &RegenState, f: &Feature) -> Option<Asked> {
 
 /// Run `f` on `br`, or give the refusal it met before when it is the same blend on the same body.
 pub fn exec(br: &mut Brep, s: &mut RegenState, f: &Feature, run: impl FnOnce(&mut Brep, &mut RegenState, &Feature) -> Result<(), FeatureError>) -> Result<(), FeatureError> {
+    // (the limit ends with the run: the refusal it gives is the same each time, and is kept as any other)
+    let run = |br: &mut Brep, s: &mut RegenState, f: &Feature| {
+        if !matches!(f.type_name.as_str(), "fillet" | "chamfer") {
+            return run(br, s, f);
+        }
+        let (input, warnings) = (br.save(None), s.result.warnings.len());
+        let _work = ck_core::budget::WorkScope::start(WORK.with(Cell::get));
+        let r = run(br, s, f);
+        // (whatever it came to: a run of fillets built again as one and cut short here hands back the fillets built one by one,
+        // as where the corner does not build, and a check cut short finds a fault in a good round)
+        ck_core::budget::expired();
+        if ck_core::budget::work_ran_out() {
+            br.load(&input);
+            s.result.warnings.truncate(warnings);
+            return Err(FeatureError::new("blendFailed").with("detail", Json::Str("the blend did not finish within its work limit".into())));
+        }
+        r
+    };
     let Some(q) = asked(br, s, f) else { return run(br, s, f) };
     if let Some(e) = KEPT.with(|k| k.borrow().iter().find(|x| x.0 == q).map(|x| x.1.clone())) {
         GIVEN.with(|n| n.set(n.get() + 1));
@@ -134,7 +166,7 @@ pub fn exec(br: &mut Brep, s: &mut RegenState, f: &Feature, run: impl FnOnce(&mu
     let before = left(br, s);
     let r = run(br, s, f);
     if let Err(e) = &r {
-        // (not one cut short by a limit on the reading: with more time it may build)
+        // (not one cut short by a limit on the time of the reading: with more of it it may build)
         if !ck_core::budget::ran_out() && left(br, s) == before && asked(br, s, f).is_some_and(|a| a == q) {
             KEPT.with(|k| k.borrow_mut().push((q, e.clone())));
         }

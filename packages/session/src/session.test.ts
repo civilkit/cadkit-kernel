@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Session, checkOp, checkFoldOpts, foldIssuesOf, referencers, refCheckNeeded, hasNameRefs, isCosmeticOp } from './session.js';
+import { Session, checkOp, checkFoldOpts, foldIssuesOf, referencers, checkBatch, refCheckNeeded, hasNameRefs, isCosmeticOp } from './session.js';
 import { defaultWasmPath as wasmPath } from '../../kernel-client/src/worker.js';
 import type { KernelReply } from '../../kernel-client/src/protocol.js';
 import { emptyPart } from '../../part-model/src/index.js';
@@ -40,6 +40,18 @@ function plateDoc() {
 }
 
 describe('session ops (pure)', () => {
+  it('a batch reads add and move positions off the document as the earlier ops leave it', () => {
+    const doc = { ...emptyPart(), features: [{ id: 'F1', type: 'sketch' }, { id: 'F2', type: 'extrude', sketch: 'F1' }] } as never;
+    const add = (index: number) => ({ op: 'add', index, feature: { type: 'extrude', sketch: 'F1' } }) as never;
+    assert.equal(checkBatch(doc, [add(2), add(3), add(4)]), null);
+    assert.equal(checkBatch(doc, [{ op: 'remove', id: 'F2' } as never, add(1), add(2)]), null);
+    assert.match(checkBatch(doc, [add(2), add(4)]) ?? '', /index 4 out of range/);
+    assert.match(checkBatch(doc, [{ op: 'remove', id: 'F2' } as never, add(2)]) ?? '', /index 2 out of range/);
+    assert.equal(checkBatch(doc, [add(2), { op: 'move', id: 'F2', to: 2 } as never]), null);
+    assert.match(checkBatch(doc, [{ op: 'remove', id: 'F2' } as never, { op: 'move', id: 'F1', to: 1 } as never]) ?? '', /out of range/);
+    assert.match(checkBatch(doc, [{ op: 'remove', id: 'F2' } as never, { op: 'move', id: 'F2', to: 0 } as never]) ?? '', /unknown feature F2/);
+  });
+
   it('add assigns the next F-id; unknown types rejected', async () => {
     const s = new Session(plateDoc(), fake(), 't', 'tag');
     const r = await s.edit([{ op: 'add', feature: { type: 'fillet', radius: 1, edges: [] } }], 'round it');

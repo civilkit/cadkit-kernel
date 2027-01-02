@@ -266,6 +266,7 @@ Two warnings of the end conditions are in [Warnings](#warnings): `endConditionFa
 | `loftConditionInterior` | A non-free end condition on a section that is neither the first nor the last. `detail`, `hint`. |
 | `loftConditionCombo` | An end condition together with guides, a centre line or a point end (or, with an angle other than 90, open sections). `detail`, `hint`. |
 | `loftConditionCorner` | A directional end condition with an angle other than 90 on a section whose outline has a corner (the outward direction is undefined there): round the corner or use 90. `detail`, `hint`. |
+| `loftRailSmoothingIgnored` | Warning: `railSmoothing: "local"` on a loft of three or more sections that has an end condition, guides, a centre line or a point end. Those lofts run on the natural rails. `detail`, `hint`. |
 | `loftGuideInvalid` | A guide cannot be used: it is not a curve or has no length, two guides touch a profile at the same point, or the guides cannot be matched to the sections. `detail` says which. |
 | `loftGuideMiss` | A guide misses one of the profiles (`detail`: "the guide misses profile N"). |
 | `loftGuideOrder` | A guide meets the profiles out of order, or the guides meet the profiles in different orders. |

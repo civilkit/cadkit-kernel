@@ -55,8 +55,12 @@ fn volume(b: &Body) -> f64 {
 
 /// Ideal removed volume: integral of (R^2 - (R - h)^2) / 2 over angle and length, h the deeper of the grooves.
 fn ideal_removed(pattern: Pattern, r: f64, len: f64, n: usize, depth: f64, half: f64, slope: f64, rings: usize) -> f64 {
+    ideal_removed_section(pattern, r, len, n, slope, rings, &|s: f64| (depth * (1.0 - s.abs() / half)).max(0.0))
+}
+
+/// [`ideal_removed`] for grooves of any section: `tent` is the depth at a distance from the groove's middle.
+fn ideal_removed_section(pattern: Pattern, r: f64, len: f64, n: usize, slope: f64, rings: usize, tent: &dyn Fn(f64) -> f64) -> f64 {
     let p = TAU * r / n as f64;
-    let tent = |s: f64| (depth * (1.0 - s.abs() / half)).max(0.0);
     let near = |x: f64, period: f64| {
         let m = x.rem_euclid(period);
         m.min(period - m)
@@ -193,8 +197,8 @@ fn refusals() {
     assert!(none.errors.iter().any(|e| e.contains("nothingToCut")), "{:?}", none.errors);
     let overlap = knurled(10.0, 12.0, 0.0, &pyramid_json("z", "[0,0]", 0.0, 12.0, 24, r#","depth":2.5"#));
     assert!(overlap.errors.iter().any(|e| e.contains("invalidValue") && e.contains("overlap")), "{:?}", overlap.errors);
-    let round = knurled(10.0, 12.0, 0.0, &pyramid_json("z", "[0,0]", 0.0, 12.0, 24, r#","profile":"round""#));
-    assert!(round.errors.iter().any(|e| e.contains("invalidValue")), "{:?}", round.errors);
+    let square = knurled(10.0, 12.0, 0.0, &pyramid_json("z", "[0,0]", 0.0, 12.0, 24, r#","profile":"square""#));
+    assert!(square.errors.iter().any(|e| e.contains("invalidValue")), "{:?}", square.errors);
     let miss = knurled(10.0, 12.0, 0.0, &pyramid_json("z", "[0,0]", 30.0, 40.0, 24, ""));
     assert!(!miss.errors.is_empty(), "a band off the body must say so");
     // the failed feature leaves the body as it was
@@ -482,4 +486,120 @@ fn a_steep_cone_within_the_limit_builds() {
     let o = frustum("front", 12.0, 3.6, 10.0, false, &cone_knurl("z", 0.0, 10.0, 12.0, 3.6, r#","pattern":"diamond","count":24"#));
     assert!(o.errors.is_empty(), "{:?}", o.errors);
     check_valid(o.body.as_ref().unwrap(), "40 degree cone");
+}
+
+/// Depth of a round groove (an arc `depth` deep, `2 half` wide) at a distance from its middle.
+fn arc(depth: f64, half: f64) -> impl Fn(f64) -> f64 {
+    let rho = (depth * depth + half * half) / (2.0 * depth);
+    move |s: f64| if s.abs() >= half { 0.0 } else { (rho * rho - s * s).sqrt() - (rho - depth) }
+}
+
+/// Round grooves, against the numeric integral of the ideal arcs: half circles and flat arcs, sparse and dense, both patterns.
+/// The dense diamond is what the app makes of a cylinder of radius 10: cut as helical sweeps, set against set, it ran past
+/// the boolean's time budget (#71).
+#[test]
+fn round_grooves_match_the_ideal_surface_and_are_valid() {
+    let plain = knurled(10.0, 12.0, 0.0, "");
+    let v0 = volume(plain.body.as_ref().unwrap());
+    let mut report = String::new();
+    // (pattern, count, depth, width, helix angle or ring pitch)
+    for (pat, n, depth, width, x) in [
+        ("diamond", 12usize, 0.5f64, 0.0f64, 22.0f64),
+        ("diamond", 24, 0.65, 0.0, 30.0),
+        ("diamond", 42, 0.37, 0.0, 30.0),
+        ("diamond", 20, 0.4, 1.6, 45.0),
+        ("pyramid", 12, 0.5, 0.0, 0.0),
+        ("pyramid", 24, 0.65, 1.8, 3.0),
+        ("pyramid", 36, 0.4, 0.0, 0.0),
+    ] {
+        let w = if width > 0.0 { format!(r#","width":{width}"#) } else { String::new() };
+        let extra = if pat == "diamond" { format!(r#","helixAngle":{x}"#) } else if x > 0.0 { format!(r#","ringPitch":{x}"#) } else { String::new() };
+        let k = format!(r#"{{"type":"knurlBand","id":"K","axis":"z","radius":10,"from":0,"to":12,"pattern":"{pat}","profile":"round","count":{n},"depth":{depth}{w}{extra}}}"#);
+        let o = knurled(10.0, 12.0, 0.0, &k);
+        assert!(o.errors.is_empty(), "{pat} n={n} d={depth}: {:?}", o.errors);
+        let b = o.body.as_ref().unwrap();
+        check_valid(b, &format!("{pat} n={n} d={depth}"));
+        let p = TAU * 10.0 / n as f64;
+        let (patt, slope, rings) = if pat == "diamond" {
+            (Pattern::Diamond, x.to_radians().tan(), 0)
+        } else {
+            let m = ((12.0 / if x > 0.0 { x } else { p }).floor() as usize).max(1);
+            (Pattern::Pyramid, 12.0 / m as f64, m)
+        };
+        let half = if width > 0.0 { width / 2.0 } else { depth };
+        let ideal = ideal_removed_section(patt, 10.0, 12.0, n, slope, rings, &arc(depth, half));
+        let removed = v0 - volume(b);
+        let err = (removed - ideal) / ideal;
+        report.push_str(&format!("{pat} n={n} d={depth} w={width} x={x}: {} faces, removed {removed:.2} ideal {ideal:.2} error {:+.1}%, {:.2}s\n", b.num_faces(), err * 100.0, o.secs));
+        assert!(err.abs() < 0.04, "{report}");
+    }
+    eprintln!("{report}");
+}
+
+/// A round band between its ends on a bored cylinder along x.
+#[test]
+fn a_round_band_inside_a_longer_cylinder() {
+    let body = |k: &str| {
+        run(&format!(
+            r#"{{"type":"sketch","id":"S1","plane":{{"kind":"std","id":"right"}},"points":[{{"id":"p1","x":0,"y":0}},{{"id":"p2","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"p1","r":10}},{{"type":"circle","id":"e2","c":"p2","r":3}}],"constraints":[]}},
+            {{"type":"extrude","id":"F1","op":"add","sketch":"S1","end":"blind","depth":12}}{k}"#
+        ))
+    };
+    let o = body(r#",{"type":"knurlBand","id":"K","axis":"x","radius":10,"from":3.5,"to":9,"pattern":"diamond","profile":"round","count":16,"depth":0.6}"#);
+    assert!(o.errors.is_empty(), "{:?}", o.errors);
+    let b = o.body.as_ref().unwrap();
+    check_valid(b, "mid band");
+    let removed = volume(body("").body.as_ref().unwrap()) - volume(b);
+    let ideal = ideal_removed_section(Pattern::Diamond, 10.0, 5.5, 16, 30f64.to_radians().tan(), 0, &arc(0.6, 0.6));
+    assert!((removed - ideal).abs() / ideal < 0.04, "removed {removed} vs ideal {ideal}");
+}
+
+#[test]
+fn round_refusals() {
+    let band = |extra: &str| format!(r#"{{"type":"knurlBand","id":"K","axis":"z","radius":10,"from":0,"to":12,"pattern":"diamond","profile":"round","count":24{extra}}}"#);
+    for (extra, field, words) in [
+        (r#","depth":0.5,"width":0.8"#, "width", "overhang"),
+        (r#","depth":0.5,"width":0"#, "width", "overhang"),
+        (r#","depth":1.3"#, "count", "overlap"),
+        (r#","depth":0.3,"width":2.5"#, "count", "overlap"),
+        (r#","radius2":8"#, "profile", "cone"),
+    ] {
+        let o = knurled(10.0, 12.0, 0.0, &band(extra));
+        assert!(o.errors.iter().any(|e| e.contains("invalidValue") && e.contains(field) && e.contains(words)), "{extra}: {:?}", o.errors);
+        assert_eq!(o.body.as_ref().map(|b| b.num_faces()), Some(3), "{extra}: the body changed");
+    }
+}
+
+/// The round tool alone over a grid of counts, depths, widths, helix angles and bands: every one closes into a manifold solid.
+#[test]
+fn the_round_tool_closes_over_a_parameter_sweep() {
+    use ck_model::features::knurl_band::{tool_with, Section};
+    let (mut bad, mut total): (Vec<String>, usize) = (vec![], 0);
+    for n in [10usize, 16, 30] {
+        for (df, wf) in [(0.1, 1.0), (0.1, 3.0), (0.25, 1.0), (0.25, 1.6), (0.42, 1.0)] {
+            for (from, len) in [(0.0, 12.0), (3.3, 5.1), (0.0, 1.0)] {
+                let p = TAU * 10.0 / n as f64;
+                let (depth, half) = (p * df, p * df * wf);
+                let mut specs: Vec<(String, Spec)> = vec![];
+                for ha in [10.0f64, 30.0, 60.0] {
+                    specs.push((format!("diamond ha{ha}"), Spec { from, len, wlen: len, depth, half, ..spec(Pattern::Diamond, n, ha.to_radians().tan(), 0) }));
+                }
+                let rings = ((len / p).floor() as usize).max(1);
+                specs.push(("pyramid".into(), Spec { from, len, wlen: len, depth, half, ..spec(Pattern::Pyramid, n, len / rings as f64, rings) }));
+                for (name, s) in specs {
+                    if s.pattern == Pattern::Pyramid && s.slope < 2.0 * half / 0.9 {
+                        continue;
+                    }
+                    total += 1;
+                    match tool_with("K", &s, &Section::round(depth, half)) {
+                        Ok(b) if ck_topo::check::is_closed_manifold(&b) && volume(&b) > 0.0 => {}
+                        Ok(_) => bad.push(format!("{name} n={n} df={df} wf={wf} from={from} len={len}: not closed")),
+                        Err(e) if format!("{:?}", e.params).contains("lands too wide") || format!("{:?}", e.params).contains("rings are too close") => {}
+                        Err(e) => bad.push(format!("{name} n={n} df={df} wf={wf} from={from} len={len}: {} {:?}", e.code, e.params)),
+                    }
+                }
+            }
+        }
+    }
+    assert!(total > 100 && bad.is_empty(), "{} of {total} tools failed, first: {:?}", bad.len(), &bad[..bad.len().min(12)]);
 }

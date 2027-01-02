@@ -13,6 +13,31 @@ use ck_sldprt::meta::SwFeature;
 use ck_topo::body::FaceId;
 use std::collections::HashMap;
 
+/// The plane the faces of a draft turn about: a flat face of the solid, or, where no flat face lies at that height (the
+/// file's draft names a plane of its own, or the face was cut away since), a plane by itself (normal, distance).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Neutral {
+    Face(FaceId),
+    Level(Vec3, f64),
+}
+
+impl Neutral {
+    /// The surface of the neutral plane on the solid `m`.
+    fn kind(&self, m: &Model) -> Kind {
+        match *self {
+            Neutral::Face(f) => m.kind(f).clone(),
+            Neutral::Level(n, d) => Kind::Plane { n, d },
+        }
+    }
+
+    fn same(&self, o: &Neutral) -> bool {
+        match (self, o) {
+            (Neutral::Level(n, d), Neutral::Level(n2, d2)) => n.cross(*n2).len() < 1e-7 && (d - d2 * n.dot(*n2)).abs() < 1e-6 * (1.0 + d.abs()),
+            _ => self == o,
+        }
+    }
+}
+
 /// One face a later draft tilted.
 #[derive(Debug, Clone)]
 pub struct Later {
@@ -21,8 +46,8 @@ pub struct Later {
     pub pos: usize,
     pub feat: i64,
     pub angle: f64,
-    /// The face of the neutral plane the draft face meets (a cap normal to the pull direction).
-    pub neutral: FaceId,
+    /// The neutral plane the draft face meets (a cap normal to the pull direction).
+    pub neutral: Neutral,
     /// The face as it was before the draft.
     pub before: Kind,
 }
@@ -39,7 +64,7 @@ pub fn angle(f: &SwFeature) -> Option<f64> {
 /// Faces tilted by later drafts, with the neutral plane of choice number `variant` for each (they are tried in order of
 /// their level along the pull axis; the first has the draft face turn about the lowest one).
 pub fn find(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature], variant: usize) -> Vec<Later> {
-    candidates(m, tags, features).into_iter().filter_map(|(l, cands)| cands.get(variant.min(cands.len().saturating_sub(1))).cloned().map(|(h, before)| Later { neutral: h, before, ..l })).collect()
+    candidates(m, tags, features).into_iter().filter_map(|(l, cands)| cands.get(variant.min(cands.len().saturating_sub(1))).cloned().map(|(h, before)| Later { neutral: Neutral::Face(h), before, ..l })).collect()
 }
 
 /// The largest number of neutral planes any face of any draft can turn about.
@@ -141,7 +166,7 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
                     }
                     settled.insert(g);
                 }
-                let l0 = Later { face: g, pos: pd, feat: d.id, angle: a, neutral: list[0].0, before: list[0].1.clone() };
+                let l0 = Later { face: g, pos: pd, feat: d.id, angle: a, neutral: Neutral::Face(list[0].0), before: list[0].1.clone() };
                 found.push((l0, list));
                 break;
             }
@@ -176,7 +201,7 @@ fn candidates(m: &Model, tags: &[Vec<(i64, i64)>], features: &[SwFeature]) -> Ve
                             if k > 0 {
                                 let item = list.remove(k);
                                 list.insert(0, item);
-                                l.neutral = list[0].0;
+                                l.neutral = Neutral::Face(list[0].0);
                                 l.before = list[0].1.clone();
                             }
                         }
@@ -213,16 +238,16 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
         return Ok((format!("{total} face(s) stand tilted already (the draft is part of their features)"), Status::Rebuilt));
     }
     let name_of = |cx: &Cx, g: FaceId| cx.lookup(g).ok_or_else(|| format!("face {} has no name in the rebuilt document", cx.m.b.face_id_str(g)));
-    // faces sharing a neutral cap go in one draft
-    let mut groups: Vec<(FaceId, Vec<FaceId>)> = vec![];
+    // faces sharing a neutral cap and an angle go in one draft
+    let mut groups: Vec<(Neutral, f64, Vec<FaceId>)> = vec![];
     for l in &mine {
-        match groups.iter_mut().find(|g| g.0 == l.neutral) {
-            Some(g) => g.1.push(l.face),
-            None => groups.push((l.neutral, vec![l.face])),
+        match groups.iter_mut().find(|g| g.0.same(&l.neutral) && (g.1 - l.angle).abs() < 1e-6) {
+            Some(g) => g.2.push(l.face),
+            None => groups.push((l.neutral, l.angle, vec![l.face])),
         }
     }
     let mut note = String::new();
-    for (neutral, faces) in groups {
+    for (neutral, a, faces) in groups {
         // the names the rebuilt document gives the faces may not single them out: a cap the body holds only as pieces
         // `<name>~k` (a profile with several outer loops, a cap its own sketch's holes split), sides the profile did not
         // touch (all `<id>.S.e1`), a pattern copy's name the kernel does not keep. The face the draft tilts is found by
@@ -243,53 +268,25 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
         }
         let on_plane = |b: &ck_topo::body::Body| -> Option<String> {
             let mb = Model::new(b);
-            let want = cx.m.kind(neutral);
-            mb.faces.iter().find(|&&h| crate::fastverify::same_surface(want, mb.kind(h), 1e-6)).map(|&h| b.face_id_str(h))
+            let want = neutral.kind(cx.m);
+            mb.faces.iter().find(|&&h| crate::fastverify::same_surface(&want, mb.kind(h), 1e-6)).map(|&h| b.face_id_str(h))
         };
-        let nn = match (name_of(cx, neutral), &body) {
-            // (a named neutral the body holds only as pieces `<name>~k`: any face on its plane)
-            (Ok(n), Some(b)) if b.find_face(&n).is_none() => on_plane(b).unwrap_or(n),
-            (Ok(n), _) => n,
-            (Err(e), Some(b)) => on_plane(b).ok_or(e)?,
-            (Err(e), None) => return Err(e),
+        let nn = match neutral {
+            Neutral::Level(..) => None,
+            Neutral::Face(h) => Some(match (name_of(cx, h), &body) {
+                // (a named neutral the body holds only as pieces `<name>~k`: any face on its plane)
+                (Ok(n), Some(b)) if b.find_face(&n).is_none() => on_plane(b).unwrap_or(n),
+                (Ok(n), _) => n,
+                (Err(e), Some(b)) => on_plane(b).ok_or(e)?,
+                (Err(e), None) => return Err(e),
+            }),
         };
         let mut names: Vec<ck_json::Json> = vec![];
         for &g in &faces {
-            let mut found: Vec<ck_json::Json> = vec![];
-            if let (Some(b), Some(before)) = (&body, mine.iter().find(|l| l.face == g).map(|l| l.before.clone())) {
-                let mb = Model::new(b);
-                let pts = crate::face_points(cx.m, g);
-                // (the file's face is tilted: its points are moved back onto the plane it had)
-                let on = |p: Vec3| match &before {
-                    Kind::Plane { n, d } => p - *n * (n.dot(p) - *d),
-                    // (a cone that was a cylinder: radially back onto the cylinder)
-                    Kind::Cyl { o, a, r, .. } => {
-                        let q = *o + *a * (p - *o).dot(*a);
-                        let v = p - q;
-                        if v.len() > 1e-12 {
-                            q + v * (*r / v.len())
-                        } else {
-                            p
-                        }
-                    }
-                    _ => p,
-                };
-                // (the pieces that hold most of the face's points: a piece that meets the face only along a cut, the other
-                // side of a split, holds just the points on the cut)
-                let hits: Vec<(FaceId, usize)> = mb
-                    .faces
-                    .iter()
-                    .filter(|&&h| crate::fastverify::same_surface(&before, mb.kind(h), 1e-6))
-                    .map(|&h| (h, pts.iter().filter(|&&p| !matches!(ck_ops::boolean::classify::point_in_face(b, h, on(p), 1e-6), ck_ops::boolean::classify::Where::Out)).count()))
-                    .filter(|x| x.1 > 0)
-                    .collect();
-                let most = hits.iter().map(|x| x.1).max().unwrap_or(0);
-                for (h, k) in hits {
-                    if k == most {
-                        found.push(ck_json::Json::Str(b.face_id_str(h)));
-                    }
-                }
-            }
+            let found: Vec<ck_json::Json> = match (&body, mine.iter().find(|l| l.face == g)) {
+                (Some(b), Some(l)) => faces_before(cx.m, g, &l.before, b).into_iter().map(ck_json::Json::Str).collect(),
+                _ => vec![],
+            };
             if found.is_empty() {
                 // (a name the rebuilt body does not hold and no face where the file's face stood: the face is not in
                 // the rebuilt document, an earlier step did not make it; said as such)
@@ -303,39 +300,99 @@ pub fn rebuild(cx: &mut Cx, f: &SwFeature) -> Result<(String, Status), String> {
             }
         }
         names.dedup();
-        let a = mine[0].angle;
         let first = cx.tree.feats.len();
+        let ids0 = cx.tree.ids.0;
         let mut done = false;
+        // (what the kernel said of each sign, for the step's note)
+        let mut why: Vec<String> = vec![];
         for sign in [1.0, -1.0] {
             cx.tree.feats.truncate(first);
+            cx.tree.ids.0 = ids0;
+            let at = match (&nn, neutral) {
+                (None, Neutral::Level(n, d)) => cx.frame(n, n * d).plane,
+                (n, _) => ck_json::Obj::new().put("kind", "face").put("id", n.as_deref().unwrap_or_default()).build(),
+            };
             let id = cx.tree.ids.next();
             let o = ck_json::Obj::new()
                 .put("type", "draft")
                 .put("id", id.as_str())
-                .put("neutral", ck_json::Obj::new().put("kind", "face").put("id", nn.as_str()).build())
+                .put("neutral", at)
                 .put("faces", ck_json::Json::Arr(names.clone()))
                 .put("angle", ck_recog::emit::n(sign * a))
                 .build();
             cx.tree.push(o);
-            let ok = match cx.sess.borrow_mut().rebuild(&cx.tree.feats) {
+            let built = cx.sess.borrow_mut().rebuild(&cx.tree.feats);
+            let ok = match built {
                 Ok((Some(b), errs)) if errs.is_empty() => {
                     let mb = Model::new(&b);
-                    faces.iter().all(|&g| mb.faces.iter().any(|&h| same_face(cx.m, g, &mb, h)))
+                    let off = faces.iter().filter(|&&g| !mb.faces.iter().any(|&h| same_face(cx.m, g, &mb, h))).count();
+                    if off > 0 {
+                        why.push(format!("{off} of {} face(s) elsewhere", faces.len()));
+                    }
+                    off == 0
                 }
-                _ => false,
+                Ok(_) => {
+                    why.push(cx.sess.borrow().error_details().join(", "));
+                    false
+                }
+                Err(e) => {
+                    why.push(e);
+                    false
+                }
             };
             if ok {
                 done = true;
-                note = format!("{} face(s) tilted {:.4} deg about the cap {}", faces.len(), sign * a, nn);
+                let about = match (&nn, neutral) {
+                    (None, Neutral::Level(n, d)) => format!("the plane at {d:.4} along ({:.4}, {:.4}, {:.4}), no flat face lies there", n.x, n.y, n.z),
+                    (n, _) => format!("the cap {}", n.as_deref().unwrap_or_default()),
+                };
+                if !note.is_empty() {
+                    note.push_str("; ");
+                }
+                note.push_str(&format!("{} face(s) tilted {:.4} deg about {about}", faces.len(), sign * a));
                 break;
             }
         }
         if !done {
             cx.tree.feats.truncate(first);
-            return Err("the draft does not give the file's faces (either sign)".into());
+            why.dedup();
+            return Err(format!("the draft does not give the file's faces (either sign): {}", why.join("; ")));
         }
     }
     Ok((note, Status::Rebuilt))
+}
+
+/// The faces of the rebuilt body `b` that are face `g` of the file's solid `m` as it was before the feature being read moved
+/// it: those on the surface it had (`before`) that hold the most of its points, carried back onto that surface (a piece that
+/// meets the face only along a cut, the other side of a split, holds just the points on the cut).
+pub fn faces_before(m: &Model, g: FaceId, before: &Kind, b: &ck_topo::body::Body) -> Vec<String> {
+    let mb = Model::new(b);
+    let pts = crate::face_points(m, g);
+    let round = |p: Vec3, o: Vec3, a: Vec3, r: f64| {
+        let q = o + a * (p - o).dot(a);
+        let v = p - q;
+        if v.len() > 1e-12 {
+            q + v * (r / v.len())
+        } else {
+            p
+        }
+    };
+    let on = |p: Vec3| match before {
+        Kind::Plane { n, d } => p - *n * (n.dot(p) - *d),
+        // (radially back)
+        Kind::Cyl { o, a, r, .. } => round(p, *o, *a, *r),
+        Kind::Cone { o, a, r0, half, .. } => round(p, *o, *a, r0 + (p - *o).dot(*a) * half.tan()),
+        _ => p,
+    };
+    let hits: Vec<(FaceId, usize)> = mb
+        .faces
+        .iter()
+        .filter(|&&h| crate::fastverify::same_surface(before, mb.kind(h), 1e-6))
+        .map(|&h| (h, pts.iter().filter(|&&p| !matches!(ck_ops::boolean::classify::point_in_face(b, h, on(p), 1e-6), ck_ops::boolean::classify::Where::Out)).count()))
+        .filter(|x| x.1 > 0)
+        .collect();
+    let most = hits.iter().map(|x| x.1).max().unwrap_or(0);
+    hits.into_iter().filter(|x| x.1 == most).map(|x| b.face_id_str(x.0)).collect()
 }
 
 /// Face `g` of the file's body lies on rebuilt face `h`'s surface: the same analytic surface, or for free-form faces (a
@@ -381,7 +438,7 @@ pub fn after_pattern(cx: &mut Cx, pat_pos: usize, fp: &[FaceId], xs: &[ck_core::
         'seeds: for l in cx.later.iter().filter(|l| l.pos < pat_pos) {
             let kl = cx.m.kind(l.face);
             // the neutral as it stood when the draft ran (a later draft may tilt it in its turn)
-            let kn = cx.later.iter().find(|l2| l2.face == l.neutral && l2.pos > l.pos).map_or_else(|| cx.m.kind(l.neutral).clone(), |l2| l2.before.clone());
+            let kn = cx.later.iter().find(|l2| Neutral::Face(l2.face) == l.neutral && l2.pos > l.pos).map_or_else(|| l.neutral.kind(cx.m), |l2| l2.before.clone());
             for x in xs {
                 if same_surface(&plane_img(kl, x), &kp, 1e-6) {
                     want.push((p, l.feat, l.angle, plane_img(&kn, x), plane_img(&l.before, x)));

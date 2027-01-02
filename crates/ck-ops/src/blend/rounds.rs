@@ -389,11 +389,17 @@ thread_local! {
     static GROUP_OVERFLOW: std::cell::RefCell<Option<BlendError>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the pick `e` ends at a vertex where three or more of the picks `eids` meet.
+fn ends_at_corner(b: &Body, eids: &[EdgeId], e: EdgeId) -> bool {
+    [b.edge(e).v0, b.edge(e).v1].into_iter().any(|v| eids.iter().filter(|&&x| b.edge(x).v0 == v || b.edge(x).v1 == v).count() >= 3)
+}
+
 /// The picks of `edges` in groups: two picks are in one group when their edges share a vertex, or come within a few radii of
 /// each other (their boxes grown by `2.5 r`) and take the same builder (both lines and circles between analytic faces: a
 /// free-form pick sends its whole selection to the free-form builder, which takes no branching selection, so the round foot of
-/// a boss is not grouped with the rounds of a pocket beside it), or both take the free-form builder. `None` when an edge is
-/// not found or everything is one group.
+/// a boss is not grouped with the rounds of a pocket beside it), or both take the free-form builder. A run of analytic picks
+/// with a corner of three or more is never grouped with free-form picks it does not touch. `None` when an edge is not found or
+/// everything is one group.
 fn pick_groups(b: &Body, edges: &[(String, String, Vec3)], r: f64) -> Option<Vec<Vec<usize>>> {
     let eids: Vec<EdgeId> = edges.iter().map(|(fa, fb, at)| find_edge(b, fa, fb, *at)).collect::<Option<_>>()?;
     let n = eids.len();
@@ -421,19 +427,50 @@ fn pick_groups(b: &Body, edges: &[(String, String, Vec3)], r: f64) -> Option<Vec
         }
         i
     }
+    let mut near = vec![];
     for i in 0..n {
         for j in i + 1..n {
             let (ei, ej) = (b.edge(eids[i]), b.edge(eids[j]));
             let touch = [ei.v0, ei.v1].iter().any(|v| *v == ej.v0 || *v == ej.v1);
             let (a, c) = (boxes[i], boxes[j]);
-            let near = a.0.x <= c.1.x && c.0.x <= a.1.x && a.0.y <= c.1.y && c.0.y <= a.1.y && a.0.z <= c.1.z && c.0.z <= a.1.z;
+            if a.0.x <= c.1.x && c.0.x <= a.1.x && a.0.y <= c.1.y && c.0.y <= a.1.y && a.0.z <= c.1.z && c.0.z <= a.1.z {
+                near.push((i, j));
+            }
             // (the free-form picks stay together: that builder takes the ring of a boss's foot split in two edges as one
             // closed chain, and two such rings in one call built where either alone gave a ring tool turned inside out)
-            if touch || (near && ff[i] == ff[j]) || (ff[i] && ff[j]) {
+            if touch || (ff[i] && ff[j]) {
                 let (ri, rj) = (find(&mut root, i), find(&mut root, j));
                 root[ri] = rj;
             }
         }
+    }
+    // (an analytic run with a corner of three or more picks keeps out of a run with free-form picks near it: the free-form
+    // builder has no patch for that corner, so the rim of a wedge's sloping face, its lines near the lines of the next rim, sent
+    // the box corners of that rim to be mitred into creases. The analytic runs are joined first, then those without a corner
+    // join the free-form one, so the order of the picks does not matter)
+    let (mut free, mut corner) = (vec![false; n], vec![false; n]);
+    for i in 0..n {
+        let r0 = find(&mut root, i);
+        free[r0] |= ff[i];
+        corner[r0] |= ends_at_corner(b, &eids, eids[i]);
+    }
+    for with_free in [false, true] {
+        for &(i, j) in &near {
+            let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+            let apart = (free[ri] && !free[rj] && corner[rj]) || (free[rj] && !free[ri] && corner[ri]);
+            if ri != rj && ff[i] == ff[j] && (free[ri] || free[rj]) == with_free && !apart {
+                root[ri] = rj;
+                free[rj] |= free[ri];
+                corner[rj] |= corner[ri];
+            }
+        }
+    }
+    // the groups with such a corner whose rounds come near a free-form group's
+    let mut before = vec![false; n];
+    for &(i, j) in &near {
+        let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+        before[ri] |= free[rj] && !free[ri] && corner[ri];
+        before[rj] |= free[ri] && !free[rj] && corner[rj];
     }
     let mut groups: Vec<Vec<usize>> = vec![];
     let mut of_root: Vec<Option<usize>> = vec![None; n];
@@ -448,8 +485,10 @@ fn pick_groups(b: &Body, edges: &[(String, String, Vec3)], r: f64) -> Option<Vec
         }
     }
     // (the free-form groups first: their builder judges its supports by the faces as they are, and an analytic group built
-    // before it on the same wall leaves that wall cut into pieces; the analytic builder takes the walls as it finds them)
-    groups.sort_by_key(|g| !g.iter().any(|&i| ff[i]));
+    // before it on the same wall leaves that wall cut into pieces; the analytic builder takes the walls as it finds them. But
+    // the groups with a corner near the free-form one before it: both run over the same corner rounds, and from half the radius
+    // of such a round on, the analytic rounds do not close on one that the free-form round has cut, or only with a hole)
+    groups.sort_by_key(|g| if before[find(&mut root, g[0])] { 0 } else { 1 + !g.iter().any(|&i| ff[i]) as usize });
     (groups.len() >= 2).then_some(groups)
 }
 

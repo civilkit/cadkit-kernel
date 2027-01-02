@@ -40,6 +40,7 @@ pub mod session;
 pub mod sheet;
 pub mod shell;
 pub mod sweep;
+mod surface_cut;
 mod swap;
 pub mod sketch_profile;
 mod staged;
@@ -279,6 +280,8 @@ pub enum Class {
     EdgeFlange,
     /// A swept flange of a sheet metal part (`sheet.rs`: a rolled wall; its `Sweptbend1_` feature after it is skipped).
     SweptFlange,
+    /// A body cut off at a surface (`surface_cut.rs`): a cut that leaves that surface.
+    SurfaceCut,
     /// A body cut in two by a plane (`Split` by a plane, both bodies kept): our `split`.
     Split,
     Unsupported(String),
@@ -330,6 +333,7 @@ pub fn classify(f: &SwFeature) -> Class {
             }
         }
         "Thread" | "CosmeticThread" | "Cosmetic Thread" | "ThreadCosmetic" => Class::Cosmetic,
+        "SurfaceCut" | "Cut With Surface" => Class::SurfaceCut,
         other => match sheet::unsupported_note(other) {
             Some(why) => Class::Unsupported(why),
             None => Class::Unsupported(format!("feature type {other}")),
@@ -1017,6 +1021,7 @@ if sheet::read_early_done(f.id) {
         Class::EdgeFlange => sheet::edge_flange(cx, f, faces, features),
         Class::SweptFlange => sheet::swept_flange(cx, f, faces, features),
         Class::Revolve { cut } => revolve::revolve(cx, f, faces, *cut),
+        Class::SurfaceCut => surface_cut::rebuild(cx, f, faces),
         // (a thread that made faces of its own is modelled: swept along a helix, `thread.rs`)
         Class::Cosmetic => cosmetic(cx, f, faces).or_else(|e| thread::rebuild(cx, f, faces).map_err(|w| format!("{e}; {w}"))),
         // (after an imported starting body a mirror is undone only as a mirror of the whole body)

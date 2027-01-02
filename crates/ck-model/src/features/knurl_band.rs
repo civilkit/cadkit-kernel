@@ -26,7 +26,10 @@
 //!   so the single cut costs a number of face/face tests linear in the facet count (the grooves are never cut one set against the
 //!   other). Facets are planar triangles: the land between grooves is cylindrical in the result (the cut leaves the host cylinder
 //!   face), the groove flanks are triangles through exact surface points.
-//! * Faces of the tool are named `<id>.K<n>`. Only the `v` profile is built; the result is checked (the tool is a closed manifold,
+//! * `profile`: `v` (default) or `round`, a circular arc `depth` deep and `width` wide at the surface (default 2 * depth, a half
+//!   circle; cylinders only). The arc is drawn as a few chords per side with the arc's own area, and every flank becomes that many
+//!   rows of facets, so a round knurl too costs one cut (cut as helical sweeps, set against set, it runs out of the time budget).
+//! * Faces of the tool are named `<id>.K<n>`. The result is checked (the tool is a closed manifold,
 //!   the cut removed volume, the result is not less valid than the body, still one lump per lump).
 //! * Errors: `nothingToCut` (no body), `invalidValue {field, detail}` (a groove too deep for the radius or the spacing
 //!   also carries `maxSize` (depth), see max_size.rs), `knurlBandTooLarge`, `knurlBandInvalid {detail}`,
@@ -86,6 +89,45 @@ pub struct Spec {
     pub rings: usize,
 }
 
+/// The cross section of a groove, as half of it from the middle out: points (arc length from the middle, depth below the
+/// surface), the first `(0, depth)`, the last `(half, 0)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section(Vec<(f64, f64)>);
+
+/// Chord error (mm) up to which a round groove's arc is drawn, with 2 to 6 chords per side.
+const ROUND_CHORD: f64 = 0.03;
+
+impl Section {
+    pub fn v(depth: f64, half: f64) -> Section {
+        Section(vec![(0.0, depth), (half, 0.0)])
+    }
+    /// A circular arc `depth` deep and `2 half` wide, `half >= depth` (a half circle at most): chords whose inner nodes lie
+    /// a little outside the arc, so that the polygon has exactly the arc's area.
+    pub fn round(depth: f64, half: f64) -> Section {
+        let rho = (depth * depth + half * half) / (2.0 * depth);
+        let phi = half.atan2(rho - depth); // from the middle to the edge, at most a quarter turn
+        let step = 2.0 * (1.0 - ROUND_CHORD / rho).clamp(0.0, 1.0).acos();
+        let m = ((phi / step).ceil() as usize).clamp(2, 6);
+        let nodes = |k: f64| -> Vec<(f64, f64)> {
+            (0..=m)
+                .map(|i| {
+                    let a = phi * i as f64 / m as f64;
+                    if i == m { (half, 0.0) } else { (rho * k * a.sin(), rho * k * a.cos() - (rho - depth)) }
+                })
+                .collect()
+        };
+        let area = |n: &[(f64, f64)]| -> f64 { n.windows(2).map(|w| (w[1].0 - w[0].0) * (w[0].1 + w[1].1) / 2.0).sum() };
+        let want = (phi * rho * rho - half * (rho - depth)) / 2.0;
+        // the area grows with k; the chords on the arc (k = 1) fall short of it by less than phi^2 / 6 m^2
+        let (mut lo, mut hi) = (1.0, 1.2);
+        for _ in 0..50 {
+            let k = (lo + hi) / 2.0;
+            if area(&nodes(k)) < want { lo = k } else { hi = k }
+        }
+        Section(nodes(lo))
+    }
+}
+
 /// Smallest radius at the small end, and the steepest half angle (degrees) of the cone, that the facets are built for.
 pub const MIN_RADIUS: f64 = 0.5;
 pub const MAX_HALF_ANGLE: f64 = 45.0;
@@ -122,7 +164,7 @@ impl Spec {
     }
 }
 
-fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
+fn parse(state: &RegenState, f: &Feature) -> Result<(Spec, Section), FeatureError> {
     let num = |k: &str, def: f64| -> Result<f64, FeatureError> {
         let v = state.num(f, k, def)?;
         if !v.is_finite() {
@@ -184,11 +226,12 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
         "pyramid" => Pattern::Pyramid,
         _ => return Err(bad("pattern", "diamond or pyramid (straight grooves are one extrude cut)")),
     };
-    if let Some(p) = f.raw.get_str("profile") {
-        if p != "v" {
-            return Err(bad("profile", "only the v profile is built"));
-        }
-    }
+    let round = match f.raw.get_str("profile") {
+        None | Some("v") => false,
+        Some("round") if cone => return Err(bad("profile", "round grooves are built on a cylinder; use the v profile on a cone")),
+        Some("round") => true,
+        Some(_) => return Err(bad("profile", "v or round")),
+    };
     let circ = std::f64::consts::TAU * radius;
     let count = match (f.raw.get("count"), f.raw.get("pitch")) {
         (Some(_), _) => num("count", 0.0)?.round(),
@@ -202,6 +245,7 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
     let pitch = circ / count as f64;
     let depth = num("depth", pitch / 4.0)?;
     let angle = num("angle", 90.0)?.to_radians();
+    let width = if round && f.raw.get("width").is_some() { Some(num("width", 0.0)?) } else { None };
     // the deepest groove these checks pass: below the radius, and a land left between grooves (below)
     let deepest = |e: FeatureError| {
         if !(angle > 0.0 && angle < std::f64::consts::PI) {
@@ -212,7 +256,9 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
             Pattern::Pyramid => num("ringPitch", pitch).unwrap_or(pitch).min(pitch),
             Pattern::Diamond => pitch,
         };
-        let max = super::max_size::floor_nice((0.9 * spacing / (2.0 * (angle / 2.0).tan())).min(radius / sec - 1e-6));
+        // (a round groove is at least twice as wide as deep)
+        let by_width = if round { width.unwrap_or(0.9 * spacing).min(0.9 * spacing) / 2.0 } else { 0.9 * spacing / (2.0 * (angle / 2.0).tan()) };
+        let max = super::max_size::floor_nice(by_width.min(radius / sec - 1e-6));
         if max > 0.0 && max < depth {
             super::max_size::with_max_size(e, "depth", max, "mm")
         } else {
@@ -226,7 +272,10 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
     if !(angle > 0.0 && angle < std::f64::consts::PI) {
         return Err(bad("angle", "between 0 and 180 degrees"));
     }
-    let half = depth * (angle / 2.0).tan();
+    let half = if round { width.unwrap_or(2.0 * depth) / 2.0 } else { depth * (angle / 2.0).tan() };
+    if round && !(half >= depth * (1.0 - 1e-9)) {
+        return Err(deepest(bad("width", "a round groove must be at least twice as wide at the surface as it is deep (narrower, its walls would overhang)")));
+    }
     let len = len0;
     let wlen = if cone { radius * sec / ((radius2 - radius) / len0) * (radius2 / radius).ln() } else { len };
     // grooves must leave a land between them (the helper's rule: 2 half <= 0.9 of the spacing)
@@ -251,7 +300,8 @@ fn parse(state: &RegenState, f: &Feature) -> Result<Spec, FeatureError> {
             (wlen / m as f64, m)
         }
     };
-    Ok(Spec { pattern, o, d, ex, radius, radius2, from, len, wlen, count, depth, half, slope, rings })
+    let section = if round { Section::round(depth, half.max(depth)) } else { Section::v(depth, half) };
+    Ok((Spec { pattern, o, d, ex, radius, radius2, from, len, wlen, count, depth, half, slope, rings }, section))
 }
 
 /// Welds points by position (a cell hash, as the importers do).
@@ -335,11 +385,12 @@ fn newell(pts: &[Vec3]) -> Vec3 {
 /// The facets of the knurled surface, clipped to the band. Per lattice cell (the groove crossing at the origin, cell edges
 /// along the two groove sets): the four flanks (two of each set; each one runs from this crossing to the next one, with the
 /// groove bottom as an edge) and the land between four crossings. Each is one polygon, planar for a pyramid and nearly planar
-/// for a diamond (the caller splits it into triangles then).
-fn lattice(s: &Spec, half: f64, kx: usize, ky: usize, place: &dyn Fn(f64, f64, f64) -> Vec3) -> Vec<(Vec<Vec3>, Option<Vec3>)> {
+/// for a diamond (the caller splits it into triangles then). `levels`: the groove section from its bottom to the land, as
+/// (distance from the groove's middle over `half`, depth); a flank has one row of polygons between two levels. Both groove sets
+/// have the same section, so where they cross the nearer groove's middle decides and the rows turn the corner on the mitre.
+fn lattice(s: &Spec, half: f64, kx: usize, ky: usize, levels: &[(f64, f64)], place: &dyn Fn(f64, f64, f64) -> Vec3) -> Vec<(Vec<Vec3>, Option<Vec3>)> {
     let n = s.count as f64;
     let p = std::f64::consts::TAU * s.radius / n;
-    let d = s.depth;
     let (q1, q2, to_uz, cells): (f64, f64, Box<dyn Fn(f64, f64) -> (f64, f64)>, Vec<(f64, f64)>) = match s.pattern {
         Pattern::Diamond => {
             let m = s.slope;
@@ -366,44 +417,48 @@ fn lattice(s: &Spec, half: f64, kx: usize, ky: usize, place: &dyn Fn(f64, f64, f
             (half / p, half / step, Box::new(move |x1, x2| (p * x1, step * (x2 + 0.5))), cells)
         }
     };
-    // removed depth at a lattice offset (a, b) from a crossing: the deeper of the two grooves
-    let hf = |a: f64, b: f64| -> f64 { (d * (1.0 - a.abs() / q1)).max(d * (1.0 - b.abs() / q2)).max(0.0) };
-    // The five polygons of a cell, as offsets from the crossing, each flank cut into strips so that the chords of the groove bottoms
-    // stay short (kx strips along the first groove set's direction, ky along the second): strip j of a flank runs between the bottom
-    // nodes j / k and (j + 1) / k and the matching nodes on the land edge, so neighbours (and the land, whose edges carry the same
+    // The polygons of a cell, as (offset, offset, depth) from the crossing, each flank cut into strips so that the chords of the
+    // groove bottoms stay short (kx strips along the first groove set's direction, ky along the second): strip j of a flank runs
+    // between the nodes j / k and (j + 1) / k of its two levels, so neighbours (and the land, whose edges carry the same
     // nodes) meet without T-junctions.
-    let sx = |a: f64| q1 + (1.0 - 2.0 * q1) * a;
-    let ty = |a: f64| q2 + (1.0 - 2.0 * q2) * a;
-    let mut shapes: Vec<Vec<(f64, f64)>> = vec![];
-    for j in 0..ky {
-        let (a0, a1) = (j as f64 / ky as f64, (j + 1) as f64 / ky as f64);
-        shapes.push(vec![(0.0, a0), (q1, ty(a0)), (q1, ty(a1)), (0.0, a1)]);
-        shapes.push(vec![(0.0, a0), (0.0, a1), (-q1, ty(a1)), (-q1, ty(a0))]);
-    }
-    for j in 0..kx {
-        let (a0, a1) = (j as f64 / kx as f64, (j + 1) as f64 / kx as f64);
-        shapes.push(vec![(a0, 0.0), (a1, 0.0), (sx(a1), q2), (sx(a0), q2)]);
-        shapes.push(vec![(a0, 0.0), (sx(a0), -q2), (sx(a1), -q2), (a1, 0.0)]);
+    let along = |q: f64, t: f64, a: f64| q * t + (1.0 - 2.0 * (q * t)) * a;
+    let sx = |a: f64| along(q1, 1.0, a);
+    let ty = |a: f64| along(q2, 1.0, a);
+    let mut shapes: Vec<Vec<(f64, f64, f64)>> = vec![];
+    for w in levels.windows(2) {
+        let ((t0, h0), (t1, h1)) = (w[0], w[1]);
+        for j in 0..ky {
+            let (a0, a1) = (j as f64 / ky as f64, (j + 1) as f64 / ky as f64);
+            let (lo, hi) = (|a: f64| along(q2, t0, a), |a: f64| along(q2, t1, a));
+            shapes.push(vec![(q1 * t0, lo(a0), h0), (q1 * t1, hi(a0), h1), (q1 * t1, hi(a1), h1), (q1 * t0, lo(a1), h0)]);
+            shapes.push(vec![(-q1 * t0, lo(a0), h0), (-q1 * t0, lo(a1), h0), (-q1 * t1, hi(a1), h1), (-q1 * t1, hi(a0), h1)]);
+        }
+        for j in 0..kx {
+            let (a0, a1) = (j as f64 / kx as f64, (j + 1) as f64 / kx as f64);
+            let (lo, hi) = (|a: f64| along(q1, t0, a), |a: f64| along(q1, t1, a));
+            shapes.push(vec![(lo(a0), q2 * t0, h0), (lo(a1), q2 * t0, h0), (hi(a1), q2 * t1, h1), (hi(a0), q2 * t1, h1)]);
+            shapes.push(vec![(lo(a0), -q2 * t0, h0), (hi(a0), -q2 * t1, h1), (hi(a1), -q2 * t1, h1), (lo(a1), -q2 * t0, h0)]);
+        }
     }
     if kx == 1 && ky == 1 {
-        shapes.push(vec![(q1, q2), (1.0 - q1, q2), (1.0 - q1, 1.0 - q2), (q1, 1.0 - q2)]);
+        shapes.push(vec![(q1, q2, 0.0), (1.0 - q1, q2, 0.0), (1.0 - q1, 1.0 - q2, 0.0), (q1, 1.0 - q2, 0.0)]);
     } else {
         // the land, a fan round its middle over the boundary nodes
-        let mut ring: Vec<(f64, f64)> = vec![];
+        let mut ring: Vec<(f64, f64, f64)> = vec![];
         for i in 0..kx {
-            ring.push((sx(i as f64 / kx as f64), q2));
+            ring.push((sx(i as f64 / kx as f64), q2, 0.0));
         }
         for j in 0..ky {
-            ring.push((1.0 - q1, ty(j as f64 / ky as f64)));
+            ring.push((1.0 - q1, ty(j as f64 / ky as f64), 0.0));
         }
         for i in (1..=kx).rev() {
-            ring.push((sx(i as f64 / kx as f64), 1.0 - q2));
+            ring.push((sx(i as f64 / kx as f64), 1.0 - q2, 0.0));
         }
         for j in (1..=ky).rev() {
-            ring.push((q1, ty(j as f64 / ky as f64)));
+            ring.push((q1, ty(j as f64 / ky as f64), 0.0));
         }
         for k in 0..ring.len() {
-            shapes.push(vec![(0.5, 0.5), ring[k], ring[(k + 1) % ring.len()]]);
+            shapes.push(vec![(0.5, 0.5, 0.0), ring[k], ring[(k + 1) % ring.len()]]);
         }
     }
     let (o, ax) = (s.o, s.d);
@@ -412,9 +467,9 @@ fn lattice(s: &Spec, half: f64, kx: usize, ky: usize, place: &dyn Fn(f64, f64, f
         for sh in &shapes {
             let uzh: Vec<(f64, f64, f64)> = sh
                 .iter()
-                .map(|&(a, b)| {
+                .map(|&(a, b, h)| {
                     let (u, z) = to_uz(i + a, j + b);
-                    (u, z, hf(a, b))
+                    (u, z, h)
                 })
                 .collect();
             let poly: Vec<Vec3> = uzh.iter().map(|&(u, z, h)| place(u, z, h)).collect();
@@ -444,8 +499,14 @@ fn lattice(s: &Spec, half: f64, kx: usize, ky: usize, place: &dyn Fn(f64, f64, f
     out
 }
 
-/// The tool solid: facets, a closed polygonal envelope above the cylinder, the two end walls.
+/// The tool solid of V grooves, see [`tool_with`].
 pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
+    tool_with(id, s, &Section::v(s.depth, s.half))
+}
+
+/// The tool solid: facets, a closed polygonal envelope above the cylinder, the two end walls. `section` is the grooves' section,
+/// `s.depth` deep and `s.half` wide each side.
+pub fn tool_with(id: &str, s: &Spec, section: &Section) -> Result<Body, FeatureError> {
     let r = s.radius;
     let p = std::f64::consts::TAU * r / s.count as f64;
     // Groove bottoms between two crossings are chords, deeper in the middle than the ideal circle by the sagitta. The crossings are
@@ -464,16 +525,25 @@ pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
     // Land facets are chords too: the land is lifted above the cylinder so they never dip into the material. The flank then
     // starts higher than the cylinder, so the lattice half width grows by the same ratio and the flank crosses the cylinder
     // exactly where the ideal groove edge is.
+    // (of a round groove the outermost chord runs on up to the land)
+    let inner = section.0[section.0.len() - 2];
+    let widened = |lift: f64| {
+        if section.0.len() == 2 {
+            s.half * (1.0 + lift / dd)
+        } else {
+            s.half + lift * (s.half - inner.0) / (inner.1 * dd / s.depth)
+        }
+    };
     let delta0 = 0.01 * s.depth;
     let mut lift = delta0;
     let mut half = s.half;
     for _ in 0..6 {
-        half = s.half * (1.0 + lift / dd);
+        half = widened(lift);
         // the land is one quad, or a fan round its middle when the flanks are cut into strips (half the reach)
         let span = (p - 2.0 * half) / r / if strips == 1 { 1.0 } else { 2.0 };
         lift = (r + delta0) / (span.max(0.0) / 2.0).min(1.2).cos() - r;
     }
-    half = s.half * (1.0 + lift / dd);
+    half = widened(lift);
     if 2.0 * half > 0.95 * p {
         return Err(invalid(format!("{} grooves of this width leave lands too wide to build as facets (the lattice would need {:.3} mm of groove at a pitch of {:.3}); use more grooves, a larger depth or the boolean method", s.count, 2.0 * half, p)));
     }
@@ -496,7 +566,20 @@ pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
         };
         s.o + s.d * (s.from + z) + (s.ex * th.cos() + ey * th.sin()) * rad
     };
-    let polys = lattice(s, half, kx, ky, &place);
+    // the section on the lattice: its depths shrink with the raised bottom (dd) and are counted from the lifted land, in the
+    // unit of `place` (0 the land, `s.depth` the bottom)
+    let last = section.0.len() - 1;
+    let levels: Vec<(f64, f64)> = section
+        .0
+        .iter()
+        .enumerate()
+        .map(|(k, &(x, y))| match k {
+            0 => (0.0, s.depth),
+            _ if k == last => (1.0, 0.0),
+            _ => (x / half, (y * dd / s.depth + lift) * s.depth / (dd + lift)),
+        })
+        .collect();
+    let polys = lattice(s, half, kx, ky, &levels, &place);
     if polys.len() * 2 > MAX_FACETS {
         return Err(FeatureError::new(KNURL_BAND_TOO_LARGE).with("facets", Json::Num((polys.len() * 2) as f64)).with("max", Json::Num(MAX_FACETS as f64)));
     }
@@ -679,8 +762,8 @@ pub fn tool(id: &str, s: &Spec) -> Result<Body, FeatureError> {
 
 pub fn exec_knurl_band(br: &mut Brep, state: &mut RegenState, f: &Feature) -> Result<(), FeatureError> {
     let Some(before) = br.body.clone() else { return Err(crate::messages::no_body()) };
-    let spec = parse(state, f)?;
-    let tool = tool(&f.id, &spec)?;
+    let (spec, section) = parse(state, f)?;
+    let tool = tool_with(&f.id, &spec, &section)?;
     br.combine(&tool, Combine::Cut, true)?;
     // (no volume integral of the result: with thousands of trimmed cylinder faces it costs about three times the boolean; the
     // boolean's own sanity check has judged the volume already)

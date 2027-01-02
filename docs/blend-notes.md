@@ -1,5 +1,31 @@
 # Blend notes
 
+## A corner of three picks beside a free-form round: the exact corner or a refusal, never creases (2027-01-02)
+
+One fillet of every rim of a wedge with rounded thin corners gave a valid body with no warning, in which the three rounds at each
+box corner had run into each other: six creases of 60 degrees, 0.22 mm proud of the ball's sphere at r 1. The rim of the sloping
+face runs over the corner rounds along ellipses, so it takes the free-form builder; its straight edges came within 5 r of the
+straight edges of the next rim, so `pick_groups` (`rounds.rs`) put both rims in one group and the free-form builder got the box
+corners too. It has no patch for a corner: the whole selection failed (`branching blend selection`), and the retry that builds
+each smooth run on its own (`split_sharp`, `freeform.rs`) let the runs cross. Before the sloping rim built at all, the retry failed
+too and the fillet was refused.
+
+- **Grouping.** A run of analytic picks with a corner of three or more no longer joins a run with free-form picks that it does not
+  touch. The analytic builder makes the corner's sphere, whatever the order of the picks.
+- **Order.** Free-form groups are built first (an analytic group before them cuts up the walls their builder judges by), except
+  that a group with such a corner whose rounds come near the free-form group's is built before it. Both run over the same corner
+  rounds. After the sloping rim's round has cut a corner round of R, the analytic rounds of r from about R / 2 up did not close,
+  or closed wrong without an error, by the order of the picks: end faces with no mesh (R 3 r 1.5, R 2 r 1.2, R 4 r 2), 16.8 mm3
+  too much (R 2 r 1), creases (R 3 r 1.5). Before it they close at every radius tried. (The sloping rim's own round still
+  depends a little on the order of its picks, by where it starts: up to 0.037 mm3 and a kink at a joint, for that rim alone too.)
+- **Guard.** A split build that leaves a crease (over 2 degrees) between two of its rounds at a corner of three or more picks is
+  refused as `branching blend selection`, with the corner in the hint. Such a corner on the sloping rim itself is refused this way.
+- **Left as they were.** The mitre of two picks beside an edge left sharp; chamfers; and the corner of two end edges and the
+  helical edge of a twisted extrusion (issue 67), which has no patch builder: its three mitres are creases of 50 to 65 degrees at
+  twists of 5 to 30 degrees, where the plain extrusion has the sphere.
+
+Test: `crates/ck-model/tests/blend_corner_beside_slope.rs`, against Steiner's formula for the part with every edge rounded.
+
 ## Fillets added one after another at one corner (2026-12-25)
 
 A tool per edge stops flush where its edge ends, so rounding the three edges of a box corner in separate features left a

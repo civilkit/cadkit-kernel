@@ -234,6 +234,7 @@ fn arm_fasteners(cx: &mut Cx, state: &RegenState, part: &Json, im: usize, m: &Me
 }
 
 /// The three members of a 3-way node: direction into each from the node.
+#[derive(Debug, Clone)]
 pub struct Node3 {
     pub m: [usize; 3],
     pub u: [Vec3; 3],
@@ -425,6 +426,7 @@ fn part_of(j: Option<&Json>) -> Option<&Json> {
 }
 
 /// One joint found by the frame pass.
+#[derive(Debug, Clone)]
 pub struct JointAt {
     pub a: usize,
     pub b: usize,

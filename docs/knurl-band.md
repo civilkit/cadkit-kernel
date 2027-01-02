@@ -22,8 +22,10 @@ work is linear in the number of facets.
 | `depth` | default pitch / 4 |
 | `angle` | included angle of the V in degrees, default 90 |
 | `ringPitch` | pyramid: ring spacing, default the groove pitch; the band holds a whole number of rings |
+| `profile` | `v` (default) or `round`: a circular arc, `depth` deep and `width` wide at the surface |
+| `width` | round: default 2 * `depth` (a half circle), which is also the least it can be (narrower, the walls would overhang: `invalidValue` on `width`) |
 
-Only the V profile is built (`profile: "round"` is `invalidValue`: cut it with the sweep and revolve features). Grooves must leave a land
+A round profile is built on cylinders only (`invalidValue` on `profile` with `radius2`); `angle` is not read for it. Grooves must leave a land
 between them (2 half-width at most 0.9 of the pitch), else `invalidValue {field:"count", detail}` names the largest count that fits; grooves whose
 widened lattice leaves no land (very wide grooves on few lands) are `knurlBandInvalid`.
 
@@ -60,6 +62,9 @@ nodes on the groove bottom and the land edge, and the land becomes a fan of tria
 along the diagonal that comes out nearer the ideal surface. Against a numeric integral of the ideal surface the removed volume is within 1 percent for
 12 to 36 grooves on a radius 10 cylinder, 3 percent for the coarsest pyramid tested (12 grooves of depth 0.5); the pyramid flanks and lands are exactly
 planar when no strips are needed.
+
+A round groove's arc is drawn as 2 to 6 chords per side (chord error up to 0.03 mm, the inner nodes set a little outside the arc so that the section
+has the arc's area), and each flank is that many rows of facets. A V is the same construction with one chord per side.
 
 ## Checks and errors
 

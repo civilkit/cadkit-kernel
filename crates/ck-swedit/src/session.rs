@@ -106,9 +106,9 @@ impl FeatureExec for Exec {
                         let fp = ck_model::features::central_validate::fingerprint(b);
                         fp.3 ^ (fp.0 as u64) << 40 ^ (fp.2 as u64) << 20
                     });
-                    let t0 = std::time::Instant::now();
+                    let (t0, w0) = (std::time::Instant::now(), ck_core::budget::work());
                     let r = self.build(s, f);
-                    eprintln!("SW_EXEC {} {} {:.4}s {} feature {fk:016x} body {bk:016x}", f.type_name, f.id, t0.elapsed().as_secs_f64(), if r.is_ok() { "ok" } else { "err" });
+                    eprintln!("SW_EXEC {} {} {:.4}s {} work {} feature {fk:016x} body {bk:016x}", f.type_name, f.id, t0.elapsed().as_secs_f64(), if r.is_ok() { "ok" } else { "err" }, ck_core::budget::work() - w0);
                     r
                 } else {
                     self.build(s, f)

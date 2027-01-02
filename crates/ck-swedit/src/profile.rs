@@ -2086,6 +2086,25 @@ fn past_crests(m: &Model, faces: &[FaceId], x: &dyn Fn(Vec3) -> f64, (lo, hi): (
     (if a < lo - t { a - pad } else { lo }, if b > hi + t { b + pad } else { hi })
 }
 
+/// Whether the solid may reach above `level` along `z`: its edges, and for a face that can bulge between its edges the highest
+/// its surface goes.
+fn stands_above(m: &Model, z: Vec3, level: f64) -> bool {
+    use ck_geom::surface::Surface;
+    let edge = |e: EdgeId| {
+        let ed = m.b.edge(e);
+        let n = if matches!(ed.curve, Curve::Line { .. }) { 1 } else { 64 };
+        (0..=n).any(|i| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / n as f64).dot(z) > level)
+    };
+    m.b.edge_ids().any(edge)
+        || m.b.face_ids().any(|f| match &m.b.face(f).surface {
+            // (flat or ruled: highest on their edges)
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Extrusion { .. } => false,
+            Surface::Sphere { frame, r } => frame.o.dot(z) + r > level,
+            Surface::Torus { frame, major, minor } => frame.o.dot(z) + major + minor > level,
+            _ => true,
+        })
+}
+
 /// A cut whose only faces are floors: planar faces of one plane and no wall, so the profile reached beyond the body on
 /// every side (a slab removed above a tilted plane). The sketch is a rectangle larger than the material before the cut,
 /// set above it, and the cut runs down to the floor level.
@@ -2132,18 +2151,28 @@ fn slab_cut(cx: &mut Cx, faces: &[FaceId], d1: Option<f64>) -> Option<Result<Str
         return Some(Err("floor does not cut the material".into()));
     }
     let pad = 0.1 * (top - level).max(x1 - x0).max(y1 - y0);
-    let (top, x0, x1, y0, y1) = match listed {
-        Some(d) => (level + d, x0, x1, y0, y1),
-        None => (top + pad, x0 - pad, x1 + pad, y0 - pad, y1 + pad),
-    };
+    let top = listed.map_or(top + pad, |d| level + d);
     // the sketch sits above the material at `top`; the cut runs against its normal
     let fr = cx.frame(nz, nz * top);
     // the profile: one rectangle per floor, the extent of the floor in the sketch frame, so that the removed block
     // reaches no further than the floors do (a block beyond them would take material of other features with it);
     // a rectangle beyond the whole material when the floors lie in a body that reaches past them on every side
-    let _ = (x0, x1, y0, y1);
+    // (nothing of the file's solid stands above the floor: the cut took all of it there. A block over the floor alone, square
+    // to it, would leave a wedge beside a floor that leans)
+    let whole = listed.is_none() && !stands_above(m, nz, level + tol);
+    let (lo, hi) = prior.bbox();
+    let corners: Vec<P2> = (0..8).map(|i| fr.xy(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))).collect();
+    let span = |k: fn(&P2) -> f64| (corners.iter().map(k).fold(f64::INFINITY, f64::min) - pad, corners.iter().map(k).fold(f64::NEG_INFINITY, f64::max) + pad);
+    let ((a0, a1), (b0, b1)) = (span(|q| q.0), span(|q| q.1));
     let mut loops: Vec<Loop2> = vec![];
-    for &g in faces {
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| {
+        let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        Loop2 { segs: (0..4).map(|i| (Seg2::Line { a: pts[i], b: pts[(i + 1) % 4] }, vec![])).collect() }
+    };
+    if whole {
+        loops.push(rect(a0, a1, b0, b1));
+    }
+    for &g in faces.iter().filter(|_| !whole) {
         let (mut a0, mut a1, mut b0, mut b1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
         for p in face_points(m, g) {
             let q = fr.xy(p);
@@ -2154,11 +2183,8 @@ fn slab_cut(cx: &mut Cx, faces: &[FaceId], d1: Option<f64>) -> Option<Result<Str
         }
         (a0, a1) = past_crests(m, &[g], &|p| fr.xy(p).0, (a0, a1));
         (b0, b1) = past_crests(m, &[g], &|p| fr.xy(p).1, (b0, b1));
-        let pts = [(a0, b0), (a1, b0), (a1, b1), (a0, b1)];
-        let segs: Vec<(Seg2, Vec<FaceId>)> = (0..4).map(|i| (Seg2::Line { a: pts[i], b: pts[(i + 1) % 4] }, vec![])).collect();
-        loops.push(Loop2 { segs });
+        loops.push(rect(a0, a1, b0, b1));
     }
-    let from_floor = true;
     let sid = cx.tree.ids.next();
     let mut sk = Sk::new(sid.clone(), fr.plane.clone());
     let eid = format!("F{}", cx.tree.ids.0 + 1);
@@ -2169,11 +2195,12 @@ fn slab_cut(cx: &mut Cx, faces: &[FaceId], d1: Option<f64>) -> Option<Result<Str
     let depth = top - level;
     let o = Obj::new().put("type", "extrude").put("id", eid.as_str()).put("op", "cut").put("sketch", sid.as_str()).put("end", "blind").put("depth", n(depth));
     cx.tree.push(o.build());
+    // (the floor is the far end of a cut that runs against its sketch)
     for &g in faces {
-        cx.names.entry(g).or_insert_with(|| format!("{eid}.C1"));
+        cx.names.entry(g).or_insert_with(|| format!("{eid}.C0"));
     }
     let how = if listed.is_some() { " (the listed depth: the material above the floor is not in the starting body)" } else { "" };
-    Some(Ok(format!("{} floor face(s) of one plane, no wall: {}, blind depth {:.4} down to the floor{how}", faces.len(), if from_floor { "one rectangle per floor" } else { "rectangle beyond the material" }, depth)))
+    Some(Ok(format!("{} floor face(s) of one plane, no wall: {}, blind depth {:.4} down to the floor{how}", faces.len(), if whole { "a rectangle beyond the material" } else { "one rectangle per floor" }, depth)))
 }
 
 /// A cut whose faces are planar floors that touch each other nowhere, on several planes (the slanted faces a thin cut
@@ -3203,4 +3230,45 @@ pub(crate) fn body_scope(cx: &Cx, f: &SwFeature, sides: &[FaceId], caps: &[FaceI
         }
     }
     (separate, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ck_recog::emit::Tree;
+
+    /// A block cut off at a slanted plane: the cut that is written runs against its sketch down to the floor, so the floor is
+    /// its far end. The name the floor gets here is the one a later round falls back to.
+    #[test]
+    fn the_only_floor_of_a_cut_has_the_name_the_document_gives_it() {
+        let block = r#"{"type":"sketch","id":"F1","plane":{"kind":"std","id":"top"},"points":[{"id":"a","x":-30,"y":-20},{"id":"b","x":30,"y":-20},{"id":"c","x":30,"y":20},{"id":"d","x":-30,"y":20}],"entities":[{"type":"line","id":"e1","p1":"a","p2":"b"},{"type":"line","id":"e2","p1":"b","p2":"c"},{"type":"line","id":"e3","p1":"c","p2":"d"},{"type":"line","id":"e4","p1":"d","p2":"a"}]},
+            {"type":"extrude","id":"F2","op":"add","sketch":"F1","end":"blind","depth":10}"#;
+        let (sn, cs) = 5f64.to_radians().sin_cos();
+        let cut = format!(
+            r#"{{"type":"plane","id":"F3","mode":"frame","origin":[0,0,6],"xDir":[1,0,0],"yDir":[0,{},{sn}]}},
+            {{"type":"sketch","id":"F4","plane":{{"kind":"feature","id":"F3"}},"points":[{{"id":"m","x":0,"y":0}}],"entities":[{{"type":"circle","id":"e1","c":"m","r":100}}]}},
+            {{"type":"extrude","id":"F5","op":"cut","sketch":"F4","end":"blind","depth":30}}"#,
+            -cs
+        );
+        let parse = |src: String| -> Vec<Json> {
+            let Json::Arr(fs) = ck_json::parse(&format!("[{src}]")).unwrap() else { panic!("a list") };
+            fs
+        };
+        let body = ck_recog::rebuild::rebuild(&parse(format!("{block},{cut}"))).unwrap().0.unwrap();
+        let m = Model::new(&body);
+        let floor: Vec<FaceId> = body.face_ids().filter(|&f| body.face(f).name.feature == "F5").collect();
+        assert_eq!(floor.len(), 1);
+        let mut tree = Tree { feats: parse(block.to_string()), ..Default::default() };
+        tree.ids.0 = 50;
+        let tags = vec![vec![]; body.faces.len()];
+        let mut cx = Cx { m: &m, tags: &tags, unit_mm: 1.0, tree, names: HashMap::new(), notes: vec![], later: vec![], undrafted: None, sess: Default::default(), shift: HashMap::new(), regen_failed: false, start_names: HashMap::new() };
+        slab_cut(&mut cx, &floor, None).expect("a floor alone").unwrap();
+        let (after, errs) = ck_recog::rebuild::rebuild(&cx.tree.feats).unwrap();
+        let after = after.unwrap();
+        // (the document has nine decimals)
+        let off = ck_topo::mass::mass_props(&after).volume - ck_topo::mass::mass_props(&body).volume;
+        assert!(errs.is_empty() && off.abs() < 1e-4, "{off} {errs:?}");
+        let there: Vec<String> = after.face_ids().map(|f| after.face_id_str(f)).collect();
+        assert!(there.contains(&cx.names[&floor[0]]), "{} is not one of {there:?}", cx.names[&floor[0]]);
+    }
 }

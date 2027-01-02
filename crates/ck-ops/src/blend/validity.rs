@@ -917,6 +917,31 @@ pub(super) fn check_solid(input: &Body, out: &Body, tol: f64) -> Result<(f64, f6
     Ok((vi, vo))
 }
 
+/// The turn of the faces across an edge (in radians) from which it counts as sharp.
+const SHARP: f64 = 0.02;
+
+/// The middle of a picked edge of `input` that `out` still has as it was: its middle and its quarter points lie on edges of
+/// `out` between the same two faces, which still turn there by the angle they did. For a result built some other way than by
+/// blending `picks` of `input`, which the checks of that build say nothing about. A pick whose faces meet smoothly has
+/// nothing to round, and one whose point is on no edge of `input` is not judged.
+pub fn left_sharp(input: &Body, out: &Body, picks: &[(String, String, Vec3)]) -> Option<Vec3> {
+    let on = |b: &Body, x: EdgeId, p: Vec3| {
+        let ed = b.edge(x);
+        crate::boolean::imprint::dist_in_range(&ed.curve, (ed.t0, ed.t1), p).1 <= 1e-6 * (1.0 + p.len())
+    };
+    picks.iter().find_map(|(fa, fb, at)| {
+        let e = super::find::find_edge(input, fa, fb, *at).filter(|&e| on(input, e, *at))?;
+        let turn = edge_info(input, e)?.alpha;
+        if turn < SHARP {
+            return None;
+        }
+        let ed = input.edge(e);
+        let point = |k: f64| ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * k);
+        let stays = |p: Vec3| super::find::find_edge(out, fa, fb, p).is_some_and(|x| on(out, x, p) && edge_info(out, x).is_some_and(|i| (i.alpha - turn).abs() < SHARP));
+        [0.5, 0.25, 0.75].into_iter().all(|k| stays(point(k))).then(|| point(0.5))
+    })
+}
+
 /// Judge `out`, the result of blending `picks` of `input`, see the module notes.
 pub fn check(input: &Body, out: Body, picks: &[(String, String, Vec3)], spec: Spec, tol: f64) -> Result<Body, BlendError> {
     // (the blend rebuilds the body: the tolerances the input recorded on its edges and corners, e.g. a shell's creases, carry over)

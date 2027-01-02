@@ -221,33 +221,59 @@ fn foot_hint(b: &Body, f: FaceId, q: Vec3) -> Option<(Vec3, Vec3)> {
 }
 
 fn foot_set(b: &Body, fs: &[FaceId], q: Vec3) -> Option<(Vec3, Vec3)> {
-    let mut best: Option<(f64, Vec3, Vec3)> = None;
-    // (a foot on a plane of the set outside that face, the plane carried on past a wall's edge where the wall rolls on into
-    // a curved face of the set, loses to the curved face's foot when that one lies inside its face: nearer, it would pull
-    // the centre off the curved face, and the Newton step swings between the two. Where no curved foot is inside its face,
-    // a station run on past a chain end, the nearest foot is kept as before)
-    let mixed = fs.len() > 1 && fs.iter().any(|&f| !matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. }));
-    let mut feet: Vec<(f64, Vec3, Vec3, bool, bool)> = vec![];
-    for &f in fs {
-        if let Some((pt, n)) = foot_hint(b, f, q) {
+    struct Foot {
+        d: f64,
+        f: FaceId,
+        pt: Vec3,
+        n: Vec3,
+        plane: bool,
+        inside: bool,
+    }
+    let plane = |f: FaceId| matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. });
+    if fs.len() < 2 || fs.iter().all(|&f| plane(f)) {
+        let mut best: Option<(f64, Vec3, Vec3)> = None;
+        for (pt, n) in fs.iter().filter_map(|&f| foot_hint(b, f, q)) {
             let d = pt.dist(q);
-            if best.as_ref().is_none_or(|x| d < x.0) {
+            if best.is_none_or(|x| d < x.0) {
                 best = Some((d, pt, n));
             }
-            if mixed {
-                let plane = matches!(b.face(f).surface, ck_geom::surface::Surface::Plane { .. });
-                let inside = crate::boolean::classify::point_in_face(b, f, pt, 1e-6 * (1.0 + pt.len())) != crate::boolean::classify::Where::Out;
-                feet.push((d, pt, n, plane, inside));
-            }
+        }
+        return best.map(|x| (x.1, x.2));
+    }
+    let mut feet: Vec<Foot> = vec![];
+    for &f in fs {
+        if let Some((pt, n)) = foot_hint(b, f, q) {
+            let inside = crate::boolean::classify::point_in_face(b, f, pt, 1e-6 * (1.0 + pt.len())) != crate::boolean::classify::Where::Out;
+            feet.push(Foot { d: pt.dist(q), f, pt, n, plane: plane(f), inside });
         }
     }
-    if feet.iter().any(|x| !x.3 && x.4) {
-        let pick = feet.iter().filter(|x| x.4).fold(None::<&(f64, Vec3, Vec3, bool, bool)>, |m, x| if m.is_none_or(|y| x.0 < y.0) { Some(x) } else { m });
-        if let Some(x) = pick {
-            return Some((x.1, x.2));
-        }
-    }
-    best.map(|x| (x.1, x.2))
+    // (the first of equals)
+    let least = |of: &dyn Fn(&Foot) -> bool| feet.iter().filter(|x| of(x)).fold(None::<&Foot>, |m, x| if m.is_none_or(|y| x.d < y.d) { Some(x) } else { m });
+    let near = least(&|_| true)?;
+    // (a foot on a plane of the set outside that face, the plane carried on past a wall's edge where the wall rolls on into
+    // a curved face of the set, loses to the curved face's foot when that one lies inside its face: nearer, it would pull
+    // the centre off the curved face, and the Newton step swings between the two)
+    let pick = if feet.iter().any(|x| !x.plane && x.inside) {
+        least(&|x| x.inside)
+    } else if !near.inside {
+        // (a flat wall the ball is on, where the nearest foot is past the edge of its own face: the cylinder of a wide corner
+        // round carried on curls round the ball, nearer than the wall it runs smoothly into; the plane of the wall beyond an
+        // inner corner carried on passes through the material, and the ball is before it on the one side and behind the wall
+        // on the other. Any other foot, as at a station run on past a chain end, is kept)
+        let before = |x: &Foot| (q - x.pt).dot(x.n) >= 0.0;
+        least(&|x| x.inside && (before(x) != before(near) || !near.plane && runs_into(b, near.f, x.f)))
+    } else {
+        None
+    };
+    let x = pick.unwrap_or(near);
+    Some((x.pt, x.n))
+}
+
+/// Whether the face `f` runs smoothly into the plane `g`: an edge of both where their normals agree.
+fn runs_into(b: &Body, f: FaceId, g: FaceId) -> bool {
+    b.face_edges(g).into_iter().any(|e| {
+        b.edge_faces(e).contains(&f) && foot(b, f, b.edge_mid(e)).is_some_and(|(_, n)| n.dot(b.planar_normal(g).normalize()) > 1.0 - 1e-5)
+    })
 }
 
 /// Diagnostic for a `foot_set` miss (only called behind `CK_BLEND_DEBUG`): for
@@ -1006,7 +1032,15 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
     // (not after a whole build that already used the driver's retry time: the split runs rebuild every chain)
     if whole.is_err() && edges.len() > 1 && meets && ck_core::budget::since(started) < super::rounds::RETRY_MS {
         match fillet_freeform_chains(b, edges, r, feature, tol, true) {
-            Ok(done) => return Ok(done),
+            Ok(done) => match creased_corner(b, &eids_sel, &done, feature) {
+                None => return Ok(done),
+                Some(p) => {
+                    return Err(unsupported_hint(
+                        "branching blend selection",
+                        &format!("three or more picked edges meet at ({:.3}, {:.3}, {:.3}) next to a free-form round, where the rounds would meet in sharp creases; round the edges of that corner in a fillet of their own", p.x, p.y, p.z),
+                    ));
+                }
+            },
             // (the split runs built and the round is off its radius: that says more than a whole build that only came apart)
             Err(e) if e.code == "blendRadiusMismatch" && whole.as_ref().is_err_and(|w| w.is_generic_failure()) => return Err(e),
             Err(_) => {}
@@ -1086,6 +1120,50 @@ pub fn fillet_freeform(b: &Body, edges: &[(String, String, Vec3)], r: f64, featu
         }
     }
     whole
+}
+
+/// A corner of `b` where three or more of the picks `eids` meet and the split runs' rounds in `out` meet in a crease (the
+/// ball leaves a patch there, a piece of a sphere at a box corner). Each crease between two rounds of `feature` belongs to the
+/// nearest corner of the selection; the mitre where two picks meet beside an edge left sharp is right, and the corners of a
+/// twisted extrusion's screw faces keep their three mitres (no builder makes their patch). Chamfers meet in creases by nature.
+fn creased_corner(b: &Body, eids: &[EdgeId], out: &Body, feature: &str) -> Option<Vec3> {
+    if FLAT.with(|c| c.get()) {
+        return None;
+    }
+    let mut corners: Vec<(Vec3, bool)> = vec![];
+    for v in eids.iter().flat_map(|&e| [b.edge(e).v0, b.edge(e).v1]) {
+        let at: Vec<EdgeId> = eids.iter().copied().filter(|&e| b.edge(e).v0 == v || b.edge(e).v1 == v).collect();
+        let p = b.vertex(v).p;
+        if at.len() < 2 || (at.len() == 2 && continues_at(b, at[0], at[1], v)) || corners.iter().any(|c| c.0 == p) {
+            continue;
+        }
+        let screw = at.iter().any(|&e| b.edge_faces(e).iter().any(|&f| matches!(b.face(f).surface, Surface::Screw { .. })));
+        corners.push((p, at.len() >= 3 && !screw));
+    }
+    if !corners.iter().any(|c| c.1) {
+        return None;
+    }
+    let prefix = format!("{feature}.B");
+    for e in out.edge_ids() {
+        let fs = out.edge_faces(e);
+        if fs.len() != 2 || !fs.iter().all(|&f| out.face(f).name.id().starts_with(&prefix)) {
+            continue;
+        }
+        let ed = out.edge(e);
+        for i in 0..=4 {
+            let p = ed.curve.eval(ed.t0 + (ed.t1 - ed.t0) * i as f64 / 4.0);
+            let (Some((_, n1)), Some((_, n2))) = (foot(out, fs[0], p), foot(out, fs[1], p)) else { continue };
+            // (2 degrees: the joints along one run are within a few tenths of one)
+            if n1.dot(n2) < 0.9994 {
+                let near = corners.iter().min_by(|x, y| x.0.dist(p).total_cmp(&y.0.dist(p)))?;
+                if near.1 {
+                    return Some(near.0);
+                }
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// A convex round on an ellipse rim (the end of a straight extrusion cut by a tilted plane) that is wider than a face beside it:

@@ -236,6 +236,20 @@ struct Edit {
 /// not parallel to it), `draftUnsupported` ("<face>: <kind>"),
 /// `draftTooLarge` (an edge collapses or turns over), `draftFailed`.
 pub fn draft(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], angle: f64, tol: f64) -> Result<Body, DraftError> {
+    let out = draft_once(body, neutral, dir, faces, angle, tol);
+    if !matches!(&out, Err(e) if e.code == "draftTooLarge") {
+        return out;
+    }
+    // (a corner that slides along a rim stops at the next vertex of it, also at one that divides nothing, such as the point
+    // an extruded circle started at: without those the rim is one edge as far as it goes)
+    let mut whole = body.clone();
+    if ck_topo::edit::join_split_edges(&mut whole) == 0 {
+        return out;
+    }
+    draft_once(&whole, neutral, dir, faces, angle, tol).or(out)
+}
+
+fn draft_once(body: &Body, neutral: Vec3, dir: Vec3, faces: &[FaceId], angle: f64, tol: f64) -> Result<Body, DraftError> {
     let a = angle.abs();
     if !(a > ANGLE_MIN && a < ANGLE_MAX) {
         return Err(DraftError { code: "invalidValue", detail: None, tip: None });
@@ -1051,7 +1065,9 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
         }
         ck_topo::edit::delete_face(&mut nb, t.cap);
     }
-    // edges that keep their curve but end at a moved vertex slide along it
+    // edges that keep their curve but end at a moved vertex slide along it. One that grows past the end of its fitted
+    // parameter curves has them fitted again (`grown`, below): a spline stands still beyond its end
+    let mut grown: Vec<EdgeId> = vec![];
     for e in b.edge_ids() {
         if touched.contains(&e) {
             continue;
@@ -1060,7 +1076,10 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
         if !(newp.iter().any(|x| x.0 == ed.v0) || newp.iter().any(|x| x.0 == ed.v1)) || ed.v0 == ed.v1 {
             continue;
         }
-        let (a, bb) = (ed.curve.closest_param(pos(ed.v0)), ed.curve.closest_param(pos(ed.v1)));
+        // (on a circle or an ellipse a point has its parameter up to whole turns: the one next to the end it slides from, so
+        // an arc that runs across the curve's start keeps running forward)
+        let slid = |t: f64, was: f64| ed.curve.period().map_or(t, |p| t + p * ((was - t) / p).round());
+        let (a, bb) = (slid(ed.curve.closest_param(pos(ed.v0)), ed.t0), slid(ed.curve.closest_param(pos(ed.v1)), ed.t1));
         if !(bb > a) {
             return Err(err("draftTooLarge", format!("edge {} turns over", pair_name(b, &b.edge_faces(e)))));
         }
@@ -1072,6 +1091,13 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
         let slot = &mut nb.edges[e.idx()];
         slot.t0 = a;
         slot.t1 = bb;
+        for c in nb.edge_coedges(e) {
+            let short = |p: &Curve2| matches!(p, Curve2::BSpline(p) if a < p.domain().0 - 1e-12 || bb > p.domain().1 + 1e-12);
+            if nb.coedge(c).pcurve.as_ref().is_some_and(short) {
+                nb.coedges[c.idx()].pcurve = None;
+                grown.push(e);
+            }
+        }
     }
 
     // plane/plane edges are re-derived as n_a x n_b (natural normals):
@@ -1128,10 +1154,18 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
                             o: Vec2::new(m * o.x + c, (cf.o - frame.o).dot(frame.z)),
                             d: Vec2::new(m * d.x, d.y),
                         }),
-                        (Some(Curve2::Line { o, d }), Curve::Line { o: lo, d: ld }) if d.x == 0.0 => Some(Curve2::Line {
-                            o: Vec2::new(m * o.x + c, (*lo - frame.o).dot(frame.z)),
-                            d: Vec2::new(0.0, ld.dot(frame.z)),
-                        }),
+                        (Some(Curve2::Line { o, d }), Curve::Line { o: lo, d: ld }) if d.x == 0.0 => {
+                            // (a ruling of the wall stays at its angle; one of a round neighbour that the drafted face cuts
+                            // along its length goes round with the face: its angle is read off the new line)
+                            let was = m * o.x + c;
+                            let ed = nb.edge(e);
+                            let at = nb.faces[f.idx()].surface.closest_param(curve.eval(0.5 * (ed.t0 + ed.t1))).0;
+                            let at = at + std::f64::consts::TAU * ((was - at) / std::f64::consts::TAU).round();
+                            Some(Curve2::Line {
+                                o: Vec2::new(if (at - was).abs() < 1e-9 { was } else { at }, (*lo - frame.o).dot(frame.z)),
+                                d: Vec2::new(0.0, ld.dot(frame.z)),
+                            })
+                        }
                         _ => None,
                     }
                 }
@@ -1142,13 +1176,67 @@ fn rebuild(b: &Body, edits: &[Edit], tips: &[Tip], tol: f64) -> Result<Body, Dra
     }
     // a drafted extruded wall (`extrusion_to_ruled`) gets explicit pcurves: its surface is closed round a closed section
     // and its rims start and end on the seam, where a projected parameter is either end of the period
+    let ruled_edit = |f: FaceId| edits.iter().any(|x| x.face == f && matches!(&x.surface, Surface::BSpline(s) if ruled_rows(s).is_some()));
     for x in edits {
-        if matches!(&x.surface, Surface::BSpline(s) if ruled_rows(s).is_some()) {
+        if ruled_edit(x.face) {
             ruled_pcurves(&mut nb, x.face, tol)?;
         }
     }
+    // the curves without a simple image in their face's parameters (the rim a cone leaves on a free-form neighbour, a side
+    // edge that was a ruling) are fitted, as a boolean fits them: read off the surface point by point, a face is measured
+    // between chords (1e-5 of its rim). Where no fit is found the edge keeps none
+    let mut curved: Vec<FaceId> = touched.iter().chain(&grown).flat_map(|&e| b.edge_faces(e)).filter(|&f| !matches!(nb.face(f).surface, Surface::Plane { .. }) && !ruled_edit(f)).collect();
+    curved.sort();
+    curved.dedup();
+    for f in curved {
+        for c in nb.face(f).loops.clone().into_iter().flat_map(|l| nb.lp(l).coedges.clone()).collect::<Vec<_>>() {
+            let e = nb.coedge(c).edge;
+            if nb.coedge(c).pcurve.is_some() || !(touched.contains(&e) || grown.contains(&e)) || nb.is_seam(e) {
+                continue;
+            }
+            let ed = nb.edge(e);
+            let pc = ck_geom::pcurve::pcurve_of(&nb.face(f).surface, &ed.curve, ed.t0, ed.t1, tol.min(1e-7)).ok();
+            nb.coedges[c.idx()].pcurve = pc;
+        }
+        join_turns(&mut nb, f);
+    }
     collapse_knife_faces(&mut nb);
     Ok(nb)
+}
+
+/// The stored parameter curves of face `f`, whose surface closes on itself (a cone, a cylinder), on one turn. A curve made
+/// for an edge starts anywhere a whole number of turns apart: the foot's line, moved over from the cylinder, before 0 where
+/// the cone runs against the old axis, a fitted or projected one from 0 to a full turn. Followed round the outline, each
+/// that starts whole turns from the end of the edge before it is moved onto it: an outline that jumps a turn bounds the rest
+/// of the cone. A face closed by a seam keeps its curves: the seam's two lie a turn apart.
+fn join_turns(nb: &mut Body, f: FaceId) {
+    let surf = &nb.face(f).surface;
+    let (own, closing) = (surf.periods(), ck_geom::pcurve::closed_periods(surf));
+    let periods = (own.0.or(closing.0), own.1.or(closing.1));
+    let loops: Vec<Vec<ck_topo::body::CoedgeId>> = nb.face(f).loops.iter().map(|&l| nb.lp(l).coedges.clone()).collect();
+    if periods == (None, None) || loops.iter().flatten().all(|&c| nb.coedge(c).pcurve.is_none()) || loops.iter().flatten().any(|&c| nb.is_seam(nb.coedge(c).edge)) {
+        return;
+    }
+    let turns = |d: f64, per: Option<f64>| per.map_or(0.0, |p| if (d / p - (d / p).round()).abs() < 1e-6 { (d / p).round() * p } else { 0.0 });
+    for l in &loops {
+        let mut prev: Option<Vec2> = None;
+        for &c in l {
+            let (ta, tb) = nb.coedge_params(c);
+            if let Some(pc) = nb.coedge(c).pcurve.clone() {
+                let by = prev.map_or(Vec2::ZERO, |q| {
+                    let d = q - pc.eval(ta);
+                    Vec2::new(turns(d.x, periods.0), turns(d.y, periods.1))
+                });
+                let pc = if by != Vec2::ZERO { ck_topo::mass::shift_curve2(&pc, by) } else { pc };
+                prev = Some(pc.eval(tb));
+                nb.coedges[c.idx()].pcurve = Some(pc);
+            } else {
+                for k in 0..=16 {
+                    prev = Some(nb.coedge_uv(c, ta + (tb - ta) * k as f64 / 16.0, prev));
+                }
+            }
+        }
+    }
 }
 
 /// A wall drafted until its outer face meets the inner one at the top (a shelled tub whose sides lean in by exactly the wall

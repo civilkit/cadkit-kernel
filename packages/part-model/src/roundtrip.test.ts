@@ -47,6 +47,16 @@ function rebuild(doc: PartDoc): PartDoc {
   return p.toJSON();
 }
 
+/** A regen's errors without `params.elapsedMs` (wall time of a stopped feature, so never the same twice); all else is kept. */
+function withoutElapsed(errors: unknown): unknown {
+  if (!Array.isArray(errors)) return errors;
+  return errors.map((e: { params?: Record<string, unknown> }) => {
+    if (!e?.params || !('elapsedMs' in e.params)) return e;
+    const { elapsedMs: _, ...params } = e.params;
+    return { ...e, params };
+  });
+}
+
 // Regen parity skips: measured wall time for original+rebuilt through the
 // worker (their types are covered by faster files; the gate benches slow ones).
 const SKIP_REGEN: Record<string, string> = {
@@ -125,7 +135,7 @@ describe('round-trip regen', { skip: !existsSync(wasmPath()) && 'no wasm built' 
         };
         const a = await amid(doc);
         const b = await amid(rebuild(doc));
-        assert.deepEqual(b.errors, a.errors, `${path.basename(f)} errors`);
+        assert.deepEqual(withoutElapsed(b.errors), withoutElapsed(a.errors), `${path.basename(f)} errors`);
         assert.deepEqual({ faces: b.faces, edges: b.edges }, { faces: a.faces, edges: a.edges }, `${path.basename(f)} counts`);
         if (a.volume !== null || b.volume !== null) {
           assert.ok(a.volume !== null && b.volume !== null && Math.abs(a.volume - b.volume) <= 1e-6 * Math.abs(a.volume), `${path.basename(f)} volume ${a.volume} vs ${b.volume}`);
